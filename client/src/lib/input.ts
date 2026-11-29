@@ -583,4 +583,27 @@ export class RemoteInput {
   private tapCaps() {
     this.enqueue([{ type: "key", code: "CapsLock", down: true }, { type: "key", code: "CapsLock", down: false }], true);
   }
+
+  /**
+   * 注入 macOS 原生 CGEventTap 拦下的系统快捷键（例如 Ctrl+方向键）。
+   * 若按下时控制键尚未进入 pressed（如聚焦前已按住 Ctrl），先补发对应的 Control 按下，避免远端只收到单方向键。
+   */
+  injectNativeKey(code: string, down: boolean, ctrl: "ControlLeft" | "ControlRight" | null) {
+    if (!this._interactive || !code) return;
+    if (down) {
+      if (!this.pressed.size) this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
+      const events: InputEvent[] = [];
+      if (ctrl && !this.pressed.has("ControlLeft") && !this.pressed.has("ControlRight")) {
+        this.pressed.add(ctrl);
+        events.push({ type: "key", code: this.outgoingCode(ctrl), down: true });
+      }
+      if (!this.pressed.has(code)) {
+        this.pressed.add(code);
+        events.push({ type: "key", code: this.outgoingCode(code), down: true });
+      }
+      if (events.length) this.enqueue(events, true);
+    } else if (this.pressed.delete(code)) {
+      this.enqueue([{ type: "key", code: this.outgoingCode(code), down: false }], true);
+    }
+  }
 }

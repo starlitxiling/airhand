@@ -1,0 +1,456 @@
+//! macOS 控制端系统快捷键拦截（`CGEventTap`）。
+//!
+//! macOS 桌面版的 WKWebView 不支持 Keyboard Lock API，用户在控制端按下 `Control + 方向键`
+//! （切换桌面空间 `Ctrl+←/→`、调度中心 `Ctrl+↑`、应用程序窗口 `Ctrl+↓`）时，系统会先一步
+//! 吞掉事件并操作本机桌面，控制端网页完全收不到 `keydown`。
+//!
+//! 这里在控制端窗口获得焦点且正在操作远程画面时，通过 `kCGHIDEventTap`（无权限时回退
+//! `kCGSessionEventTap`）在 WindowServer 符号热键之前拦下 `Control + ←/→/↑/↓`，吞掉本机动作，
+//! 再经由异步通道把按键事件转发给控制台前端，从而发往被控端。
+//!
+//! * 仅拦截纯 `Control`（不含 Command / Option / Shift）+ 方向键，不干扰本机 `Cmd+Tab` / `Cmd+Space`；
+//! * 记录被拦截的键位掩码，松开顺序为"先松 Ctrl、再松方向键"时仍会正确匹配并吞掉孤立的 KeyUp；
+//! * 回调里只做原子读和无锁发通道，不在事件回调里触碰 Tauri IPC 锁，避免触发 macOS 超时停用；
+//! * 关闭控制台、切回被控端或退出程序时停止 RunLoop 并释放全部 CoreFoundation 对象。
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+use std::sync::{Mutex, mpsc};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+use tracing::{info, warn};
+
+use crate::CONSOLE;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events_of_interest: u64,
+        callback: CGEventTapCallBack,
+        user_info: *mut c_void,
+    ) -> *mut c_void;
+    fn CGEventTapEnable(tap: *mut c_void, enable: bool);
+    fn CGEventGetFlags(event: *mut c_void) -> u64;
+    fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFMachPortCreateRunLoopSource(
+        allocator: *const c_void,
+        port: *mut c_void,
+        order: isize,
+    ) -> *mut c_void;
+    fn CFMachPortInvalidate(port: *mut c_void);
+    fn CFRunLoopGetCurrent() -> *mut c_void;
+    fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+    fn CFRunLoopRemoveSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+    fn CFRunLoopRun();
+    fn CFRunLoopStop(rl: *mut c_void);
+    fn CFRelease(cf: *const c_void);
+    fn CFRetain(cf: *const c_void) -> *const c_void;
+    static kCFRunLoopCommonModes: *const c_void;
+}
+
+type CGEventTapCallBack = unsafe extern "C" fn(
+    proxy: *mut c_void,
+    event_type: u32,
+    event: *mut c_void,
+    user_info: *mut c_void,
+) -> *mut c_void;
+
+const CG_HID_EVENT_TAP: u32 = 0;
+const CG_SESSION_EVENT_TAP: u32 = 1;
+const CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+const CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+
+const CG_EVENT_KEY_DOWN: u32 = 10;
+const CG_EVENT_KEY_UP: u32 = 11;
+const CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+const CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+
+const CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
+const CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+
+const FLAG_SHIFT: u64 = 0x0002_0000;
+const FLAG_CONTROL: u64 = 0x0004_0000;
+const FLAG_OPTION: u64 = 0x0008_0000;
+const FLAG_COMMAND: u64 = 0x0010_0000;
+const DEVICE_LCTL_MASK: u64 = 0x0000_0001;
+const DEVICE_RCTL_MASK: u64 = 0x0000_2000;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeKeyEvent {
+    pub code: &'static str,
+    pub down: bool,
+    pub ctrl: Option<&'static str>,
+}
+
+struct SendPtr(*mut c_void);
+unsafe impl Send for SendPtr {}
+
+struct TapContext {
+    port: AtomicPtr<c_void>,
+    tx: mpsc::Sender<NativeKeyEvent>,
+}
+
+static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(false);
+static FRONTEND_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TAP_RUNNING: AtomicBool = AtomicBool::new(false);
+/// 位掩码：0=ArrowLeft, 1=ArrowRight, 2=ArrowDown, 3=ArrowUp
+static SWALLOWED: AtomicU8 = AtomicU8::new(0);
+static FOCUSED_LABEL: Mutex<Option<String>> = Mutex::new(None);
+static RUN_LOOP: Mutex<Option<SendPtr>> = Mutex::new(None);
+
+fn classify_arrow(keycode: u16) -> Option<(u8, &'static str)> {
+    match keycode {
+        0x7B => Some((1 << 0, "ArrowLeft")),
+        0x7C => Some((1 << 1, "ArrowRight")),
+        0x7D => Some((1 << 2, "ArrowDown")),
+        0x7E => Some((1 << 3, "ArrowUp")),
+        _ => None,
+    }
+}
+
+fn is_pure_control(flags: u64) -> bool {
+    (flags & FLAG_CONTROL) != 0 && (flags & (FLAG_COMMAND | FLAG_OPTION | FLAG_SHIFT)) == 0
+}
+
+fn ctrl_side(flags: u64) -> &'static str {
+    if (flags & DEVICE_RCTL_MASK) != 0 && (flags & DEVICE_LCTL_MASK) == 0 {
+        "ControlRight"
+    } else {
+        "ControlLeft"
+    }
+}
+
+/// 纯逻辑判定：给定键事件、当前拦截开关与已吞键位掩码，返回 `(是否吞掉本机事件, 要转发给远端的事件)`。
+fn decide_key(
+    keycode: u16,
+    down: bool,
+    repeat: bool,
+    flags: u64,
+    capture_enabled: bool,
+    swallowed: &AtomicU8,
+) -> (bool, Option<NativeKeyEvent>) {
+    let Some((bit, code)) = classify_arrow(keycode) else {
+        return (false, None);
+    };
+    if !down {
+        if (swallowed.fetch_and(!bit, Ordering::AcqRel) & bit) != 0 {
+            return (
+                true,
+                Some(NativeKeyEvent {
+                    code,
+                    down: false,
+                    ctrl: None,
+                }),
+            );
+        }
+        return (false, None);
+    }
+    if !capture_enabled || !is_pure_control(flags) {
+        return (false, None);
+    }
+    let prev = swallowed.fetch_or(bit, Ordering::AcqRel);
+    if repeat && (prev & bit) != 0 {
+        // 长按自动重复时吞掉本机事件，避免连跳多个桌面空间
+        return (true, None);
+    }
+    (
+        true,
+        Some(NativeKeyEvent {
+            code,
+            down: true,
+            ctrl: Some(ctrl_side(flags)),
+        }),
+    )
+}
+
+unsafe extern "C" fn tap_callback(
+    _proxy: *mut c_void,
+    event_type: u32,
+    event: *mut c_void,
+    user_info: *mut c_void,
+) -> *mut c_void {
+    if user_info.is_null() {
+        return event;
+    }
+    let ctx = unsafe { &*(user_info as *const TapContext) };
+    if event_type == CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || event_type == CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
+        let port = ctx.port.load(Ordering::Acquire);
+        if !port.is_null() {
+            unsafe { CGEventTapEnable(port, true) };
+        }
+        return event;
+    }
+    if event_type != CG_EVENT_KEY_DOWN && event_type != CG_EVENT_KEY_UP {
+        return event;
+    }
+    let keycode = unsafe { CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_KEYCODE) } as u16;
+    let repeat = unsafe { CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_AUTOREPEAT) } != 0;
+    let flags = unsafe { CGEventGetFlags(event) };
+    let capture =
+        WINDOW_FOCUSED.load(Ordering::Acquire) && FRONTEND_ACTIVE.load(Ordering::Acquire);
+    let (swallow, emit) = decide_key(
+        keycode,
+        event_type == CG_EVENT_KEY_DOWN,
+        repeat,
+        flags,
+        capture,
+        &SWALLOWED,
+    );
+    if let Some(ev) = emit {
+        let _ = ctx.tx.send(ev);
+    }
+    if swallow {
+        std::ptr::null_mut()
+    } else {
+        event
+    }
+}
+
+/// 控制台或弹出窗口焦点变化时调用。
+pub fn set_window_focused(label: &str, focused: bool) {
+    let mut current = FOCUSED_LABEL.lock().unwrap();
+    if focused {
+        *current = Some(label.to_owned());
+        WINDOW_FOCUSED.store(true, Ordering::Release);
+    } else if current.as_deref() == Some(label) {
+        *current = None;
+        WINDOW_FOCUSED.store(false, Ordering::Release);
+        SWALLOWED.store(0, Ordering::Release);
+    }
+}
+
+/// 前端告知当前是否有活跃且可交互的远程会话画面。
+pub fn set_frontend_active(app: &AppHandle, active: bool) {
+    FRONTEND_ACTIVE.store(active, Ordering::Release);
+    if active {
+        ensure_started(app);
+    } else {
+        SWALLOWED.store(0, Ordering::Release);
+    }
+}
+
+/// 停止事件拦截线程（关闭控制台、切回被控端或退出程序时调用）。
+pub fn stop() {
+    FRONTEND_ACTIVE.store(false, Ordering::Release);
+    WINDOW_FOCUSED.store(false, Ordering::Release);
+    SWALLOWED.store(0, Ordering::Release);
+    *FOCUSED_LABEL.lock().unwrap() = None;
+    if let Some(rl) = RUN_LOOP.lock().unwrap().as_ref() {
+        unsafe { CFRunLoopStop(rl.0) };
+    }
+}
+
+fn ensure_started(app: &AppHandle) {
+    if TAP_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let handle = app.clone();
+    let (tx, rx) = mpsc::channel::<NativeKeyEvent>();
+
+    // 事件转发线程：在事件回调之外发 Tauri 事件，避免阻塞 CoreGraphics 事件流
+    let emit_handle = handle.clone();
+    if let Err(e) = std::thread::Builder::new()
+        .name("airhand-mac-keyemit".into())
+        .spawn(move || {
+            while let Ok(ev) = rx.recv() {
+                if let Err(err) = emit_handle.emit_to(CONSOLE, "mac-native-key", &ev) {
+                    tracing::debug!("dropping intercepted macOS shortcut: {err}");
+                }
+            }
+        })
+    {
+        warn!("can't spawn macOS shortcut emitter thread: {e}");
+        TAP_RUNNING.store(false, Ordering::Release);
+        return;
+    }
+
+    if let Err(e) = std::thread::Builder::new()
+        .name("airhand-mac-keytap".into())
+        .spawn(move || run_tap(tx))
+    {
+        warn!("can't spawn macOS shortcut event tap thread: {e}");
+        TAP_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+fn run_tap(tx: mpsc::Sender<NativeKeyEvent>) {
+    let mask = (1u64 << CG_EVENT_KEY_DOWN) | (1u64 << CG_EVENT_KEY_UP);
+    let ctx = Box::into_raw(Box::new(TapContext {
+        port: AtomicPtr::new(std::ptr::null_mut()),
+        tx,
+    }));
+
+    let mut location = "HID";
+    let mut port = unsafe {
+        CGEventTapCreate(
+            CG_HID_EVENT_TAP,
+            CG_HEAD_INSERT_EVENT_TAP,
+            CG_EVENT_TAP_OPTION_DEFAULT,
+            mask,
+            tap_callback,
+            ctx.cast(),
+        )
+    };
+    if port.is_null() {
+        location = "Session";
+        port = unsafe {
+            CGEventTapCreate(
+                CG_SESSION_EVENT_TAP,
+                CG_HEAD_INSERT_EVENT_TAP,
+                CG_EVENT_TAP_OPTION_DEFAULT,
+                mask,
+                tap_callback,
+                ctx.cast(),
+            )
+        };
+    }
+
+    if port.is_null() {
+        warn!(
+            "can't create macOS CGEventTap for Ctrl+Arrow shortcuts (grant Accessibility permission to Airhand)"
+        );
+        unsafe { drop(Box::from_raw(ctx)) };
+        TAP_RUNNING.store(false, Ordering::Release);
+        return;
+    }
+
+    unsafe {
+        (*ctx).port.store(port, Ordering::Release);
+        let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
+        if source.is_null() {
+            warn!("can't create CFRunLoopSource for macOS shortcut tap");
+            CFMachPortInvalidate(port);
+            CFRelease(port.cast());
+            drop(Box::from_raw(ctx));
+            TAP_RUNNING.store(false, Ordering::Release);
+            return;
+        }
+        let rl = CFRunLoopGetCurrent();
+        CFRetain(rl.cast());
+        {
+            let mut guard = RUN_LOOP.lock().unwrap();
+            *guard = Some(SendPtr(rl));
+        }
+        CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+        CGEventTapEnable(port, true);
+        info!(location, "macOS Ctrl+Arrow shortcut tap started");
+
+        // 如果在线程启动期间已经调用了 stop()，避免进入无限等待
+        if FRONTEND_ACTIVE.load(Ordering::Acquire) {
+            CFRunLoopRun();
+        }
+
+        {
+            let mut guard = RUN_LOOP.lock().unwrap();
+            if guard.as_ref().is_some_and(|p| p.0 == rl) {
+                *guard = None;
+            }
+        }
+        CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
+        CFMachPortInvalidate(port);
+        CFRelease(source.cast());
+        CFRelease(port.cast());
+        CFRelease(rl.cast());
+        drop(Box::from_raw(ctx));
+    }
+    SWALLOWED.store(0, Ordering::Release);
+    TAP_RUNNING.store(false, Ordering::Release);
+    info!("macOS Ctrl+Arrow shortcut tap stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intercepts_ctrl_arrows_and_handles_rollover_release() {
+        let swallowed = AtomicU8::new(0);
+        let lctl = FLAG_CONTROL | DEVICE_LCTL_MASK;
+        let rctl = FLAG_CONTROL | DEVICE_RCTL_MASK;
+
+        // 未启用捕获时放行
+        assert_eq!(decide_key(0x7B, true, false, lctl, false, &swallowed), (false, None));
+
+        // 启用后拦截 Ctrl+Left
+        assert_eq!(
+            decide_key(0x7B, true, false, lctl, true, &swallowed),
+            (
+                true,
+                Some(NativeKeyEvent {
+                    code: "ArrowLeft",
+                    down: true,
+                    ctrl: Some("ControlLeft"),
+                })
+            )
+        );
+        // 自动重复时吞掉本机，不再重复发 down
+        assert_eq!(decide_key(0x7B, true, true, lctl, true, &swallowed), (true, None));
+        // 先松开了 Ctrl，再松开 Left：仍匹配并吞掉 KeyUp
+        assert_eq!(
+            decide_key(0x7B, false, false, 0, true, &swallowed),
+            (
+                true,
+                Some(NativeKeyEvent {
+                    code: "ArrowLeft",
+                    down: false,
+                    ctrl: None,
+                })
+            )
+        );
+        // 再次收到未吞过的 KeyUp 时放行
+        assert_eq!(decide_key(0x7B, false, false, 0, true, &swallowed), (false, None));
+
+        // 右 Ctrl + Up
+        assert_eq!(
+            decide_key(0x7E, true, false, rctl, true, &swallowed),
+            (
+                true,
+                Some(NativeKeyEvent {
+                    code: "ArrowUp",
+                    down: true,
+                    ctrl: Some("ControlRight"),
+                })
+            )
+        );
+        assert_eq!(
+            decide_key(0x7E, false, false, rctl, true, &swallowed),
+            (
+                true,
+                Some(NativeKeyEvent {
+                    code: "ArrowUp",
+                    down: false,
+                    ctrl: None,
+                })
+            )
+        );
+
+        // 带 Shift / Cmd / Opt 或非方向键时不拦截
+        assert_eq!(
+            decide_key(0x7C, true, false, lctl | FLAG_SHIFT, true, &swallowed),
+            (false, None)
+        );
+        assert_eq!(
+            decide_key(0x7C, true, false, lctl | FLAG_COMMAND, true, &swallowed),
+            (false, None)
+        );
+        assert_eq!(
+            decide_key(0x7C, true, false, lctl | FLAG_OPTION, true, &swallowed),
+            (false, None)
+        );
+        assert_eq!(decide_key(0x00, true, false, lctl, true, &swallowed), (false, None));
+    }
+}

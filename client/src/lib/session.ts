@@ -25,6 +25,7 @@ import {
   type DisplayInfo,
   type InputEvent,
   type MouseMode,
+  type NativeKeyEvent,
   type Problem,
   type QualitySettings,
   type ResumeToken,
@@ -308,6 +309,7 @@ export class RemoteSession {
     };
     // 本机的麦克风没了（拔掉了）：关掉，再打开时重新找
     this.mic.onEnded = () => this.micFailed("noDevice");
+    shortcutSessions.add(this);
   }
 
   /**
@@ -363,6 +365,7 @@ export class RemoteSession {
     // 弹出窗口里的画面：连着的时候就能操作（主窗口的由 CanvasHost 管，见 setInteractive）
     const live = this.state === "live" && !this.disposed;
     for (const d of this.popouts.values()) if (d.input.interactive !== live) d.input.interactive = live;
+    syncShortcutCapture();
     this.version++;
     for (const l of this.listeners) l();
   }
@@ -561,6 +564,8 @@ export class RemoteSession {
 
   dispose() {
     this.disposed = true;
+    shortcutSessions.delete(this);
+    syncShortcutCapture();
     this.attempt.invalidate();
     clearTimeout(this.retryTimer);
     this.input.dispose();
@@ -1244,7 +1249,29 @@ export class RemoteSession {
     this.interactive = v;
     this.input.interactive = v;
     if (!v) this.releaseAll();
+    syncShortcutCapture();
     this.layout();
+  }
+
+  /** 当前会话是否需要拦截 macOS Ctrl+方向键（有活跃可交互画面或弹出窗口） */
+  capturesShortcuts(): boolean {
+    return !this.disposed && this.state === "live" && (this.interactive || this.popouts.size > 0);
+  }
+
+  /** 把 macOS 原生事件拦截器转发来的快捷键交给当前聚焦的画面 */
+  handleNativeKey(ev: NativeKeyEvent): boolean {
+    if (this.disposed || this.state !== "live") return false;
+    for (const d of this.popouts.values()) {
+      if (d.popout.win?.document?.hasFocus?.()) {
+        d.input.injectNativeKey(ev.code, ev.down, ev.ctrl);
+        return true;
+      }
+    }
+    if (!this.interactive) return false;
+    const ae = typeof document !== "undefined" ? document.activeElement : null;
+    if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) return false;
+    this.input.injectNativeKey(ev.code, ev.down, ev.ctrl);
+    return true;
   }
 
   updateSettings(s: QualitySettings) {
@@ -1570,4 +1597,32 @@ function sameQuality(a: QualitySettings, b: QualitySettings): boolean {
   return a.fps === b.fps && a.bitrateKbps === b.bitrateKbps && a.maxShort === b.maxShort
     && a.adaptive === b.adaptive && a.codec === b.codec
     && !!a.drawCursor === !!b.drawCursor;
+}
+
+const shortcutSessions = new Set<RemoteSession>();
+let shortcutCaptureOn = false;
+let unlistenNativeKey: (() => void) | null = null;
+
+function syncShortcutCapture() {
+  let any = false;
+  for (const s of shortcutSessions) {
+    if (s.capturesShortcuts()) {
+      any = true;
+      break;
+    }
+  }
+  if (any && !unlistenNativeKey && api.onNativeKey) {
+    unlistenNativeKey = api.onNativeKey((ev) => {
+      for (const s of shortcutSessions) {
+        if (s.handleNativeKey(ev)) return;
+      }
+    });
+  } else if (!any && unlistenNativeKey) {
+    unlistenNativeKey();
+    unlistenNativeKey = null;
+  }
+  if (any !== shortcutCaptureOn) {
+    shortcutCaptureOn = any;
+    void api.setShortcutCapture?.(any)?.catch(() => {});
+  }
 }

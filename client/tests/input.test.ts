@@ -507,3 +507,35 @@ test("长按 Esc 也能放开自动锁定（被控端光标隐藏着），点一
   assert.equal(input.locked, true);
   input.dispose();
 });
+
+test("macOS 原生事件拦截注入 Ctrl+方向键：已按住 Ctrl 时只补方向键，未记录 Ctrl 时自动补发 Control 按下", async () => {
+  const batches: any[][] = [];
+  const { canvas, fire } = fakeCanvas();
+  const input = new RemoteInput(canvas, () => true, events => batches.push(events));
+  input.interactive = true;
+
+  // 正常场景：先通过网页收到 ControlLeft down，再由原生 CGEventTap 注入 ArrowLeft down/up
+  fire("keydown", { code: "ControlLeft", key: "Control", repeat: false });
+  input.injectNativeKey("ArrowLeft", true, "ControlLeft");
+  input.injectNativeKey("ArrowLeft", false, null);
+  fire("keyup", { code: "ControlLeft", key: "Control", repeat: false });
+  await Promise.resolve();
+  assert.deepEqual(batches.flat(), [
+    { type: "key", code: "ControlLeft", down: true },
+    { type: "key", code: "ArrowLeft", down: true },
+    { type: "key", code: "ArrowLeft", down: false },
+    { type: "key", code: "ControlLeft", down: false },
+  ]);
+
+  // 聚焦前已按住 Control：pressed 里尚无 ControlLeft，injectNativeKey 自动补发 ControlLeft down
+  batches.length = 0;
+  input.injectNativeKey("ArrowUp", true, "ControlLeft");
+  input.injectNativeKey("ArrowUp", false, null);
+  await Promise.resolve();
+  assert.deepEqual(batches.flat(), [
+    { type: "key", code: "ControlLeft", down: true },
+    { type: "key", code: "ArrowUp", down: true },
+    { type: "key", code: "ArrowUp", down: false },
+  ]);
+  input.dispose();
+});

@@ -24,6 +24,8 @@ mod ephemeral;
 mod fullscreen;
 pub mod host;
 #[cfg(target_os = "macos")]
+mod keygrab;
+#[cfg(target_os = "macos")]
 mod login_item;
 mod popout;
 mod single_instance;
@@ -323,6 +325,7 @@ fn on_console_destroyed(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     {
         // 全屏中被关掉时菜单栏和程序坞还藏着
+        keygrab::stop();
         fullscreen::reset(app);
         show_in_dock(app, false);
     }
@@ -606,6 +609,22 @@ async fn switch_to_host(app: AppHandle) -> Result<(), Problem> {
         .map_err(Problem::failed)
 }
 
+/// macOS 控制端：远程画面激活时通过 CGEventTap 拦截 Ctrl+方向键（切换桌面/调度中心）并转发给远端
+#[tauri::command]
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+fn set_mac_shortcut_capture(app: AppHandle, active: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        if active
+            && let Some(w) = app.get_webview_window(CONSOLE)
+            && w.is_focused().unwrap_or(false)
+        {
+            keygrab::set_window_focused(CONSOLE, true);
+        }
+        keygrab::set_frontend_active(&app, active);
+    }
+}
+
 // ───────────────────────────── 入口 ─────────────────────────────
 
 pub fn run() {
@@ -676,6 +695,7 @@ pub fn run() {
             popout_focus,
             popout_close,
             switch_to_host,
+            set_mac_shortcut_capture,
             devices_load,
             devices_save,
         ])
@@ -731,6 +751,10 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            #[cfg(target_os = "macos")]
+            if let WindowEvent::Focused(focused) = event {
+                keygrab::set_window_focused(window.label(), *focused);
+            }
             if window.label() == CONSOLE && matches!(event, WindowEvent::Destroyed) {
                 on_console_destroyed(window.app_handle());
             }
@@ -753,6 +777,8 @@ pub fn run() {
         } => api.prevent_exit(),
         RunEvent::Exit => {
             EXITING.store(true, Ordering::Release);
+            #[cfg(target_os = "macos")]
+            keygrab::stop();
             let state = app.state::<AppState>();
             {
                 let mut sv = state.services.lock().unwrap();

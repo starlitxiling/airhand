@@ -6,7 +6,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { Backend, PopoutFrames, SavedDevice, WindowFrame } from "../api";
+import type { Backend, NativeKeyEvent, PopoutFrames, SavedDevice, WindowFrame } from "../api";
 import { ConsoleLink } from "../console";
 import type { Lang } from "../i18n";
 
@@ -89,6 +89,14 @@ class DesktopConsole extends ConsoleLink implements Backend {
         if (!(await invoke<boolean>("window_fullscreen"))) cb();
       }),
     );
+  }
+
+  setShortcutCapture(active: boolean) {
+    return invoke<void>("set_mac_shortcut_capture", { active });
+  }
+
+  onNativeKey(cb: (ev: NativeKeyEvent) => void) {
+    return unlistenLater(listen<NativeKeyEvent>("mac-native-key", (e) => cb(e.payload)));
   }
 }
 

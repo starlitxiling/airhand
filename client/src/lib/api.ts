@@ -346,6 +346,13 @@ export interface PopoutFrames {
   close(label: string): Promise<void>;
 }
 
+/** macOS 控制端经由 CGEventTap 拦下的系统快捷键（如 Ctrl+方向键），转发给当前远程画面 */
+export interface NativeKeyEvent {
+  code: string;
+  down: boolean;
+  ctrl: "ControlLeft" | "ControlRight" | null;
+}
+
 /** 控制台与控制端服务之间的通道。会话的部分两种运行方式共用（console.ts 的 ConsoleLink） */
 export interface Backend {
   /** desktop = 桌面版（Tauri 窗口）；web = 网页版（浏览器） */
@@ -383,6 +390,10 @@ export interface Backend {
   setWindowFullscreen(on: boolean): Promise<void>;
   /** 窗口退出了全屏（例如按了系统快捷键） */
   onWindowFullscreenExit(cb: () => void): () => void;
+  /** macOS 桌面版：告知原生事件拦截器当前是否有活跃可交互的远程画面 */
+  setShortcutCapture?(active: boolean): Promise<void>;
+  /** macOS 桌面版：接收原生事件拦截器转发的系统快捷键 */
+  onNativeKey?(cb: (ev: NativeKeyEvent) => void): () => void;
   /**
    * 弹出窗口（把对方的一个显示器放到单独的窗口里，见 popout.ts）的全屏、关闭：桌面版按窗口的 label 由 Rust 处理
    * （网页全屏不会让 WebView2 的窗口变大，window.close 在 macOS、Linux 上关不掉窗口）；网页版没有，用浏览器自己的
