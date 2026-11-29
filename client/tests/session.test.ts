@@ -611,3 +611,17 @@ test("stale completion cannot finish a newer attempt", () => {
   attempt.finish(current);
   assert.equal(attempt.attempting, false);
 });
+
+test("显示器唤醒后收到非空显示器列表时撤下 noDisplays 提示", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  s.onEvent({ type: "notice", notice: { kind: "noDisplays" } });
+  assert.deepEqual(s.notice, { kind: "noDisplays" });
+  s.onEvent({
+    type: "displays",
+    displays: [{ index: 0, name: "Main", x: 0, y: 0, width: 2560, height: 1664, primary: true }],
+    current: 0,
+    shown: [0],
+  });
+  assert.equal(s.notice, null);
+});

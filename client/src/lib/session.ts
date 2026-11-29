@@ -603,6 +603,9 @@ export class RemoteSession {
         break;
       case "displays":
         this.setShown(ev.displays, ev.current, ev.shown);
+        if (ev.displays.length > 0 && this.notice?.kind === "noDisplays") {
+          this.notice = null;
+        }
         this.layout();
         // 同时看所有显示器时：对方插上了新的显示器也要看
         this.updateView();

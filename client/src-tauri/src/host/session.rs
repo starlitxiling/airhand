@@ -163,6 +163,9 @@ struct Desktop {
     display_tick: Interval,
     /// 缺少的系统权限（macOS），见 [`super::missing_permissions`]
     missing: (bool, bool),
+    /// macOS 远控会话期间的显示器唤醒与防息屏断言（断开时自动释放）
+    #[cfg(target_os = "macos")]
+    wake_guard: Option<super::macos::DisplayWakeGuard>,
     mic: Mic,
 }
 
@@ -239,6 +242,8 @@ impl Desktop {
             permission_tick: ticker(PERMISSION_CHECK),
             display_tick: ticker(DISPLAY_CHECK),
             missing: (false, false),
+            #[cfg(target_os = "macos")]
+            wake_guard: None,
             mic: Mic {
                 input: Arc::default(),
                 wanted: false,
@@ -405,6 +410,24 @@ impl Platform for Desktop {
     }
 
     async fn start(&mut self, start: Start) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        let (wake_guard, displays, codecs, env_notice) = tokio::task::spawn_blocking(|| {
+            let mut guard = super::macos::DisplayWakeGuard::acquire();
+            let displays = super::macos::wait_for_displays(&mut guard);
+            (
+                Some(guard),
+                displays,
+                super::encoder::available_codecs(),
+                capture::environment_notice(),
+            )
+        })
+        .await
+        .unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        {
+            self.wake_guard = wake_guard;
+        }
+        #[cfg(not(target_os = "macos"))]
         let (displays, codecs, env_notice) = tokio::task::spawn_blocking(|| {
             (
                 capture::displays(),
@@ -586,6 +609,12 @@ impl Platform for Desktop {
             // （例如把显示器转成竖屏后宽高对调）。更新列表并告诉控制端；采集线程自己会重新打开。
             // 正在看的显示器换了序号就跟着它走，被拔掉了就改看主显示器
             Tick::Displays => {
+                #[cfg(target_os = "macos")]
+                if self.displays.is_empty()
+                    && let Some(guard) = self.wake_guard.as_mut()
+                {
+                    guard.pulse();
+                }
                 let now = tokio::task::spawn_blocking(capture::displays)
                     .await
                     .unwrap_or_default();
@@ -635,6 +664,10 @@ impl Platform for Desktop {
         }
         self.sound = None;
         self.mic.lease = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.wake_guard = None;
+        }
     }
 }
 

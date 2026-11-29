@@ -6,11 +6,11 @@
 
 use std::ffi::c_void;
 use std::sync::Once;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use airhand_proto::session::DisplayInfo;
 use anyhow::{Result, anyhow};
-use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString};
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsMain,
     CGDisplayMirrorsDisplay, CGDisplayMode, CGError, CGGetActiveDisplayList,
@@ -29,6 +29,129 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
     static kAXTrustedCheckOptionPrompt: *const c_void;
+}
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOPMAssertionDeclareUserActivity(
+        assertion_name: *const c_void,
+        user_type: u32,
+        assertion_id: *mut u32,
+    ) -> i32;
+    fn IOPMAssertionCreateWithName(
+        assertion_type: *const c_void,
+        assertion_level: u32,
+        assertion_name: *const c_void,
+        assertion_id: *mut u32,
+    ) -> i32;
+    fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+}
+
+const IOPM_RETURN_SUCCESS: i32 = 0;
+const IOPM_ASSERTION_LEVEL_ON: u32 = 255;
+const IOPM_USER_ACTIVE_LOCAL: u32 = 0;
+const WAKE_DISPLAY_TIMEOUT: Duration = Duration::from_secs(3);
+const WAKE_DISPLAY_POLL: Duration = Duration::from_millis(50);
+
+/// 远控会话期间的显示器唤醒与防息屏断言：建立会话时唤醒已息屏的显示器，并在会话结束（Drop）时自动释放。
+pub struct DisplayWakeGuard {
+    prevent_sleep_id: Option<u32>,
+    user_activity_id: u32,
+}
+
+impl DisplayWakeGuard {
+    pub fn acquire() -> Self {
+        let mut prevent_sleep_id = 0u32;
+        let assertion_type = CFString::from_static_str("PreventUserIdleDisplaySleep");
+        let reason = CFString::from_static_str("Airhand remote session");
+        let kr = unsafe {
+            IOPMAssertionCreateWithName(
+                CFRetained::as_ptr(&assertion_type).as_ptr().cast(),
+                IOPM_ASSERTION_LEVEL_ON,
+                CFRetained::as_ptr(&reason).as_ptr().cast(),
+                &mut prevent_sleep_id,
+            )
+        };
+        let prevent_sleep_id = if kr == IOPM_RETURN_SUCCESS && prevent_sleep_id != 0 {
+            Some(prevent_sleep_id)
+        } else {
+            tracing::warn!(kr, "failed to create PreventUserIdleDisplaySleep assertion");
+            None
+        };
+        let mut guard = Self {
+            prevent_sleep_id,
+            user_activity_id: 0,
+        };
+        guard.pulse();
+        guard
+    }
+
+    /// 触发一次用户活动声明以点亮息屏中的显示器（复用同一个 assertion_id 避免泄漏）。
+    pub fn pulse(&mut self) {
+        let reason = CFString::from_static_str("Airhand remote session wake");
+        let kr = unsafe {
+            IOPMAssertionDeclareUserActivity(
+                CFRetained::as_ptr(&reason).as_ptr().cast(),
+                IOPM_USER_ACTIVE_LOCAL,
+                &mut self.user_activity_id,
+            )
+        };
+        if kr != IOPM_RETURN_SUCCESS {
+            tracing::warn!(kr, "failed to declare user activity to wake display");
+        }
+    }
+}
+
+impl Drop for DisplayWakeGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.prevent_sleep_id.take() {
+            let kr = unsafe { IOPMAssertionRelease(id) };
+            if kr != IOPM_RETURN_SUCCESS {
+                tracing::debug!(kr, id, "releasing PreventUserIdleDisplaySleep assertion");
+            }
+        }
+        if self.user_activity_id != 0 {
+            let id = std::mem::replace(&mut self.user_activity_id, 0);
+            let kr = unsafe { IOPMAssertionRelease(id) };
+            if kr != IOPM_RETURN_SUCCESS {
+                tracing::debug!(kr, id, "releasing UserActivity wake assertion");
+            }
+        }
+    }
+}
+
+/// 唤醒后等待显示器变为活跃状态：如果本来就亮着立即返回，否则最多轮询 3 秒等待 WindowServer 点亮显示器。
+pub fn wait_for_displays(guard: &mut DisplayWakeGuard) -> Vec<DisplayInfo> {
+    let list = display_infos();
+    if !list.is_empty() {
+        return list;
+    }
+    let started = Instant::now();
+    let mut repulsed = 0u8;
+    while started.elapsed() < WAKE_DISPLAY_TIMEOUT {
+        std::thread::sleep(WAKE_DISPLAY_POLL);
+        let list = display_infos();
+        if !list.is_empty() {
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                displays = list.len(),
+                "macOS displays became active after wake"
+            );
+            return list;
+        }
+        let elapsed = started.elapsed();
+        if (repulsed == 0 && elapsed >= Duration::from_millis(500))
+            || (repulsed == 1 && elapsed >= Duration::from_millis(1500))
+        {
+            repulsed += 1;
+            guard.pulse();
+        }
+    }
+    tracing::warn!(
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "no active macOS displays after waking screen"
+    );
+    Vec::new()
 }
 
 /// 被控端需要的系统权限是否已经授予。
@@ -300,5 +423,19 @@ mod tests {
             ..now
         };
         assert!(instant_from_host_time(invalid).is_none());
+    }
+
+    #[test]
+    fn wake_guard_acquire_pulse_and_drop() {
+        let mut guard = DisplayWakeGuard::acquire();
+        assert!(guard.prevent_sleep_id.is_some());
+        assert_ne!(guard.user_activity_id, 0);
+        let first_id = guard.user_activity_id;
+        guard.pulse();
+        assert_eq!(guard.user_activity_id, first_id);
+        let list = wait_for_displays(&mut guard);
+        // 有物理/虚拟显示器时唤醒后应当能枚举到至少一个活跃显示器
+        println!("displays after wake: {}", list.len());
+        drop(guard);
     }
 }
