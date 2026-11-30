@@ -16,14 +16,17 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.LinkOff
 import androidx.compose.material3.Button
@@ -37,6 +40,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -56,8 +62,10 @@ import app.airhand.android.R
 import app.airhand.android.controller.RemoteSession
 import app.airhand.android.core.Code
 import app.airhand.android.core.DisplayInfo
+import app.airhand.android.core.WakeOnLan
 import app.airhand.android.ui.Messages
 import app.airhand.android.ui.theme.AirhandTheme
+import app.airhand.android.ui.theme.Brand
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
@@ -192,11 +200,41 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
 @Composable
 fun SessionStatus(session: RemoteSession, big: Boolean, onExit: () -> Unit): Boolean {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     val phase by session.phase.collectAsState()
     val video by session.videoSize.collectAsState()
     val name by session.hostName.collectAsState()
+    val devices by AirhandApp.instance.devices.flow.collectAsState()
+    val savedMac = devices.firstOrNull { it.code == session.code }?.mac?.takeIf { it.isNotBlank() }
     val who = name.ifBlank { Code.format(session.code) }
-    LaunchedEffect(phase) { if (phase is RemoteSession.Phase.Closed) onExit() }
+    var wolSending by remember { mutableStateOf(false) }
+    var wolStatus by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    LaunchedEffect(phase) {
+        if (phase is RemoteSession.Phase.Closed) onExit()
+        if (phase is RemoteSession.Phase.Live) wolStatus = null
+    }
+
+    val canWake = savedMac != null && when (val p = phase) {
+        is RemoteSession.Phase.WaitingHost -> true
+        is RemoteSession.Phase.Ended -> !p.reason.needsPairing
+        is RemoteSession.Phase.Failed -> !p.reason.needsPairing
+        else -> false
+    }
+
+    fun sendWol() {
+        val mac = savedMac ?: return
+        if (wolSending) return
+        wolSending = true
+        wolStatus = null
+        scope.launch {
+            val result = WakeOnLan.send(mac)
+            wolSending = false
+            wolStatus = result.fold(
+                onSuccess = { ctx.getString(R.string.wol_sent, it) to false },
+                onFailure = { ctx.getString(R.string.wol_failed, it.message ?: it.toString()) to true },
+            )
+        }
+    }
 
     data class St(val busy: Boolean, val title: String, val detail: String?, val icon: Boolean, val ended: Boolean, val scrim: Boolean)
 
@@ -211,7 +249,7 @@ fun SessionStatus(session: RemoteSession, big: Boolean, onExit: () -> Unit): Boo
     }
     AnimatedVisibility(st != null, enter = fadeIn(), exit = fadeOut()) {
         val s = st ?: return@AnimatedVisibility
-        val focus = androidx.compose.runtime.remember { FocusRequester() }
+        val focus = remember { FocusRequester() }
         Box(
             Modifier
                 .fillMaxSize()
@@ -247,15 +285,45 @@ fun SessionStatus(session: RemoteSession, big: Boolean, onExit: () -> Unit): Boo
                         textAlign = TextAlign.Center,
                     )
                 }
+                wolStatus?.let { (msg, isError) ->
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        msg,
+                        color = if (isError) Brand.bad else Brand.good,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontSize = if (big) 17.sp else 13.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                }
                 Spacer(Modifier.height(24.dp))
                 if (s.ended) {
-                    Button(onClick = onExit, modifier = Modifier.focusRequester(focus), shape = RoundedCornerShape(24.dp)) {
-                        Text(stringResource(R.string.back))
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (canWake) {
+                            OutlinedButton(onClick = ::sendWol, enabled = !wolSending, shape = RoundedCornerShape(24.dp)) {
+                                Icon(Icons.Outlined.Bolt, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(if (wolSending) R.string.wol_waking else R.string.wol_wake), color = Color.White)
+                            }
+                        }
+                        Button(onClick = onExit, modifier = Modifier.focusRequester(focus), shape = RoundedCornerShape(24.dp)) {
+                            Text(stringResource(R.string.back))
+                        }
                     }
                 } else if (s.scrim) {
                     if (phase is RemoteSession.Phase.WaitingHost) {
-                        OutlinedButton(onClick = { session.retryNow() }) { Text(stringResource(R.string.retry)) }
-                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (canWake) {
+                                Button(onClick = ::sendWol, enabled = !wolSending, shape = RoundedCornerShape(24.dp)) {
+                                    Icon(Icons.Outlined.Bolt, null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(stringResource(if (wolSending) R.string.wol_waking else R.string.wol_wake))
+                                }
+                            }
+                            OutlinedButton(onClick = { session.retryNow() }) {
+                                Text(stringResource(R.string.retry), color = Color.White)
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
                     }
                     OutlinedButton(onClick = onExit, modifier = Modifier.focusRequester(focus)) {
                         Text(stringResource(R.string.disconnect), color = Color.White)

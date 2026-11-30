@@ -3,6 +3,7 @@ package app.airhand.android.data
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -15,5 +16,22 @@ class SettingsTest {
         val off = Settings(localCursor = false)
         assertFalse(Settings.parse(off.toJson()).localCursor)
         assertEquals(off, Settings.parse(off.toJson()))
+    }
+
+    /** SavedDevice 的 mac 字段向后兼容：旧 JSON 没有 mac 时为 null，合法 MAC 会规范化并保留 */
+    @Test
+    fun savedDeviceMacRoundtripAndBackwardCompat() {
+        val legacy = SavedDevice.parse(JSONObject().put("code", "123456").put("hostName", "PC"))
+        assertNull(legacy.mac)
+
+        val withMac = SavedDevice(code = "123456", hostName = "PC", mac = "AA:BB:CC:DD:EE:FF")
+        val parsed = SavedDevice.parse(withMac.toJson())
+        assertEquals("AA:BB:CC:DD:EE:FF", parsed.mac)
+        assertEquals(withMac, parsed)
+
+        val normalized = SavedDevice.parse(
+            JSONObject().put("code", "123456").put("mac", "aa-bb-cc-dd-ee-ff"),
+        )
+        assertEquals("AA:BB:CC:DD:EE:FF", normalized.mac)
     }
 }

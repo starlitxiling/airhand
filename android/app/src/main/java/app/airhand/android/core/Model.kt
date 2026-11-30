@@ -136,6 +136,8 @@ data class HostHello(
     val touch: Boolean,
     /** 支持的系统操作（返回、主页……） */
     val actions: List<SystemAction>,
+    /** 被控端主物理网卡 MAC 地址（如 `AA:BB:CC:DD:EE:FF`），用于局域网 WOL 唤醒 */
+    val mac: String? = null,
 )
 
 /** 系统操作，与 Rust 的 `airhand_proto::session::SystemAction` 对应（JSON 里的名字是 camelCase） */

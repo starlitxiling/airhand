@@ -104,6 +104,10 @@ windows = { version = "0.62", features = [
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",
   "Win32_Security",
+  # 自动检测主物理网卡 MAC 地址（GetAdaptersAddresses，见 src/wol.rs）
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
 ] }
 
 # macOS / Linux：config.toml 放在系统建议的用户配置目录（~/Library/Application Support、~/.config）

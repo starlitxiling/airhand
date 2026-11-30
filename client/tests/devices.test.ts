@@ -4,6 +4,7 @@ import { test } from "node:test";
 import type { SavedDevice } from "../src/lib/api.ts";
 import {
   MAX_DEVICES,
+  autoSaveDeviceMac,
   deviceTitle,
   forgetDevice,
   matchDevice,
@@ -123,6 +124,29 @@ test("WOL MAC 地址校验与规范化，以及按设备保存/重连保留/清�
   assert.equal("mac" in cleared.list.find((d) => d.code === "482913")!, false);
   // 未知设备返回 false
   assert.equal(setDeviceMac(list, "999999", "001122334455").ok, false);
+});
+
+test("hello 自动上报 MAC：未设置时自动保存，不覆盖用户手动配置，非法/空/多播值忽略", () => {
+  let list = remember([], seen("482913"), 1);
+  assert.equal(list[0].mac, undefined);
+
+  // 非法、空串、全零、广播、多播均安全忽略且保持列表引用不变
+  for (const bad of [undefined, "", "   ", "not-a-mac", "00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF", "01:00:5E:00:00:01"]) {
+    assert.equal(autoSaveDeviceMac(list, "482913", bad), list, String(bad));
+  }
+
+  // 未设置时自动规范化并保存
+  list = autoSaveDeviceMac(list, "482913", "ec-1a-c3-5f-cf-6c");
+  assert.equal(list[0].mac, "EC:1A:C3:5F:CF:6C");
+
+  // 已有 MAC 时不再覆盖（保护用户手动配置）
+  const manual = setDeviceMac(list, "482913", "AA:BB:CC:DD:EE:FF").list;
+  const afterHello = autoSaveDeviceMac(manual, "482913", "10:22:33:44:55:66");
+  assert.equal(afterHello, manual);
+  assert.equal(afterHello[0].mac, "AA:BB:CC:DD:EE:FF");
+
+  // 未知设备忽略
+  assert.equal(autoSaveDeviceMac(manual, "999999", "10:22:33:44:55:66"), manual);
 });
 
 test("自己起的名字：重连后保留；改回对方的名字或清空就是不另起名字", () => {

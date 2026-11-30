@@ -20,6 +20,7 @@ import app.airhand.android.core.Quality
 import app.airhand.android.core.ServerState
 import app.airhand.android.core.Stats
 import app.airhand.android.core.SystemAction
+import app.airhand.android.core.WakeOnLan
 import app.airhand.android.core.optStringOrNull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -438,9 +439,11 @@ class RemoteSession(
                     platform = OsKind.fromWire(e.optString("platform")),
                     touch = e.optBoolean("touch"),
                     actions = e.optJSONArray("actions").strings().mapNotNull { SystemAction.fromWire(it) },
+                    mac = e.optStringOrNull("mac")?.let { WakeOnLan.normalizeMac(it) },
                 )
                 hello.value = h
                 onHello()
+                h.mac?.let { app.devices.autoSaveMac(code, it) }
                 displays.value = h.displays
                 currentDisplay.value = h.current
                 if (h.hostname.isNotBlank() && saved?.alias.isNullOrBlank()) hostName.value = h.hostname

@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -68,6 +69,7 @@ import app.airhand.android.controller.RemoteSession
 import app.airhand.android.core.Code
 import app.airhand.android.core.Problem
 import app.airhand.android.core.ServerState
+import app.airhand.android.core.WakeOnLan
 import app.airhand.android.data.SavedDevice
 import app.airhand.android.ui.CodeInput
 import app.airhand.android.ui.ConfirmDialog
@@ -103,10 +105,27 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
     var errorCode by remember { mutableStateOf<String?>(null) }
     var serverDetails by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<SavedDevice?>(null) }
+    var editingMac by remember { mutableStateOf<SavedDevice?>(null) }
+    var wakingCode by remember { mutableStateOf<String?>(null) }
     // 端到端握手要用户决定的失败（要配对码 / 对方的身份变了）：哪个控制码、什么问题
     var askUser by remember { mutableStateOf<Pair<String, Problem>?>(null) }
     var deleting by remember { mutableStateOf<SavedDevice?>(null) }
     val clipHasText = rememberClipHasText()
+
+    fun wakeDevice(d: SavedDevice) {
+        val mac = d.mac?.takeIf { it.isNotBlank() } ?: return
+        if (wakingCode == d.code) return
+        wakingCode = d.code
+        scope.launch {
+            val result = WakeOnLan.send(mac)
+            wakingCode = null
+            val message = result.fold(
+                onSuccess = { ctx.getString(R.string.wol_sent, it) },
+                onFailure = { ctx.getString(R.string.wol_failed, it.message ?: it.toString()) },
+            )
+            snackbar.showSnackbar(message)
+        }
+    }
 
     // 第一次连接失败：在原地显示原因，会话作废
     LaunchedEffect(session, phase) {
@@ -257,13 +276,16 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
                 d,
                 connecting = busyCode == d.code,
                 waiting = waitingCode == d.code,
+                waking = wakingCode == d.code,
                 error = if (errorCode == d.code && code != d.code) error else null,
                 onClick = {
                     if (waitingCode == d.code || busyCode == d.code) return@DeviceRow
                     connect(d.code)
                 },
+                onWake = { wakeDevice(d) },
                 onCancel = { app.endSession() },
                 onRename = { renaming = d },
+                onEditMac = { editingMac = d },
                 onCopy = {
                     app.clipboard.write(Code.format(d.code))
                     scope.launch { snackbar.showSnackbar(ctx.getString(R.string.copied)) }
@@ -302,6 +324,24 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
             onSave = {
                 app.devices.rename(d.code, it.takeIf { n -> n != d.hostName })
                 renaming = null
+            },
+        )
+    }
+    editingMac?.let { d ->
+        val invalid = stringResource(R.string.device_mac_invalid)
+        EditTextDialog(
+            title = stringResource(R.string.device_mac_title),
+            initial = d.mac.orEmpty(),
+            label = stringResource(R.string.device_mac_label),
+            supporting = stringResource(R.string.device_mac_hint),
+            placeholder = "AA:BB:CC:DD:EE:FF",
+            validate = { input ->
+                if (input.isBlank() || WakeOnLan.normalizeMac(input) != null) null else invalid
+            },
+            onDismiss = { editingMac = null },
+            onSave = { input ->
+                app.devices.setMac(d.code, input)
+                editingMac = null
             },
         )
     }
@@ -416,10 +456,13 @@ private fun DeviceRow(
     d: SavedDevice,
     connecting: Boolean,
     waiting: Boolean,
+    waking: Boolean,
     error: String?,
     onClick: () -> Unit,
+    onWake: () -> Unit,
     onCancel: () -> Unit,
     onRename: () -> Unit,
+    onEditMac: () -> Unit,
     onCopy: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -456,6 +499,19 @@ private fun DeviceRow(
                 error != null -> Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
         }
+        if (!d.mac.isNullOrBlank() && !connecting) {
+            IconButton(onClick = onWake, enabled = !waking) {
+                if (waking) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(
+                        Icons.Outlined.Bolt,
+                        stringResource(R.string.wol_wake),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+        }
         when {
             connecting -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
@@ -468,6 +524,11 @@ private fun DeviceRow(
                         text = { Text(stringResource(R.string.device_rename)) },
                         leadingIcon = { Icon(Icons.Outlined.Edit, null) },
                         onClick = { menu = false; onRename() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.device_mac_menu)) },
+                        leadingIcon = { Icon(Icons.Outlined.Bolt, null) },
+                        onClick = { menu = false; onEditMac() },
                     )
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.copy_code)) },

@@ -6,6 +6,7 @@ import android.provider.Settings as SystemSettings
 import android.util.AtomicFile
 import android.util.Log
 import app.airhand.android.BuildConfig
+import app.airhand.android.core.WakeOnLan
 import app.airhand.android.core.optStringOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -214,6 +215,8 @@ data class SavedDevice(
     val lastUsed: Long = 0,
     /** 对方的端到端加密公钥（64 位十六进制，第一次连上时记下）：之后只认它 */
     val hostKey: String? = null,
+    /** 对方的主物理网卡 MAC 地址（大写冒号分隔），用于局域网 Wake-on-LAN 远程开机 */
+    val mac: String? = null,
 ) {
     fun title(): String = alias?.takeIf { it.isNotBlank() } ?: hostName.takeIf { it.isNotBlank() } ?: ""
 
@@ -225,6 +228,7 @@ data class SavedDevice(
         .put("resume", resume ?: JSONObject.NULL)
         .put("lastUsed", lastUsed)
         .put("hostKey", hostKey ?: JSONObject.NULL)
+        .put("mac", mac ?: JSONObject.NULL)
 
     companion object {
         fun parse(o: JSONObject) = SavedDevice(
@@ -235,6 +239,7 @@ data class SavedDevice(
             resume = o.optStringOrNull("resume"),
             lastUsed = o.optLong("lastUsed"),
             hostKey = o.optStringOrNull("hostKey"),
+            mac = o.optStringOrNull("mac")?.let { WakeOnLan.normalizeMac(it) },
         )
     }
 }
@@ -278,6 +283,22 @@ class DeviceStore(context: Context) {
     @Synchronized
     fun rename(code: String, alias: String?) {
         set(_flow.value.map { if (it.code == code) it.copy(alias = alias?.trim()?.ifEmpty { null }) else it })
+    }
+
+    /** 设置或清除设备的 WOL MAC 地址（null / 空白表示清除；格式无效时忽略） */
+    @Synchronized
+    fun setMac(code: String, mac: String?) {
+        val normalized = if (mac.isNullOrBlank()) null else WakeOnLan.normalizeMac(mac) ?: return
+        set(_flow.value.map { if (it.code == code) it.copy(mac = normalized) else it })
+    }
+
+    /** 自动保存被控端上报的 MAC 地址：仅当该设备尚未保存 MAC 时写入，保留用户手动配置 */
+    @Synchronized
+    fun autoSaveMac(code: String, mac: String) {
+        val normalized = WakeOnLan.normalizeMac(mac) ?: return
+        val existing = get(code) ?: return
+        if (!existing.mac.isNullOrBlank()) return
+        set(_flow.value.map { if (it.code == code) it.copy(mac = normalized) else it })
     }
 
     @Synchronized

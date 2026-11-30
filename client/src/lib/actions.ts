@@ -51,8 +51,15 @@ export async function openSession(code: string, settings: QualitySettings, opts:
     }
     store.add(s);
     // 连上了就记进我的设备（在等对方上线的，等连上时再记）；之后每次重连、改画质也更新
-    if (s.sid !== null) rememberSession(s);
-    s.onConnected = rememberSession;
+    if (s.sid !== null) {
+      rememberSession(s);
+      rememberHostMac(s);
+    }
+    s.onConnected = (sess) => {
+      rememberSession(sess);
+      rememberHostMac(sess);
+    };
+    s.onHostMac = rememberHostMac;
     s.onSettingsChange = rememberQuality;
     s.onInputSettingsChange = rememberInputSettings;
   } catch (e) {
@@ -148,6 +155,12 @@ export function rememberSession(s: RemoteSession) {
 /** 画质改了：下次用同样的画质连（只更新已经记下的） */
 function rememberQuality(s: RemoteSession) {
   setDevices(devices.patchDevice(store.get().devices, s.code, { quality: s.settings }));
+}
+
+/** 收到被控端上报的主物理网卡 MAC：若尚未保存则自动补齐（不覆盖用户手动配置） */
+function rememberHostMac(s: RemoteSession) {
+  if (!s.hostMac) return;
+  setDevices(devices.autoSaveDeviceMac(store.get().devices, s.code, s.hostMac));
 }
 
 /** 输入与会话偏好按设备记住（只更新已经记下的） */

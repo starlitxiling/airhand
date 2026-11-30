@@ -468,7 +468,7 @@ impl Platform for Desktop {
 
     async fn start(&mut self, start: Start) -> Result<()> {
         #[cfg(target_os = "macos")]
-        let (wake_guard, displays, codecs, env_notice) = tokio::task::spawn_blocking(|| {
+        let (wake_guard, displays, codecs, env_notice, mac) = tokio::task::spawn_blocking(|| {
             let mut guard = super::macos::DisplayWakeGuard::acquire();
             let displays = super::macos::wait_for_displays(&mut guard);
             (
@@ -476,6 +476,7 @@ impl Platform for Desktop {
                 displays,
                 super::encoder::available_codecs(),
                 capture::environment_notice(),
+                crate::wol::detect_primary_mac(),
             )
         })
         .await
@@ -493,11 +494,12 @@ impl Platform for Desktop {
             self.wake_guard = wake_guard;
         }
         #[cfg(not(target_os = "macos"))]
-        let (displays, codecs, env_notice) = tokio::task::spawn_blocking(|| {
+        let (displays, codecs, env_notice, mac) = tokio::task::spawn_blocking(|| {
             (
                 capture::displays(),
                 super::encoder::available_codecs(),
                 capture::environment_notice(),
+                crate::wol::detect_primary_mac(),
             )
         })
         .await
@@ -525,6 +527,7 @@ impl Platform for Desktop {
             shown: view.iter().map(|v| v.display).collect(),
             // 每个显示器一路：采集、编码各是各的（硬件编码器同时开不了那么多时自己退回软件编码）
             streams: MAX_STREAMS,
+            mac,
         }))?;
         if self.displays.is_empty() {
             self.out.send(&notice(Notice::NoDisplays))?;

@@ -284,6 +284,8 @@ export type SessionEvent =
       touch: boolean;
       /** 支持的系统操作 */
       actions: SystemAction[];
+      /** 被控端主物理网卡 MAC 地址（如 AA:BB:CC:DD:EE:FF），供控制端自动保存用于 WOL 唤醒 */
+      mac?: string;
     }
   | { type: "displays"; displays: DisplayInfo[]; current: number; shown: number[] }
   | {

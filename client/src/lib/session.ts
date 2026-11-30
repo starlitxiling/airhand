@@ -45,6 +45,7 @@ import * as media from "./media";
 import { AudioOutput } from "./audio";
 import { MicCapture, type MicError } from "./mic";
 import { ConnectionAttempt } from "./connection-attempt";
+import { isUnicastMac, normalizeMac } from "./devices";
 import { RemoteInput, type DisplayShortcutAction } from "./input";
 import type { AvSyncStats } from "./avsync";
 import { bestCodec, codecUsable } from "./codec";
@@ -210,6 +211,9 @@ export class RemoteSession {
 
   /** 连上了（第一次和每次重连）：记进我的设备 */
   onConnected: ((s: RemoteSession) => void) | null = null;
+  /** 收到被控端在 hello 中上报的主物理网卡 MAC（规范化后的单播地址） */
+  hostMac: string | null = null;
+  onHostMac: ((s: RemoteSession) => void) | null = null;
   /** 画质设置变了：记进我的设备，下次用同样的画质连 */
   onSettingsChange: ((s: RemoteSession) => void) | null = null;
   /** 按设备记住的显式偏好（undefined = 尚未显式设置，跨平台默认开启） */
@@ -688,6 +692,13 @@ export class RemoteSession {
         }
         this.hostActions = ev.actions;
         this.hostVersion = ev.version;
+        if (ev.mac) {
+          const mac = normalizeMac(ev.mac);
+          if (mac && isUnicastMac(mac)) {
+            this.hostMac = mac;
+            this.onHostMac?.(this);
+          }
+        }
         this.maxStreams = Math.max(1, ev.maxStreams ?? 1);
         this.setShown(ev.displays, ev.current, ev.shown);
         this.hostCodecs = ev.codecs;

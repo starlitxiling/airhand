@@ -157,6 +157,7 @@ impl Platform for Phone {
                 // 只有一块屏幕：一路画面
                 shown: vec![0],
                 streams: 1,
+                mac: None,
             }))?;
             if !info.input {
                 self.out

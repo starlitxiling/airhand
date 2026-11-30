@@ -457,6 +457,9 @@ pub struct HostHello {
     /// 只能看一个
     #[cbor(n(10), default)]
     pub streams: u8,
+    /// 被控端主物理网卡的 MAC 地址（如 `"AA:BB:CC:DD:EE:FF"`，优先有线以太网），供控制端自动保存用于 WOL 唤醒
+    #[cbor(n(11), default)]
+    pub mac: Option<String>,
 }
 
 impl HostHello {
@@ -1103,6 +1106,7 @@ mod tests {
             actions: vec![SystemAction::Unknown(40), SystemAction::Home],
             shown: vec![0],
             streams: 9,
+            mac: Some("AA:BB:CC:DD:EE:FF".into()),
         };
         let back: HostHello = minicbor::decode(&minicbor::to_vec(&hello).unwrap()).unwrap();
         assert_eq!(back.codecs, hello.codecs);
@@ -1110,10 +1114,50 @@ mod tests {
         assert_eq!(back.actions, hello.actions);
         assert!(back.touch);
         assert_eq!(back.shown, [0]);
+        assert_eq!(back.mac.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
         // 最多几路不超过本端的上限；不说（0）就是只能看一个
         assert_eq!(back.max_streams(), crate::MAX_STREAMS);
-        let one = HostHello { streams: 0, ..back };
+        let one = HostHello {
+            streams: 0,
+            mac: None,
+            ..back
+        };
         assert_eq!(one.max_streams(), 1);
+        let one_back: HostHello = minicbor::decode(&minicbor::to_vec(&one).unwrap()).unwrap();
+        assert_eq!(one_back.mac, None);
+        // 旧版本没有第 11 个字段（mac）时向后兼容，解码为 None
+        let mut old_enc = minicbor::Encoder::new(Vec::new());
+        old_enc
+            .array(11)
+            .unwrap()
+            .str("PC")
+            .unwrap()
+            .str("OS")
+            .unwrap()
+            .str("1")
+            .unwrap()
+            .array(0)
+            .unwrap()
+            .u8(0)
+            .unwrap()
+            .array(0)
+            .unwrap()
+            .u8(0)
+            .unwrap()
+            .bool(false)
+            .unwrap()
+            .array(0)
+            .unwrap()
+            .array(1)
+            .unwrap()
+            .u8(0)
+            .unwrap()
+            .u8(1)
+            .unwrap();
+        let legacy: HostHello = minicbor::decode(&old_enc.into_writer()).unwrap();
+        assert_eq!(legacy.hostname, "PC");
+        assert_eq!(legacy.streams, 1);
+        assert_eq!(legacy.mac, None);
 
         // 多屏：第 0 路的字段不写（和只有一路时的字节一样），别的路写上
         let ack = |stream| ControllerDatagram::Ack {

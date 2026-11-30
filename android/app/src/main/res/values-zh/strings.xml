@@ -52,6 +52,15 @@
     <string name="device_waiting">对方不在线 · 上线后自动连接</string>
     <string name="device_waiting_tv">对方不在线 · 上线后自动连接（再按一次取消）</string>
     <string name="device_rename">重命名</string>
+    <string name="device_mac_menu">MAC 地址 (远程开机)</string>
+    <string name="device_mac_title">MAC 地址 (远程开机)</string>
+    <string name="device_mac_label">MAC 地址</string>
+    <string name="device_mac_hint">用于局域网远程开机唤醒（如 AA:BB:CC:DD:EE:FF），留空可清除</string>
+    <string name="device_mac_invalid">请输入有效的单播 MAC 地址（如 AA:BB:CC:DD:EE:FF）</string>
+    <string name="wol_wake">唤醒</string>
+    <string name="wol_waking">唤醒中…</string>
+    <string name="wol_sent">已向 %1$s 发送唤醒包</string>
+    <string name="wol_failed">唤醒失败：%1$s</string>
     <string name="copy_code">复制控制码</string>
     <string name="device_delete_title">删除设备？</string>
     <string name="device_delete_text">从“我的设备”里删除“%1$s”。之后需要重新输入控制码才能连接。</string>

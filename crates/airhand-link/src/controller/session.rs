@@ -250,6 +250,9 @@ pub enum SessionEvent {
         platform: Platform,
         touch: bool,
         actions: Vec<SystemAction>,
+        /// 被控端主物理网卡的 MAC 地址（如 `"AA:BB:CC:DD:EE:FF"`），用于控制端自动保存 WOL 唤醒目标
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mac: Option<String>,
     },
     /// 第 `stream` 路画面的编码器（重新）建好了
     Encoder {
@@ -635,6 +638,7 @@ pub(super) async fn run(
                         platform: h.platform.or_linux(),
                         touch: h.touch,
                         actions: h.actions.into_iter().filter(|a| a.is_known()).collect(),
+                        mac: h.mac,
                     });
                 }
                 HostMsg::Displays {
@@ -1091,6 +1095,7 @@ mod tests {
             platform: Platform::Android,
             touch: true,
             actions: vec![SystemAction::Back, SystemAction::QuickSettings],
+            mac: None,
         };
         let v = serde_json::to_value(&h).unwrap();
         assert_eq!(v["platform"], json!("android"));
@@ -1098,6 +1103,25 @@ mod tests {
         assert_eq!(v["actions"], json!(["back", "quickSettings"]));
         assert_eq!(v["codecs"], json!(["h265"]));
         assert_eq!((&v["shown"], &v["maxStreams"]), (&json!([0]), &json!(1)));
+        assert!(v.get("mac").is_none());
+        let h_with_mac = SessionEvent::Hello {
+            hostname: "Workstation".into(),
+            os: "Windows 11".into(),
+            version: "0.3.1".into(),
+            displays: vec![],
+            current: 0,
+            shown: vec![0],
+            max_streams: 4,
+            codecs: vec![Codec::H264],
+            platform: Platform::Windows,
+            touch: false,
+            actions: vec![],
+            mac: Some("AA:BB:CC:DD:EE:FF".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&h_with_mac).unwrap()["mac"],
+            json!("AA:BB:CC:DD:EE:FF")
+        );
         let d = SessionEvent::Displays {
             displays: vec![],
             current: 1,

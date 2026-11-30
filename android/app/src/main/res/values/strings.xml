@@ -53,6 +53,15 @@
     <string name="device_waiting">Offline · connects automatically when it\'s back</string>
     <string name="device_waiting_tv">Offline · connects automatically when it\'s back (press again to cancel)</string>
     <string name="device_rename">Rename</string>
+    <string name="device_mac_menu">MAC address (Wake-on-LAN)</string>
+    <string name="device_mac_title">MAC address (Wake-on-LAN)</string>
+    <string name="device_mac_label">MAC address</string>
+    <string name="device_mac_hint">Used to wake this computer on the local network (e.g. AA:BB:CC:DD:EE:FF). Leave blank to clear</string>
+    <string name="device_mac_invalid">Enter a valid unicast MAC address (e.g. AA:BB:CC:DD:EE:FF)</string>
+    <string name="wol_wake">Wake (WOL)</string>
+    <string name="wol_waking">Waking…</string>
+    <string name="wol_sent">Wake packet sent to %1$s</string>
+    <string name="wol_failed">Wake failed: %1$s</string>
     <string name="copy_code">Copy control code</string>
     <string name="device_delete_title">Remove device?</string>
     <string name="device_delete_text">Remove “%1$s” from My devices. You\'ll need its control code to connect again.</string>

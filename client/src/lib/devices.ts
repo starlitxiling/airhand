@@ -109,6 +109,22 @@ export function setDeviceMac(
   return { list: patchDevice(list, code, { mac }), ok: true };
 }
 
+/** 判断规范化后的 MAC 地址是否为有效单播物理地址（排除全零、广播与多播） */
+export function isUnicastMac(normalized: string): boolean {
+  if (normalized === "00:00:00:00:00:00" || normalized === "FF:FF:FF:FF:FF:FF") return false;
+  return (parseInt(normalized.slice(0, 2), 16) & 1) === 0;
+}
+
+/** 自动保存被控端上报的主物理网卡 MAC：仅当设备已保存且尚未设置 mac 时写入，不覆盖用户手动配置 */
+export function autoSaveDeviceMac(list: SavedDevice[], code: string, raw: string | undefined): SavedDevice[] {
+  if (!raw) return list;
+  const mac = normalizeMac(raw);
+  if (!mac || !isUnicastMac(mac)) return list;
+  const existing = list.find((d) => d.code === code);
+  if (!existing || existing.mac) return list;
+  return patchDevice(list, code, { mac });
+}
+
 /** 重命名：和对方的设备名一样、或者清空，就是不另起名字 */
 export function renameDevice(list: SavedDevice[], code: string, name: string) {
   const d = list.find((x) => x.code === code);

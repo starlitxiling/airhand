@@ -4,6 +4,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 import { stripTypeScriptTypes } from "node:module";
 import { ConnectionAttempt } from "../src/lib/connection-attempt.ts";
+import { isUnicastMac, normalizeMac } from "../src/lib/devices.ts";
 import { renderPlan } from "../src/lib/enhance.ts";
 import { download as downloadFiles } from "../src/lib/files.ts";
 import { fitSize, stricter, viewMaxShort } from "../src/lib/fit.ts";
@@ -53,6 +54,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
   const timers: (() => void)[] = [];
   const storeState: any = { enhance: "off", decoders: ["h264"] };
   const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, AbortController, ConnectionAttempt,
+    isUnicastMac, normalizeMac,
     downloadFiles, fitSize, stricter, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, OS: localOs, devicePixelRatio: 1,
     codecUsable: () => true, bestCodec: () => "h264",
     store: { get: () => storeState },
@@ -1139,4 +1141,42 @@ test("多屏增强：allDisplaysFit 铺满高度布局与 tileRects、edgeSwitch
   assert.equal(s.allDisplays, false);
 
   inp.dispose();
+});
+
+test("hello 携带合法单播 MAC 时写入 hostMac 并触发 onHostMac；非法/空/多播忽略", () => {
+  const { session: s } = sessionHarness();
+  s.hostMac = null;
+  const saved: (string | null)[] = [];
+  s.onHostMac = (sess: any) => saved.push(sess.hostMac);
+  s.input = { mode: "auto", reset() {}, setMode() {} };
+  s.fitCodec = () => {};
+  s.layout = () => {};
+  s.updateView = () => {};
+  s.syncLockOnDisconnect = () => {};
+  const baseHello = {
+    type: "hello",
+    hostname: "Workstation",
+    os: "Windows 11",
+    version: "0.3.1",
+    displays: [],
+    current: 0,
+    shown: [0],
+    maxStreams: 1,
+    codecs: ["h264"],
+    platform: "windows",
+    touch: false,
+    actions: [],
+  };
+
+  // 空/非法/广播/多播均忽略
+  for (const mac of [undefined, "", "invalid", "00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF", "01:00:5E:00:00:01"]) {
+    s.onEvent({ ...baseHello, ...(mac !== undefined ? { mac } : {}) });
+  }
+  assert.equal(s.hostMac, null);
+  assert.deepEqual(saved, []);
+
+  // 合法单播 MAC 规范化并触发回调
+  s.onEvent({ ...baseHello, mac: "ec-1a-c3-5f-cf-6c" });
+  assert.equal(s.hostMac, "EC:1A:C3:5F:CF:6C");
+  assert.deepEqual(saved, ["EC:1A:C3:5F:CF:6C"]);
 });
