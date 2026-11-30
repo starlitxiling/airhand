@@ -70,6 +70,7 @@ dependencies = [
  "fuser",
  "futures-util",
  "glib",
+ "if-addrs",
  "image",
  "libc",
  "libpulse-binding",

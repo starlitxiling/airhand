@@ -8,6 +8,7 @@ import { CODEC_LABEL } from "../lib/presets";
 import type { RemoteSession } from "../lib/session";
 import { store, useSession, useSessionTitle, useStore } from "../lib/store";
 import {
+  IconBolt,
   IconChevron,
   IconClipboard,
   IconClose,
@@ -164,9 +165,11 @@ export function SessionView({ s }: { s: RemoteSession }) {
   useSession(s);
   const immersive = useStore((st) => st.immersive);
   const multi = useStore((st) => st.sessions.length > 1);
+  const deviceMac = useStore((st) => st.devices.find((d) => d.code === s.code)?.mac);
   const title = useSessionTitle(s);
   const [menu, setMenu] = useState<Menu>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [waking, setWaking] = useState(false);
   /** 正在往画面上拖文件 */
   const [dropping, setDropping] = useState(false);
   // 对方要求配对码、或者对方的身份变了（要重新配对）时输入的配对码
@@ -218,6 +221,19 @@ export function SessionView({ s }: { s: RemoteSession }) {
       setToast(errorText(e));
     }
     s.focus();
+  };
+
+  const wakeRemote = async () => {
+    if (!api.sendWol || !deviceMac || waking) return;
+    setWaking(true);
+    try {
+      await api.sendWol(deviceMac);
+      setToast(t("wol.sent", { mac: deviceMac }));
+    } catch (e) {
+      setToast(t("wol.failed", { detail: errorText(e) }));
+    } finally {
+      setWaking(false);
+    }
   };
 
   const st = s.stats;
@@ -714,10 +730,18 @@ export function SessionView({ s }: { s: RemoteSession }) {
                       {t("session.pairAndReconnect")}
                     </button>
                   ) : (
-                    <button className="primary-btn small" onClick={() => s.reconnect()}>
-                      <IconRefresh size={16} />
-                      {t("session.reconnect")}
-                    </button>
+                    <>
+                      <button className="primary-btn small" onClick={() => s.reconnect()}>
+                        <IconRefresh size={16} />
+                        {t("session.reconnect")}
+                      </button>
+                      {api.sendWol && deviceMac && (
+                        <button className="ghost-btn" disabled={waking} onClick={() => void wakeRemote()}>
+                          <IconBolt size={15} />
+                          {t("wol.wake")}
+                        </button>
+                      )}
+                    </>
                   )}
                   <button className="ghost-btn" onClick={() => closeTab(s.id)}>
                     {t("session.close")}
@@ -730,6 +754,12 @@ export function SessionView({ s }: { s: RemoteSession }) {
                 <div className="overlay-title">{t("session.waiting")}</div>
                 <div className="muted small">{t("session.waitingHint")}</div>
                 <div className="overlay-actions">
+                  {api.sendWol && deviceMac && (
+                    <button className="primary-btn small" disabled={waking} onClick={() => void wakeRemote()}>
+                      <IconBolt size={15} />
+                      {t("wol.wake")}
+                    </button>
+                  )}
                   <button className="ghost-btn" onClick={() => closeTab(s.id)}>
                     {t("session.close")}
                   </button>

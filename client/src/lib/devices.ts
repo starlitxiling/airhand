@@ -14,6 +14,21 @@ export const deviceTitle = (d: SavedDevice) => d.alias?.trim() || d.name.trim() 
 /** 最近连过的在前面 */
 export const sortDevices = (list: SavedDevice[]) => [...list].sort((a, b) => b.lastUsed - a.lastUsed);
 
+/** 规范化 MAC 地址为大写 AA:BB:CC:DD:EE:FF；支持冒号、连字符、点分（Cisco）及纯 12 位十六进制，非法返回 null */
+export function normalizeMac(raw: string): string | null {
+  const s = raw.trim();
+  if (
+    !/^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/.test(s) &&
+    !/^([0-9a-fA-F]{2}-){5}[0-9a-fA-F]{2}$/.test(s) &&
+    !/^([0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4}$/.test(s) &&
+    !/^[0-9a-fA-F]{12}$/.test(s)
+  ) {
+    return null;
+  }
+  const hex = s.replace(/[:.-]/g, "").toUpperCase();
+  return `${hex.slice(0, 2)}:${hex.slice(2, 4)}:${hex.slice(4, 6)}:${hex.slice(6, 8)}:${hex.slice(8, 10)}:${hex.slice(10, 12)}`;
+}
+
 /** 连上了：记下（或更新）这台电脑。自己起的名字保留，对方的名字、系统、凭证、画质、鼠标模式用这次的 */
 export function remember(
   list: SavedDevice[],
@@ -29,6 +44,7 @@ export function remember(
     invertScroll?: boolean;
     autoPrivacy?: boolean;
     lockOnDisconnect?: boolean;
+    mac?: string;
   },
   now: number,
 ): SavedDevice[] {
@@ -37,6 +53,8 @@ export function remember(
   const invertScroll = seen.invertScroll ?? old?.invertScroll;
   const autoPrivacy = seen.autoPrivacy ?? old?.autoPrivacy;
   const lockOnDisconnect = seen.lockOnDisconnect ?? old?.lockOnDisconnect;
+  const rawMac = seen.mac !== undefined ? seen.mac : old?.mac;
+  const mac = rawMac !== undefined ? (normalizeMac(rawMac) ?? undefined) : undefined;
   const d: SavedDevice = {
     code: seen.code,
     alias: old?.alias ?? null,
@@ -50,6 +68,7 @@ export function remember(
     ...(invertScroll !== undefined ? { invertScroll } : {}),
     ...(autoPrivacy !== undefined ? { autoPrivacy } : {}),
     ...(lockOnDisconnect !== undefined ? { lockOnDisconnect } : {}),
+    ...(mac !== undefined ? { mac } : {}),
     // 对方的公钥：连上时确认过的（第一次连上、或者用户信任了新的身份）代替旧的
     hostKey: seen.hostKey ?? old?.hostKey ?? null,
   };
@@ -60,10 +79,34 @@ export function remember(
 export function patchDevice(
   list: SavedDevice[],
   code: string,
-  patch: Partial<Pick<SavedDevice, "alias" | "quality" | "mouse" | "swapCtrlCommand" | "invertScroll" | "autoPrivacy" | "lockOnDisconnect">>,
+  patch: Partial<Pick<SavedDevice, "alias" | "quality" | "mouse" | "swapCtrlCommand" | "invertScroll" | "autoPrivacy" | "lockOnDisconnect" | "mac">>,
 ) {
   if (!list.some((d) => d.code === code)) return list;
   return list.map((d) => (d.code === code ? { ...d, ...patch } : d));
+}
+
+/** 设置或清除设备的 WOL MAC 地址（空串 / undefined 表示清除；格式不合法时保持不变并返回 ok: false） */
+export function setDeviceMac(
+  list: SavedDevice[],
+  code: string,
+  raw: string | undefined,
+): { list: SavedDevice[]; ok: boolean } {
+  if (!list.some((d) => d.code === code)) return { list, ok: false };
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) {
+    return {
+      list: list.map((d) => {
+        if (d.code !== code) return d;
+        const next = { ...d };
+        delete next.mac;
+        return next;
+      }),
+      ok: true,
+    };
+  }
+  const mac = normalizeMac(trimmed);
+  if (!mac) return { list, ok: false };
+  return { list: patchDevice(list, code, { mac }), ok: true };
 }
 
 /** 重命名：和对方的设备名一样、或者清空，就是不另起名字 */

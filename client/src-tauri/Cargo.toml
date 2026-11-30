@@ -38,6 +38,8 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 arboard = { version = "3", default-features = false }
+# Wake-on-LAN 定向子网广播地址枚举（与 airhand-link 共用同一版本）
+if-addrs = "0.15"
 # 编码：OpenH264（屏幕内容模式），YUV 转换与缩放均使用 SIMD
 bytes = "1"
 openh264 = "0.9"

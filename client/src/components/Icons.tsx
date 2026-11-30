@@ -154,6 +154,17 @@ export const IconLock = (p: P) =>
 /** 睡眠（弯月） */
 export const IconMoon = (p: P) =>
   base(p, <path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z" />);
+/** 局域网 / MAC 地址（用于网络唤醒 WOL） */
+export const IconNetwork = (p: P) =>
+  base(
+    p,
+    <>
+      <rect x="9" y="3" width="6" height="5" rx="1" />
+      <rect x="3" y="16" width="6" height="5" rx="1" />
+      <rect x="15" y="16" width="6" height="5" rx="1" />
+      <path d="M12 8v4M6 16v-2a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v2" />
+    </>,
+  );
 export const IconRefresh = (p: P) =>
   base(p, <path d="M20 11a8 8 0 0 0-14.6-4.5M4 4v4h4M4 13a8 8 0 0 0 14.6 4.5M20 20v-4h-4" />);
 export const IconChevron = (p: P) => base(p, <path d="M6 9l6 6 6-6" />);

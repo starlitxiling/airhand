@@ -165,6 +165,12 @@ function rememberInputSettings(s: RemoteSession) {
 
 export const renameDevice = (code: string, name: string) =>
   setDevices(devices.renameDevice(store.get().devices, code, name));
+export function setDeviceMac(code: string, mac: string | undefined): boolean {
+  const res = devices.setDeviceMac(store.get().devices, code, mac);
+  if (!res.ok) return false;
+  setDevices(res.list);
+  return true;
+}
 export const forgetDevice = (code: string) => setDevices(devices.forgetDevice(store.get().devices, code));
 export const restoreDevice = (d: SavedDevice) => setDevices(devices.restoreDevice(store.get().devices, d));
 

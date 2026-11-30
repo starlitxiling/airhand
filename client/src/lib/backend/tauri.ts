@@ -69,6 +69,10 @@ class DesktopConsole extends ConsoleLink implements Backend {
     return invoke<void>("devices_save", { devices });
   }
 
+  sendWol(mac: string) {
+    return invoke<void>("send_wol", { mac });
+  }
+
   setLanguage(lang: Lang) {
     return invoke<void>("set_language", { lang });
   }

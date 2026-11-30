@@ -39,6 +39,7 @@ mod uninstall;
 mod updater;
 #[cfg(windows)]
 mod winsvc;
+mod wol;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -674,6 +675,16 @@ async fn switch_to_host(app: AppHandle) -> Result<(), Problem> {
         .map_err(Problem::failed)
 }
 
+/// 发送局域网 Wake-on-LAN 魔术包唤醒指定 MAC 地址的远程设备
+#[tauri::command]
+async fn send_wol(mac: String) -> Result<(), Problem> {
+    tauri::async_runtime::spawn_blocking(move || wol::send(&mac))
+        .await
+        .map_err(Problem::failed)?
+        .map(|_| ())
+        .map_err(Problem::failed)
+}
+
 /// 控制端系统快捷键拦截：远程画面激活时在 macOS（`CGEventTap`）拦截 Ctrl+方向键 / Cmd+W/Q/H/M，
 /// 在 Windows（`WH_KEYBOARD_LL`）拦截 Win+方向键并转发给远端
 #[tauri::command]
@@ -772,6 +783,7 @@ pub fn run() {
             popout_close,
             switch_to_host,
             set_mac_shortcut_capture,
+            send_wol,
             devices_load,
             devices_save,
         ])

@@ -19,6 +19,7 @@
 //! `invert_scroll = true | false`：是否反转滚轮方向；未设置时跨平台（Mac ↔ Windows / Linux）默认开启。
 //! `auto_privacy = true | false`：连接上这台设备时是否自动开启防窥隐私屏；未设置时默认关闭。
 //! `lock_on_disconnect = true | false`：断开连接时是否自动锁定远程电脑；未设置时默认关闭。
+//! `mac = "AA:BB:CC:DD:EE:FF"`：可选的局域网 Wake-on-LAN MAC 地址（保存时规范化为大写冒号分隔格式）。
 //!
 //! `host_key` 是那台电脑的端到端加密公钥（第一次连上时记下，见 `airhand_link::controller` 的"端到端加密"）：
 //! 之后只认它，对不上就警告。是公钥，不用加密。
@@ -88,6 +89,9 @@ pub struct Device {
     /// 断开连接时是否自动锁定远程电脑（`None` 表示未显式设置，默认关闭）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_on_disconnect: Option<bool>,
+    /// 局域网 Wake-on-LAN MAC 地址（规范化为大写 `AA:BB:CC:DD:EE:FF`；空或无效值省略）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
 }
 
 /// 认识的鼠标模式（自动是默认，不记）
@@ -121,6 +125,7 @@ pub fn normalize(mut list: Vec<Device>) -> Vec<Device> {
         d.alias = d.alias.as_deref().map(clip).filter(|a| !a.is_empty());
         d.host_key = d.host_key.as_deref().and_then(host_key);
         d.mouse = d.mouse.as_deref().and_then(mouse_mode).map(Into::into);
+        d.mac = d.mac.as_deref().and_then(device_mac);
     }
     list
 }
@@ -129,6 +134,11 @@ pub fn normalize(mut list: Vec<Device>) -> Vec<Device> {
 fn host_key(s: &str) -> Option<String> {
     let k = s.trim().to_ascii_lowercase();
     airhand_link::secure::unhex32(&k).map(|_| k)
+}
+
+/// Wake-on-LAN MAC 地址：规范化为大写 `AA:BB:CC:DD:EE:FF`；空或无效的不要
+fn device_mac(s: &str) -> Option<String> {
+    crate::wol::normalize_mac(s).ok()
 }
 
 // ───────────────────────────── 读 ─────────────────────────────
@@ -194,6 +204,7 @@ fn from_table(t: &Table) -> Option<Device> {
         invert_scroll: t.get("invert_scroll").and_then(Item::as_bool),
         auto_privacy: t.get("auto_privacy").and_then(Item::as_bool),
         lock_on_disconnect: t.get("lock_on_disconnect").and_then(Item::as_bool),
+        mac: t.get("mac").and_then(Item::as_str).and_then(device_mac),
         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
     })
 }
@@ -299,6 +310,9 @@ pub fn to_table(d: &Device) -> Option<Table> {
     if let Some(lock_on_disconnect) = d.lock_on_disconnect {
         t["lock_on_disconnect"] = toml_edit::value(lock_on_disconnect);
     }
+    if let Some(mac) = d.mac.as_deref().and_then(device_mac) {
+        t["mac"] = toml_edit::value(mac);
+    }
     if let Some(r) = &d.resume {
         t["resume"] = toml_edit::value(STANDARD.encode(r));
     }
@@ -397,6 +411,7 @@ mod tests {
             invert_scroll: Some(true),
             auto_privacy: Some(true),
             lock_on_disconnect: Some(true),
+            mac: Some("AA:BB:CC:DD:EE:FF".into()),
             host_key: Some("ab".repeat(32)),
         }
     }
@@ -434,6 +449,7 @@ mod tests {
             invert_scroll: None,
             auto_privacy: None,
             lock_on_disconnect: None,
+            mac: None,
             last_used: 0,
             host_key: None,
             ..d.clone()
@@ -443,12 +459,14 @@ mod tests {
         assert!(!bare_table.contains_key("invert_scroll"));
         assert!(!bare_table.contains_key("auto_privacy"));
         assert!(!bare_table.contains_key("lock_on_disconnect"));
+        assert!(!bare_table.contains_key("mac"));
         assert_eq!(from_table(&bare_table), Some(bare.clone()));
         let bare_json = serde_json::to_string(&bare).unwrap();
         assert!(!bare_json.contains("swapCtrlCommand"));
         assert!(!bare_json.contains("invertScroll"));
         assert!(!bare_json.contains("autoPrivacy"));
         assert!(!bare_json.contains("lockOnDisconnect"));
+        assert!(!bare_json.contains("\"mac\""));
         // 显式关闭（Some(false)）必须写进文件并原样读回，避免被跨平台默认开启覆盖
         let explicit_off = Device {
             swap_ctrl_command: Some(false),
@@ -484,6 +502,33 @@ mod tests {
         assert!(on_json.contains("\"invertScroll\":true"));
         assert!(on_json.contains("\"autoPrivacy\":true"));
         assert!(on_json.contains("\"lockOnDisconnect\":true"));
+        assert!(on_json.contains("\"mac\":\"AA:BB:CC:DD:EE:FF\""));
+        assert!(t.to_string().contains("mac = \"AA:BB:CC:DD:EE:FF\""));
+        // MAC 地址规范化：小写/短横线/点分隔均转成大写冒号格式；空或无效的省略
+        let normalized_mac = Device {
+            mac: Some("aa-bb-cc-dd-ee-ff".into()),
+            ..bare.clone()
+        };
+        assert_eq!(
+            normalize(vec![normalized_mac.clone()])[0].mac.as_deref(),
+            Some("AA:BB:CC:DD:EE:FF")
+        );
+        let mac_table = to_table(&normalized_mac).unwrap();
+        assert_eq!(
+            mac_table.get("mac").and_then(Item::as_str),
+            Some("AA:BB:CC:DD:EE:FF")
+        );
+        for bad_mac in ["", "   ", "not-a-mac", "AA:BB:CC"] {
+            let invalid = Device {
+                mac: Some(bad_mac.into()),
+                ..bare.clone()
+            };
+            assert_eq!(normalize(vec![invalid.clone()])[0].mac, None, "{bad_mac}");
+            assert!(
+                !to_table(&invalid).unwrap().contains_key("mac"),
+                "{bad_mac}"
+            );
+        }
         assert!(t.to_string().contains("mouse = \"game\""));
         // 自动（默认）和不认识的鼠标模式不写进文件，读回来是自动
         for m in ["auto", "warp"] {

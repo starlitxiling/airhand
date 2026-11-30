@@ -2,11 +2,11 @@
 //
 // 输入的内容放在 store 里（Draft），切到别的标签再回来时还在。
 import { useEffect, useRef, useState } from "react";
-import type { SavedDevice } from "../lib/api";
-import { fmtCode, forgetDevice, openSession, renameDevice, resetDraft, restoreDevice } from "../lib/actions";
+import { api, type SavedDevice } from "../lib/api";
+import { fmtCode, forgetDevice, openSession, renameDevice, resetDraft, restoreDevice, setDeviceMac } from "../lib/actions";
 import { deviceTitle, matchDevice, relativeTime } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
-import { problemText, sessionStateText } from "../lib/messages";
+import { errorText, problemText, sessionStateText } from "../lib/messages";
 import { bestCodec } from "../lib/codec";
 import { CODEC_LABEL, PRESETS, matchPreset, presetDesc, presetName, presetSettings } from "../lib/presets";
 import type { RemoteSession } from "../lib/session";
@@ -14,7 +14,7 @@ import { store, useSession, useStore, type Draft } from "../lib/store";
 
 /** 这些问题要用户输入配对码（对方的身份变了也是：重新配对才认新的身份） */
 const PAIRING_PROBLEMS = new Set(["pairingRequired", "pairingFailed", "pairingUnavailable", "hostKeyChanged"]);
-import { IconBolt, IconClose, IconMonitor, IconPencil, IconSearch, IconWarn } from "./Icons";
+import { IconBolt, IconClose, IconMonitor, IconNetwork, IconPencil, IconSearch, IconWarn } from "./Icons";
 
 export function ConnectView() {
   const t = useT();
@@ -246,8 +246,10 @@ function MyDevices({ onOpen, disabled }: { onOpen: (d: SavedDevice) => void; dis
   const saved = useStore((s) => s.devicesSaved);
   const sessions = useStore((s) => s.sessions);
   const [query, setQuery] = useState("");
-  const [editing, setEditing] = useState<string | null>(null);
+  const [editing, setEditing] = useState<{ code: string; mode: "rename" | "mac" } | null>(null);
   const [removed, setRemoved] = useState<SavedDevice | null>(null);
+  const [wolNotice, setWolNotice] = useState<{ text: string; error?: boolean } | null>(null);
+  const [waking, setWaking] = useState<string | null>(null);
 
   // 撤销的机会只保留一会儿
   useEffect(() => {
@@ -255,6 +257,25 @@ function MyDevices({ onOpen, disabled }: { onOpen: (d: SavedDevice) => void; dis
     const timer = window.setTimeout(() => setRemoved(null), 6000);
     return () => clearTimeout(timer);
   }, [removed]);
+
+  useEffect(() => {
+    if (!wolNotice) return;
+    const timer = window.setTimeout(() => setWolNotice(null), 4000);
+    return () => clearTimeout(timer);
+  }, [wolNotice]);
+
+  const wakeDevice = async (d: SavedDevice) => {
+    if (!api.sendWol || !d.mac || waking) return;
+    setWaking(d.code);
+    try {
+      await api.sendWol(d.mac);
+      setWolNotice({ text: t("wol.sent", { mac: d.mac }) });
+    } catch (e) {
+      setWolNotice({ text: t("wol.failed", { detail: errorText(e) }), error: true });
+    } finally {
+      setWaking(null);
+    }
+  };
 
   if (devices.length === 0 && !removed) {
     // 第一次用：告诉用户连过的电脑会出现在这里
@@ -301,6 +322,13 @@ function MyDevices({ onOpen, disabled }: { onOpen: (d: SavedDevice) => void; dis
         </div>
       )}
 
+      {wolNotice && (
+        <div className={wolNotice.error ? "error-box" : "undo-bar"} role={wolNotice.error ? "alert" : "status"}>
+          {wolNotice.error && <IconWarn size={15} />}
+          <span>{wolNotice.text}</span>
+        </div>
+      )}
+
       <div className="device-list">
         {shown.map((d) => (
           <DeviceItem
@@ -308,9 +336,12 @@ function MyDevices({ onOpen, disabled }: { onOpen: (d: SavedDevice) => void; dis
             d={d}
             session={open.get(d.code)}
             disabled={disabled}
-            editing={editing === d.code}
+            editMode={editing?.code === d.code ? editing.mode : null}
+            waking={waking === d.code}
             onOpen={() => onOpen(d)}
-            onEdit={(on) => setEditing(on ? d.code : null)}
+            onEdit={(mode) => setEditing(mode ? { code: d.code, mode } : null)}
+            onWake={() => void wakeDevice(d)}
+            onMacError={(msg) => setWolNotice({ text: msg, error: true })}
             onForget={() => {
               forgetDevice(d.code);
               setRemoved(d);
@@ -327,22 +358,31 @@ function DeviceItem({
   d,
   session,
   disabled,
-  editing,
+  editMode,
+  waking,
   onOpen,
   onEdit,
+  onWake,
+  onMacError,
   onForget,
 }: {
   d: SavedDevice;
   /** 已经打开的标签（点一下就切过去） */
   session: RemoteSession | undefined;
   disabled: boolean;
-  editing: boolean;
+  editMode: "rename" | "mac" | null;
+  waking: boolean;
   onOpen: () => void;
-  onEdit: (on: boolean) => void;
+  onEdit: (mode: "rename" | "mac" | null) => void;
+  onWake: () => void;
+  onMacError: (msg: string) => void;
   onForget: () => void;
 }) {
   const t = useT();
   useSession(session);
+  const [macError, setMacError] = useState(false);
+  const skippedBlur = useRef(false);
+  const editing = editMode !== null;
   const title = deviceTitle(d);
   // 打开着的可以随时切过去；其余的要等服务器连上、没有正在进行的连接
   const off = disabled && !session;
@@ -352,9 +392,27 @@ function DeviceItem({
       : sessionStateText(session)
     : relativeTime(d.lastUsed, Date.now(), getLang() === "zh" ? "zh-CN" : "en");
   const p = d.quality ? matchPreset(d.quality) : null;
-  const finish = (value: string | null) => {
+  const finishRename = (value: string | null) => {
     if (value !== null) renameDevice(d.code, value);
-    onEdit(false);
+    onEdit(null);
+  };
+  const finishMac = (value: string, fromBlur: boolean) => {
+    if (skippedBlur.current) {
+      skippedBlur.current = false;
+      return;
+    }
+    if (setDeviceMac(d.code, value)) {
+      setMacError(false);
+      onEdit(null);
+      return;
+    }
+    if (fromBlur) {
+      setMacError(false);
+      onMacError(t("devices.macInvalid"));
+      onEdit(null);
+    } else {
+      setMacError(true);
+    }
   };
 
   return (
@@ -362,13 +420,13 @@ function DeviceItem({
       role="button"
       tabIndex={0}
       className={`device-item ${session ? "open" : ""} ${off ? "disabled" : ""} ${editing ? "editing" : ""}`}
-      title={[title !== d.name && d.name, d.os, fmtCode(d.code)].filter(Boolean).join(" · ")}
+      title={[title !== d.name && d.name, d.os, fmtCode(d.code), d.mac].filter(Boolean).join(" · ")}
       onClick={() => !off && !editing && onOpen()}
       onKeyDown={(e) => e.key === "Enter" && !off && !editing && onOpen()}
     >
       <span className="avatar">{title.slice(0, 1).toUpperCase()}</span>
       <span className="device-meta">
-        {editing ? (
+        {editMode === "rename" ? (
           <input
             className="device-rename"
             autoFocus
@@ -378,29 +436,86 @@ function DeviceItem({
             onFocus={(e) => e.target.select()}
             onKeyDown={(e) => {
               e.stopPropagation();
-              if (e.key === "Enter") finish(e.currentTarget.value);
-              else if (e.key === "Escape") finish(null);
+              if (e.key === "Enter") finishRename(e.currentTarget.value);
+              else if (e.key === "Escape") finishRename(null);
             }}
-            onBlur={(e) => finish(e.currentTarget.value)}
+            onBlur={(e) => finishRename(e.currentTarget.value)}
+          />
+        ) : editMode === "mac" ? (
+          <input
+            className="device-rename"
+            autoFocus
+            defaultValue={d.mac ?? ""}
+            maxLength={32}
+            placeholder={t("devices.macPlaceholder")}
+            aria-label={t("devices.setMac")}
+            onClick={(e) => e.stopPropagation()}
+            onFocus={(e) => {
+              skippedBlur.current = false;
+              e.target.select();
+            }}
+            onChange={() => macError && setMacError(false)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter") finishMac(e.currentTarget.value, false);
+              else if (e.key === "Escape") {
+                skippedBlur.current = true;
+                setMacError(false);
+                onEdit(null);
+              }
+            }}
+            onBlur={(e) => finishMac(e.currentTarget.value, true)}
           />
         ) : (
           <span className="device-name">{title}</span>
         )}
         <span className="device-sub">
-          {session && <span className={`dot ${session.state}`} />}
-          {fmtCode(d.code)}
-          {status && ` · ${status}`}
-          {!session && d.quality && ` · ${p ? presetName(p) : t("connect.customQuality")}`}
+          {editMode === "mac" && macError ? (
+            <span style={{ color: "var(--danger)" }}>{t("devices.macInvalid")}</span>
+          ) : (
+            <>
+              {session && <span className={`dot ${session.state}`} />}
+              {fmtCode(d.code)}
+              {status && ` · ${status}`}
+              {!session && d.quality && ` · ${p ? presetName(p) : t("connect.customQuality")}`}
+            </>
+          )}
         </span>
       </span>
       {!editing && (
         <span className="device-actions">
+          {api.sendWol && d.mac && (
+            <button
+              className="icon-btn subtle"
+              title={t("devices.wake", { mac: d.mac })}
+              disabled={waking}
+              onClick={(e) => {
+                e.stopPropagation();
+                onWake();
+              }}
+            >
+              <IconBolt size={13} />
+            </button>
+          )}
+          {api.sendWol && (
+            <button
+              className="icon-btn subtle"
+              title={d.mac ? t("devices.editMac", { mac: d.mac }) : t("devices.setMac")}
+              onClick={(e) => {
+                e.stopPropagation();
+                setMacError(false);
+                onEdit("mac");
+              }}
+            >
+              <IconNetwork size={13} />
+            </button>
+          )}
           <button
             className="icon-btn subtle"
             title={t("devices.rename")}
             onClick={(e) => {
               e.stopPropagation();
-              onEdit(true);
+              onEdit("rename");
             }}
           >
             <IconPencil size={13} />

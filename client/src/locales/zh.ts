@@ -96,6 +96,14 @@ export default {
   "devices.undo": "撤销",
   "devices.open": "已打开",
   "devices.known": "我的设备：{name}",
+  "devices.wake": "唤醒 (WOL) · {mac}",
+  "devices.setMac": "设置 WOL MAC 地址",
+  "devices.editMac": "修改 MAC 地址（{mac}）",
+  "devices.macPlaceholder": "MAC 地址，如 AA:BB:CC:DD:EE:FF（留空清除）",
+  "devices.macInvalid": "MAC 地址格式无效（如 AA:BB:CC:DD:EE:FF）",
+  "wol.wake": "唤醒 (WOL)",
+  "wol.sent": "已向 {mac} 发送 WOL 唤醒包",
+  "wol.failed": "发送 WOL 唤醒包失败：{detail}",
 
   // 画质预设
   "preset.saver": "省流",

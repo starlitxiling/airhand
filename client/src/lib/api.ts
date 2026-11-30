@@ -168,6 +168,8 @@ export interface SavedDevice {
   autoPrivacy?: boolean;
   /** 断开连接时是否自动锁定远程电脑；未设置时默认关闭 */
   lockOnDisconnect?: boolean;
+  /** 网络唤醒（WOL）MAC 地址（规范为 AA:BB:CC:DD:EE:FF）；未设置时不写 */
+  mac?: string;
   /** 对方的端到端加密公钥（64 位十六进制，第一次连上时记下）：之后只认它 */
   hostKey: string | null;
 }
@@ -427,6 +429,8 @@ export interface Backend {
   loadDevices(): Promise<SavedDevice[] | null>;
   /** 保存整个列表 */
   saveDevices(devices: SavedDevice[]): Promise<void>;
+  /** 发送局域网 Wake-on-LAN 魔术包（仅桌面版支持） */
+  sendWol?(mac: string): Promise<void>;
   /**
    * 剪贴板里的文件（见 files.ts）。这里复制的文件（粘贴到画面上、拖到画面上的）公告给被控端，它粘贴时才来取
    * （由 `files` 读）；桌面版的本机剪贴板由 Rust 端自己同步，只有拖放走这里

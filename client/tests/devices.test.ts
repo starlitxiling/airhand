@@ -7,11 +7,13 @@ import {
   deviceTitle,
   forgetDevice,
   matchDevice,
+  normalizeMac,
   patchDevice,
   relativeTime,
   remember,
   renameDevice,
   restoreDevice,
+  setDeviceMac,
 } from "../src/lib/devices.ts";
 
 const q = { fps: 30, bitrateKbps: 4000, maxShort: 1080, adaptive: true, codec: "h264" as const };
@@ -88,6 +90,39 @@ test("反转滚轮、自动隐私屏与断开后自动锁屏按设备独立记�
   assert.equal(list[0].invertScroll, true);
   assert.equal(list[0].autoPrivacy, false);
   assert.equal(list[0].lockOnDisconnect, false);
+});
+
+test("WOL MAC 地址校验与规范化，以及按设备保存/重连保留/清除", () => {
+  assert.equal(normalizeMac("aa:bb:cc:dd:ee:ff"), "AA:BB:CC:DD:EE:FF");
+  assert.equal(normalizeMac("  01-23-45-67-89-ab  "), "01:23:45:67:89:AB");
+  assert.equal(normalizeMac("aabb.ccdd.eeff"), "AA:BB:CC:DD:EE:FF");
+  assert.equal(normalizeMac("001122334455"), "00:11:22:33:44:55");
+  for (const bad of ["", "   ", "AA:BB:CC:DD:EE", "AA:BB:CC:DD:EE:GG", "AA:BB-CC:DD:EE:FF", "AABB.CCDD.EEFF1"]) {
+    assert.equal(normalizeMac(bad), null, bad);
+  }
+
+  let list = remember([], seen("482913"), 1);
+  list = remember(list, seen("731205"), 2);
+  assert.equal(list.find((d) => d.code === "482913")?.mac, undefined);
+
+  // 非法 MAC 拒绝修改
+  const badRes = setDeviceMac(list, "482913", "not-a-mac");
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.list, list);
+
+  // 合法 MAC 规范化并仅记在目标设备，重连后保留
+  const okRes = setDeviceMac(list, "482913", "aa-bb-cc-dd-ee-ff");
+  assert.equal(okRes.ok, true);
+  list = remember(okRes.list, seen("482913"), 3);
+  assert.equal(list.find((d) => d.code === "482913")?.mac, "AA:BB:CC:DD:EE:FF");
+  assert.equal(list.find((d) => d.code === "731205")?.mac, undefined);
+
+  // 空串或 undefined 清除 MAC 字段
+  const cleared = setDeviceMac(list, "482913", "   ");
+  assert.equal(cleared.ok, true);
+  assert.equal("mac" in cleared.list.find((d) => d.code === "482913")!, false);
+  // 未知设备返回 false
+  assert.equal(setDeviceMac(list, "999999", "001122334455").ok, false);
 });
 
 test("自己起的名字：重连后保留；改回对方的名字或清空就是不另起名字", () => {
