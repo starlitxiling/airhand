@@ -181,6 +181,12 @@ export class RemoteSession {
   onSettingsChange: ((s: RemoteSession) => void) | null = null;
   /** 按设备记住的显式偏好（undefined = 尚未显式设置，跨平台默认开启） */
   private swapCtrlCommandPref: boolean | undefined;
+  /** 按设备记住的滚轮反转显式偏好（undefined = 尚未显式设置，跨平台默认开启） */
+  private invertScrollPref: boolean | undefined;
+  /** 按设备记住的"连接时自动开启隐私屏"偏好（undefined = 尚未显式设置，默认关闭） */
+  private autoPrivacyPref: boolean | undefined;
+  /** 本次连接是否已处理过首次隐私屏状态（防止对方本机退出后在同一次会话内再次自动开启） */
+  private autoPrivacyApplied = false;
   onInputSettingsChange: ((s: RemoteSession) => void) | null = null;
 
   /** 变化计数，供 React useSyncExternalStore 使用 */
@@ -276,7 +282,7 @@ export class RemoteSession {
   constructor(
     code: string,
     settings: QualitySettings,
-    saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand">,
+    saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand" | "invertScroll" | "autoPrivacy">,
     pairing?: string | null,
   ) {
     this.code = code;
@@ -312,6 +318,8 @@ export class RemoteSession {
     });
     this.input = this.newInput(this.screen, (x, y) => this.locate(x, y));
     this.swapCtrlCommandPref = typeof saved?.swapCtrlCommand === "boolean" ? saved.swapCtrlCommand : undefined;
+    this.invertScrollPref = typeof saved?.invertScroll === "boolean" ? saved.invertScroll : undefined;
+    this.autoPrivacyPref = typeof saved?.autoPrivacy === "boolean" ? saved.autoPrivacy : undefined;
     // 这台电脑上次用的鼠标模式（不算换：不用告诉谁）。之后用户换了（菜单、快捷键）：告诉对方画不画光标、记下来
     this.input.setMode(saved?.mouse ?? "auto", false);
     this.audio.onClock = (hostUs, localMs, appliedMs) => this.view.audioClock(hostUs, localMs, appliedMs);
@@ -343,6 +351,7 @@ export class RemoteSession {
       this.emit();
     };
     input.shouldSwapCtrlCommand = () => this.canSwapCtrlCommand && this.swapCtrlCommand;
+    input.shouldInvertScroll = () => this.invertScroll;
     input.onMouseMode = (mode) => {
       for (const other of this.inputs) if (other !== input && other.mode !== mode) other.setMode(mode, false);
       this.pushSettings();
@@ -403,6 +412,7 @@ export class RemoteSession {
     this.micOn = false;
     this.privacyState = null;
     this.privacyDetail = null;
+    this.autoPrivacyApplied = false;
     this.attemptAt = performance.now();
     let info;
     // 开始时的画质、要不要声音、看哪几个显示器在端到端握手里就告诉对方：它一开始就按这个建编码器，
@@ -455,6 +465,7 @@ export class RemoteSession {
     if (audio) this.audio.enable();
     this.applySyncState();
     this.syncAudio();
+    this.applyAutoPrivacy();
     this.emit();
     this.onConnected?.(this);
   }
@@ -507,6 +518,7 @@ export class RemoteSession {
     this.sid = null;
     this.privacyState = null;
     this.privacyDetail = null;
+    this.autoPrivacyApplied = false;
     this.syncAudio();
     this.syncMic();
     this.closedReason = reason;
@@ -591,6 +603,7 @@ export class RemoteSession {
     this.sid = null;
     this.privacyState = null;
     this.privacyDetail = null;
+    this.autoPrivacyApplied = false;
     this.state = "closed";
     this.audio.disable();
     this.syncMic();
@@ -661,6 +674,7 @@ export class RemoteSession {
         if (ev.state === "on" && this.notice?.kind === "privacyLocalExit") {
           this.notice = null;
         }
+        this.applyAutoPrivacy();
         break;
       case "clipboardFiles":
         this.remoteFiles = { clip: ev.clip, items: ev.items };
@@ -696,6 +710,7 @@ export class RemoteSession {
         for (const input of this.inputs) input.reset();
         this.privacyState = null;
         this.privacyDetail = null;
+        this.autoPrivacyApplied = false;
         if (ev.retry) {
           this.scheduleRetry(ev.reason);
         } else {
@@ -1205,6 +1220,32 @@ export class RemoteSession {
     this.command({ cmd: "privacy", sid: this.sid, enabled });
   }
 
+  /** 本次连接首次收到对方隐私屏状态且连接已就绪时，按设备偏好自动开启一次 */
+  private applyAutoPrivacy() {
+    if (this.autoPrivacyApplied || this.sid === null || this.disposed || this.privacyState === null) return;
+    this.autoPrivacyApplied = true;
+    if (this.privacyState === "off" && this.autoPrivacy) {
+      this.setPrivacyScreen(true);
+    }
+  }
+
+  /** 连接上时是否自动开启防窥隐私屏（默认关闭，按设备记住） */
+  get autoPrivacy(): boolean {
+    return this.autoPrivacyPref ?? false;
+  }
+
+  /** 已显式保存或修改的自动隐私屏偏好（未设置过时为 undefined，不写入设备配置） */
+  get autoPrivacyPreference(): boolean | undefined {
+    return this.autoPrivacyPref;
+  }
+
+  setAutoPrivacy(enabled: boolean) {
+    if (this.autoPrivacy === enabled) return;
+    this.autoPrivacyPref = enabled;
+    this.onInputSettingsChange?.(this);
+    this.emit();
+  }
+
   /** 正在把本机麦克风发给对方 */
   get micLive(): boolean {
     return this.micCapturing && this.micState === "ready";
@@ -1599,6 +1640,29 @@ export class RemoteSession {
   setSwapCtrlCommand(enabled: boolean) {
     if (!this.canSwapCtrlCommand || this.swapCtrlCommand === enabled) return;
     this.swapCtrlCommandPref = enabled;
+    this.onInputSettingsChange?.(this);
+    this.emit();
+  }
+
+  /** 本次连接是否可切换反转滚轮方向（任意桌面端支持，手机端不支持） */
+  get canInvertScroll(): boolean {
+    return this.hostPlatform !== "android";
+  }
+
+  /** 当前是否反转滚轮方向（未显式设置时，跨平台 Mac ↔ Windows / Linux 默认开启） */
+  get invertScroll(): boolean {
+    if (!this.canInvertScroll) return false;
+    return this.invertScrollPref ?? isCrossPlatformMac(this.hostPlatform);
+  }
+
+  /** 已显式保存或修改的滚轮反转偏好（未设置过时为 undefined，不写入设备配置） */
+  get invertScrollPreference(): boolean | undefined {
+    return this.invertScrollPref;
+  }
+
+  setInvertScroll(enabled: boolean) {
+    if (!this.canInvertScroll || this.invertScroll === enabled) return;
+    this.invertScrollPref = enabled;
     this.onInputSettingsChange?.(this);
     this.emit();
   }

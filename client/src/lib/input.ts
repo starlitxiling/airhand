@@ -112,6 +112,7 @@ export class RemoteInput {
   private wheel = { x: 0, y: 0 };
   private pressed = new Set<string>();
   shouldSwapCtrlCommand: (() => boolean) | null = null;
+  shouldInvertScroll: (() => boolean) | null = null;
   /** 一组按键全部松开前沿用按下时的映射，避免切换开关后松开了另一个键 */
   private swapForChord = false;
   private outgoingCode(code: string) {
@@ -525,11 +526,12 @@ export class RemoteInput {
       e.preventDefault();
       if (this.gamePaused) return;
       const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 360 : 1.2;
-      this.wheel.x += e.deltaX * unit; this.wheel.y -= e.deltaY * unit;
+      const sign = this.shouldInvertScroll?.() ? -1 : 1;
+      this.wheel.x += e.deltaX * sign * unit; this.wheel.y -= e.deltaY * sign * unit;
       const dx = Math.trunc(this.wheel.x), dy = Math.trunc(this.wheel.y);
       if (!dx && !dy) return;
       this.wheel.x -= dx; this.wheel.y -= dy;
-      const clamp = (n: number) => Math.max(-32000, Math.min(32000, n));
+      const clamp = (n: number) => Math.max(-32000, Math.min(32000, n)) || 0;
       this.enqueue([{ type: "wheel", dx: clamp(dx), dy: clamp(dy) }], true);
     }, { passive: false });
     on("paste", e => {

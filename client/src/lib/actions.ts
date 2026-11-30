@@ -127,7 +127,7 @@ function setDevices(list: SavedDevice[]) {
   saveDevices();
 }
 
-/** 连上了：记下这台电脑（名字、系统、重连凭证、画质、鼠标模式、时间） */
+/** 连上了：记下这台电脑（名字、系统、重连凭证、画质、鼠标模式、偏好、时间） */
 export function rememberSession(s: RemoteSession) {
   const seen = {
     code: s.code,
@@ -138,6 +138,8 @@ export function rememberSession(s: RemoteSession) {
     hostKey: s.hostKey,
     mouse: s.mouseMode,
     ...(s.swapCtrlCommandPreference !== undefined ? { swapCtrlCommand: s.swapCtrlCommandPreference } : {}),
+    ...(s.invertScrollPreference !== undefined ? { invertScroll: s.invertScrollPreference } : {}),
+    ...(s.autoPrivacyPreference !== undefined ? { autoPrivacy: s.autoPrivacyPreference } : {}),
   };
   setDevices(devices.remember(store.get().devices, seen, Date.now()));
 }
@@ -147,12 +149,14 @@ function rememberQuality(s: RemoteSession) {
   setDevices(devices.patchDevice(store.get().devices, s.code, { quality: s.settings }));
 }
 
-/** 输入偏好按设备记住（只更新已经记下的） */
+/** 输入与会话偏好按设备记住（只更新已经记下的） */
 function rememberInputSettings(s: RemoteSession) {
   setDevices(
     devices.patchDevice(store.get().devices, s.code, {
       mouse: s.mouseMode,
       ...(s.swapCtrlCommandPreference !== undefined ? { swapCtrlCommand: s.swapCtrlCommandPreference } : {}),
+      ...(s.invertScrollPreference !== undefined ? { invertScroll: s.invertScrollPreference } : {}),
+      ...(s.autoPrivacyPreference !== undefined ? { autoPrivacy: s.autoPrivacyPreference } : {}),
     }),
   );
 }

@@ -95,7 +95,7 @@ const combosFor = (platform: Platform | null, os: string) => {
   return os === "" || /windows/i.test(os) ? WINDOWS_COMBOS : /^macos/i.test(os) ? MAC_COMBOS : LINUX_COMBOS;
 };
 
-type Menu = null | "quality" | "mouse" | "keys" | "display" | "clipboard" | "audio" | "mic" | "sessions";
+type Menu = null | "quality" | "mouse" | "keys" | "display" | "clipboard" | "audio" | "mic" | "privacy" | "sessions";
 
 /** 鼠标模式的图标（工具栏的鼠标按钮显示现在的） */
 const MOUSE_ICONS: Record<MouseMode, typeof IconMouse> = { auto: IconMouse, desktop: IconPointer, game: IconGamepad };
@@ -565,21 +565,48 @@ export function SessionView({ s }: { s: RemoteSession }) {
           )}
           {s.privacyState !== null && s.privacyState !== "unsupported" && (
             // 支持防窥隐私屏时才显示（老版本或不支持的平台不显示）
-            <button
-              className={`tb-btn icon ${s.privacyState === "on" ? "on" : ""}`}
-              title={privacyTitle(s)}
-              onClick={() => {
-                s.setPrivacyScreen(s.privacyState !== "on");
-                s.focus();
-              }}
-            >
-              <IconEyeOff size={17} />
-              {s.privacyState === "failed" ? (
-                <span className="tb-dot warn" />
-              ) : (
-                s.privacyState === "on" && <span className="tb-dot" />
+            <div className="menu-anchor">
+              <button
+                className={`tb-btn icon ${menu === "privacy" || s.privacyState === "on" ? "on" : ""}`}
+                title={privacyTitle(s)}
+                onClick={() => toggleMenu("privacy")}
+              >
+                <IconEyeOff size={17} />
+                {s.privacyState === "failed" ? (
+                  <span className="tb-dot warn" />
+                ) : (
+                  s.privacyState === "on" && <span className="tb-dot" />
+                )}
+              </button>
+              {menu === "privacy" && (
+                <Dropdown onClose={closeMenu} className="audio-menu">
+                  <label className="dd-item toggle">
+                    <span>
+                      {t("privacy.enable")}
+                      <span className="muted small block">{privacyHint(s)}</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      checked={s.privacyState === "on"}
+                      onChange={(e) => s.setPrivacyScreen(e.target.checked)}
+                    />
+                  </label>
+                  <label className="dd-item toggle">
+                    <span>
+                      {t("privacy.auto")}
+                      <span className="muted small block">{t("privacy.autoHint")}</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      checked={s.autoPrivacy}
+                      onChange={(e) => s.setAutoPrivacy(e.target.checked)}
+                    />
+                  </label>
+                </Dropdown>
               )}
-            </button>
+            </div>
           )}
           {s.hostPlatform !== "android" && (
             // 鼠标：自动 / 桌面 / 游戏（见 input.ts），还有画面里有光标时显不显示本机光标。手机是点触屏的，没有这些
@@ -782,6 +809,18 @@ function MouseMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
           onChange={(e) => store.setLocalCursor(e.target.checked)}
         />
       </label>
+      <label className="dd-item toggle">
+        <span>
+          {t("mouse.invertScroll")}
+          <span className="muted small block">{t("mouse.invertScroll.hint")}</span>
+        </span>
+        <input
+          type="checkbox"
+          className="switch"
+          checked={s.invertScroll}
+          onChange={(e) => s.setInvertScroll(e.target.checked)}
+        />
+      </label>
       <div className="dd-sep" />
       <div className="dd-foot muted small">{t("mouse.footer")}</div>
     </Dropdown>
@@ -808,6 +847,17 @@ function privacyTitle(s: RemoteSession): string {
       return t("session.privacyFailed", { detail: s.privacyDetail ?? "—" });
     default:
       return t("session.privacy");
+  }
+}
+
+function privacyHint(s: RemoteSession): string {
+  switch (s.privacyState) {
+    case "on":
+      return t("privacy.hintOn");
+    case "failed":
+      return t("privacy.hintFailed", { detail: s.privacyDetail ?? "—" });
+    default:
+      return t("privacy.hintOff");
   }
 }
 

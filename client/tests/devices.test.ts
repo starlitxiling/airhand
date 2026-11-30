@@ -62,6 +62,31 @@ test("Ctrl / Command 互换只记在选中的设备，未设置保持 undefined�
   assert.equal(list[0].swapCtrlCommand, false);
 });
 
+test("反转滚轮与连接时自动开启隐私屏按设备独立记住：未设置保持 undefined，显式开/关重连保留", () => {
+  let list = remember([], seen("482913"), 1);
+  list = remember(list, seen("731205"), 2);
+  assert.equal(list.find((d) => d.code === "731205")?.invertScroll, undefined);
+  assert.equal(list.find((d) => d.code === "731205")?.autoPrivacy, undefined);
+
+  list = patchDevice(list, "482913", { invertScroll: false, autoPrivacy: true });
+  list = remember(list, seen("482913"), 3);
+  assert.deepEqual(
+    list.map((d) => [d.code, d.invertScroll, d.autoPrivacy]),
+    [
+      ["482913", false, true],
+      ["731205", undefined, undefined],
+    ],
+  );
+
+  // 通过 remember 更新并显式关闭后，下次未带该字段重连仍保留显式值
+  list = remember(list, { ...seen("482913"), invertScroll: true, autoPrivacy: false }, 4);
+  assert.equal(list[0].invertScroll, true);
+  assert.equal(list[0].autoPrivacy, false);
+  list = remember(list, seen("482913"), 5);
+  assert.equal(list[0].invertScroll, true);
+  assert.equal(list[0].autoPrivacy, false);
+});
+
 test("自己起的名字：重连后保留；改回对方的名字或清空就是不另起名字", () => {
   let list = remember([], seen("482913"), 1);
   list = renameDevice(list, "482913", "  书房  ");

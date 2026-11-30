@@ -1335,6 +1335,8 @@ mod tests {
             quality: None,
             mouse: None,
             swap_ctrl_command: None,
+            invert_scroll: None,
+            auto_privacy: None,
             host_key: None,
         }
     }

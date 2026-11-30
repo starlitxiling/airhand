@@ -16,6 +16,8 @@
 //! `mouse` 是上次用的鼠标模式（控制台的"桌面" / "游戏"，没有就是"自动"）。
 //! `swap_ctrl_command = true | false`：跨平台（Mac ↔ Windows / Linux）操作这台设备时是否互换 Ctrl 和 Command；
 //! 未设置时跨平台默认开启。
+//! `invert_scroll = true | false`：是否反转滚轮方向；未设置时跨平台（Mac ↔ Windows / Linux）默认开启。
+//! `auto_privacy = true | false`：连接上这台设备时是否自动开启防窥隐私屏；未设置时默认关闭。
 //!
 //! `host_key` 是那台电脑的端到端加密公钥（第一次连上时记下，见 `airhand_link::controller` 的"端到端加密"）：
 //! 之后只认它，对不上就警告。是公钥，不用加密。
@@ -76,6 +78,12 @@ pub struct Device {
     /// 跨平台操作时是否互换物理 Ctrl 与 Command（`None` 表示未显式设置，跨平台默认开启）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_ctrl_command: Option<bool>,
+    /// 是否反转滚轮方向（`None` 表示未显式设置，跨平台 Mac ↔ Windows / Linux 默认开启）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invert_scroll: Option<bool>,
+    /// 连接上时是否自动开启防窥隐私屏（`None` 表示未显式设置，默认关闭）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_privacy: Option<bool>,
 }
 
 /// 认识的鼠标模式（自动是默认，不记）
@@ -179,6 +187,8 @@ fn from_table(t: &Table) -> Option<Device> {
             .and_then(mouse_mode)
             .map(Into::into),
         swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool),
+        invert_scroll: t.get("invert_scroll").and_then(Item::as_bool),
+        auto_privacy: t.get("auto_privacy").and_then(Item::as_bool),
         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
     })
 }
@@ -275,6 +285,12 @@ pub fn to_table(d: &Device) -> Option<Table> {
     if let Some(swap) = d.swap_ctrl_command {
         t["swap_ctrl_command"] = toml_edit::value(swap);
     }
+    if let Some(invert) = d.invert_scroll {
+        t["invert_scroll"] = toml_edit::value(invert);
+    }
+    if let Some(auto_privacy) = d.auto_privacy {
+        t["auto_privacy"] = toml_edit::value(auto_privacy);
+    }
     if let Some(r) = &d.resume {
         t["resume"] = toml_edit::value(STANDARD.encode(r));
     }
@@ -370,6 +386,8 @@ mod tests {
             }),
             mouse: Some("game".into()),
             swap_ctrl_command: Some(true),
+            invert_scroll: Some(true),
+            auto_privacy: Some(true),
             host_key: Some("ab".repeat(32)),
         }
     }
@@ -404,17 +422,26 @@ mod tests {
             quality: None,
             mouse: None,
             swap_ctrl_command: None,
+            invert_scroll: None,
+            auto_privacy: None,
             last_used: 0,
             host_key: None,
             ..d.clone()
         };
         let bare_table = to_table(&bare).unwrap();
         assert!(!bare_table.contains_key("swap_ctrl_command"));
+        assert!(!bare_table.contains_key("invert_scroll"));
+        assert!(!bare_table.contains_key("auto_privacy"));
         assert_eq!(from_table(&bare_table), Some(bare.clone()));
-        assert!(!serde_json::to_string(&bare).unwrap().contains("swapCtrlCommand"));
+        let bare_json = serde_json::to_string(&bare).unwrap();
+        assert!(!bare_json.contains("swapCtrlCommand"));
+        assert!(!bare_json.contains("invertScroll"));
+        assert!(!bare_json.contains("autoPrivacy"));
         // 显式关闭（Some(false)）必须写进文件并原样读回，避免被跨平台默认开启覆盖
         let explicit_off = Device {
             swap_ctrl_command: Some(false),
+            invert_scroll: Some(false),
+            auto_privacy: Some(false),
             ..bare.clone()
         };
         let off_table = to_table(&explicit_off).unwrap();
@@ -422,12 +449,22 @@ mod tests {
             off_table.get("swap_ctrl_command").and_then(Item::as_bool),
             Some(false)
         );
-        assert_eq!(from_table(&off_table), Some(explicit_off.clone()));
-        assert!(
-            serde_json::to_string(&explicit_off)
-                .unwrap()
-                .contains("\"swapCtrlCommand\":false")
+        assert_eq!(
+            off_table.get("invert_scroll").and_then(Item::as_bool),
+            Some(false)
         );
+        assert_eq!(
+            off_table.get("auto_privacy").and_then(Item::as_bool),
+            Some(false)
+        );
+        assert_eq!(from_table(&off_table), Some(explicit_off.clone()));
+        let off_json = serde_json::to_string(&explicit_off).unwrap();
+        assert!(off_json.contains("\"swapCtrlCommand\":false"));
+        assert!(off_json.contains("\"invertScroll\":false"));
+        assert!(off_json.contains("\"autoPrivacy\":false"));
+        let on_json = serde_json::to_string(&d).unwrap();
+        assert!(on_json.contains("\"invertScroll\":true"));
+        assert!(on_json.contains("\"autoPrivacy\":true"));
         assert!(t.to_string().contains("mouse = \"game\""));
         // 自动（默认）和不认识的鼠标模式不写进文件，读回来是自动
         for m in ["auto", "warp"] {

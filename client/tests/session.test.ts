@@ -744,3 +744,116 @@ test("防窥隐私屏：状态流转（off → on → 本机退出 → 重新开
   assert.equal(s.privacyState, null);
   assert.equal(s.privacyDetail, null);
 });
+
+test("反转滚轮方向：跨平台 Mac ↔ Windows/Linux 默认开启，同平台默认关闭但可任意桌面端切换并持久化，Android 不生效", () => {
+  // 1) Mac 控制端
+  const macH = sessionHarness(undefined, "mac");
+  const macS = macH.session;
+  let savedChanges = 0;
+  macS.onInputSettingsChange = () => { savedChanges++; };
+
+  // Mac → Windows：跨平台默认开启，未显式修改前 preference 为 undefined
+  macS.hostPlatform = "windows";
+  assert.equal(macS.canInvertScroll, true);
+  assert.equal(macS.invertScroll, true);
+  assert.equal(macS.invertScrollPreference, undefined);
+
+  // 手动关闭：记录显式 false 并通知持久化
+  macS.setInvertScroll(false);
+  assert.equal(macS.invertScroll, false);
+  assert.equal(macS.invertScrollPreference, false);
+  assert.equal(savedChanges, 1);
+
+  // Mac → Mac：同平台默认关闭，但仍允许用户手动开启并保存
+  macS.hostPlatform = "mac";
+  macS.invertScrollPref = undefined;
+  assert.equal(macS.canInvertScroll, true);
+  assert.equal(macS.invertScroll, false);
+  macS.setInvertScroll(true);
+  assert.equal(macS.invertScroll, true);
+  assert.equal(macS.invertScrollPreference, true);
+  assert.equal(savedChanges, 2);
+
+  // Android 端：不启用滚轮反转，切换被忽略
+  macS.hostPlatform = "android";
+  assert.equal(macS.canInvertScroll, false);
+  assert.equal(macS.invertScroll, false);
+  macS.setInvertScroll(true);
+  assert.equal(macS.invertScroll, false);
+  assert.equal(savedChanges, 2);
+
+  // 2) Windows 控制端
+  const winH = sessionHarness(undefined, "win");
+  const winS = winH.session;
+  winS.hostPlatform = "mac";
+  assert.equal(winS.invertScroll, true);
+  winS.hostPlatform = "windows";
+  assert.equal(winS.invertScroll, false);
+  winS.setInvertScroll(true);
+  assert.equal(winS.invertScroll, true);
+  assert.equal(winS.invertScrollPreference, true);
+});
+
+test("连接时自动开启隐私屏：默认关闭；开启后首次收到 off 自动开启一次，本机退出不重复触发，重连后重置，支持早到事件", async () => {
+  // 1) 默认关闭，手动切换偏好触发持久化且不会在已收到初始状态后误触发
+  const h = sessionHarness(async () => granted);
+  const s = h.session;
+  let savedChanges = 0;
+  s.onInputSettingsChange = () => { savedChanges++; };
+  const cmds = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "privacy").map((c) => c[2]);
+
+  assert.equal(s.autoPrivacy, false);
+  assert.equal(s.autoPrivacyPreference, undefined);
+  await s.start();
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  assert.deepEqual(cmds(), []);
+
+  // 开启自动隐私屏偏好：记下显式 true，但本次已连接会话不再自动开启
+  s.setAutoPrivacy(true);
+  assert.equal(s.autoPrivacy, true);
+  assert.equal(s.autoPrivacyPreference, true);
+  assert.equal(savedChanges, 1);
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  assert.deepEqual(cmds(), []);
+
+  // 2) 断开后重新连接：autoPrivacyApplied 重置，首次收到 off 自动开启一次
+  s.onEvent({ type: "closed", reason: { kind: "hostEnded" }, retry: false });
+  assert.equal(s.autoPrivacyApplied, false);
+  await s.start();
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  assert.deepEqual(cmds(), [true]);
+
+  // 对方本机通过逃生快捷键退出隐私屏：同一次会话内绝不再自动重新开启
+  s.onEvent({ type: "privacy", state: "on", detail: null });
+  s.onEvent({ type: "notice", notice: { kind: "privacyLocalExit" } });
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  assert.deepEqual(cmds(), [true]);
+
+  // 3) scheduleRetry 也会重置 autoPrivacyApplied，重连后再次自动开启
+  s.scheduleRetry({ kind: "hostUnresponsive" });
+  assert.equal(s.autoPrivacyApplied, false);
+  await s.start();
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  assert.deepEqual(cmds(), [true, true]);
+
+  // 4) 若首次收到的状态已经是 on，之后对方本机退出（off）也不再自动重新开启
+  await s.start();
+  s.onEvent({ type: "privacy", state: "on", detail: null });
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  assert.deepEqual(cmds(), [true, true]);
+
+  // 5) 边界时序：privacy(off) 在 connect() 返回（获得 sid）之前到达，连上拿到 sid 后立即自动开启一次
+  const h2 = sessionHarness();
+  const s2 = h2.session;
+  s2.autoPrivacyPref = true;
+  const cmds2 = () => h2.calls.filter((c) => Array.isArray(c) && c[0] === "privacy").map((c) => c[2]);
+  const connecting = s2.start();
+  h2.event({ type: "privacy", state: "off", detail: null });
+  assert.deepEqual(cmds2(), [], "拿到 sid 之前不能发命令");
+  h2.resolve();
+  await connecting;
+  assert.deepEqual(cmds2(), [true], "拿到 sid 后自动补发一次开启隐私屏");
+  // 后续本机退出同样不再重开
+  h2.event({ type: "privacy", state: "off", detail: null });
+  assert.deepEqual(cmds2(), [true]);
+});

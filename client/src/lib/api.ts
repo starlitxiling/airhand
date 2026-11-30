@@ -162,6 +162,10 @@ export interface SavedDevice {
   mouse?: MouseMode | null;
   /** 跨平台（Mac ↔ Windows / Linux）操作时互换物理 Ctrl 和 Command 键；未设置时跨平台默认开启 */
   swapCtrlCommand?: boolean;
+  /** 是否反转滚轮方向；未设置时跨平台（Mac ↔ Windows / Linux）默认开启 */
+  invertScroll?: boolean;
+  /** 连接上时是否自动开启防窥隐私屏；未设置时默认关闭 */
+  autoPrivacy?: boolean;
   /** 对方的端到端加密公钥（64 位十六进制，第一次连上时记下）：之后只认它 */
   hostKey: string | null;
 }

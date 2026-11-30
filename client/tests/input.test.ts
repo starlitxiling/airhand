@@ -625,3 +625,41 @@ test("Mac 控制 Windows（互换开启）网页端 Cmd+V 粘贴：先触发 pas
   assert.deepEqual(sent.splice(0), ["MetaLeft+", "KeyV+", "KeyV-", "MetaLeft-"]);
   input.dispose();
 });
+
+test("滚轮方向反转：shouldInvertScroll 为 true 时翻转 deltaX 与 deltaY，保持小数累计与限幅", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const sent: any[] = [];
+  const input = new RemoteInput(canvas, () => true, events => sent.push(...events));
+  input.interactive = true;
+  let invert = false;
+  input.shouldInvertScroll = () => invert;
+
+  // 默认不反转：deltaX 正 → dx 正，deltaY 正 → dy 负
+  fire("wheel", { deltaX: 10, deltaY: 20, deltaMode: 0 });
+  await Promise.resolve();
+  assert.deepEqual(sent.splice(0), [{ type: "wheel", dx: 12, dy: -24 }]);
+
+  // 开启反转：deltaX 与 deltaY 均取反
+  invert = true;
+  fire("wheel", { deltaX: 10, deltaY: 20, deltaMode: 0 });
+  fire("wheel", { deltaX: 0, deltaY: 1, deltaMode: 1 });
+  fire("wheel", { deltaX: -1, deltaY: -1, deltaMode: 2 });
+  await Promise.resolve();
+  assert.deepEqual(sent.splice(0), [
+    { type: "wheel", dx: -12, dy: 24 },
+    { type: "wheel", dx: 0, dy: 40 },
+    { type: "wheel", dx: 360, dy: -360 },
+  ]);
+
+  // 小数累计在反转状态下同样正常工作
+  fire("wheel", { deltaX: 0.5, deltaY: 0.5, deltaMode: 0 }); // -0.6, +0.6 → trunc 0
+  fire("wheel", { deltaX: 0.5, deltaY: 0.5, deltaMode: 0 }); // -1.2, +1.2 → trunc -1, +1
+  await Promise.resolve();
+  assert.deepEqual(sent.splice(0), [{ type: "wheel", dx: -1, dy: 1 }]);
+
+  // 超大值仍正确限幅到 [-32000, 32000]
+  fire("wheel", { deltaX: 100000, deltaY: 100000, deltaMode: 1 });
+  await Promise.resolve();
+  assert.deepEqual(sent.splice(0), [{ type: "wheel", dx: -32000, dy: 32000 }]);
+  input.dispose();
+});
