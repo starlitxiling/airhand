@@ -153,6 +153,68 @@ export function isPasteKey(e: KeyboardEvent, isMac?: boolean): boolean {
 
 // ───────────────────────── 下载被控端复制的文件 ─────────────────────────
 
+/** 文件下载进度快照 */
+export interface TransferProgress {
+  doneBytes: number;
+  totalBytes: number;
+  doneFiles: number;
+  totalFiles: number;
+  currentName: string;
+  bytesPerSec: number;
+}
+
+export interface DownloadOptions {
+  onProgress?: (p: TransferProgress) => void;
+  signal?: AbortSignal;
+}
+
+/** 进度回调最小间隔（毫秒）；开始、文件切换与完成时会立即回调 */
+const PROGRESS_INTERVAL_MS = 100;
+
+/** 人类可读的字节数（如 "512 B"、"12.3 KB"、"4.5 MB"、"1.20 GB"） */
+export function fmtBytes(bytes: number): string {
+  const b = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+  if (b < 1024) return `${Math.round(b)} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+/** 人类可读的传输速率（如 "2.4 MB/s"、"512.0 KB/s"） */
+export function fmtSpeed(bytesPerSec: number): string {
+  return `${fmtBytes(bytesPerSec)}/s`;
+}
+
+function abortError(): DOMException {
+  return new DOMException("Aborted", "AbortError");
+}
+
+function isAbortError(e: unknown): boolean {
+  return (
+    (e instanceof DOMException && e.name === "AbortError") ||
+    (typeof e === "object" && e !== null && (e as { name?: unknown }).name === "AbortError")
+  );
+}
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (v) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(e);
+      },
+    );
+  });
+}
+
 /** 要取下来的一项：对方那里的路径，大小 */
 interface Wanted {
   path: string[];
@@ -164,13 +226,14 @@ interface Wanted {
 let nextFile = 1;
 
 /** 列出整棵树（文件夹里的链接这里表示不了，跳过） */
-async function plan(api: Backend, sid: number, clip: number, items: FileEntry[]): Promise<Wanted[]> {
+async function plan(api: Backend, sid: number, clip: number, items: FileEntry[], signal?: AbortSignal): Promise<Wanted[]> {
   const out: Wanted[] = [];
   for (const item of items) {
+    if (signal?.aborted) throw abortError();
     if (item.kind === "file") out.push({ path: item.path, kind: "file", size: item.size, mtime: item.mtime });
     if (item.kind !== "dir") continue;
     out.push({ path: item.path, kind: "dir", size: 0, mtime: null });
-    for (const e of await api.remoteList(sid, clip, item.path, true)) {
+    for (const e of await raceAbort(api.remoteList(sid, clip, item.path, true), signal)) {
       if (e.kind !== "file" && e.kind !== "dir") continue;
       out.push({ path: [...item.path, ...e.path], kind: e.kind, size: e.size, mtime: e.mtime });
     }
@@ -186,12 +249,19 @@ async function fetchFile(
   w: Wanted,
   sink: (chunk: Uint8Array) => Promise<void>,
   progress: (n: number) => void,
+  signal?: AbortSignal,
 ) {
+  if (signal?.aborted) throw abortError();
   const file = nextFile++;
   try {
     let offset = 0;
     while (offset < w.size) {
-      const chunk = await api.remoteRead(sid, clip, file, w.path, w.size, w.mtime, offset, Math.min(CHUNK, w.size - offset));
+      if (signal?.aborted) throw abortError();
+      const chunk = await raceAbort(
+        api.remoteRead(sid, clip, file, w.path, w.size, w.mtime, offset, Math.min(CHUNK, w.size - offset)),
+        signal,
+      );
+      if (signal?.aborted) throw abortError();
       if (chunk.length === 0) throw "io";
       await sink(chunk);
       offset += chunk.length;
@@ -208,39 +278,112 @@ type Picker = {
 };
 
 /**
- * 把被控端复制的文件（clipboardFiles 的 items）取下来（见文件开头）。`progress(已取, 一共)` 按字节。
- * 用户取消了选择框时什么也不做（返回 false）
+ * 把被控端复制的文件（clipboardFiles 的 items）取下来（见文件开头）。
+ * 兼容旧签名 `progress(已取, 一共)`，也支持传入 `{ onProgress, signal }` 选项。
+ * 用户取消了选择框或中断传输时什么也不做（返回 false）。
  */
 export async function download(
   api: Backend,
   sid: number,
   clip: number,
   items: FileEntry[],
-  progress: (done: number, total: number) => void,
+  progress?: ((done: number, total: number) => void) | DownloadOptions,
+  opts?: DownloadOptions,
 ): Promise<boolean> {
-  const wanted = await plan(api, sid, clip, items);
-  const total = wanted.reduce((n, w) => n + w.size, 0);
-  let done = 0;
-  const step = (n: number) => progress((done += n), total);
-  progress(0, total);
-  const picker = window as unknown as Picker;
-  const single = wanted.length === 1 && wanted[0].kind === "file" ? wanted[0] : null;
+  const legacyProgress = typeof progress === "function" ? progress : undefined;
+  const options = typeof progress === "function" ? opts : progress;
+  const onProgress = options?.onProgress;
+  const signal = options?.signal;
+
   try {
+    const wanted = await plan(api, sid, clip, items, signal);
+    const totalBytes = wanted.reduce((n, w) => n + w.size, 0);
+    const totalFiles = wanted.filter((w) => w.kind === "file").length;
+    let doneBytes = 0;
+    let doneFiles = 0;
+    let currentName = wanted.find((w) => w.kind === "file")?.path.at(-1) ?? items[0]?.path[0] ?? "";
+    let startedAt = performance.now();
+    let lastSampleAt = startedAt;
+    let lastSampleBytes = 0;
+    let lastEmitAt = -Infinity;
+    let bytesPerSec = 0;
+
+    const emitProgress = (force: boolean) => {
+      if (!onProgress) return;
+      const now = performance.now();
+      if (!force && now - lastEmitAt < PROGRESS_INTERVAL_MS) return;
+      const dt = (now - lastSampleAt) / 1000;
+      if (dt >= 0.05) {
+        const inst = (doneBytes - lastSampleBytes) / dt;
+        bytesPerSec = bytesPerSec > 0 ? bytesPerSec * 0.6 + inst * 0.4 : inst;
+        lastSampleAt = now;
+        lastSampleBytes = doneBytes;
+      } else if (bytesPerSec === 0 && doneBytes > 0) {
+        const elapsed = Math.max(0.001, (now - startedAt) / 1000);
+        bytesPerSec = doneBytes / elapsed;
+      }
+      lastEmitAt = now;
+      onProgress({
+        doneBytes,
+        totalBytes,
+        doneFiles,
+        totalFiles,
+        currentName,
+        bytesPerSec: Math.max(0, Math.round(bytesPerSec)),
+      });
+    };
+
+    const resetClock = () => {
+      startedAt = performance.now();
+      lastSampleAt = startedAt;
+      lastSampleBytes = doneBytes;
+      bytesPerSec = 0;
+    };
+
+    const step = (n: number) => {
+      doneBytes += n;
+      legacyProgress?.(doneBytes, totalBytes);
+      emitProgress(false);
+    };
+
+    const startFile = (w: Wanted) => {
+      currentName = w.path[w.path.length - 1] ?? currentName;
+      emitProgress(true);
+    };
+
+    const finishFile = () => {
+      doneFiles++;
+      emitProgress(true);
+    };
+
+    legacyProgress?.(0, totalBytes);
+    emitProgress(true);
+
+    const picker: Picker = typeof window !== "undefined" ? (window as unknown as Picker) : {};
+    const single = wanted.length === 1 && wanted[0].kind === "file" ? wanted[0] : null;
     if (single && picker.showSaveFilePicker) {
-      const handle = await picker.showSaveFilePicker({ suggestedName: single.path[single.path.length - 1] });
+      const handle = await raceAbort(
+        picker.showSaveFilePicker({ suggestedName: single.path[single.path.length - 1] }),
+        signal,
+      );
+      resetClock();
       const w = await handle.createWritable();
       try {
-        await fetchFile(api, sid, clip, single, (c) => w.write(c as unknown as BufferSource), step);
+        startFile(single);
+        await fetchFile(api, sid, clip, single, (c) => w.write(c as unknown as BufferSource), step, signal);
         await w.close();
+        finishFile();
       } catch (e) {
-        await w.abort();
+        await w.abort().catch(() => {});
         throw e;
       }
       return true;
     }
     if (!single && picker.showDirectoryPicker) {
-      const root = await picker.showDirectoryPicker({ mode: "readwrite" });
+      const root = await raceAbort(picker.showDirectoryPicker({ mode: "readwrite" }), signal);
+      resetClock();
       for (const want of wanted) {
+        if (signal?.aborted) throw abortError();
         let dir = root;
         for (const part of want.path.slice(0, -1)) dir = await dir.getDirectoryHandle(part, { create: true });
         const name = want.path[want.path.length - 1];
@@ -250,45 +393,55 @@ export async function download(
         }
         const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
         try {
-          await fetchFile(api, sid, clip, want, (c) => w.write(c as unknown as BufferSource), step);
+          startFile(want);
+          await fetchFile(api, sid, clip, want, (c) => w.write(c as unknown as BufferSource), step, signal);
           await w.close();
+          finishFile();
         } catch (e) {
-          await w.abort();
+          await w.abort().catch(() => {});
           throw e;
         }
       }
       return true;
     }
+
+    // 没有选择器：在内存里拼
+    if (totalBytes > MAX_IN_MEMORY) throw "tooLarge";
+    resetClock();
+    if (single) {
+      const parts: Uint8Array[] = [];
+      startFile(single);
+      await fetchFile(api, sid, clip, single, async (c) => void parts.push(c), step, signal);
+      finishFile();
+      save(new Blob(parts as BlobPart[]), single.path[single.path.length - 1]);
+      return true;
+    }
+    const zip = new ZipWriter();
+    for (const want of wanted) {
+      if (signal?.aborted) throw abortError();
+      const name = want.path.join("/");
+      if (want.kind === "dir") {
+        zip.dir(name);
+        continue;
+      }
+      const parts: Uint8Array[] = [];
+      startFile(want);
+      await fetchFile(api, sid, clip, want, async (c) => void parts.push(c), step, signal);
+      zip.file(name, parts, want.mtime);
+      finishFile();
+    }
+    const first = items[0]?.path[0] ?? "files";
+    save(zip.finish(), `${items.length === 1 ? first : "airhand-files"}.zip`);
+    return true;
   } catch (e) {
-    // 用户关掉了选择框
-    if (e instanceof DOMException && e.name === "AbortError") return false;
+    // 用户关掉了选择框或主动取消传输
+    if (isAbortError(e)) return false;
     throw e;
   }
-  // 没有选择器：在内存里拼
-  if (total > MAX_IN_MEMORY) throw "tooLarge";
-  if (single) {
-    const parts: Uint8Array[] = [];
-    await fetchFile(api, sid, clip, single, async (c) => void parts.push(c), step);
-    save(new Blob(parts as BlobPart[]), single.path[single.path.length - 1]);
-    return true;
-  }
-  const zip = new ZipWriter();
-  for (const want of wanted) {
-    const name = want.path.join("/");
-    if (want.kind === "dir") {
-      zip.dir(name);
-      continue;
-    }
-    const parts: Uint8Array[] = [];
-    await fetchFile(api, sid, clip, want, async (c) => void parts.push(c), step);
-    zip.file(name, parts, want.mtime);
-  }
-  const first = items[0]?.path[0] ?? "files";
-  save(zip.finish(), `${items.length === 1 ? first : "airhand-files"}.zip`);
-  return true;
 }
 
 function save(blob: Blob, name: string) {
+  if (typeof document === "undefined" || typeof URL.createObjectURL !== "function") return;
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

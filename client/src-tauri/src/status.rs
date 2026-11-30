@@ -75,6 +75,9 @@ pub struct HostStatus {
     /// 当前配置的隐私屏自定义壁纸路径（`None` 表示默认纯黑屏）
     #[serde(default)]
     pub privacy_wallpaper: Option<String>,
+    /// macOS 被控端自动接收远程文件的保存目录（`None` 表示手动点击托盘接收）
+    #[serde(default)]
+    pub auto_receive_dir: Option<String>,
 }
 
 impl Default for HostStatus {
@@ -88,6 +91,7 @@ impl Default for HostStatus {
             paired: 0,
             privacy_screen: false,
             privacy_wallpaper: None,
+            auto_receive_dir: None,
         }
     }
 }

@@ -7,7 +7,8 @@ use tempfile::tempdir;
 use tokio::sync::oneshot;
 
 use super::super::staging::{Stage, receive, recover};
-use super::save;
+use super::super::{folder_display_name, format_bytes, format_progress, is_writable_dir};
+use super::{ReceiveState, save};
 
 fn entry(path: &[&str], kind: FileKind) -> FileEntry {
     FileEntry {
@@ -51,6 +52,7 @@ async fn saves_a_tree_without_overwriting_or_following_links() {
                 f.write_all(path.join("/").as_bytes())?;
                 Ok(())
             },
+            |_| {},
         )
         .await
     })
@@ -88,6 +90,7 @@ async fn invalid_listing_discards_current_tree_and_keeps_completed_items() {
             stage,
             async |_| Ok(vec![entry(&["..", "outside"], FileKind::File)]),
             async |_, _, _| Ok(()),
+            |_| {},
         )
         .await
     })
@@ -200,4 +203,53 @@ fn a_missing_volume_does_not_block_another_receive() {
     assert_eq!(fs::read(second.join("finished")).unwrap(), b"done");
     assert_eq!(first.read_dir().unwrap().count(), 0);
     assert_eq!(config.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn receive_state_tracks_bytes_files_and_formats_progress() {
+    let mut f1 = entry(&["a.bin"], FileKind::File);
+    f1.size = 10 * 1024 * 1024;
+    let dir = entry(&["folder"], FileKind::Dir);
+    let mut state = ReceiveState::from_items(&[f1, dir]);
+    assert_eq!(state.total_files, 1);
+    assert_eq!(state.total_bytes, 10 * 1024 * 1024);
+    assert_eq!(state.percent(), Some(0));
+
+    let mut child = entry(&["sub.bin"], FileKind::File);
+    child.size = 10 * 1024 * 1024;
+    let link = entry(&["sym"], FileKind::Link);
+    state.add_dir_entries(&[child, link]);
+    assert_eq!(state.total_files, 2);
+    assert_eq!(state.total_bytes, 20 * 1024 * 1024);
+
+    state.advance_bytes(9 * 1024 * 1024);
+    assert_eq!(state.percent(), Some(45));
+    let label = format_progress(&state);
+    assert!(label.contains("45%"), "{label}");
+    assert!(label.contains("9.0 MB / 20.0 MB"), "{label}");
+    assert!(label.contains("0/2"), "{label}");
+
+    state.finish_file();
+    state.advance_bytes(11 * 1024 * 1024);
+    state.finish_file();
+    assert_eq!(state.percent(), Some(100));
+
+    assert_eq!(format_bytes(512), "512 B");
+    assert_eq!(format_bytes(1536), "1.5 KB");
+    assert_eq!(format_bytes(12_897_484), "12.3 MB");
+    assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
+}
+
+#[test]
+fn validates_writable_dir_and_extracts_folder_name() {
+    let dir = tempdir().unwrap();
+    assert!(is_writable_dir(dir.path()));
+    assert!(!is_writable_dir(&dir.path().join("missing")));
+    let file = dir.path().join("plain.txt");
+    fs::write(&file, b"hi").unwrap();
+    assert!(!is_writable_dir(&file));
+
+    assert_eq!(folder_display_name("/Users/alice/Downloads"), "Downloads");
+    assert_eq!(folder_display_name("/Users/alice/Downloads/"), "Downloads");
+    assert_eq!(folder_display_name("/"), "/");
 }

@@ -107,6 +107,8 @@ pub struct Settings {
     pub language: Option<Lang>,
     /// 隐私屏自定义壁纸路径（`privacy_wallpaper`）：`None` 表示纯黑屏
     pub privacy_wallpaper: Option<String>,
+    /// macOS 被控端自动接收文件的目标目录（`auto_receive_dir`）：`None` 表示手动点击托盘接收
+    pub auto_receive_dir: Option<String>,
     /// 服务器分配的控制码和加密过的密钥（`[code]`），用 [`Settings::code`] 解开
     saved_code: Option<(i64, String)>,
 }
@@ -119,6 +121,7 @@ impl Default for Settings {
             autostart: true,
             language: None,
             privacy_wallpaper: None,
+            auto_receive_dir: None,
             saved_code: None,
         }
     }
@@ -235,6 +238,12 @@ fn parse(text: &str) -> Result<Settings> {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             s.privacy_wallpaper = Some(trimmed.to_string());
+        }
+    }
+    if let Some(v) = doc.get("auto_receive_dir").and_then(|v| v.as_str()) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            s.auto_receive_dir = Some(trimmed.to_string());
         }
     }
     if let Some(t) = doc.get("code").and_then(|v| v.as_table_like()) {
@@ -505,6 +514,14 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
         .filter(|s| !s.is_empty())
     {
         put_privacy_wallpaper(&mut doc, wp);
+    }
+    if let Some(dir) = old
+        .get("auto_receive_dir")
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        put_auto_receive_dir(&mut doc, dir);
     }
     if let (Some(from), Some(to)) = (
         old.get("code").and_then(Item::as_table_like),
@@ -788,6 +805,43 @@ fn privacy_wallpaper_note() -> String {
     tr!(
         "# 隐私屏自定义壁纸图片路径（PNG/JPEG/WebP/BMP 等）：在托盘菜单里设置；删掉这一项恢复默认纯黑屏\n",
         "# Custom privacy screen wallpaper image path (PNG/JPEG/WebP/BMP, etc.), set from the tray menu. Delete this line to use the default black screen\n"
+    )
+}
+
+/// 保存 macOS 自动接收文件目录（`None` 或空串表示关闭自动接收，恢复手动点击托盘接收）
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn save_auto_receive_dir(path: Option<&str>) -> Result<()> {
+    edit(|doc| {
+        apply_auto_receive_dir(doc, path);
+        Ok(())
+    })
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn apply_auto_receive_dir(doc: &mut DocumentMut, path: Option<&str>) {
+    match path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => put_auto_receive_dir(doc, p),
+        None => {
+            doc.remove("auto_receive_dir");
+        }
+    }
+}
+
+/// 写入 `auto_receive_dir`（模板里没有：未设置时手动点击托盘接收，加上时带一段说明）
+fn put_auto_receive_dir(doc: &mut DocumentMut, path: &str) {
+    put_setting(
+        doc,
+        "auto_receive_dir",
+        toml_edit::value(path),
+        auto_receive_dir_note,
+    );
+}
+
+/// `auto_receive_dir` 前面的说明
+fn auto_receive_dir_note() -> String {
+    tr!(
+        "# macOS 自动接收远程剪贴板文件的保存目录：在托盘菜单里设置；删掉这一项恢复手动选择保存目录\n",
+        "# Folder for automatically receiving remote clipboard files on macOS, set from the tray menu. Delete this line to pick a folder manually\n"
     )
 }
 
@@ -1736,5 +1790,62 @@ mod tests {
         apply_privacy_wallpaper(&mut doc, Some("/tmp/wall-3.webp"));
         apply_privacy_wallpaper(&mut doc, Some("   "));
         assert_eq!(parse(&doc.to_string()).unwrap().privacy_wallpaper, None);
+    }
+
+    #[test]
+    fn auto_receive_dir_is_saved() {
+        assert_eq!(parse("").unwrap().auto_receive_dir, None);
+        assert_eq!(
+            parse("auto_receive_dir = \"  \"").unwrap().auto_receive_dir,
+            None
+        );
+        assert_eq!(
+            parse("auto_receive_dir = \"/Users/alice/Downloads\"")
+                .unwrap()
+                .auto_receive_dir
+                .as_deref(),
+            Some("/Users/alice/Downloads")
+        );
+
+        let tpl = template();
+        let mut doc: DocumentMut = tpl.parse().unwrap();
+        apply_auto_receive_dir(&mut doc, Some("  /tmp/airhand-recv-1  "));
+        let text = doc.to_string();
+        let note = auto_receive_dir_note();
+        let note_line = note.lines().next().unwrap();
+        assert!(text.starts_with(tpl.lines().next().unwrap()));
+        assert!(text.contains(note_line));
+        assert!(text.find(note_line).unwrap() < text.find("auto_receive_dir").unwrap());
+        assert!(text.find("auto_receive_dir").unwrap() < text.find("[code]").unwrap());
+        assert_eq!(
+            parse(&text).unwrap().auto_receive_dir.as_deref(),
+            Some("/tmp/airhand-recv-1")
+        );
+
+        // 更新路径：只改值，注释保留一份
+        apply_auto_receive_dir(&mut doc, Some("/tmp/airhand-recv-2"));
+        let text = doc.to_string();
+        assert_eq!(text.matches(note_line).count(), 1);
+        assert_eq!(
+            parse(&text).unwrap().auto_receive_dir.as_deref(),
+            Some("/tmp/airhand-recv-2")
+        );
+
+        // 文件被删后重新生成也保留自动接收目录设置
+        let regen = regenerate(Some(&text)).unwrap().to_string();
+        assert_eq!(
+            parse(&regen).unwrap().auto_receive_dir.as_deref(),
+            Some("/tmp/airhand-recv-2")
+        );
+
+        // 清除（None 或空白字符串均移除该键）
+        apply_auto_receive_dir(&mut doc, None);
+        let cleared = doc.to_string();
+        assert_eq!(parse(&cleared).unwrap().auto_receive_dir, None);
+        assert!(!cleared.contains("auto_receive_dir ="));
+
+        apply_auto_receive_dir(&mut doc, Some("/tmp/airhand-recv-3"));
+        apply_auto_receive_dir(&mut doc, Some("   "));
+        assert_eq!(parse(&doc.to_string()).unwrap().auto_receive_dir, None);
     }
 }

@@ -5,6 +5,7 @@ import vm from "node:vm";
 import { stripTypeScriptTypes } from "node:module";
 import { ConnectionAttempt } from "../src/lib/connection-attempt.ts";
 import { renderPlan } from "../src/lib/enhance.ts";
+import { download as downloadFiles } from "../src/lib/files.ts";
 import { fitSize, stricter, viewMaxShort } from "../src/lib/fit.ts";
 import * as media from "../src/lib/media.ts";
 import { hitTest, layoutTiles, placeDisplays } from "../src/lib/screens.ts";
@@ -51,8 +52,8 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
   const calls: any[] = [];
   const timers: (() => void)[] = [];
   const storeState: any = { enhance: "off", decoders: ["h264"] };
-  const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, ConnectionAttempt,
-    fitSize, stricter, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, OS: localOs, devicePixelRatio: 1,
+  const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, AbortController, ConnectionAttempt,
+    downloadFiles, fitSize, stricter, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, OS: localOs, devicePixelRatio: 1,
     codecUsable: () => true, bestCodec: () => "h264",
     store: { get: () => storeState },
     toProblem: (e: any) => e,
@@ -90,7 +91,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
     onlineAt: -1, attemptAt: 0, retries: 0,
     emit() {}, syncAudio() {}, syncMic() {}, applySyncState() {}, onConnected() { calls.push("connected"); },
   });
-  return { session, calls, timers, store: storeState, isCrossPlatformMac: sandbox.isCrossPlatformMac, event: (ev: any) => sink(ev), resolve: () => resolve({ sid: 7, resume: [], hostName: "host", hostOs: "Android" }) };
+  return { session, api: sandbox.api, calls, timers, store: storeState, isCrossPlatformMac: sandbox.isCrossPlatformMac, event: (ev: any) => sink(ev), resolve: () => resolve({ sid: 7, resume: [], hostName: "host", hostOs: "Android" }) };
 }
 
 test("文字分块保留 emoji 的代理对，每块都能独立编码成 UTF-8", () => {
@@ -944,4 +945,50 @@ test("远程电源操作与断开后自动锁屏：按桌面端发送、重连�
   s3.sendPower("lock");
   s3.setLockOnDisconnect(false);
   assert.deepEqual(h3.calls.filter((c) => Array.isArray(c) && (c[0] === "power" || c[0] === "lockOnDisconnect")), []);
+});
+
+test("文件传输进度与取消：downloadRemoteFiles 更新 fileTransfer，取消立即中止且不报错误提示，完成后清空", async () => {
+  const h = sessionHarness();
+  const s = h.session;
+  s.sid = 9;
+  s.notice = null;
+  const closed: number[] = [];
+  let readCount = 0;
+  let releaseSecondChunk: ((b: Uint8Array) => void) | null = null;
+  Object.assign(h.api, {
+    async remoteList() { return []; },
+    remoteRead(_sid: number, _clip: number, _file: number, _path: string[], _size: number, _mtime: number | null, offset: number) {
+      readCount++;
+      if (offset === 0) return Promise.resolve(new Uint8Array(1024));
+      return new Promise<Uint8Array>((resolve) => { releaseSecondChunk = resolve; });
+    },
+    remoteClose(_sid: number, file: number) { closed.push(file); },
+  });
+
+  const snaps: any[] = [];
+  s.emit = () => snaps.push(s.fileTransfer ? { ...s.fileTransfer } : null);
+  s.remoteFiles = { clip: 5, items: [{ path: ["report.pdf"], kind: "file", size: 2048, mtime: null }] };
+
+  // 1) 启动下载并在第二个 chunk 等待时取消
+  const dl1 = s.downloadRemoteFiles();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(s.fileTransfer !== null, "下载中应有 fileTransfer 状态");
+  assert.equal(s.fileTransfer.currentName, "report.pdf");
+  s.cancelFileTransfer();
+  assert.equal(s.fileTransfer, null, "取消后立即清空 fileTransfer");
+  await dl1;
+  assert.equal(s.notice, null, "主动取消不应弹出 fileError 提示");
+  assert.ok(s.remoteFiles !== null, "取消后保留 remoteFiles 以便用户重试");
+  assert.equal(closed.length, 1, "取消时关闭远端文件句柄");
+  releaseSecondChunk?.(new Uint8Array(1024));
+  await Promise.resolve();
+
+  // 2) 重新下载并正常完成：fileTransfer 回到 null 且 remoteFiles 清除
+  h.api.remoteRead = async () => new Uint8Array(2048);
+  await s.downloadRemoteFiles();
+  assert.equal(s.fileTransfer, null);
+  assert.equal(s.remoteFiles, null);
+  assert.equal(s.notice, null);
+  assert.ok(snaps.some((p) => p && p.doneBytes === 2048 && p.doneFiles === 1 && p.totalFiles === 1));
+  assert.ok(readCount >= 2);
 });

@@ -2,7 +2,7 @@ import { type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect
 import { closeTab, fmtCode, toggleFullscreen } from "../lib/actions";
 import { api, MOUSE_MODES, type MouseMode, type Platform, type PowerAction } from "../lib/api";
 import { type MsgKey, t, useT } from "../lib/i18n";
-import { LocalFiles } from "../lib/files";
+import { fmtBytes, fmtSpeed, LocalFiles } from "../lib/files";
 import { errorText, noticeText, problemText, sessionStateText } from "../lib/messages";
 import { CODEC_LABEL } from "../lib/presets";
 import type { RemoteSession } from "../lib/session";
@@ -785,29 +785,57 @@ export function SessionView({ s }: { s: RemoteSession }) {
           </div>
         )}
         {live && s.gamePaused && <div className="lock-hint">{t("session.clickToLock")}</div>}
-        {s.remoteFiles && (
-          <div className="files-bar">
-            <span className="files-bar-text">
-              {s.download
-                ? t("session.downloading", {
-                    pct: s.download.total > 0 ? Math.floor((s.download.done * 100) / s.download.total) : 0,
-                  })
-                : t("session.remoteFiles", {
-                    n: s.remoteFiles.items.length,
-                    names: s.remoteFiles.items
-                      .slice(0, 3)
-                      .map((i) => i.path[0])
-                      .join("、")
-                      .concat(s.remoteFiles.items.length > 3 ? "…" : ""),
-                  })}
-            </span>
-            <button className="primary-btn small" disabled={s.download !== null} onClick={() => void s.downloadRemoteFiles()}>
-              {t("session.download")}
-            </button>
-            <button className="ghost-btn small" disabled={s.download !== null} onClick={() => s.dismissRemoteFiles()}>
-              ✕
-            </button>
-          </div>
+        {s.fileTransfer ? (
+          (() => {
+            const ft = s.fileTransfer;
+            const pct = ft.totalBytes > 0 ? Math.min(100, Math.round((ft.doneBytes / ft.totalBytes) * 100)) : 0;
+            return (
+              <div className="transfer-pill" role="status">
+                <div className="transfer-body">
+                  <div className="transfer-head">
+                    <span className="transfer-name" title={ft.currentName}>
+                      {ft.currentName || t("transfer.preparing")}
+                    </span>
+                    <span className="muted small">{ft.totalBytes > 0 ? `${pct}%` : ""}</span>
+                  </div>
+                  <div className="transfer-track">
+                    <div className="transfer-fill" style={{ width: `${pct}%` }} />
+                  </div>
+                  <div className="transfer-meta">
+                    <span className="muted small">
+                      {ft.totalBytes > 0 ? `${fmtBytes(ft.doneBytes)} / ${fmtBytes(ft.totalBytes)}` : t("transfer.preparing")}
+                      {ft.totalFiles > 0 ? ` · ${t("transfer.files", { done: ft.doneFiles, total: ft.totalFiles })}` : ""}
+                    </span>
+                    {ft.bytesPerSec > 0 && <span className="muted small">{fmtSpeed(ft.bytesPerSec)}</span>}
+                  </div>
+                </div>
+                <button className="ghost-btn small" onClick={() => s.cancelFileTransfer()}>
+                  {t("transfer.cancel")}
+                </button>
+              </div>
+            );
+          })()
+        ) : (
+          s.remoteFiles && (
+            <div className="files-bar">
+              <span className="files-bar-text">
+                {t("session.remoteFiles", {
+                  n: s.remoteFiles.items.length,
+                  names: s.remoteFiles.items
+                    .slice(0, 3)
+                    .map((i) => i.path[0])
+                    .join("、")
+                    .concat(s.remoteFiles.items.length > 3 ? "…" : ""),
+                })}
+              </span>
+              <button className="primary-btn small" onClick={() => void s.downloadRemoteFiles()}>
+                {t("session.download")}
+              </button>
+              <button className="ghost-btn small" onClick={() => s.dismissRemoteFiles()}>
+                ✕
+              </button>
+            </div>
+          )
         )}
         {toast && <div className="toast">{toast}</div>}
       </div>

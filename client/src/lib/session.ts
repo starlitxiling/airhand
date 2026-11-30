@@ -40,7 +40,7 @@ import {
   type FileEntry,
   type FileError,
 } from "./api";
-import { download as downloadFiles, LocalFiles } from "./files";
+import { download as downloadFiles, LocalFiles, type TransferProgress } from "./files";
 import * as media from "./media";
 import { AudioOutput } from "./audio";
 import { MicCapture, type MicError } from "./mic";
@@ -170,6 +170,9 @@ export class RemoteSession {
   remoteFiles: { clip: number; items: FileEntry[] } | null = null;
   /** 正在把对方复制的文件取下来：已经取了多少、一共多少（字节） */
   download: { done: number; total: number } | null = null;
+  /** 正在进行的文件传输详细进度（用于底部悬浮进度条）；没有时为 null */
+  fileTransfer: TransferProgress | null = null;
+  private fileTransferAbort: AbortController | null = null;
   /** 音画同步统计（约每秒更新） */
   syncStats: AvSyncStats = { skewMs: null, videoDelayMs: 0, extraMs: 0 };
   retries = 0;
@@ -531,6 +534,7 @@ export class RemoteSession {
     this.privacyDetail = null;
     this.autoPrivacyApplied = false;
     this.lockOnDisconnectSynced = false;
+    this.cancelFileTransfer();
     this.syncAudio();
     this.syncMic();
     this.closedReason = reason;
@@ -617,6 +621,7 @@ export class RemoteSession {
     this.privacyDetail = null;
     this.autoPrivacyApplied = false;
     this.lockOnDisconnectSynced = false;
+    this.cancelFileTransfer();
     this.state = "closed";
     this.audio.disable();
     this.syncMic();
@@ -726,6 +731,7 @@ export class RemoteSession {
         this.privacyDetail = null;
         this.autoPrivacyApplied = false;
         this.lockOnDisconnectSynced = false;
+        this.cancelFileTransfer();
         if (ev.retry) {
           this.scheduleRetry(ev.reason);
         } else {
@@ -1614,29 +1620,55 @@ export class RemoteSession {
   /** 把对方复制的文件（remoteFiles）取下来 */
   async downloadRemoteFiles() {
     const offer = this.remoteFiles;
-    if (!offer || this.sid === null || this.download) return;
+    if (!offer || this.sid === null || this.fileTransfer || this.download) return;
+    const ctrl = new AbortController();
+    this.fileTransferAbort = ctrl;
     this.download = { done: 0, total: 0 };
+    this.fileTransfer = {
+      doneBytes: 0,
+      totalBytes: 0,
+      doneFiles: 0,
+      totalFiles: offer.items.filter((i) => i.kind === "file").length,
+      currentName: offer.items[0]?.path[0] ?? "",
+      bytesPerSec: 0,
+    };
     this.emit();
-    let last = 0;
     try {
-      const saved = await downloadFiles(api, this.sid, offer.clip, offer.items, (done, total) => {
-        this.download = { done, total };
-        // 进度条不用每一块都刷新
-        const now = performance.now();
-        if (now - last > 200 || done === total) {
-          last = now;
+      const saved = await downloadFiles(api, this.sid, offer.clip, offer.items, {
+        signal: ctrl.signal,
+        onProgress: (p) => {
+          if (this.fileTransferAbort !== ctrl) return;
+          this.download = { done: p.doneBytes, total: p.totalBytes };
+          this.fileTransfer = p;
           this.emit();
-        }
+        },
       });
       if (saved && this.remoteFiles === offer) this.remoteFiles = null;
     } catch (e) {
-      const error = typeof e === "string" ? (e as FileError) : "io";
-      const name = offer.items.length === 1 ? offer.items[0].path[0] : `${offer.items.length}`;
-      this.notice = { kind: "fileError", name, error };
+      if (!ctrl.signal.aborted) {
+        const error = typeof e === "string" ? (e as FileError) : "io";
+        const name = offer.items.length === 1 ? offer.items[0].path[0] : `${offer.items.length}`;
+        this.notice = { kind: "fileError", name, error };
+      }
     } finally {
-      this.download = null;
-      this.emit();
+      if (this.fileTransferAbort === ctrl) {
+        this.fileTransferAbort = null;
+        this.download = null;
+        this.fileTransfer = null;
+        this.emit();
+      }
     }
+  }
+
+  /** 取消正在进行的文件下载 */
+  cancelFileTransfer() {
+    const ctrl = this.fileTransferAbort;
+    if (!ctrl && !this.fileTransfer && !this.download) return;
+    this.fileTransferAbort = null;
+    this.download = null;
+    this.fileTransfer = null;
+    ctrl?.abort();
+    this.emit();
   }
 
   /** 不要对方复制的文件了（关掉下载的提示） */

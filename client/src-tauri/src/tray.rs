@@ -181,8 +181,28 @@ fn build_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Menu<Wry>> {
     }
     #[cfg(target_os = "macos")]
     {
+        if let Some(progress) = crate::clipfiles::macos::progress_label() {
+            menu.append(&label(app, progress)?)?;
+        }
         let (id, title, enabled) = crate::clipfiles::macos::menu_item();
         menu.append(&MenuItem::with_id(app, id, title, enabled, None::<&str>)?)?;
+        if st.mode == Mode::Host {
+            let auto_title = match st.host.auto_receive_dir.as_deref() {
+                Some(dir) => {
+                    let name = crate::clipfiles::macos::folder_display_name(dir);
+                    tr!("自动接收目录：{name}…", "Auto-Receive Folder: {name}…")
+                }
+                None => tr!("设置自动接收目录…", "Set Auto-Receive Folder…"),
+            };
+            menu.append(&item(app, "set_auto_receive_dir", auto_title)?)?;
+            if st.host.auto_receive_dir.is_some() {
+                menu.append(&item(
+                    app,
+                    "clear_auto_receive_dir",
+                    tr!("关闭自动接收文件", "Disable Auto-Receive"),
+                )?)?;
+            }
+        }
     }
     menu.append(&language_menu(app)?)?;
     menu.append(&item(

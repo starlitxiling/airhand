@@ -10,12 +10,59 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use airhand_link::files::RemoteOffer;
 use airhand_proto::files::{CHUNK, FileEntry, FileError, FileKind, MAX_TREE, valid_path};
 use anyhow::{Context, Result, ensure};
 
 use super::staging::{Stage, available_name, private_dir};
+
+/// 正在接收远程文件时的进度快照（字节数与文件数）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReceiveState {
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub done_files: usize,
+    pub total_files: usize,
+}
+
+impl ReceiveState {
+    pub(super) fn from_items(items: &[FileEntry]) -> Self {
+        let mut state = Self::default();
+        for entry in items {
+            if entry.kind == FileKind::File {
+                state.total_files += 1;
+                state.total_bytes = state.total_bytes.saturating_add(entry.size);
+            }
+        }
+        state
+    }
+
+    pub(super) fn add_dir_entries(&mut self, entries: &[FileEntry]) {
+        for entry in entries {
+            if entry.kind == FileKind::File {
+                self.total_files += 1;
+                self.total_bytes = self.total_bytes.saturating_add(entry.size);
+            }
+        }
+    }
+
+    pub(super) fn advance_bytes(&mut self, n: u64) {
+        self.done_bytes = self.done_bytes.saturating_add(n);
+    }
+
+    pub(super) fn finish_file(&mut self) {
+        self.done_files += 1;
+    }
+
+    pub(super) fn percent(&self) -> Option<u8> {
+        if self.total_bytes == 0 {
+            return None;
+        }
+        Some(((self.done_bytes.min(self.total_bytes) * 100) / self.total_bytes).min(100) as u8)
+    }
+}
 
 fn remote_error(e: FileError) -> anyhow::Error {
     anyhow::Error::msg(match e {
@@ -50,8 +97,23 @@ fn new_file(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-pub(super) async fn download(offer: &RemoteOffer, stage: &Stage) -> Result<(usize, usize)> {
+pub(super) async fn download(
+    offer: &RemoteOffer,
+    stage: &Stage,
+    progress: Arc<Mutex<ReceiveState>>,
+    mut on_progress: impl FnMut(ReceiveState),
+) -> Result<(usize, usize)> {
     let mut buf = vec![0; CHUNK];
+    {
+        let mut st = progress.lock().unwrap();
+        *st = ReceiveState::from_items(offer.items());
+        on_progress(*st);
+    }
+    let progress_for_fill = progress.clone();
+    let on_progress = std::cell::RefCell::new(on_progress);
+    let notify = |st: ReceiveState| {
+        (on_progress.borrow_mut())(st);
+    };
     save(
         offer.items(),
         stage,
@@ -62,10 +124,30 @@ pub(super) async fn download(offer: &RemoteOffer, stage: &Stage) -> Result<(usiz
                 let n = source.read(&mut buf).await.map_err(remote_error)?;
                 ensure!(n != 0, "incomplete file");
                 file.write_all(&buf[..n])?;
+                let snap = {
+                    let mut st = progress_for_fill.lock().unwrap();
+                    st.advance_bytes(n as u64);
+                    *st
+                };
+                notify(snap);
                 tokio::task::yield_now().await;
             }
             file.flush()?;
+            let snap = {
+                let mut st = progress_for_fill.lock().unwrap();
+                st.finish_file();
+                *st
+            };
+            notify(snap);
             Ok(())
+        },
+        |entries| {
+            let snap = {
+                let mut st = progress.lock().unwrap();
+                st.add_dir_entries(entries);
+                *st
+            };
+            notify(snap);
         },
     )
     .await
@@ -76,6 +158,7 @@ async fn save(
     stage: &Stage,
     list: impl AsyncFn(&[String]) -> Result<Vec<FileEntry>>,
     mut fill: impl AsyncFnMut(Vec<String>, &FileEntry, File) -> Result<()>,
+    mut on_dir_listed: impl FnMut(&[FileEntry]),
 ) -> Result<(usize, usize)> {
     let mut saved = 0;
     let mut skipped = 0;
@@ -93,6 +176,7 @@ async fn save(
                 private_dir(&stage.item)?;
                 let entries = list(&root.path).await?;
                 ensure!(entries.len() <= MAX_TREE, "directory listing too large");
+                on_dir_listed(&entries);
                 let mut dirs = HashMap::from([(Vec::new(), stage.item.clone())]);
                 for entry in entries {
                     tokio::task::yield_now().await;

@@ -477,6 +477,14 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
         #[cfg(target_os = "macos")]
         "cancel_receive" => clipfiles::macos::cancel(),
         #[cfg(target_os = "macos")]
+        "set_auto_receive_dir" => {
+            let handle = app.clone();
+            let _ =
+                app.run_on_main_thread(move || clipfiles::macos::pick_auto_receive_dir(&handle));
+        }
+        #[cfg(target_os = "macos")]
+        "clear_auto_receive_dir" => clipfiles::macos::set_auto_receive_dir(None),
+        #[cfg(target_os = "macos")]
         "uninstall" => {
             // 对话框是模态的：等这次菜单事件处理完，再在主线程上弹出来
             let handle = app.clone();
@@ -790,7 +798,10 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             #[cfg(target_os = "macos")]
-            host::privacy::macos::init(handle.clone());
+            {
+                host::privacy::macos::init(handle.clone());
+                clipfiles::macos::attach_app(handle.clone());
+            }
             if tray::available() {
                 tray::create(&handle)?;
             }
