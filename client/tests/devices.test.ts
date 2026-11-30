@@ -48,13 +48,18 @@ test("鼠标模式按设备记住：连上时记下、换了就更新，这次�
   assert.equal(patchDevice(list, "111111", { mouse: "game" }), list);
 });
 
-test("Ctrl / Command 互换只记在选中的设备，重连保留，也能关掉", () => {
+test("Ctrl / Command 互换只记在选中的设备，未设置保持 undefined，显式开/关重连保留", () => {
   let list = remember([], seen("482913"), 1);
   list = remember(list, seen("731205"), 2);
+  assert.equal(list.find((d) => d.code === "731205")?.swapCtrlCommand, undefined);
   list = patchDevice(list, "482913", { swapCtrlCommand: true });
   list = remember(list, seen("482913"), 3);
-  assert.deepEqual(list.map(d => [d.code, d.swapCtrlCommand]), [["482913", true], ["731205", false]]);
-  assert.equal(remember(list, { ...seen("482913"), swapCtrlCommand: false }, 4)[0].swapCtrlCommand, false);
+  assert.deepEqual(list.map(d => [d.code, d.swapCtrlCommand]), [["482913", true], ["731205", undefined]]);
+  list = remember(list, { ...seen("482913"), swapCtrlCommand: false }, 4);
+  assert.equal(list[0].swapCtrlCommand, false);
+  // 显式关闭后，下次未带该字段重连仍保留 false（不会被默认开启覆盖）
+  list = remember(list, seen("482913"), 5);
+  assert.equal(list[0].swapCtrlCommand, false);
 });
 
 test("自己起的名字：重连后保留；改回对方的名字或清空就是不另起名字", () => {

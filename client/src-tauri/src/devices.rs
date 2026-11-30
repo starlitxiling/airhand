@@ -14,7 +14,8 @@
 //! ```
 //!
 //! `mouse` 是上次用的鼠标模式（控制台的"桌面" / "游戏"，没有就是"自动"）。
-//! `swap_ctrl_command = true`：操作这台 Mac 时互换 Ctrl 和 Command；默认关闭。
+//! `swap_ctrl_command = true | false`：跨平台（Mac ↔ Windows / Linux）操作这台设备时是否互换 Ctrl 和 Command；
+//! 未设置时跨平台默认开启。
 //!
 //! `host_key` 是那台电脑的端到端加密公钥（第一次连上时记下，见 `airhand_link::controller` 的"端到端加密"）：
 //! 之后只认它，对不上就警告。是公钥，不用加密。
@@ -72,8 +73,9 @@ pub struct Device {
     /// 上次用的鼠标模式："desktop" / "game"，`None` 是自动（不认识的也当自动，见 [`mouse_mode`]）
     #[serde(default)]
     pub mouse: Option<String>,
-    #[serde(default)]
-    pub swap_ctrl_command: bool,
+    /// 跨平台操作时是否互换物理 Ctrl 与 Command（`None` 表示未显式设置，跨平台默认开启）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_ctrl_command: Option<bool>,
 }
 
 /// 认识的鼠标模式（自动是默认，不记）
@@ -176,7 +178,7 @@ fn from_table(t: &Table) -> Option<Device> {
             .and_then(Item::as_str)
             .and_then(mouse_mode)
             .map(Into::into),
-        swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool) == Some(true),
+        swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool),
         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
     })
 }
@@ -270,8 +272,8 @@ pub fn to_table(d: &Device) -> Option<Table> {
     if let Some(m) = d.mouse.as_deref().and_then(mouse_mode) {
         t["mouse"] = toml_edit::value(m);
     }
-    if d.swap_ctrl_command {
-        t["swap_ctrl_command"] = toml_edit::value(true);
+    if let Some(swap) = d.swap_ctrl_command {
+        t["swap_ctrl_command"] = toml_edit::value(swap);
     }
     if let Some(r) = &d.resume {
         t["resume"] = toml_edit::value(STANDARD.encode(r));
@@ -367,7 +369,7 @@ mod tests {
                 draw_cursor: false,
             }),
             mouse: Some("game".into()),
-            swap_ctrl_command: true,
+            swap_ctrl_command: Some(true),
             host_key: Some("ab".repeat(32)),
         }
     }
@@ -401,14 +403,31 @@ mod tests {
             resume: None,
             quality: None,
             mouse: None,
-            swap_ctrl_command: false,
+            swap_ctrl_command: None,
             last_used: 0,
             host_key: None,
             ..d.clone()
         };
         let bare_table = to_table(&bare).unwrap();
         assert!(!bare_table.contains_key("swap_ctrl_command"));
-        assert_eq!(from_table(&bare_table), Some(bare));
+        assert_eq!(from_table(&bare_table), Some(bare.clone()));
+        assert!(!serde_json::to_string(&bare).unwrap().contains("swapCtrlCommand"));
+        // 显式关闭（Some(false)）必须写进文件并原样读回，避免被跨平台默认开启覆盖
+        let explicit_off = Device {
+            swap_ctrl_command: Some(false),
+            ..bare.clone()
+        };
+        let off_table = to_table(&explicit_off).unwrap();
+        assert_eq!(
+            off_table.get("swap_ctrl_command").and_then(Item::as_bool),
+            Some(false)
+        );
+        assert_eq!(from_table(&off_table), Some(explicit_off.clone()));
+        assert!(
+            serde_json::to_string(&explicit_off)
+                .unwrap()
+                .contains("\"swapCtrlCommand\":false")
+        );
         assert!(t.to_string().contains("mouse = \"game\""));
         // 自动（默认）和不认识的鼠标模式不写进文件，读回来是自动
         for m in ["auto", "warp"] {

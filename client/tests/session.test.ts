@@ -42,17 +42,17 @@ function fakePopout(w: number, h: number) {
 
 // Load the actual session class with browser/backend dependencies replaced by
 // small fakes. This tests delivery ordering without a WebView or network.
-function sessionHarness(connect?: (code: string, resume: any, opts: any) => Promise<any>) {
+function sessionHarness(connect?: (code: string, resume: any, opts: any) => Promise<any>, localOs: "mac" | "win" | "linux" = "mac") {
   const source = fs.readFileSync(new URL("../src/lib/session.ts", import.meta.url), "utf8")
     .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "");
-  const js = stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\nglobalThis.RemoteSession = RemoteSession;";
+  const js = stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\nglobalThis.RemoteSession = RemoteSession;\nglobalThis.isCrossPlatformMac = isCrossPlatformMac;";
   let sink: any;
   let resolve: (value: any) => void = () => {};
   const calls: any[] = [];
   const timers: (() => void)[] = [];
   const storeState: any = { enhance: "off", decoders: ["h264"] };
   const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, ConnectionAttempt,
-    fitSize, stricter, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, devicePixelRatio: 1,
+    fitSize, stricter, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, OS: localOs, devicePixelRatio: 1,
     codecUsable: () => true, bestCodec: () => "h264",
     store: { get: () => storeState },
     toProblem: (e: any) => e,
@@ -89,7 +89,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
     onlineAt: -1, attemptAt: 0, retries: 0,
     emit() {}, syncAudio() {}, syncMic() {}, applySyncState() {}, onConnected() { calls.push("connected"); },
   });
-  return { session, calls, timers, store: storeState, event: (ev: any) => sink(ev), resolve: () => resolve({ sid: 7, resume: [], hostName: "host", hostOs: "Android" }) };
+  return { session, calls, timers, store: storeState, isCrossPlatformMac: sandbox.isCrossPlatformMac, event: (ev: any) => sink(ev), resolve: () => resolve({ sid: 7, resume: [], hostName: "host", hostOs: "Android" }) };
 }
 
 test("文字分块保留 emoji 的代理对，每块都能独立编码成 UTF-8", () => {
@@ -624,4 +624,69 @@ test("显示器唤醒后收到非空显示器列表时撤下 noDisplays 提示",
     shown: [0],
   });
   assert.equal(s.notice, null);
+});
+
+test("跨平台（Mac ↔ Windows/Linux）双向支持 Ctrl/Command 互换：未保存偏好时默认开启，保留已保存偏好，同平台不生效", () => {
+  // 1) macOS 控制端
+  const macH = sessionHarness(undefined, "mac");
+  assert.equal(macH.isCrossPlatformMac("windows", "mac"), true);
+  assert.equal(macH.isCrossPlatformMac("linux", "mac"), true);
+  assert.equal(macH.isCrossPlatformMac("mac", "mac"), false);
+  assert.equal(macH.isCrossPlatformMac("android", "mac"), false);
+  assert.equal(macH.isCrossPlatformMac(null, "mac"), false);
+
+  const macS = macH.session;
+  let savedChanges = 0;
+  macS.onInputSettingsChange = () => { savedChanges++; };
+  // 尚未收到 hello：不可互换，也不提前写入显式偏好
+  assert.equal(macS.canSwapCtrlCommand, false);
+  assert.equal(macS.swapCtrlCommand, false);
+  assert.equal(macS.swapCtrlCommandPreference, undefined);
+
+  // 连上 Windows：跨平台且无显式偏好 → 默认开启
+  macS.hostPlatform = "windows";
+  assert.equal(macS.canSwapCtrlCommand, true);
+  assert.equal(macS.swapCtrlCommand, true);
+  assert.equal(macS.swapCtrlCommandPreference, undefined);
+
+  // 用户手动关闭：记录显式偏好 false 并通知持久化
+  macS.setSwapCtrlCommand(false);
+  assert.equal(macS.swapCtrlCommand, false);
+  assert.equal(macS.swapCtrlCommandPreference, false);
+  assert.equal(savedChanges, 1);
+
+  // 同平台（macOS 控制 macOS）：不显示开关，修改被忽略
+  macS.hostPlatform = "mac";
+  macS.swapCtrlCommandPref = undefined;
+  assert.equal(macS.canSwapCtrlCommand, false);
+  assert.equal(macS.swapCtrlCommand, false);
+  macS.setSwapCtrlCommand(true);
+  assert.equal(macS.swapCtrlCommand, false);
+  assert.equal(savedChanges, 1);
+
+  // 2) Windows 控制端控制 macOS：同样默认开启，且保留显式 false 覆盖
+  const winH = sessionHarness(undefined, "win");
+  assert.equal(winH.isCrossPlatformMac("mac", "win"), true);
+  assert.equal(winH.isCrossPlatformMac("mac", "linux"), true);
+  assert.equal(winH.isCrossPlatformMac("windows", "win"), false);
+  assert.equal(winH.isCrossPlatformMac("linux", "win"), false);
+
+  const winS = winH.session;
+  winS.hostPlatform = "mac";
+  assert.equal(winS.canSwapCtrlCommand, true);
+  assert.equal(winS.swapCtrlCommand, true);
+  winS.swapCtrlCommandPref = false;
+  assert.equal(winS.swapCtrlCommand, false);
+
+  // 3) handleNativeKey 将 modifier（含 MetaLeft）透传给 input.injectNativeKey
+  const injected: any[] = [];
+  winS.state = "live";
+  winS.interactive = true;
+  winS.input = { injectNativeKey: (...args: any[]) => injected.push(args) };
+  assert.equal(winS.handleNativeKey({ code: "KeyW", down: true, modifier: "MetaLeft" }), true);
+  assert.equal(winS.handleNativeKey({ code: "KeyW", down: false, modifier: null }), true);
+  assert.deepEqual(injected, [
+    ["KeyW", true, "MetaLeft"],
+    ["KeyW", false, null],
+  ]);
 });

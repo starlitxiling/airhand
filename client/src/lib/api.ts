@@ -158,7 +158,7 @@ export interface SavedDevice {
   quality: QualitySettings | null;
   /** 上次用的鼠标模式；没有（自动、之前的版本、网页版刚记下的）就是自动 */
   mouse?: MouseMode | null;
-  /** 操作这台 Mac 时互换物理 Ctrl 和 Command 键，默认关闭 */
+  /** 跨平台（Mac ↔ Windows / Linux）操作时互换物理 Ctrl 和 Command 键；未设置时跨平台默认开启 */
   swapCtrlCommand?: boolean;
   /** 对方的端到端加密公钥（64 位十六进制，第一次连上时记下）：之后只认它 */
   hostKey: string | null;
@@ -346,11 +346,13 @@ export interface PopoutFrames {
   close(label: string): Promise<void>;
 }
 
-/** macOS 控制端经由 CGEventTap 拦下的系统快捷键（如 Ctrl+方向键），转发给当前远程画面 */
+export type NativeKeyModifier = "ControlLeft" | "ControlRight" | "MetaLeft" | "MetaRight";
+
+/** macOS 控制端经由 CGEventTap 拦下的系统快捷键（如 Ctrl+方向键、Cmd+W/Q/H/M），转发给当前远程画面 */
 export interface NativeKeyEvent {
   code: string;
   down: boolean;
-  ctrl: "ControlLeft" | "ControlRight" | null;
+  modifier: NativeKeyModifier | null;
 }
 
 /** 控制台与控制端服务之间的通道。会话的部分两种运行方式共用（console.ts 的 ConsoleLink） */

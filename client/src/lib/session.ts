@@ -48,6 +48,7 @@ import type { AvSyncStats } from "./avsync";
 import { bestCodec, codecUsable } from "./codec";
 import type { MediaView } from "./console";
 import { RECOVERS, type SessionNotice } from "./messages";
+import { OS, type Os } from "./platform";
 import { CODEC_LABEL } from "./presets";
 import { store } from "./store";
 import { fitSize, viewMaxShort } from "./fit";
@@ -103,6 +104,12 @@ const GIVE_UP = new Set<Problem["kind"]>([
 const NO_SERVER = new Set<Problem["kind"]>(["notConnected", "serverLost", "serverUnreachable", "consoleLost"]);
 
 let nextId = 1;
+
+/** 本机与被控端跨越 macOS ↔ Windows / Linux 时，可启用 Ctrl ↔ Command 互换 */
+export function isCrossPlatformMac(hostPlatform: Platform | null, localOs: Os = OS): boolean {
+  if (!hostPlatform || hostPlatform === "android") return false;
+  return (localOs === "mac") !== (hostPlatform === "mac");
+}
 
 export class RemoteSession {
   readonly id = `s${nextId++}`;
@@ -167,8 +174,8 @@ export class RemoteSession {
   onConnected: ((s: RemoteSession) => void) | null = null;
   /** 画质设置变了：记进我的设备，下次用同样的画质连 */
   onSettingsChange: ((s: RemoteSession) => void) | null = null;
-  /** 按设备记住的偏好，只在对方报告 mac 平台时用于输入 */
-  swapCtrlCommand = false;
+  /** 按设备记住的显式偏好（undefined = 尚未显式设置，跨平台默认开启） */
+  private swapCtrlCommandPref: boolean | undefined;
   onInputSettingsChange: ((s: RemoteSession) => void) | null = null;
 
   /** 变化计数，供 React useSyncExternalStore 使用 */
@@ -299,7 +306,7 @@ export class RemoteSession {
       },
     });
     this.input = this.newInput(this.screen, (x, y) => this.locate(x, y));
-    this.swapCtrlCommand = saved?.swapCtrlCommand ?? false;
+    this.swapCtrlCommandPref = typeof saved?.swapCtrlCommand === "boolean" ? saved.swapCtrlCommand : undefined;
     // 这台电脑上次用的鼠标模式（不算换：不用告诉谁）。之后用户换了（菜单、快捷键）：告诉对方画不画光标、记下来
     this.input.setMode(saved?.mouse ?? "auto", false);
     this.audio.onClock = (hostUs, localMs, appliedMs) => this.view.audioClock(hostUs, localMs, appliedMs);
@@ -330,7 +337,7 @@ export class RemoteSession {
       this.applyCursor();
       this.emit();
     };
-    input.shouldSwapCtrlCommand = () => this.hostPlatform === "mac" && this.swapCtrlCommand;
+    input.shouldSwapCtrlCommand = () => this.canSwapCtrlCommand && this.swapCtrlCommand;
     input.onMouseMode = (mode) => {
       for (const other of this.inputs) if (other !== input && other.mode !== mode) other.setMode(mode, false);
       this.pushSettings();
@@ -1253,7 +1260,7 @@ export class RemoteSession {
     this.layout();
   }
 
-  /** 当前会话是否需要拦截 macOS Ctrl+方向键（有活跃可交互画面或弹出窗口） */
+  /** 当前会话是否需要拦截 macOS 原生快捷键（Ctrl+方向键、Cmd+W/Q/H/M；有活跃可交互画面或弹出窗口） */
   capturesShortcuts(): boolean {
     return !this.disposed && this.state === "live" && (this.interactive || this.popouts.size > 0);
   }
@@ -1263,14 +1270,14 @@ export class RemoteSession {
     if (this.disposed || this.state !== "live") return false;
     for (const d of this.popouts.values()) {
       if (d.popout.win?.document?.hasFocus?.()) {
-        d.input.injectNativeKey(ev.code, ev.down, ev.ctrl);
+        d.input.injectNativeKey(ev.code, ev.down, ev.modifier);
         return true;
       }
     }
     if (!this.interactive) return false;
     const ae = typeof document !== "undefined" ? document.activeElement : null;
     if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) return false;
-    this.input.injectNativeKey(ev.code, ev.down, ev.ctrl);
+    this.input.injectNativeKey(ev.code, ev.down, ev.modifier);
     return true;
   }
 
@@ -1544,9 +1551,24 @@ export class RemoteSession {
     if (piece) this.enqueue([{ type: "text", text: piece }], true);
   }
 
+  /** 本次连接是否跨越 macOS ↔ Windows / Linux，可互换物理 Ctrl 与 Command */
+  get canSwapCtrlCommand(): boolean {
+    return isCrossPlatformMac(this.hostPlatform);
+  }
+
+  /** 当前是否开启物理 Ctrl ↔ Command 互换（跨平台且未显式设置时默认开启） */
+  get swapCtrlCommand(): boolean {
+    return this.swapCtrlCommandPref ?? this.canSwapCtrlCommand;
+  }
+
+  /** 已显式保存或修改的偏好（未设置过时为 undefined，不写入设备配置） */
+  get swapCtrlCommandPreference(): boolean | undefined {
+    return this.swapCtrlCommandPref;
+  }
+
   setSwapCtrlCommand(enabled: boolean) {
-    if (this.hostPlatform !== "mac" || this.swapCtrlCommand === enabled) return;
-    this.swapCtrlCommand = enabled;
+    if (!this.canSwapCtrlCommand || this.swapCtrlCommand === enabled) return;
+    this.swapCtrlCommandPref = enabled;
     this.onInputSettingsChange?.(this);
     this.emit();
   }

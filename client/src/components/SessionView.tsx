@@ -58,6 +58,7 @@ const WINDOWS_COMBOS: Combo[] = [
   { label: "combo.winE", keys: ["MetaLeft", "KeyE"] },
   { label: "combo.winR", keys: ["MetaLeft", "KeyR"] },
   { label: "combo.taskManager", keys: ["ControlLeft", "ShiftLeft", "Escape"] },
+  { label: "combo.ctrlAltDel", keys: ["ControlLeft", "AltLeft", "Delete"] },
   { label: "combo.altF4", keys: ["AltLeft", "F4"] },
   { label: "combo.printScreen", keys: ["PrintScreen"] },
 ];
@@ -423,7 +424,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
                         {t(c.label)}
                       </button>
                     ))}
-                {s.hostPlatform === "mac" && (
+                {s.canSwapCtrlCommand && (
                   <>
                     <div className="dd-sep" />
                     <label className="dd-item toggle">

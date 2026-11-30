@@ -42,7 +42,7 @@
 //
 // 画面可能在主窗口打开的弹出窗口里（一个显示器单独一个窗口，见 popout.ts）：那里的画面另有一个 RemoteInput。
 // 指针锁定、设备像素比例都按画面所在的窗口算（element.ownerDocument），不是主窗口的。
-import type { InputEvent, MouseButton, MouseMode } from "./api";
+import type { InputEvent, MouseButton, MouseMode, NativeKeyModifier } from "./api";
 import { isPasteKey } from "./files.ts";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac/.test(navigator.platform || navigator.userAgent);
@@ -50,6 +50,7 @@ const CTRL_COMMAND_SWAP = new Map([
   ["ControlLeft", "MetaLeft"], ["MetaLeft", "ControlLeft"],
   ["ControlRight", "MetaRight"], ["MetaRight", "ControlRight"],
 ]);
+const CTRL_KEYS = new Set(["ControlLeft", "ControlRight"]);
 const META_KEYS = new Set(["MetaLeft", "MetaRight"]);
 const MODIFIERS = new Set(["ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight", "CapsLock", "Fn"]);
 /** PointerEvent.buttons 的位 → 鼠标键 */
@@ -120,6 +121,8 @@ export class RemoteInput {
   private buttons = 0;
   /** 拦下来的快捷键：抬起时也不发 */
   private swallowed = new Set<string>();
+  /** 网页版等待 paste 事件之后再发的粘贴键：若 paste 或松开先到则立刻按序补发，防止键卡住 */
+  private pendingPaste = new Map<string, { timer: ReturnType<typeof setTimeout>; outgoing: string }>();
   private abort = new AbortController();
 
   // ── 相对移动 ──
@@ -242,6 +245,7 @@ export class RemoteInput {
     clearTimeout(this.timer);
     this.timer = undefined;
     this.scheduled = false;
+    this.cancelPendingPaste();
     this.queue = [];
     this.pressed.clear();
     this.buttons = 0;
@@ -257,6 +261,7 @@ export class RemoteInput {
   }
   dispose() { this.reset(); this.abort.abort(); }
   releaseAll() {
+    this.cancelPendingPaste();
     this.pressed.clear();
     this.buttons = 0;
     this.enqueue([{ type: "releaseAll" }], true);
@@ -527,11 +532,15 @@ export class RemoteInput {
       const clamp = (n: number) => Math.max(-32000, Math.min(32000, n));
       this.enqueue([{ type: "wheel", dx: clamp(dx), dy: clamp(dy) }], true);
     }, { passive: false });
-    on("paste", e => { if (this._interactive) this.onPaste?.(e); });
+    on("paste", e => {
+      if (!this._interactive) return;
+      this.onPaste?.(e);
+      this.flushPendingPaste();
+    });
     on("keydown", e => {
       if (!this._interactive) return;
       // 粘贴键：不拦住浏览器，它接着触发 paste 事件（见 onPaste）；这个键放到它后面发
-      const paste = this.onPaste !== null && !e.repeat && isPasteKey(e);
+      const paste = this.onPaste !== null && !e.repeat && isPasteKey(e, IS_MAC);
       if (!paste) e.preventDefault();
       e.stopPropagation();
       const code = physicalCode(e);
@@ -539,7 +548,18 @@ export class RemoteInput {
       if (!this.pressed.size) this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
       if (paste) {
         this.pressed.add(code);
-        setTimeout(() => this.enqueue([{ type: "key", code, down: true }], true), 0);
+        const outgoing = this.outgoingCode(code);
+        const gen = this.generation;
+        const prev = this.pendingPaste.get(code);
+        if (prev) clearTimeout(prev.timer);
+        const timer = setTimeout(() => {
+          if (gen !== this.generation) return;
+          const cur = this.pendingPaste.get(code);
+          if (!cur || cur.timer !== timer) return;
+          this.pendingPaste.delete(code);
+          this.enqueue([{ type: "key", code: cur.outgoing, down: true }], true);
+        }, 0);
+        this.pendingPaste.set(code, { timer, outgoing });
         return;
       }
       if (isLockShortcut(e)) {
@@ -565,13 +585,15 @@ export class RemoteInput {
       if (this.swallowed.delete(code)) return;
       if (code === "Escape") this.cancelEscHold();
       if (IS_MAC && code === "CapsLock") return this.tapCaps();
+      this.flushPendingPaste(code);
       this.pressed.delete(code);
       const events: InputEvent[] = [];
       if (IS_MAC && META_KEYS.has(code)) {
         for (const held of this.pressed) {
           if (MODIFIERS.has(held)) continue;
+          this.flushPendingPaste(held);
           this.pressed.delete(held);
-          events.push({ type: "key", code: held, down: false });
+          events.push({ type: "key", code: this.outgoingCode(held), down: false });
         }
       }
       events.push({ type: "key", code: this.outgoingCode(code), down: false });
@@ -580,22 +602,52 @@ export class RemoteInput {
     on("blur", () => { this.cancelEscHold(); this.releaseAll(); });
   }
 
+  private flushPendingPaste(code?: string) {
+    if (code !== undefined) {
+      const entry = this.pendingPaste.get(code);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      this.pendingPaste.delete(code);
+      this.enqueue([{ type: "key", code: entry.outgoing, down: true }], true);
+      return;
+    }
+    if (!this.pendingPaste.size) return;
+    const events: InputEvent[] = [];
+    for (const entry of this.pendingPaste.values()) {
+      clearTimeout(entry.timer);
+      events.push({ type: "key", code: entry.outgoing, down: true });
+    }
+    this.pendingPaste.clear();
+    this.enqueue(events, true);
+  }
+
+  private cancelPendingPaste() {
+    for (const entry of this.pendingPaste.values()) clearTimeout(entry.timer);
+    this.pendingPaste.clear();
+  }
+
   private tapCaps() {
     this.enqueue([{ type: "key", code: "CapsLock", down: true }, { type: "key", code: "CapsLock", down: false }], true);
   }
 
   /**
-   * 注入 macOS 原生 CGEventTap 拦下的系统快捷键（例如 Ctrl+方向键）。
-   * 若按下时控制键尚未进入 pressed（如聚焦前已按住 Ctrl），先补发对应的 Control 按下，避免远端只收到单方向键。
+   * 注入 macOS 原生 CGEventTap 拦下的系统快捷键（例如 Ctrl+方向键、Cmd+W/Q/H/M）。
+   * 若按下时对应修饰键尚未进入 pressed（如聚焦前已按住 Ctrl / Command），先补发对应的修饰键按下，
+   * 避免远端只收到单键。
    */
-  injectNativeKey(code: string, down: boolean, ctrl: "ControlLeft" | "ControlRight" | null) {
+  injectNativeKey(code: string, down: boolean, modifier: NativeKeyModifier | null) {
     if (!this._interactive || !code) return;
     if (down) {
       if (!this.pressed.size) this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
       const events: InputEvent[] = [];
-      if (ctrl && !this.pressed.has("ControlLeft") && !this.pressed.has("ControlRight")) {
-        this.pressed.add(ctrl);
-        events.push({ type: "key", code: this.outgoingCode(ctrl), down: true });
+      if (modifier) {
+        const pair = META_KEYS.has(modifier) ? META_KEYS : CTRL_KEYS;
+        let held = false;
+        for (const k of pair) if (this.pressed.has(k)) { held = true; break; }
+        if (!held) {
+          this.pressed.add(modifier);
+          events.push({ type: "key", code: this.outgoingCode(modifier), down: true });
+        }
       }
       if (!this.pressed.has(code)) {
         this.pressed.add(code);

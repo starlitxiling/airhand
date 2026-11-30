@@ -142,8 +142,12 @@ export class LocalFiles {
   }
 }
 
-/** 粘贴键（Ctrl+V、Mac 上的 ⌘V、Shift+Insert） */
-export function isPasteKey(e: KeyboardEvent): boolean {
+/** 粘贴键（Ctrl+V、Mac 上的 ⌘V、Shift+Insert）；指定 isMac 时只匹配本机平台对应的粘贴快捷键 */
+export function isPasteKey(e: KeyboardEvent, isMac?: boolean): boolean {
+  if (isMac === true) return e.code === "KeyV" && e.metaKey && !e.ctrlKey && !e.altKey;
+  if (isMac === false) {
+    return (e.code === "KeyV" && e.ctrlKey && !e.metaKey && !e.altKey) || (e.code === "Insert" && e.shiftKey);
+  }
   return (e.code === "KeyV" && (e.ctrlKey || e.metaKey) && !e.altKey) || (e.code === "Insert" && e.shiftKey);
 }
 

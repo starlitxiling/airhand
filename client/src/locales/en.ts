@@ -261,6 +261,7 @@ const en: Record<MsgKey, Msg> = {
   "combo.winE": "File Explorer (Win + E)",
   "combo.winR": "Run (Win + R)",
   "combo.taskManager": "Task Manager (Ctrl + Shift + Esc)",
+  "combo.ctrlAltDel": "Security options (Ctrl + Alt + Del)",
   "combo.altF4": "Close window (Alt + F4)",
   "combo.printScreen": "Screenshot (PrintScreen)",
   "combo.super": "Activities / app menu (Super)",

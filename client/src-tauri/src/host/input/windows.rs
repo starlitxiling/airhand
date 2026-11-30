@@ -22,6 +22,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::keymap::{self, Key};
 
+const KEY_CTRL_LEFT: Key = Key::Scan(0x1D, false);
+const KEY_CTRL_RIGHT: Key = Key::Scan(0x1D, true);
+const KEY_ALT_LEFT: Key = Key::Scan(0x38, false);
+const KEY_ALT_RIGHT: Key = Key::Scan(0x38, true);
+const KEY_DELETE: Key = Key::Scan(0x53, true);
+
+fn has_ctrl_and_alt(pressed_keys: &HashSet<Key>) -> bool {
+    let has_ctrl = pressed_keys.contains(&KEY_CTRL_LEFT) || pressed_keys.contains(&KEY_CTRL_RIGHT);
+    let has_alt = pressed_keys.contains(&KEY_ALT_LEFT) || pressed_keys.contains(&KEY_ALT_RIGHT);
+    has_ctrl && has_alt
+}
+
+/// 判断本次 `down == true` 按键是否为首次触发 `Ctrl+Alt+Del`
+/// （要求 Ctrl 与 Alt 均处于按下状态、当前键为 Delete，且非按住不放产生的重复按键）。
+pub(crate) fn is_ctrl_alt_del(pressed_keys: &HashSet<Key>, key: Key) -> bool {
+    key == KEY_DELETE && !pressed_keys.contains(&KEY_DELETE) && has_ctrl_and_alt(pressed_keys)
+}
+
 #[derive(Default)]
 pub struct WinInjector {
     keys: HashSet<Key>,
@@ -116,6 +134,7 @@ fn to_absolute(d: &DisplayInfo, x: f32, y: f32) -> (i32, i32) {
 impl WinInjector {
     pub fn handle(&mut self, events: &[InputEvent], display: &DisplayInfo) {
         self.batch.clear();
+        let mut trigger_sas = false;
         for ev in events {
             match ev {
                 InputEvent::MouseMove { x, y, .. } => {
@@ -160,7 +179,16 @@ impl WinInjector {
                         continue;
                     };
                     if *down {
-                        self.keys.insert(k);
+                        if is_ctrl_alt_del(&self.keys, k) {
+                            self.keys.insert(k);
+                            trigger_sas = true;
+                            continue;
+                        }
+                        let is_repeat = !self.keys.insert(k);
+                        // 按住 Ctrl+Alt+Del 期间的重复 Delete 按下：不再触发 SendSAS，也不向焦点窗口注入 Delete
+                        if is_repeat && k == KEY_DELETE && has_ctrl_and_alt(&self.keys) {
+                            continue;
+                        }
                     } else if !self.keys.remove(&k) {
                         // 没按下过的键不发送抬起，避免干扰本地用户
                         continue;
@@ -179,7 +207,18 @@ impl WinInjector {
                 InputEvent::Touch { .. } | InputEvent::System { .. } => {}
             }
         }
+        if trigger_sas {
+            // 若控制端只发了按下（尚未抬起 Ctrl/Alt），切到安全桌面之前先释放当前桌面上的修饰键，避免返回后粘键
+            for &k in &[KEY_CTRL_LEFT, KEY_CTRL_RIGHT, KEY_ALT_LEFT, KEY_ALT_RIGHT] {
+                if self.keys.contains(&k) {
+                    self.batch.push(key_input(k, false));
+                }
+            }
+        }
         self.flush();
+        if trigger_sas {
+            let _ = INJECTOR.send(InjectOp::SendSas);
+        }
     }
 
     fn push_release_all(&mut self) {
@@ -202,23 +241,133 @@ impl WinInjector {
         if self.batch.is_empty() {
             return;
         }
-        let _ = INJECTOR.send(std::mem::take(&mut self.batch));
+        let _ = INJECTOR.send(InjectOp::Batch(std::mem::take(&mut self.batch)));
     }
 }
 
+/// 动态加载 `sas.dll` 并调用 `SendSAS(FALSE)` 触发安全注意序列（Ctrl+Alt+Del）。
+///
+/// 普通 `SendInput` 无法合成 SAS；只有在 Windows 系统服务（SYSTEM）上下文中通过 `SendSAS(FALSE)`
+/// 才能弹出安全桌面。动态加载避免在缺少 `sas.dll` 的环境下链接失败，任何失败都仅记录警告而不崩溃。
+fn send_sas() {
+    use windows::Win32::Foundation::{FALSE, FreeLibrary, HMODULE};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    use windows::core::{BOOL, s, w};
+
+    struct LoadedLibrary(HMODULE);
+    impl Drop for LoadedLibrary {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+
+    if !crate::winsvc::is_agent() {
+        tracing::warn!(
+            "Ctrl+Alt+Del requested outside the Windows service (SYSTEM) context; SendSAS may be ignored"
+        );
+    }
+
+    let module = match unsafe { LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+    {
+        Ok(h) => LoadedLibrary(h),
+        Err(e) => {
+            tracing::warn!("failed to load sas.dll for Ctrl+Alt+Del: {e}");
+            return;
+        }
+    };
+
+    let Some(proc) = (unsafe { GetProcAddress(module.0, s!("SendSAS")) }) else {
+        tracing::warn!("sas.dll does not export SendSAS");
+        return;
+    };
+
+    // SAFETY: `sas.dll` 导出的 `SendSAS` 签名为 `VOID WINAPI SendSAS(BOOL AsUser)`；
+    // `windows::core::BOOL` 为 `#[repr(transparent)] struct BOOL(pub i32)`，与 Win32 `BOOL` ABI 一致。
+    let send_sas_fn = unsafe {
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(BOOL)>(
+            proc,
+        )
+    };
+    tracing::debug!("triggering Ctrl+Alt+Del via SendSAS(FALSE)");
+    unsafe {
+        send_sas_fn(FALSE);
+    }
+}
+
+enum InjectOp {
+    Batch(Vec<INPUT>),
+    SendSas,
+}
+
 /// 注入线程（第一次使用时启动，随进程退出）
-static INJECTOR: LazyLock<mpsc::Sender<Vec<INPUT>>> = LazyLock::new(|| {
-    let (tx, rx) = mpsc::channel::<Vec<INPUT>>();
+static INJECTOR: LazyLock<mpsc::Sender<InjectOp>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel::<InjectOp>();
     std::thread::Builder::new()
         .name("airhand-input".into())
         .spawn(move || {
-            while let Ok(batch) = rx.recv() {
-                crate::host::desktop::follow();
-                crate::host::dpi_aware(|| unsafe {
-                    SendInput(&batch, std::mem::size_of::<INPUT>() as i32);
-                });
+            while let Ok(op) = rx.recv() {
+                match op {
+                    InjectOp::Batch(batch) => {
+                        crate::host::desktop::follow();
+                        crate::host::dpi_aware(|| unsafe {
+                            SendInput(&batch, std::mem::size_of::<INPUT>() as i32);
+                        });
+                    }
+                    InjectOp::SendSas => {
+                        send_sas();
+                    }
+                }
             }
         })
         .expect("spawn input thread");
     tx
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_constants_match_keymap() {
+        assert_eq!(keymap::lookup("ControlLeft"), Some(KEY_CTRL_LEFT));
+        assert_eq!(keymap::lookup("ControlRight"), Some(KEY_CTRL_RIGHT));
+        assert_eq!(keymap::lookup("AltLeft"), Some(KEY_ALT_LEFT));
+        assert_eq!(keymap::lookup("AltRight"), Some(KEY_ALT_RIGHT));
+        assert_eq!(keymap::lookup("Delete"), Some(KEY_DELETE));
+    }
+
+    #[test]
+    fn detects_ctrl_alt_del_combinations_without_repeat() {
+        for ctrl in [KEY_CTRL_LEFT, KEY_CTRL_RIGHT] {
+            for alt in [KEY_ALT_LEFT, KEY_ALT_RIGHT] {
+                let mut pressed = HashSet::from([ctrl, alt]);
+                assert!(is_ctrl_alt_del(&pressed, KEY_DELETE));
+                // 按住 Delete 后的重复事件不再触发
+                pressed.insert(KEY_DELETE);
+                assert!(!is_ctrl_alt_del(&pressed, KEY_DELETE));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_incomplete_or_unrelated_combos() {
+        let empty = HashSet::new();
+        assert!(!is_ctrl_alt_del(&empty, KEY_DELETE));
+
+        let ctrl_only = HashSet::from([KEY_CTRL_LEFT]);
+        assert!(!is_ctrl_alt_del(&ctrl_only, KEY_DELETE));
+
+        let alt_only = HashSet::from([KEY_ALT_LEFT]);
+        assert!(!is_ctrl_alt_del(&alt_only, KEY_DELETE));
+
+        let ctrl_alt = HashSet::from([KEY_CTRL_LEFT, KEY_ALT_LEFT]);
+        let key_a = keymap::lookup("KeyA").unwrap();
+        assert!(!is_ctrl_alt_del(&ctrl_alt, key_a));
+        assert!(!is_ctrl_alt_del(&ctrl_alt, KEY_CTRL_LEFT));
+        assert!(!is_ctrl_alt_del(&ctrl_alt, KEY_ALT_LEFT));
+    }
+}

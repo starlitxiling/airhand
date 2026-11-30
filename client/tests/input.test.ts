@@ -508,7 +508,7 @@ test("长按 Esc 也能放开自动锁定（被控端光标隐藏着），点一
   input.dispose();
 });
 
-test("macOS 原生事件拦截注入 Ctrl+方向键：已按住 Ctrl 时只补方向键，未记录 Ctrl 时自动补发 Control 按下", async () => {
+test("macOS 原生事件拦截注入 Ctrl+方向键与 Cmd+W/Q/H/M：自动补发修饰键并遵循 Ctrl/Command 互换", async () => {
   const batches: any[][] = [];
   const { canvas, fire } = fakeCanvas();
   const input = new RemoteInput(canvas, () => true, events => batches.push(events));
@@ -531,11 +531,97 @@ test("macOS 原生事件拦截注入 Ctrl+方向键：已按住 Ctrl 时只补�
   batches.length = 0;
   input.injectNativeKey("ArrowUp", true, "ControlLeft");
   input.injectNativeKey("ArrowUp", false, null);
+  fire("keyup", { code: "ControlLeft", key: "Control", repeat: false });
   await Promise.resolve();
   assert.deepEqual(batches.flat(), [
     { type: "key", code: "ControlLeft", down: true },
     { type: "key", code: "ArrowUp", down: true },
     { type: "key", code: "ArrowUp", down: false },
+    { type: "key", code: "ControlLeft", down: false },
   ]);
+
+  // macOS 控制 macOS（不互换）：Cmd+W 发送 MetaLeft + KeyW
+  batches.length = 0;
+  input.shouldSwapCtrlCommand = () => false;
+  fire("keydown", { code: "MetaLeft", key: "Meta", repeat: false });
+  input.injectNativeKey("KeyW", true, "MetaLeft");
+  input.injectNativeKey("KeyW", false, null);
+  fire("keyup", { code: "MetaLeft", key: "Meta", repeat: false });
+  await Promise.resolve();
+  assert.deepEqual(batches.flat(), [
+    { type: "key", code: "MetaLeft", down: true },
+    { type: "key", code: "KeyW", down: true },
+    { type: "key", code: "KeyW", down: false },
+    { type: "key", code: "MetaLeft", down: false },
+  ]);
+
+  // macOS 控制 Windows（互换开启）：Cmd+W/Q 映射为 ControlLeft/Right + KeyW/Q；聚焦前已按住 MetaRight 也能自动补发 ControlRight
+  batches.length = 0;
+  input.shouldSwapCtrlCommand = () => true;
+  fire("keydown", { code: "MetaLeft", key: "Meta", repeat: false });
+  input.injectNativeKey("KeyW", true, "MetaLeft");
+  input.injectNativeKey("KeyW", false, null);
+  fire("keyup", { code: "MetaLeft", key: "Meta", repeat: false });
+  input.injectNativeKey("KeyQ", true, "MetaRight");
+  input.injectNativeKey("KeyQ", false, null);
+  fire("keyup", { code: "MetaRight", key: "Meta", repeat: false });
+  await Promise.resolve();
+  assert.deepEqual(batches.flat(), [
+    { type: "key", code: "ControlLeft", down: true },
+    { type: "key", code: "KeyW", down: true },
+    { type: "key", code: "KeyW", down: false },
+    { type: "key", code: "ControlLeft", down: false },
+    { type: "key", code: "ControlRight", down: true },
+    { type: "key", code: "KeyQ", down: true },
+    { type: "key", code: "KeyQ", down: false },
+    { type: "key", code: "ControlRight", down: false },
+  ]);
+  input.dispose();
+});
+
+test("Mac 控制 Windows（互换开启）网页端 Cmd+V 粘贴：先触发 paste 再发 Ctrl+V，快速松开不卡键，Ctrl+V 不走粘贴延迟", async (t) => {
+  t.mock.getter(globalThis, "navigator", () => ({ platform: "MacIntel" } as Navigator));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const moduleUrl = new URL("../src/lib/input.ts?mac-paste", import.meta.url);
+  const { RemoteInput: MacInput } = await import(moduleUrl.href) as typeof import("../src/lib/input.ts");
+  const { canvas, fire } = fakeCanvas();
+  const sent: string[] = [];
+  let pasted = 0;
+  const input = new MacInput(canvas, () => true, events => {
+    for (const e of events) if (e.type === "key") sent.push(`${e.code}${e.down ? "+" : "-"}`);
+  });
+  input.interactive = true;
+  input.shouldSwapCtrlCommand = () => true;
+  input.onPaste = () => { pasted++; };
+
+  // 1) 标准 Cmd+V：不 preventDefault，paste 触发后立刻补发 KeyV+，松开 MetaLeft 时冲刷 KeyV- 和 ControlLeft-
+  let prevented = false;
+  fire("keydown", { code: "MetaLeft", metaKey: true, repeat: false });
+  fire("keydown", { code: "KeyV", metaKey: true, ctrlKey: false, altKey: false, repeat: false, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+  fire("paste", {});
+  assert.equal(pasted, 1);
+  fire("keyup", { code: "MetaLeft", metaKey: false });
+  t.mock.timers.tick(10);
+  await Promise.resolve();
+  assert.deepEqual(sent.splice(0), ["ControlLeft+", "KeyV+", "KeyV-", "ControlLeft-"]);
+
+  // 2) 快速轻点 Cmd+V：在 paste 和 setTimeout 之前就松开 MetaLeft，仍按序先发 KeyV+ 再发 KeyV-、ControlLeft-，定时器到点不重复发
+  fire("keydown", { code: "MetaLeft", metaKey: true, repeat: false });
+  fire("keydown", { code: "KeyV", metaKey: true, ctrlKey: false, altKey: false, repeat: false });
+  fire("keyup", { code: "MetaLeft", metaKey: false });
+  t.mock.timers.tick(10);
+  await Promise.resolve();
+  assert.deepEqual(sent.splice(0), ["ControlLeft+", "KeyV+", "KeyV-", "ControlLeft-"]);
+
+  // 3) Mac 上按物理 Ctrl+V（不是 Mac 的粘贴键）：直接 preventDefault 并同步发 MetaLeft+ KeyV+（Windows 的 Win+V）
+  prevented = false;
+  fire("keydown", { code: "ControlLeft", ctrlKey: true, repeat: false });
+  fire("keydown", { code: "KeyV", ctrlKey: true, metaKey: false, altKey: false, repeat: false, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  fire("keyup", { code: "KeyV", ctrlKey: true });
+  fire("keyup", { code: "ControlLeft", ctrlKey: false });
+  await Promise.resolve();
+  assert.deepEqual(sent.splice(0), ["MetaLeft+", "KeyV+", "KeyV-", "MetaLeft-"]);
   input.dispose();
 });

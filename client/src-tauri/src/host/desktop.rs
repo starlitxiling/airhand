@@ -10,14 +10,23 @@
 //! 线程上有窗口或者钩子时不能切换桌面，所以只在专用的线程上调用（采集线程、注入线程）。
 
 use std::cell::Cell;
+use std::sync::{LazyLock, mpsc};
+use std::time::Duration;
 
-use tracing::debug;
+use tracing::{debug, warn};
 use windows::Win32::Foundation::{GENERIC_ALL, HANDLE};
+use windows::Win32::System::Power::{
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, EXECUTION_STATE,
+    SetThreadExecutionState,
+};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
     GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+};
 
 thread_local! {
     /// 本线程切换过去的桌面（切到下一个桌面之后才能关闭它）
@@ -67,5 +76,211 @@ pub fn follow() -> bool {
             let _ = CloseDesktop(old);
         }
         true
+    }
+}
+
+// ───────────────────────────── 显示器唤醒与防息屏 ─────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeAction {
+    /// 需要保持常亮并唤醒显示器（每次新会话进入或显式 pulse）
+    KeepAwakeAndNudge,
+    /// 最后一个会话退出，恢复系统默认的息屏/休眠策略
+    RestoreDefault,
+    /// 仍有其它会话活跃或尚未持有守护，无需变更系统状态
+    Noop,
+}
+
+#[derive(Default)]
+struct WakeTracker {
+    active: usize,
+}
+
+impl WakeTracker {
+    fn acquire(&mut self) -> WakeAction {
+        self.active += 1;
+        WakeAction::KeepAwakeAndNudge
+    }
+
+    fn pulse(&self) -> WakeAction {
+        if self.active > 0 {
+            WakeAction::KeepAwakeAndNudge
+        } else {
+            WakeAction::Noop
+        }
+    }
+
+    fn release(&mut self) -> WakeAction {
+        if self.active == 0 {
+            return WakeAction::Noop;
+        }
+        self.active -= 1;
+        if self.active == 0 {
+            WakeAction::RestoreDefault
+        } else {
+            WakeAction::Noop
+        }
+    }
+}
+
+enum WakeCmd {
+    Acquire(mpsc::SyncSender<()>),
+    Pulse,
+    Release,
+}
+
+fn set_keep_awake(keep_awake: bool) {
+    let flags = if keep_awake {
+        ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    let prev = unsafe { SetThreadExecutionState(flags) };
+    if prev == EXECUTION_STATE(0) {
+        warn!(keep_awake, "SetThreadExecutionState failed");
+    }
+}
+
+/// 通过零位移鼠标事件点亮已息屏的显示器：不移动光标、无按键副作用，
+/// 在 SYSTEM 服务模式下切到当前输入桌面（含锁屏/Winlogon）同样有效。
+fn nudge_display() {
+    follow();
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+    if sent == 0 {
+        debug!("zero-delta SendInput wake nudge returned 0");
+    }
+}
+
+/// 专用的电源状态维护线程：`SetThreadExecutionState(ES_CONTINUOUS | ...)` 是线程级的，
+/// 必须在同一条线程上设置并在所有远控会话结束时用 `ES_CONTINUOUS` 恢复；
+/// 同时避免在短生命周期线程上反复 `OpenInputDesktop` 造成桌面句柄泄漏。
+static WAKE_WORKER: LazyLock<Option<mpsc::Sender<WakeCmd>>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel::<WakeCmd>();
+    match std::thread::Builder::new()
+        .name("airhand-win-wake".into())
+        .spawn(move || {
+            let mut tracker = WakeTracker::default();
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    WakeCmd::Acquire(done) => {
+                        if tracker.acquire() == WakeAction::KeepAwakeAndNudge {
+                            set_keep_awake(true);
+                            nudge_display();
+                        }
+                        let _ = done.send(());
+                    }
+                    WakeCmd::Pulse => {
+                        if tracker.pulse() == WakeAction::KeepAwakeAndNudge {
+                            set_keep_awake(true);
+                            nudge_display();
+                        }
+                    }
+                    WakeCmd::Release => {
+                        if tracker.release() == WakeAction::RestoreDefault {
+                            set_keep_awake(false);
+                        }
+                    }
+                }
+            }
+            if tracker.active > 0 {
+                set_keep_awake(false);
+            }
+        }) {
+        Ok(_) => Some(tx),
+        Err(e) => {
+            warn!("failed to spawn Windows display wake thread: {e}");
+            None
+        }
+    }
+});
+
+/// 远控会话期间的显示器唤醒与防息屏守护（RAII）：
+/// 建立会话时阻止息屏/休眠并点亮显示器，会话结束（Drop）时自动恢复系统默认电源策略。
+pub struct DisplayWakeGuard {
+    active: bool,
+}
+
+impl DisplayWakeGuard {
+    pub fn acquire() -> Self {
+        let Some(tx) = WAKE_WORKER.as_ref() else {
+            return Self { active: false };
+        };
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        if tx.send(WakeCmd::Acquire(done_tx)).is_err() {
+            warn!("Windows display wake worker stopped unexpectedly");
+            return Self { active: false };
+        }
+        match done_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(()) => Self { active: true },
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                warn!("timed out waiting for Windows display wake worker");
+                Self { active: true }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                warn!("Windows display wake worker exited before acknowledging acquire");
+                Self { active: false }
+            }
+        }
+    }
+
+    /// 再次触发显示器唤醒（例如显示器尚未就绪时由会话定时重试）。
+    pub fn pulse(&self) {
+        if !self.active {
+            return;
+        }
+        if let Some(tx) = WAKE_WORKER.as_ref() {
+            let _ = tx.send(WakeCmd::Pulse);
+        }
+    }
+}
+
+impl Drop for DisplayWakeGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Some(tx) = WAKE_WORKER.as_ref() {
+            let _ = tx.send(WakeCmd::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_tracker_refcounts_concurrent_sessions() {
+        let mut tracker = WakeTracker::default();
+        assert_eq!(tracker.pulse(), WakeAction::Noop);
+        assert_eq!(tracker.release(), WakeAction::Noop);
+
+        assert_eq!(tracker.acquire(), WakeAction::KeepAwakeAndNudge);
+        assert_eq!(tracker.pulse(), WakeAction::KeepAwakeAndNudge);
+        assert_eq!(tracker.acquire(), WakeAction::KeepAwakeAndNudge);
+
+        // 还有 1 个会话活跃：不恢复默认电源策略
+        assert_eq!(tracker.release(), WakeAction::Noop);
+        assert_eq!(tracker.pulse(), WakeAction::KeepAwakeAndNudge);
+
+        // 最后一个会话结束：恢复默认电源策略
+        assert_eq!(tracker.release(), WakeAction::RestoreDefault);
+        assert_eq!(tracker.pulse(), WakeAction::Noop);
+        // 再次 release 不下溢
+        assert_eq!(tracker.release(), WakeAction::Noop);
     }
 }

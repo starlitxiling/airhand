@@ -271,6 +271,7 @@ export default {
   "combo.winE": "Win + E 资源管理器",
   "combo.winR": "Win + R 运行",
   "combo.taskManager": "Ctrl + Shift + Esc 任务管理器",
+  "combo.ctrlAltDel": "Ctrl + Alt + Del 安全选项",
   "combo.altF4": "Alt + F4 关闭窗口",
   "combo.printScreen": "PrintScreen 截图",
   "combo.super": "Super 活动/开始菜单",

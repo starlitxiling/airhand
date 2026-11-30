@@ -137,7 +137,7 @@ export function rememberSession(s: RemoteSession) {
     quality: s.settings,
     hostKey: s.hostKey,
     mouse: s.mouseMode,
-    swapCtrlCommand: s.swapCtrlCommand,
+    ...(s.swapCtrlCommandPreference !== undefined ? { swapCtrlCommand: s.swapCtrlCommandPreference } : {}),
   };
   setDevices(devices.remember(store.get().devices, seen, Date.now()));
 }
@@ -149,7 +149,12 @@ function rememberQuality(s: RemoteSession) {
 
 /** 输入偏好按设备记住（只更新已经记下的） */
 function rememberInputSettings(s: RemoteSession) {
-  setDevices(devices.patchDevice(store.get().devices, s.code, { mouse: s.mouseMode, swapCtrlCommand: s.swapCtrlCommand }));
+  setDevices(
+    devices.patchDevice(store.get().devices, s.code, {
+      mouse: s.mouseMode,
+      ...(s.swapCtrlCommandPreference !== undefined ? { swapCtrlCommand: s.swapCtrlCommandPreference } : {}),
+    }),
+  );
 }
 
 export const renameDevice = (code: string, name: string) =>

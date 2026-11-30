@@ -1,20 +1,21 @@
 //! macOS 控制端系统快捷键拦截（`CGEventTap`）。
 //!
-//! macOS 桌面版的 WKWebView 不支持 Keyboard Lock API，用户在控制端按下 `Control + 方向键`
-//! （切换桌面空间 `Ctrl+←/→`、调度中心 `Ctrl+↑`、应用程序窗口 `Ctrl+↓`）时，系统会先一步
-//! 吞掉事件并操作本机桌面，控制端网页完全收不到 `keydown`。
+//! macOS 桌面版的 WKWebView 不支持 Keyboard Lock API：
+//! * 按下 `Control + 方向键`（切换桌面空间 `Ctrl+←/→`、调度中心 `Ctrl+↑`、应用程序窗口 `Ctrl+↓`）时，
+//!   系统会先一步吞掉事件并操作本机桌面，控制端网页完全收不到 `keydown`；
+//! * 按下 `Command + W/Q/H/M` 时，系统/AppKit 会直接关闭、退出、隐藏或最小化本机 Airhand 控制台窗口。
 //!
 //! 这里在控制端窗口获得焦点且正在操作远程画面时，通过 `kCGHIDEventTap`（无权限时回退
-//! `kCGSessionEventTap`）在 WindowServer 符号热键之前拦下 `Control + ←/→/↑/↓`，吞掉本机动作，
+//! `kCGSessionEventTap`）在 WindowServer 符号热键与菜单快捷键之前拦下上述组合键，吞掉本机动作，
 //! 再经由异步通道把按键事件转发给控制台前端，从而发往被控端。
 //!
-//! * 仅拦截纯 `Control`（不含 Command / Option / Shift）+ 方向键，不干扰本机 `Cmd+Tab` / `Cmd+Space`；
-//! * 记录被拦截的键位掩码，松开顺序为"先松 Ctrl、再松方向键"时仍会正确匹配并吞掉孤立的 KeyUp；
+//! * 仅拦截纯 `Control` + 方向键，以及纯 `Command` + `W / Q / H / M`，不干扰本机 `Cmd+Tab` / `Cmd+Space`；
+//! * 记录被拦截的键位掩码，松开顺序为"先松修饰键、再松主键"时仍会正确匹配并吞掉孤立的 KeyUp；
 //! * 回调里只做原子读和无锁发通道，不在事件回调里触碰 Tauri IPC 锁，避免触发 macOS 超时停用；
 //! * 关闭控制台、切回被控端或退出程序时停止 RunLoop 并释放全部 CoreFoundation 对象。
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, Ordering};
 use std::sync::{Mutex, mpsc};
 
 use serde::Serialize;
@@ -82,13 +83,15 @@ const FLAG_OPTION: u64 = 0x0008_0000;
 const FLAG_COMMAND: u64 = 0x0010_0000;
 const DEVICE_LCTL_MASK: u64 = 0x0000_0001;
 const DEVICE_RCTL_MASK: u64 = 0x0000_2000;
+const DEVICE_LCMD_MASK: u64 = 0x0000_0008;
+const DEVICE_RCMD_MASK: u64 = 0x0000_0010;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeKeyEvent {
     pub code: &'static str,
     pub down: bool,
-    pub ctrl: Option<&'static str>,
+    pub modifier: Option<&'static str>,
 }
 
 struct SendPtr(*mut c_void);
@@ -102,23 +105,37 @@ struct TapContext {
 static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(false);
 static FRONTEND_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TAP_RUNNING: AtomicBool = AtomicBool::new(false);
-/// 位掩码：0=ArrowLeft, 1=ArrowRight, 2=ArrowDown, 3=ArrowUp
-static SWALLOWED: AtomicU8 = AtomicU8::new(0);
+/// 位掩码：0=ArrowLeft, 1=ArrowRight, 2=ArrowDown, 3=ArrowUp, 4=KeyW, 5=KeyQ, 6=KeyH, 7=KeyM
+static SWALLOWED: AtomicU16 = AtomicU16::new(0);
 static FOCUSED_LABEL: Mutex<Option<String>> = Mutex::new(None);
 static RUN_LOOP: Mutex<Option<SendPtr>> = Mutex::new(None);
 
-fn classify_arrow(keycode: u16) -> Option<(u8, &'static str)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequiredModifier {
+    Control,
+    Command,
+}
+
+fn classify_key(keycode: u16) -> Option<(u16, &'static str, RequiredModifier)> {
     match keycode {
-        0x7B => Some((1 << 0, "ArrowLeft")),
-        0x7C => Some((1 << 1, "ArrowRight")),
-        0x7D => Some((1 << 2, "ArrowDown")),
-        0x7E => Some((1 << 3, "ArrowUp")),
+        0x7B => Some((1 << 0, "ArrowLeft", RequiredModifier::Control)),
+        0x7C => Some((1 << 1, "ArrowRight", RequiredModifier::Control)),
+        0x7D => Some((1 << 2, "ArrowDown", RequiredModifier::Control)),
+        0x7E => Some((1 << 3, "ArrowUp", RequiredModifier::Control)),
+        0x0D => Some((1 << 4, "KeyW", RequiredModifier::Command)),
+        0x0C => Some((1 << 5, "KeyQ", RequiredModifier::Command)),
+        0x04 => Some((1 << 6, "KeyH", RequiredModifier::Command)),
+        0x2E => Some((1 << 7, "KeyM", RequiredModifier::Command)),
         _ => None,
     }
 }
 
 fn is_pure_control(flags: u64) -> bool {
     (flags & FLAG_CONTROL) != 0 && (flags & (FLAG_COMMAND | FLAG_OPTION | FLAG_SHIFT)) == 0
+}
+
+fn is_pure_command(flags: u64) -> bool {
+    (flags & FLAG_COMMAND) != 0 && (flags & (FLAG_CONTROL | FLAG_OPTION | FLAG_SHIFT)) == 0
 }
 
 fn ctrl_side(flags: u64) -> &'static str {
@@ -129,6 +146,14 @@ fn ctrl_side(flags: u64) -> &'static str {
     }
 }
 
+fn cmd_side(flags: u64) -> &'static str {
+    if (flags & DEVICE_RCMD_MASK) != 0 && (flags & DEVICE_LCMD_MASK) == 0 {
+        "MetaRight"
+    } else {
+        "MetaLeft"
+    }
+}
+
 /// 纯逻辑判定：给定键事件、当前拦截开关与已吞键位掩码，返回 `(是否吞掉本机事件, 要转发给远端的事件)`。
 fn decide_key(
     keycode: u16,
@@ -136,9 +161,9 @@ fn decide_key(
     repeat: bool,
     flags: u64,
     capture_enabled: bool,
-    swallowed: &AtomicU8,
+    swallowed: &AtomicU16,
 ) -> (bool, Option<NativeKeyEvent>) {
-    let Some((bit, code)) = classify_arrow(keycode) else {
+    let Some((bit, code, required)) = classify_key(keycode) else {
         return (false, None);
     };
     if !down {
@@ -148,18 +173,23 @@ fn decide_key(
                 Some(NativeKeyEvent {
                     code,
                     down: false,
-                    ctrl: None,
+                    modifier: None,
                 }),
             );
         }
         return (false, None);
     }
-    if !capture_enabled || !is_pure_control(flags) {
+    if !capture_enabled {
         return (false, None);
     }
+    let modifier = match required {
+        RequiredModifier::Control if is_pure_control(flags) => ctrl_side(flags),
+        RequiredModifier::Command if is_pure_command(flags) => cmd_side(flags),
+        _ => return (false, None),
+    };
     let prev = swallowed.fetch_or(bit, Ordering::AcqRel);
     if repeat && (prev & bit) != 0 {
-        // 长按自动重复时吞掉本机事件，避免连跳多个桌面空间
+        // 长按自动重复时吞掉本机事件，避免重复触发桌面切换或关闭窗口
         return (true, None);
     }
     (
@@ -167,7 +197,7 @@ fn decide_key(
         Some(NativeKeyEvent {
             code,
             down: true,
-            ctrl: Some(ctrl_side(flags)),
+            modifier: Some(modifier),
         }),
     )
 }
@@ -321,7 +351,7 @@ fn run_tap(tx: mpsc::Sender<NativeKeyEvent>) {
 
     if port.is_null() {
         warn!(
-            "can't create macOS CGEventTap for Ctrl+Arrow shortcuts (grant Accessibility permission to Airhand)"
+            "can't create macOS CGEventTap for system shortcuts (grant Accessibility permission to Airhand)"
         );
         unsafe { drop(Box::from_raw(ctx)) };
         TAP_RUNNING.store(false, Ordering::Release);
@@ -347,7 +377,7 @@ fn run_tap(tx: mpsc::Sender<NativeKeyEvent>) {
         }
         CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
         CGEventTapEnable(port, true);
-        info!(location, "macOS Ctrl+Arrow shortcut tap started");
+        info!(location, "macOS shortcut tap started");
 
         // 如果在线程启动期间已经调用了 stop()，避免进入无限等待
         if FRONTEND_ACTIVE.load(Ordering::Acquire) {
@@ -369,7 +399,7 @@ fn run_tap(tx: mpsc::Sender<NativeKeyEvent>) {
     }
     SWALLOWED.store(0, Ordering::Release);
     TAP_RUNNING.store(false, Ordering::Release);
-    info!("macOS Ctrl+Arrow shortcut tap stopped");
+    info!("macOS shortcut tap stopped");
 }
 
 #[cfg(test)]
@@ -378,7 +408,7 @@ mod tests {
 
     #[test]
     fn intercepts_ctrl_arrows_and_handles_rollover_release() {
-        let swallowed = AtomicU8::new(0);
+        let swallowed = AtomicU16::new(0);
         let lctl = FLAG_CONTROL | DEVICE_LCTL_MASK;
         let rctl = FLAG_CONTROL | DEVICE_RCTL_MASK;
 
@@ -393,7 +423,7 @@ mod tests {
                 Some(NativeKeyEvent {
                     code: "ArrowLeft",
                     down: true,
-                    ctrl: Some("ControlLeft"),
+                    modifier: Some("ControlLeft"),
                 })
             )
         );
@@ -407,7 +437,7 @@ mod tests {
                 Some(NativeKeyEvent {
                     code: "ArrowLeft",
                     down: false,
-                    ctrl: None,
+                    modifier: None,
                 })
             )
         );
@@ -422,7 +452,7 @@ mod tests {
                 Some(NativeKeyEvent {
                     code: "ArrowUp",
                     down: true,
-                    ctrl: Some("ControlRight"),
+                    modifier: Some("ControlRight"),
                 })
             )
         );
@@ -433,12 +463,12 @@ mod tests {
                 Some(NativeKeyEvent {
                     code: "ArrowUp",
                     down: false,
-                    ctrl: None,
+                    modifier: None,
                 })
             )
         );
 
-        // 带 Shift / Cmd / Opt 或非方向键时不拦截
+        // 带 Shift / Cmd / Opt 或非目标键时不拦截
         assert_eq!(
             decide_key(0x7C, true, false, lctl | FLAG_SHIFT, true, &swallowed),
             (false, None)
@@ -452,5 +482,106 @@ mod tests {
             (false, None)
         );
         assert_eq!(decide_key(0x00, true, false, lctl, true, &swallowed), (false, None));
+    }
+
+    #[test]
+    fn intercepts_cmd_window_shortcuts_and_handles_rollover_release() {
+        let swallowed = AtomicU16::new(0);
+        let lcmd = FLAG_COMMAND | DEVICE_LCMD_MASK;
+        let rcmd = FLAG_COMMAND | DEVICE_RCMD_MASK;
+
+        for (keycode, expected_code) in [
+            (0x0D, "KeyW"),
+            (0x0C, "KeyQ"),
+            (0x04, "KeyH"),
+            (0x2E, "KeyM"),
+        ] {
+            // 未启用捕获时放行（允许正常关闭/退出/隐藏/最小化本地控制台）
+            assert_eq!(
+                decide_key(keycode, true, false, lcmd, false, &swallowed),
+                (false, None)
+            );
+
+            // 启用后拦截纯左 Command 组合
+            assert_eq!(
+                decide_key(keycode, true, false, lcmd, true, &swallowed),
+                (
+                    true,
+                    Some(NativeKeyEvent {
+                        code: expected_code,
+                        down: true,
+                        modifier: Some("MetaLeft"),
+                    })
+                )
+            );
+            // 自动重复时吞掉本机且不重复下发
+            assert_eq!(
+                decide_key(keycode, true, true, lcmd, true, &swallowed),
+                (true, None)
+            );
+            // 先松 Command 再松主键（flags=0），甚至捕获状态已关闭，仍正确吞掉孤立 KeyUp
+            assert_eq!(
+                decide_key(keycode, false, false, 0, false, &swallowed),
+                (
+                    true,
+                    Some(NativeKeyEvent {
+                        code: expected_code,
+                        down: false,
+                        modifier: None,
+                    })
+                )
+            );
+            assert_eq!(
+                decide_key(keycode, false, false, 0, true, &swallowed),
+                (false, None)
+            );
+        }
+
+        // 右 Command + Q
+        assert_eq!(
+            decide_key(0x0C, true, false, rcmd, true, &swallowed),
+            (
+                true,
+                Some(NativeKeyEvent {
+                    code: "KeyQ",
+                    down: true,
+                    modifier: Some("MetaRight"),
+                })
+            )
+        );
+        assert_eq!(
+            decide_key(0x0C, false, false, rcmd, true, &swallowed),
+            (
+                true,
+                Some(NativeKeyEvent {
+                    code: "KeyQ",
+                    down: false,
+                    modifier: None,
+                })
+            )
+        );
+
+        // 非纯 Command（带 Shift / Option / Control 或无 Command）不拦截
+        assert_eq!(
+            decide_key(0x0D, true, false, lcmd | FLAG_SHIFT, true, &swallowed),
+            (false, None)
+        );
+        assert_eq!(
+            decide_key(0x0D, true, false, lcmd | FLAG_OPTION, true, &swallowed),
+            (false, None)
+        );
+        assert_eq!(
+            decide_key(0x0D, true, false, lcmd | FLAG_CONTROL, true, &swallowed),
+            (false, None)
+        );
+        assert_eq!(
+            decide_key(0x0D, true, false, FLAG_CONTROL | DEVICE_LCTL_MASK, true, &swallowed),
+            (false, None)
+        );
+        assert_eq!(decide_key(0x0D, true, false, 0, true, &swallowed), (false, None));
+
+        // 保持 Cmd+Tab (0x30) 和 Cmd+Space (0x31) 不拦截
+        assert_eq!(decide_key(0x30, true, false, lcmd, true, &swallowed), (false, None));
+        assert_eq!(decide_key(0x31, true, false, lcmd, true, &swallowed), (false, None));
     }
 }

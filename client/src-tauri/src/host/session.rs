@@ -166,6 +166,9 @@ struct Desktop {
     /// macOS 远控会话期间的显示器唤醒与防息屏断言（断开时自动释放）
     #[cfg(target_os = "macos")]
     wake_guard: Option<super::macos::DisplayWakeGuard>,
+    /// Windows 远控会话期间的显示器唤醒与防息屏守护（断开时自动恢复默认电源策略）
+    #[cfg(windows)]
+    wake_guard: Option<super::desktop::DisplayWakeGuard>,
     mic: Mic,
 }
 
@@ -243,6 +246,8 @@ impl Desktop {
             display_tick: ticker(DISPLAY_CHECK),
             missing: (false, false),
             #[cfg(target_os = "macos")]
+            wake_guard: None,
+            #[cfg(windows)]
             wake_guard: None,
             mic: Mic {
                 input: Arc::default(),
@@ -424,6 +429,14 @@ impl Platform for Desktop {
         .await
         .unwrap_or_default();
         #[cfg(target_os = "macos")]
+        {
+            self.wake_guard = wake_guard;
+        }
+        #[cfg(windows)]
+        let wake_guard = tokio::task::spawn_blocking(super::desktop::DisplayWakeGuard::acquire)
+            .await
+            .ok();
+        #[cfg(windows)]
         {
             self.wake_guard = wake_guard;
         }
@@ -615,6 +628,12 @@ impl Platform for Desktop {
                 {
                     guard.pulse();
                 }
+                #[cfg(windows)]
+                if self.displays.is_empty()
+                    && let Some(guard) = self.wake_guard.as_ref()
+                {
+                    guard.pulse();
+                }
                 let now = tokio::task::spawn_blocking(capture::displays)
                     .await
                     .unwrap_or_default();
@@ -665,6 +684,10 @@ impl Platform for Desktop {
         self.sound = None;
         self.mic.lease = None;
         #[cfg(target_os = "macos")]
+        {
+            self.wake_guard = None;
+        }
+        #[cfg(windows)]
         {
             self.wake_guard = None;
         }
