@@ -992,3 +992,49 @@ test("文件传输进度与取消：downloadRemoteFiles 更新 fileTransfer，�
   assert.ok(snaps.some((p) => p && p.doneBytes === 2048 && p.doneFiles === 1 && p.totalFiles === 1));
   assert.ok(readCount >= 2);
 });
+
+test("Ctrl+方向键豁免仅在非 Mac 控制端连接 macOS 且开启 Ctrl/Command 互换时生效（含弹出窗口）", () => {
+  const dummyScreen = { addEventListener() {}, focus() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }) };
+  const locate = () => ({ x: 0, y: 0, stream: 0 });
+
+  // 1) Windows 控制端
+  const winH = sessionHarness(undefined, "win");
+  const winS = winH.session;
+  const winInput = winS.newInput(dummyScreen, locate);
+  assert.equal(winInput.shouldExemptCtrlArrowSwap?.(), false, "hello 之前未识别为 macOS");
+
+  winS.hostPlatform = "mac";
+  assert.equal(winInput.shouldExemptCtrlArrowSwap?.(), true, "Windows 控制 macOS 且互换默认开启");
+
+  winS.setSwapCtrlCommand(false);
+  assert.equal(winInput.shouldExemptCtrlArrowSwap?.(), false, "手动关闭互换后不再豁免");
+
+  winS.setSwapCtrlCommand(true);
+  assert.equal(winInput.shouldExemptCtrlArrowSwap?.(), true, "重新开启互换后恢复豁免");
+
+  for (const platform of ["windows", "linux", "android", null] as const) {
+    winS.hostPlatform = platform;
+    assert.equal(winInput.shouldExemptCtrlArrowSwap?.(), false, `被控端为 ${platform} 时不豁免`);
+  }
+  winInput.dispose();
+
+  // 2) Linux 控制端连接 macOS：同样支持豁免
+  const linuxH = sessionHarness(undefined, "linux");
+  const linuxS = linuxH.session;
+  const linuxInput = linuxS.newInput(dummyScreen, locate);
+  linuxS.hostPlatform = "mac";
+  assert.equal(linuxInput.shouldExemptCtrlArrowSwap?.(), true);
+  linuxS.setSwapCtrlCommand(false);
+  assert.equal(linuxInput.shouldExemptCtrlArrowSwap?.(), false);
+  linuxInput.dispose();
+
+  // 3) Mac 控制端：无论被控端是什么平台、互换是否开启，均不豁免
+  const macH = sessionHarness(undefined, "mac");
+  const macS = macH.session;
+  const macInput = macS.newInput(dummyScreen, locate);
+  for (const platform of ["windows", "linux", "mac", "android", null] as const) {
+    macS.hostPlatform = platform;
+    assert.equal(macInput.shouldExemptCtrlArrowSwap?.(), false, `Mac 控制 ${platform} 时不豁免`);
+  }
+  macInput.dispose();
+});

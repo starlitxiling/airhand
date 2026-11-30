@@ -11,8 +11,10 @@
 //!   保留 `Win+Ctrl+←/→`（切换本机虚拟桌面）、`Win+Shift+←/→`（跨屏移窗）等其它组合；
 //! * 记录被拦截的键位掩码（`AtomicU8`），松开顺序为"先松 Win、再松方向键"时仍会正确匹配并吞掉孤立 KeyUp，
 //!   长按自动重复时吞掉本机重复事件且不重复下发 down；
-//! * 回调里只做原子操作与无锁 `mpsc::Sender::send`，通过独立转发线程（`airhand-win-keyemit`）向控制台
-//!   发送与 macOS 完全一致的 `"mac-native-key"` 事件，前端无需任何改动即可转发给被控端；
+//! * 回调里只做原子操作与无锁 `mpsc::Sender::send`，通过独立转发线程（`airhand-win-keyemit`）在钩子回调之外
+//!   先注入一次未分配虚拟键 `0xFF` 的抬起事件（`SendInput` + `KEYEVENTF_KEYUP`），打断 Windows Explorer 的
+//!   "单按 Win 弹开始菜单"判定（防止松开 `Win` 时弹出本机开始菜单），再向控制台发送与 macOS 完全一致的
+//!   `"mac-native-key"` 事件，前端无需任何改动即可转发给被控端；
 //! * 关闭控制台或退出程序时向消息循环投递 `WM_QUIT`、卸载钩子并清理全部状态。
 
 use std::cell::RefCell;
@@ -26,8 +28,9 @@ use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT,
-    VK_RWIN, VK_SHIFT, VK_UP,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT, VK_RWIN, VK_SHIFT,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
@@ -45,6 +48,8 @@ const VK_RIGHT_CODE: u32 = 0x27;
 const VK_DOWN_CODE: u32 = 0x28;
 const VK_LWIN_CODE: u32 = 0x5B;
 const VK_RWIN_CODE: u32 = 0x5C;
+/// Windows 未分配虚拟键码：配合 `KEYEVENTF_KEYUP` 发送以抑制松开 `Win` 时弹出本机开始菜单
+const VK_START_MENU_MASK: u16 = 0xFF;
 
 const _: () = {
     assert!(VK_LEFT_CODE == VK_LEFT.0 as u32);
@@ -266,6 +271,34 @@ pub fn stop() {
     }
 }
 
+fn start_menu_mask_input() -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(VK_START_MENU_MASK),
+                wScan: 0,
+                dwFlags: KEYEVENTF_KEYUP,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// 注入一次未分配虚拟键 `0xFF` 的抬起事件，打断 Windows Explorer 的"单按 Win 弹开始菜单"判定。
+///
+/// 当 `Win + 方向键` 的方向键被钩子吞掉时，Explorer 仅观察到 `Win` 按下与松开，会在松开时弹出本机开始菜单；
+/// 在 `Win` 仍按住期间由转发线程（低级键盘钩子回调之外）发送一次 `VK 0xFF` 抬起事件即可抑制菜单弹出。
+/// `SendInput` 会自动附带 `LLKHF_INJECTED`，本钩子会直接放行；`0xFF` 为未分配键码，对前台应用无副作用。
+fn mask_start_menu() {
+    let input = start_menu_mask_input();
+    let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+    if sent == 0 {
+        tracing::debug!("SendInput(VK 0xFF) Start-menu mask returned 0");
+    }
+}
+
 fn ensure_started(app: &AppHandle) {
     if TAP_RUNNING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -276,11 +309,14 @@ fn ensure_started(app: &AppHandle) {
     let handle = app.clone();
     let (tx, rx) = mpsc::channel::<NativeKeyEvent>();
 
-    // 事件转发线程：在 WH_KEYBOARD_LL 回调之外发 Tauri 事件，避免阻塞系统低级键盘钩子
+    // 事件转发线程：在 WH_KEYBOARD_LL 回调之外抑制开始菜单并发 Tauri 事件，避免阻塞系统低级键盘钩子
     if let Err(e) = std::thread::Builder::new()
         .name("airhand-win-keyemit".into())
         .spawn(move || {
             while let Ok(ev) = rx.recv() {
+                if ev.down {
+                    mask_start_menu();
+                }
                 if let Err(err) = handle.emit_to(CONSOLE, "mac-native-key", &ev) {
                     tracing::debug!("dropping intercepted Windows shortcut: {err}");
                 }
@@ -557,5 +593,17 @@ mod tests {
             decide_key(0x4C, true, MOD_LWIN, true, &swallowed),
             (false, None)
         );
+    }
+
+    #[test]
+    fn builds_start_menu_mask_input() {
+        let input = start_menu_mask_input();
+        assert_eq!(input.r#type, INPUT_KEYBOARD);
+        let ki = unsafe { input.Anonymous.ki };
+        assert_eq!(ki.wVk, VIRTUAL_KEY(VK_START_MENU_MASK));
+        assert_eq!(ki.wScan, 0);
+        assert_eq!(ki.dwFlags, KEYEVENTF_KEYUP);
+        assert_eq!(ki.time, 0);
+        assert_eq!(ki.dwExtraInfo, 0);
     }
 }

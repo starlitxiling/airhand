@@ -52,6 +52,7 @@ const CTRL_COMMAND_SWAP = new Map([
 ]);
 const CTRL_KEYS = new Set(["ControlLeft", "ControlRight"]);
 const META_KEYS = new Set(["MetaLeft", "MetaRight"]);
+const ARROW_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]);
 const MODIFIERS = new Set(["ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight", "CapsLock", "Fn"]);
 /** PointerEvent.buttons 的位 → 鼠标键 */
 const BUTTON_BITS: [number, MouseButton][] = [[1, "left"], [2, "right"], [4, "middle"], [8, "back"], [16, "forward"]];
@@ -110,11 +111,19 @@ export class RemoteInput {
   private lastSent = -Infinity;
   private generation = 0;
   private wheel = { x: 0, y: 0 };
-  private pressed = new Set<string>();
+  /** 当前按下的物理键 → 实际发给被控端的键码（防止组合途中豁免切换后松开错键而卡键） */
+  private pressed = new Map<string, string>();
   shouldSwapCtrlCommand: (() => boolean) | null = null;
+  /**
+   * 非 macOS 控制 macOS 且开启 Ctrl / Command 互换时，纯 `Ctrl + 方向键` 豁免互换：
+   * 直接以真实 Control 发给被控端，以便触发 macOS 的 Spaces / Mission Control / App Exposé
+   */
+  shouldExemptCtrlArrowSwap: (() => boolean) | null = null;
   shouldInvertScroll: (() => boolean) | null = null;
   /** 一组按键全部松开前沿用按下时的映射，避免切换开关后松开了另一个键 */
   private swapForChord = false;
+  /** 当前组合键期间是否已按下过非修饰、非方向键（避免 Ctrl+A 后紧接方向键时中途翻转修饰键） */
+  private chordUsedNonArrow = false;
   private outgoingCode(code: string) {
     return this.swapForChord ? CTRL_COMMAND_SWAP.get(code) ?? code : code;
   }
@@ -249,6 +258,7 @@ export class RemoteInput {
     this.cancelPendingPaste();
     this.queue = [];
     this.pressed.clear();
+    this.chordUsedNonArrow = false;
     this.buttons = 0;
     this.wheel = { x: 0, y: 0 };
     this.frac = { x: 0, y: 0 };
@@ -264,6 +274,7 @@ export class RemoteInput {
   releaseAll() {
     this.cancelPendingPaste();
     this.pressed.clear();
+    this.chordUsedNonArrow = false;
     this.buttons = 0;
     this.enqueue([{ type: "releaseAll" }], true);
     this.settleRemoteCursor();
@@ -547,10 +558,14 @@ export class RemoteInput {
       e.stopPropagation();
       const code = physicalCode(e);
       if (!code) return;
-      if (!this.pressed.size) this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
+      if (!this.pressed.size) {
+        this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
+        this.chordUsedNonArrow = false;
+      }
       if (paste) {
-        this.pressed.add(code);
         const outgoing = this.outgoingCode(code);
+        this.pressed.set(code, outgoing);
+        this.chordUsedNonArrow = true;
         const gen = this.generation;
         const prev = this.pendingPaste.get(code);
         if (prev) clearTimeout(prev.timer);
@@ -575,9 +590,41 @@ export class RemoteInput {
         this.holdEsc();
       }
       if (IS_MAC && code === "CapsLock") return this.tapCaps();
-      if (e.repeat && !this.pressed.has(code)) return;
-      this.pressed.add(code);
-      this.enqueue([{ type: "key", code: this.outgoingCode(code), down: true }], true);
+      if (e.repeat) {
+        const existing = this.pressed.get(code);
+        if (!existing) return;
+        this.enqueue([{ type: "key", code: existing, down: true }], true);
+        return;
+      }
+      if (!MODIFIERS.has(code) && !ARROW_KEYS.has(code)) {
+        this.chordUsedNonArrow = true;
+      }
+      const events: InputEvent[] = [];
+      if (
+        ARROW_KEYS.has(code) &&
+        this.swapForChord &&
+        (this.shouldExemptCtrlArrowSwap?.() ?? false) &&
+        !this.chordUsedNonArrow &&
+        this.pressed.size > 0
+      ) {
+        let onlyCtrl = true;
+        for (const held of this.pressed.keys()) {
+          if (!CTRL_KEYS.has(held)) { onlyCtrl = false; break; }
+        }
+        if (onlyCtrl) {
+          for (const [physCtrl, prevOutgoing] of this.pressed) {
+            if (META_KEYS.has(prevOutgoing)) {
+              events.push({ type: "key", code: prevOutgoing, down: false });
+              events.push({ type: "key", code: physCtrl, down: true });
+              this.pressed.set(physCtrl, physCtrl);
+            }
+          }
+        }
+      }
+      const outgoing = this.pressed.get(code) ?? this.outgoingCode(code);
+      this.pressed.set(code, outgoing);
+      events.push({ type: "key", code: outgoing, down: true });
+      this.enqueue(events, true);
     });
     on("keyup", e => {
       if (!this._interactive) return;
@@ -588,17 +635,19 @@ export class RemoteInput {
       if (code === "Escape") this.cancelEscHold();
       if (IS_MAC && code === "CapsLock") return this.tapCaps();
       this.flushPendingPaste(code);
+      const outgoing = this.pressed.get(code) ?? this.outgoingCode(code);
       this.pressed.delete(code);
       const events: InputEvent[] = [];
       if (IS_MAC && META_KEYS.has(code)) {
-        for (const held of this.pressed) {
+        for (const [held, heldOutgoing] of this.pressed) {
           if (MODIFIERS.has(held)) continue;
           this.flushPendingPaste(held);
           this.pressed.delete(held);
-          events.push({ type: "key", code: this.outgoingCode(held), down: false });
+          events.push({ type: "key", code: heldOutgoing, down: false });
         }
       }
-      events.push({ type: "key", code: this.outgoingCode(code), down: false });
+      events.push({ type: "key", code: outgoing, down: false });
+      if (!this.pressed.size) this.chordUsedNonArrow = false;
       this.enqueue(events, true);
     });
     on("blur", () => { this.cancelEscHold(); this.releaseAll(); });
@@ -640,24 +689,37 @@ export class RemoteInput {
   injectNativeKey(code: string, down: boolean, modifier: NativeKeyModifier | null) {
     if (!this._interactive || !code) return;
     if (down) {
-      if (!this.pressed.size) this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
+      if (!this.pressed.size) {
+        this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
+        this.chordUsedNonArrow = false;
+      }
+      if (!MODIFIERS.has(code) && !ARROW_KEYS.has(code)) {
+        this.chordUsedNonArrow = true;
+      }
       const events: InputEvent[] = [];
       if (modifier) {
         const pair = META_KEYS.has(modifier) ? META_KEYS : CTRL_KEYS;
         let held = false;
         for (const k of pair) if (this.pressed.has(k)) { held = true; break; }
         if (!held) {
-          this.pressed.add(modifier);
-          events.push({ type: "key", code: this.outgoingCode(modifier), down: true });
+          const modOutgoing = this.outgoingCode(modifier);
+          this.pressed.set(modifier, modOutgoing);
+          events.push({ type: "key", code: modOutgoing, down: true });
         }
       }
       if (!this.pressed.has(code)) {
-        this.pressed.add(code);
-        events.push({ type: "key", code: this.outgoingCode(code), down: true });
+        const outgoing = this.outgoingCode(code);
+        this.pressed.set(code, outgoing);
+        events.push({ type: "key", code: outgoing, down: true });
       }
       if (events.length) this.enqueue(events, true);
-    } else if (this.pressed.delete(code)) {
-      this.enqueue([{ type: "key", code: this.outgoingCode(code), down: false }], true);
+    } else {
+      const outgoing = this.pressed.get(code);
+      if (outgoing !== undefined) {
+        this.pressed.delete(code);
+        if (!this.pressed.size) this.chordUsedNonArrow = false;
+        this.enqueue([{ type: "key", code: outgoing, down: false }], true);
+      }
     }
   }
 }

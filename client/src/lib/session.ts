@@ -363,6 +363,7 @@ export class RemoteSession {
       this.emit();
     };
     input.shouldSwapCtrlCommand = () => this.canSwapCtrlCommand && this.swapCtrlCommand;
+    input.shouldExemptCtrlArrowSwap = () => OS !== "mac" && this.hostPlatform === "mac" && this.swapCtrlCommand;
     input.shouldInvertScroll = () => this.invertScroll;
     input.onMouseMode = (mode) => {
       for (const other of this.inputs) if (other !== input && other.mode !== mode) other.setMode(mode, false);

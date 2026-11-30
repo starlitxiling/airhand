@@ -663,3 +663,114 @@ test("滚轮方向反转：shouldInvertScroll 为 true 时翻转 deltaX 与 delt
   assert.deepEqual(sent.splice(0), [{ type: "wheel", dx: -32000, dy: 32000 }]);
   input.dispose();
 });
+
+test("Win → Mac 开启 Ctrl/Command 互换时，纯 Ctrl+方向键豁免互换并安全追踪实际下发键码", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const events: any[] = [];
+  const input = new RemoteInput(canvas, () => true, batch => events.push(...batch));
+  input.interactive = true;
+  input.shouldSwapCtrlCommand = () => true;
+  input.shouldExemptCtrlArrowSwap = () => true;
+
+  const keyLog = () => events.splice(0).map(e => e.type === "key" ? `${e.code}${e.down ? "+" : "-"}` : e.type);
+  const down = (code: string, repeat = false) => fire("keydown", { code, repeat });
+  const up = (code: string) => fire("keyup", { code });
+
+  // 1) ControlLeft + ArrowLeft 触发 MetaLeft → ControlLeft 过渡；保持按住 ControlLeft 连按方向键与 repeat 均不回弹、不卡键
+  down("ControlLeft");
+  down("ArrowLeft");
+  down("ArrowLeft", true);
+  up("ArrowLeft");
+  down("ControlLeft", true);
+  down("ArrowRight");
+  up("ArrowRight");
+  down("ArrowUp");
+  up("ArrowUp");
+  down("ArrowDown");
+  up("ArrowDown");
+  up("ControlLeft");
+  await Promise.resolve();
+  assert.deepEqual(keyLog(), [
+    "MetaLeft+",
+    "MetaLeft-", "ControlLeft+", "ArrowLeft+",
+    "ArrowLeft+",
+    "ArrowLeft-",
+    "ControlLeft+",
+    "ArrowRight+", "ArrowRight-",
+    "ArrowUp+", "ArrowUp-",
+    "ArrowDown+", "ArrowDown-",
+    "ControlLeft-",
+  ]);
+
+  // 2) ControlRight + ArrowUp 同样过渡 MetaRight → ControlRight 并正确释放 ControlRight
+  down("ControlRight");
+  down("ArrowUp");
+  up("ArrowUp");
+  up("ControlRight");
+  await Promise.resolve();
+  assert.deepEqual(keyLog(), [
+    "MetaRight+",
+    "MetaRight-", "ControlRight+", "ArrowUp+",
+    "ArrowUp-",
+    "ControlRight-",
+  ]);
+
+  // 3) Ctrl+C 仍正常互换为 MetaLeft + KeyC
+  down("ControlLeft");
+  down("KeyC");
+  up("KeyC");
+  up("ControlLeft");
+  await Promise.resolve();
+  assert.deepEqual(keyLog(), ["MetaLeft+", "KeyC+", "KeyC-", "MetaLeft-"]);
+
+  // 4) Ctrl+Shift+ArrowLeft / Ctrl+Alt+ArrowLeft 不豁免（保留 Cmd+Shift/Alt+方向键）
+  down("ControlLeft");
+  down("ShiftLeft");
+  down("ArrowLeft");
+  up("ArrowLeft");
+  up("ShiftLeft");
+  up("ControlLeft");
+  await Promise.resolve();
+  assert.deepEqual(keyLog(), [
+    "MetaLeft+", "ShiftLeft+", "ArrowLeft+",
+    "ArrowLeft-", "ShiftLeft-", "MetaLeft-",
+  ]);
+
+  // 5) 同一组合中先按了非方向键（Ctrl+A）再按方向键（未松开 Ctrl），不中途翻转修饰键
+  down("ControlLeft");
+  down("KeyA");
+  up("KeyA");
+  down("ArrowLeft");
+  up("ArrowLeft");
+  up("ControlLeft");
+  await Promise.resolve();
+  assert.deepEqual(keyLog(), [
+    "MetaLeft+", "KeyA+", "KeyA-", "ArrowLeft+", "ArrowLeft-", "MetaLeft-",
+  ]);
+
+  // 6) releaseAll() 发出 releaseAll 并清空 pressed Map 与 chordUsedNonArrow，后续 Ctrl+ArrowLeft 仍可正常豁免
+  down("ControlLeft");
+  down("KeyA");
+  input.releaseAll();
+  down("ControlLeft");
+  down("ArrowLeft");
+  up("ArrowLeft");
+  up("ControlLeft");
+  await Promise.resolve();
+  assert.deepEqual(keyLog(), [
+    "MetaLeft+", "KeyA+",
+    "releaseAll",
+    "MetaLeft+", "MetaLeft-", "ControlLeft+", "ArrowLeft+", "ArrowLeft-", "ControlLeft-",
+  ]);
+
+  // 7) 豁免关闭时，ControlLeft + ArrowLeft 保持互换为 MetaLeft + ArrowLeft
+  input.shouldExemptCtrlArrowSwap = () => false;
+  down("ControlLeft");
+  down("ArrowLeft");
+  up("ArrowLeft");
+  up("ControlLeft");
+  await Promise.resolve();
+  assert.deepEqual(keyLog(), ["MetaLeft+", "ArrowLeft+", "ArrowLeft-", "MetaLeft-"]);
+
+  input.dispose();
+});
