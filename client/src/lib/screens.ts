@@ -12,6 +12,9 @@ export interface Rect {
   h: number;
 }
 
+export type LayoutTileMode = "fit" | "fitHeight";
+export type DisplayEdge = "left" | "right" | "top" | "bottom";
+
 type Placed = Pick<DisplayInfo, "x" | "y" | "width" | "height">;
 
 /** 两块有没有重叠（只碰到边不算） */
@@ -42,13 +45,23 @@ export function placeDisplays(ds: Placed[]): Rect[] {
 /**
  * 摆好的几块（`placed`，对方的像素）放进 `area`（设备像素；null = 原始大小：对方的一个像素是一个设备像素）里：
  * 整体等比缩放，每一块的边按缩放后的位置四舍五入到整数设备像素，相邻的两块正好接上、不留缝也不重叠。
+ * * `mode === "fit"`（默认）：整体完整放进 `area` 内；
+ * * `mode === "fitHeight"`：至少铺满 `area` 的高度（消除上下黑边），总宽度超出时横向滚动浏览。
  * 返回每一块（相对整体的左上角，设备像素）、整体的大小和缩放比例
  */
-export function layoutTiles(placed: Rect[], area: { w: number; h: number } | null): { tiles: Rect[]; w: number; h: number; scale: number } {
+export function layoutTiles(
+  placed: Rect[],
+  area: { w: number; h: number } | null,
+  mode: LayoutTileMode = "fit",
+): { tiles: Rect[]; w: number; h: number; scale: number } {
   if (placed.length === 0) return { tiles: [], w: 0, h: 0, scale: 1 };
   const bw = Math.max(...placed.map((r) => r.x + r.w));
   const bh = Math.max(...placed.map((r) => r.y + r.h));
-  const scale = area && area.w > 0 && area.h > 0 ? Math.min(area.w / bw, area.h / bh) : 1;
+  let scale = 1;
+  if (area && area.w > 0 && area.h > 0) {
+    const fit = Math.min(area.w / bw, area.h / bh);
+    scale = mode === "fitHeight" ? Math.max(fit, area.h / bh) : fit;
+  }
   const at = (v: number) => Math.round(v * scale);
   const tiles = placed.map((r) => {
     const x = at(r.x);
@@ -56,6 +69,51 @@ export function layoutTiles(placed: Rect[], area: { w: number; h: number } | nul
     return { x, y, w: Math.max(1, at(r.x + r.w) - x), h: Math.max(1, at(r.y + r.h) - y) };
   });
   return { tiles, w: Math.max(1, at(bw)), h: Math.max(1, at(bh)), scale };
+}
+
+/**
+ * 找当前显示器（`currentIndex`）在指定方向（`left`/`right`/`top`/`bottom`）上最近的相邻显示器序号：
+ * 先用 `placeDisplays` 归一化坐标；左右相邻要求垂直投影有重叠（> 0），上下相邻要求水平投影有重叠（> 0），
+ * 优先取边间距最小的显示器（并列时取重叠长度更大的）。该侧没有显示器时返回 null
+ */
+export function findAdjacentDisplay(
+  displays: Pick<DisplayInfo, "index" | "x" | "y" | "width" | "height">[],
+  currentIndex: number,
+  edge: DisplayEdge,
+): number | null {
+  const pos = displays.findIndex((d) => d.index === currentIndex);
+  if (pos < 0 || displays.length < 2) return null;
+  const placed = placeDisplays(displays);
+  const cur = placed[pos];
+  let bestIdx: number | null = null;
+  let bestGap = Infinity;
+  let bestOverlap = -1;
+  for (let i = 0; i < displays.length; i++) {
+    if (i === pos) continue;
+    const r = placed[i];
+    let gap: number;
+    let overlap: number;
+    if (edge === "left") {
+      gap = cur.x - (r.x + r.w);
+      overlap = Math.min(cur.y + cur.h, r.y + r.h) - Math.max(cur.y, r.y);
+    } else if (edge === "right") {
+      gap = r.x - (cur.x + cur.w);
+      overlap = Math.min(cur.y + cur.h, r.y + r.h) - Math.max(cur.y, r.y);
+    } else if (edge === "top") {
+      gap = cur.y - (r.y + r.h);
+      overlap = Math.min(cur.x + cur.w, r.x + r.w) - Math.max(cur.x, r.x);
+    } else {
+      gap = r.y - (cur.y + cur.h);
+      overlap = Math.min(cur.x + cur.w, r.x + r.w) - Math.max(cur.x, r.x);
+    }
+    if (overlap <= 0 || gap < 0) continue;
+    if (gap < bestGap || (gap === bestGap && overlap > bestOverlap)) {
+      bestGap = gap;
+      bestOverlap = overlap;
+      bestIdx = displays[i].index;
+    }
+  }
+  return bestIdx;
 }
 
 /**

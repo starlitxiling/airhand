@@ -1038,3 +1038,105 @@ test("Ctrl+方向键豁免仅在非 Mac 控制端连接 macOS 且开启 Ctrl/Com
   }
   macInput.dispose();
 });
+
+test("多屏增强：allDisplaysFit 铺满高度布局与 tileRects、edgeSwitch 偏好持久化、快捷键切屏与一键弹出副屏", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  const displays = [
+    { index: 0, name: "A", x: 0, y: 0, width: 1920, height: 1080, primary: true },
+    { index: 1, name: "B", x: 1920, y: 0, width: 1920, height: 1080, primary: false },
+  ];
+  const views = () => h.calls.filter((c) => c[0] === "view").map((c) => c[2]);
+  Object.assign(s, {
+    sid: 7, scaleMode: "fit", interactive: true, viewport: { w: 1920, h: 1080 },
+    hostEl: { getBoundingClientRect: () => ({ width: 1920, height: 1080 }) },
+    applyCursor() {}, releaseAll() {},
+  });
+  s.onEvent({
+    type: "hello", hostname: "mac", os: "macOS", version: "1", displays, current: 0, shown: [0], maxStreams: 4,
+    codecs: ["h264"], platform: "mac", touch: false, actions: [],
+  });
+
+  // 默认偏好：allDisplaysFit = "fit"，edgeSwitch = true，单屏无 tileRects
+  assert.equal(s.allDisplaysFit, "fit");
+  assert.equal(s.edgeSwitch, true);
+  assert.deepEqual(plain(s.tileRects), []);
+  assert.equal(s.panHeightActive, false);
+
+  s.setEdgeSwitch(false);
+  assert.equal(s.edgeSwitch, false);
+  s.setEdgeSwitch(true);
+  assert.equal(s.edgeSwitch, true);
+
+  // 开启全部显示器：fit 模式下两个 1080p 并排缩成 1920×540，tileRects 记录两块区域
+  s.setAllDisplays(true);
+  s.onEvent({ type: "displays", displays, current: 0, shown: [0, 1] });
+  s.frames = [{ w: 1920, h: 1080 }, { w: 1920, h: 1080 }];
+  s.layout();
+  assert.equal(s.panHeightActive, false);
+  assert.equal(s.screen.style.width, "1920px");
+  assert.equal(s.screen.style.height, "540px");
+  assert.deepEqual(plain(s.tileRects), [
+    { index: 0, left: 0, top: 0, width: 960, height: 540 },
+    { index: 1, left: 960, top: 0, width: 960, height: 540 },
+  ]);
+
+  // 切换为 panHeight：铺满 1080px 高度，总宽 3840px，panHeightActive=true，且向被控端请求 0（原分辨率）
+  s.setAllDisplaysFit("panHeight");
+  assert.equal(s.allDisplaysFit, "panHeight");
+  assert.equal(s.panHeightActive, true);
+  assert.equal(s.screen.style.width, "3840px");
+  assert.equal(s.screen.style.height, "1080px");
+  assert.deepEqual(plain(s.tileRects), [
+    { index: 0, left: 0, top: 0, width: 1920, height: 1080 },
+    { index: 1, left: 1920, top: 0, width: 1920, height: 1080 },
+  ]);
+  assert.deepEqual(views().at(-1), [{ display: 0, maxShort: 0 }, { display: 1, maxShort: 0 }]);
+
+  // 快捷键切屏（Ctrl+Alt+1 / 2 / 0 / `）与轻提示
+  const toasts: any[] = [];
+  s.onDisplayToast = (ev: any) => toasts.push(plain(ev));
+  const dummyScreen = { addEventListener() {}, focus() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }) };
+  const inp = s.newInput(dummyScreen, () => ({ x: 0, y: 0, stream: 0 }));
+
+  assert.equal(inp.onDisplayShortcut?.("all"), true);
+  assert.equal(s.allDisplays, false);
+  assert.deepEqual(toasts.at(-1), { kind: "all", on: false });
+
+  s.onEvent({ type: "displays", displays, current: 0, shown: [0] });
+  assert.deepEqual(plain(s.tileRects), []);
+  assert.equal(s.panHeightActive, false);
+
+  assert.equal(inp.onDisplayShortcut?.(1), true);
+  assert.equal(s.wantName, "B");
+  assert.deepEqual(toasts.at(-1), { kind: "display", index: 1 });
+
+  // 更新 currentDisplay=1 后按 cycle 轮切回显示器 0
+  s.onEvent({ type: "displays", displays, current: 1, shown: [1] });
+  assert.equal(inp.onDisplayShortcut?.("cycle"), true);
+  assert.equal(s.wantName, "A");
+  assert.deepEqual(toasts.at(-1), { kind: "display", index: 0 });
+
+  // 越界数字键（如第 5 块屏）返回 false，不吞键
+  assert.equal(inp.onDisplayShortcut?.(4), false);
+
+  // 单屏主机：所有快捷键均返回 false
+  s.onEvent({ type: "displays", displays: [displays[0]], current: 0, shown: [0] });
+  assert.equal(inp.onDisplayShortcut?.(0), false);
+  assert.equal(inp.onDisplayShortcut?.("all"), false);
+  assert.equal(inp.onDisplayShortcut?.("cycle"), false);
+
+  // popOutOthers：一键弹出非当前显示器并退出 allDisplays
+  s.onEvent({ type: "displays", displays, current: 0, shown: [0] });
+  s.allDisplays = true;
+  const poppedCalls: number[] = [];
+  s.popOut = (idx: number) => {
+    poppedCalls.push(idx);
+    return true;
+  };
+  assert.equal(s.popOutOthers(), 1);
+  assert.deepEqual(poppedCalls, [1]);
+  assert.equal(s.allDisplays, false);
+
+  inp.dispose();
+});

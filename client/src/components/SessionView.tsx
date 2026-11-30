@@ -5,6 +5,7 @@ import { type MsgKey, t, useT } from "../lib/i18n";
 import { fmtBytes, fmtSpeed, LocalFiles } from "../lib/files";
 import { errorText, noticeText, problemText, sessionStateText } from "../lib/messages";
 import { CODEC_LABEL } from "../lib/presets";
+import { findAdjacentDisplay, type DisplayEdge } from "../lib/screens";
 import type { RemoteSession } from "../lib/session";
 import { store, useSession, useSessionTitle, useStore } from "../lib/store";
 import {
@@ -39,11 +40,34 @@ import { Popover } from "./Popover";
 import { QualityPanel, fmtKbps } from "./QualityPanel";
 
 /** 把会话的 canvas 挂到当前位置（同一时刻只会挂在一个地方） */
-export function CanvasHost({ s, interactive }: { s: RemoteSession; interactive: boolean }) {
-  const ref = useRef<HTMLDivElement>(null);
+export function CanvasHost({
+  s,
+  interactive,
+  hostRef,
+  overlays,
+  onScreensPointerMove,
+  onScreensPointerLeave,
+}: {
+  s: RemoteSession;
+  interactive: boolean;
+  hostRef?: RefObject<HTMLDivElement | null>;
+  overlays?: ReactNode;
+  onScreensPointerMove?: (e: React.PointerEvent<HTMLDivElement>) => void;
+  onScreensPointerLeave?: () => void;
+}) {
+  const localHostRef = useRef<HTMLDivElement | null>(null);
+  const mountRef = useRef<HTMLDivElement>(null);
+  const setHostEl = useCallback(
+    (el: HTMLDivElement | null) => {
+      localHostRef.current = el;
+      if (hostRef) hostRef.current = el;
+    },
+    [hostRef],
+  );
   useLayoutEffect(() => {
-    const el = ref.current!;
-    s.attach(el);
+    const host = localHostRef.current!;
+    const mount = mountRef.current!;
+    s.attach(host, mount);
     s.setInteractive(interactive);
     if (interactive) s.focus();
     return () => {
@@ -51,7 +75,21 @@ export function CanvasHost({ s, interactive }: { s: RemoteSession; interactive: 
       s.detach();
     };
   }, [s, interactive]);
-  return <div ref={ref} className={`canvas-host ${interactive && s.scaleMode === "native" ? "native" : ""}`} />;
+  return (
+    <div
+      ref={setHostEl}
+      className={`canvas-host ${interactive && s.scaleMode === "native" ? "native" : ""} ${interactive && s.panHeightActive ? "pan-height" : ""}`}
+    >
+      <div
+        ref={mountRef}
+        className="screens"
+        onPointerMove={onScreensPointerMove}
+        onPointerLeave={onScreensPointerLeave}
+      >
+        {overlays}
+      </div>
+    </div>
+  );
 }
 
 type Combo = { label: MsgKey; keys: string[] };
@@ -114,6 +152,18 @@ const LEAVE_TOP = 48;
  * （桌面版全屏时菜单栏不出现，见 src-tauri/src/fullscreen.rs）
  */
 const KEEP_NEAR = 32;
+/** 铺满高度模式：光标进入左右边缘这一比例区域时平滑横向平移 */
+const PAN_EDGE_FRACTION = 0.08;
+/** 铺满高度模式最大横向平移速度（px/s） */
+const PAN_MAX_SPEED_PX_S = 1400;
+/** 铺满高度模式底部滚动条高度（拖动滚动条时不触发边缘平移） */
+const PAN_SCROLLBAR_GUARD_PX = 14;
+/** 单屏边缘自动切屏：判定贴边的像素阈值 */
+const EDGE_SWITCH_PX = 4;
+/** 单屏边缘自动切屏：贴边停留触发时长（毫秒） */
+const EDGE_SWITCH_DWELL_MS = 200;
+/** 单屏边缘自动切屏：切换后的冷却时间（毫秒），避免来回抖动 */
+const EDGE_SWITCH_COOLDOWN_MS = 700;
 
 /**
  * 全屏时悬浮工具栏的显示 / 收起。不用 CSS :hover：macOS 的系统菜单栏盖住顶端时网页就不算悬停了，
@@ -172,6 +222,10 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const [waking, setWaking] = useState(false);
   /** 正在往画面上拖文件 */
   const [dropping, setDropping] = useState(false);
+  /** 多屏平铺时当前悬停的显示器序号 */
+  const [hoveredTile, setHoveredTile] = useState<number | null>(null);
+  /** 单屏边缘自动切屏时当前亮起的边缘指示 */
+  const [edgeHint, setEdgeHint] = useState<DisplayEdge | null>(null);
   // 对方要求配对码、或者对方的身份变了（要重新配对）时输入的配对码
   const [pairing, setPairing] = useState("");
   const needsPairing =
@@ -181,6 +235,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
       s.closedReason?.kind === "pairingUnavailable" ||
       s.closedReason?.kind === "hostKeyChanged");
   const toolbarRef = useRef<HTMLElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const canvasHostRef = useRef<HTMLDivElement | null>(null);
+  const edgeCooldownUntil = useRef(0);
   const revealed = useToolbarReveal(immersive, toolbarRef);
   // 菜单关掉后键盘回到远程画面（例如按 Esc 关掉画质面板后接着打字）
   const closeMenu = useCallback(() => {
@@ -241,8 +298,244 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const MouseIcon = MOUSE_ICONS[s.mouseMode];
   // 同时看着好几个显示器（多屏）
   const showingAll = s.allDisplays && s.shown.length > 1;
+  const panHeight = live && s.panHeightActive;
   const rtt = st.rttMs != null ? Math.round(st.rttMs) : null;
   const rttClass = rtt == null ? "" : rtt < 60 ? "good" : rtt < 150 ? "ok" : "bad";
+
+  // 快捷键切屏 / 开关全部显示器时的轻提示
+  useEffect(() => {
+    s.onDisplayToast = (ev) => {
+      if (ev.kind === "display") setToast(t("session.switchedDisplay", { n: ev.index + 1 }));
+      else setToast(ev.on ? t("session.allDisplaysOn") : t("session.allDisplaysOff"));
+    };
+    return () => {
+      s.onDisplayToast = null;
+    };
+  }, [s]);
+
+  useEffect(() => {
+    if (!showingAll) setHoveredTile(null);
+  }, [showingAll]);
+
+  // 铺满高度模式：光标靠近左右 8% 边缘时平滑横向平移（中间 84% 纹丝不动）
+  useEffect(() => {
+    if (!panHeight) return;
+    const scroller = canvasHostRef.current;
+    if (!scroller) return;
+    let speed = 0;
+    let rafId: number | null = null;
+    let lastTs = 0;
+
+    const stop = () => {
+      speed = 0;
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+    const tick = (ts: number) => {
+      if (speed === 0) {
+        rafId = null;
+        return;
+      }
+      const dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 0;
+      lastTs = ts;
+      if (dt > 0) scroller.scrollLeft += speed * dt;
+      rafId = requestAnimationFrame(tick);
+    };
+    const onMove = (e: PointerEvent) => {
+      if (s.pointerLocked || s.mouseMode === "game") {
+        stop();
+        return;
+      }
+      const r = scroller.getBoundingClientRect();
+      if (r.width <= 0) return;
+      // 正在拖动底部横向滚动条时不干预
+      if (e.buttons !== 0 && e.clientY >= r.bottom - PAN_SCROLLBAR_GUARD_PX) {
+        stop();
+        return;
+      }
+      const relX = (e.clientX - r.left) / r.width;
+      if (relX < PAN_EDGE_FRACTION) {
+        const ratio = (PAN_EDGE_FRACTION - Math.max(0, relX)) / PAN_EDGE_FRACTION;
+        speed = -ratio * PAN_MAX_SPEED_PX_S;
+      } else if (relX > 1 - PAN_EDGE_FRACTION) {
+        const ratio = (Math.min(1, relX) - (1 - PAN_EDGE_FRACTION)) / PAN_EDGE_FRACTION;
+        speed = ratio * PAN_MAX_SPEED_PX_S;
+      } else {
+        stop();
+        return;
+      }
+      if (rafId === null) {
+        lastTs = performance.now();
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    scroller.addEventListener("pointermove", onMove);
+    scroller.addEventListener("pointerleave", stop);
+    window.addEventListener("blur", stop);
+    return () => {
+      stop();
+      scroller.removeEventListener("pointermove", onMove);
+      scroller.removeEventListener("pointerleave", stop);
+      window.removeEventListener("blur", stop);
+    };
+  }, [s, panHeight]);
+
+  // 单屏边缘自动切屏：光标贴近有相邻显示器的边缘停留 200ms 后自动切换
+  const canEdgeSwitch =
+    !showingAll && s.displays.length > 1 && s.edgeSwitch && live && s.mouseMode !== "game" && !s.pointerLocked;
+  useEffect(() => {
+    if (!canEdgeSwitch) {
+      setEdgeHint(null);
+      return;
+    }
+    const stage = stageRef.current;
+    if (!stage) return;
+    let activeEdge: DisplayEdge | null = null;
+    let timer: number | undefined;
+
+    const cancel = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (activeEdge !== null) {
+        activeEdge = null;
+        setEdgeHint(null);
+      }
+    };
+    const detectEdge = (e: PointerEvent): { edge: DisplayEdge; neighbor: number } | null => {
+      const r = s.screen.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      const inY = e.clientY >= r.top - EDGE_SWITCH_PX && e.clientY <= r.bottom + EDGE_SWITCH_PX;
+      const inX = e.clientX >= r.left - EDGE_SWITCH_PX && e.clientX <= r.right + EDGE_SWITCH_PX;
+      const candidates: DisplayEdge[] = [];
+      if (inY && e.clientX <= r.left + EDGE_SWITCH_PX && e.clientX >= r.left - EDGE_SWITCH_PX) candidates.push("left");
+      if (inY && e.clientX >= r.right - EDGE_SWITCH_PX && e.clientX <= r.right + EDGE_SWITCH_PX) candidates.push("right");
+      if (inX && e.clientY <= r.top + EDGE_SWITCH_PX && e.clientY >= r.top - EDGE_SWITCH_PX) candidates.push("top");
+      if (inX && e.clientY >= r.bottom - EDGE_SWITCH_PX && e.clientY <= r.bottom + EDGE_SWITCH_PX) candidates.push("bottom");
+      for (const edge of candidates) {
+        const neighbor = findAdjacentDisplay(s.displays, s.currentDisplay, edge);
+        if (neighbor !== null && !s.isPopped(neighbor)) return { edge, neighbor };
+      }
+      return null;
+    };
+    const onMove = (e: PointerEvent) => {
+      if (e.buttons !== 0 || performance.now() < edgeCooldownUntil.current) {
+        cancel();
+        return;
+      }
+      const hit = detectEdge(e);
+      if (!hit) {
+        cancel();
+        return;
+      }
+      if (hit.edge === activeEdge) return;
+      cancel();
+      activeEdge = hit.edge;
+      setEdgeHint(hit.edge);
+      const target = hit.neighbor;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        activeEdge = null;
+        setEdgeHint(null);
+        edgeCooldownUntil.current = performance.now() + EDGE_SWITCH_COOLDOWN_MS;
+        s.selectDisplay(target);
+        s.focus();
+        setToast(t("session.switchedDisplay", { n: target + 1 }));
+      }, EDGE_SWITCH_DWELL_MS);
+    };
+    stage.addEventListener("pointermove", onMove);
+    stage.addEventListener("pointerleave", cancel);
+    stage.addEventListener("pointerdown", cancel);
+    window.addEventListener("blur", cancel);
+    return () => {
+      cancel();
+      stage.removeEventListener("pointermove", onMove);
+      stage.removeEventListener("pointerleave", cancel);
+      stage.removeEventListener("pointerdown", cancel);
+      window.removeEventListener("blur", cancel);
+    };
+  }, [s, canEdgeSwitch, s.displays, s.currentDisplay]);
+
+  const quickDisplays =
+    s.displays.length <= 4
+      ? s.displays
+      : s.displays.slice(0, 3).some((d) => d.index === s.currentDisplay)
+        ? s.displays.slice(0, 4)
+        : [...s.displays.slice(0, 3), ...s.displays.filter((d) => d.index === s.currentDisplay)];
+  const canPopOutOthers = s.displays.some((d) => d.index !== s.currentDisplay && s.canPopOut(d.index));
+
+  const onScreensPointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!showingAll || s.tileRects.length <= 1) return;
+      const r = e.currentTarget.getBoundingClientRect();
+      const x = e.clientX - r.left;
+      const y = e.clientY - r.top;
+      let hit: number | null = null;
+      for (const tile of s.tileRects) {
+        if (x >= tile.left && x <= tile.left + tile.width && y >= tile.top && y <= tile.top + tile.height) {
+          hit = tile.index;
+          break;
+        }
+      }
+      setHoveredTile((cur) => (cur === hit ? cur : hit));
+    },
+    [showingAll, s.tileRects],
+  );
+  const onScreensPointerLeave = useCallback(() => setHoveredTile(null), []);
+
+  const tileOverlays =
+    live && showingAll && s.tileRects.length > 1 ? (
+      <div className="tile-overlays">
+        {s.tileRects.map((tile) => {
+          const canPop = s.canPopOut(tile.index);
+          const hovered = hoveredTile === tile.index;
+          return (
+            <div
+              key={tile.index}
+              className={`tile-frame ${hovered ? "hovered" : ""}`}
+              style={{ left: tile.left, top: tile.top, width: tile.width, height: tile.height }}
+            >
+              <div
+                className="tile-badge"
+                onPointerDown={(e) => e.stopPropagation()}
+                onPointerUp={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+              >
+                <span className="tile-label">{t("session.tileLabel", { n: tile.index + 1 })}</span>
+                <button
+                  type="button"
+                  className="tile-action"
+                  title={t("session.tileZoom", { n: tile.index + 1 })}
+                  onClick={() => {
+                    s.selectDisplay(tile.index);
+                    s.focus();
+                  }}
+                >
+                  <IconExpand size={12} />
+                </button>
+                {canPop && (
+                  <button
+                    type="button"
+                    className="tile-action"
+                    title={t("session.popOut")}
+                    onClick={() => {
+                      if (!s.popOut(tile.index)) setToast(t("session.popOutFailed"));
+                    }}
+                  >
+                    <IconPopOut size={12} />
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    ) : null;
 
   return (
     <div className={`session-view ${immersive ? "immersive" : ""}`}>
@@ -316,13 +609,71 @@ export function SessionView({ s }: { s: RemoteSession }) {
         <div className="tb-right">
           {s.displays.length > 1 && (
             <div className="menu-anchor">
-              <button className="tb-btn" onClick={() => toggleMenu("display")} title={t("session.switchDisplay")}>
-                <IconMonitor size={17} />
-                <span>
-                  {showingAll ? t("session.allDisplays") : t("session.display", { n: s.currentDisplay + 1 })}
+              <div className="display-pills" role="group" aria-label={t("session.switchDisplay")}>
+                <span className="dp-icon" aria-hidden>
+                  <IconMonitor size={15} />
                 </span>
-                <IconChevron size={14} />
-              </button>
+                {quickDisplays.map((d) => {
+                  const popped = s.isPopped(d.index);
+                  const active = !showingAll && !popped && d.index === s.currentDisplay;
+                  return (
+                    <button
+                      key={d.index}
+                      className={`dp-btn ${active ? "active" : ""} ${popped ? "popped" : ""}`}
+                      title={
+                        popped
+                          ? `${t("session.display", { n: d.index + 1 })} · ${t("session.inWindow")}`
+                          : `${t("session.display", { n: d.index + 1 })}${d.primary ? t("session.primary") : ""} (${d.width}×${d.height})`
+                      }
+                      onClick={() => {
+                        setMenu(null);
+                        if (popped) {
+                          s.focusPopout(d.index);
+                        } else {
+                          s.selectDisplay(d.index);
+                          s.focus();
+                        }
+                      }}
+                    >
+                      <span>{d.index + 1}</span>
+                      {popped && <span className="dp-pop-dot" />}
+                    </button>
+                  );
+                })}
+                {s.canShowAll && (
+                  <button
+                    className={`dp-btn dp-text ${showingAll ? "active" : ""}`}
+                    title={`${t("session.allDisplays")} (Ctrl+Alt+0)`}
+                    onClick={() => {
+                      setMenu(null);
+                      s.setAllDisplays(!showingAll);
+                      s.focus();
+                    }}
+                  >
+                    {t("session.allShort")}
+                  </button>
+                )}
+                {showingAll && s.scaleMode === "fit" && (
+                  <button
+                    className={`dp-btn dp-text ${s.allDisplaysFit === "panHeight" ? "active" : ""}`}
+                    title={t("session.panHeightHint")}
+                    onClick={() => {
+                      setMenu(null);
+                      s.setAllDisplaysFit(s.allDisplaysFit === "panHeight" ? "fit" : "panHeight");
+                      s.focus();
+                    }}
+                  >
+                    {s.allDisplaysFit === "panHeight" ? t("session.fitWindow") : t("session.panHeight")}
+                  </button>
+                )}
+                <button
+                  className={`dp-btn dp-more ${menu === "display" ? "on" : ""}`}
+                  title={t("session.switchDisplay")}
+                  onClick={() => toggleMenu("display")}
+                >
+                  <IconChevron size={13} />
+                </button>
+              </div>
               {menu === "display" && (
                 <Dropdown onClose={closeMenu} className="display-menu">
                   {s.displays.map((d) => {
@@ -373,9 +724,23 @@ export function SessionView({ s }: { s: RemoteSession }) {
                       </div>
                     );
                   })}
+                  {canPopOutOthers && (
+                    <button
+                      className="dd-item"
+                      onClick={() => {
+                        setMenu(null);
+                        if (s.popOutOthers() === 0) setToast(t("session.popOutFailed"));
+                      }}
+                    >
+                      <span className="dd-main">
+                        <IconPopOut size={15} />
+                        <span>{t("session.popOutOthers")}</span>
+                      </span>
+                    </button>
+                  )}
+                  <div className="dd-sep" />
                   {s.canShowAll && (
                     <>
-                      <div className="dd-sep" />
                       <label className="dd-item toggle">
                         <span>
                           {t("session.showAll")}
@@ -394,9 +759,40 @@ export function SessionView({ s }: { s: RemoteSession }) {
                           }}
                         />
                       </label>
-                      <div className="dd-foot muted small">{t("session.popOutHint")}</div>
+                      <label className="dd-item toggle">
+                        <span>
+                          {t("session.panHeightOption")}
+                          <span className="muted small block">{t("session.panHeightHint")}</span>
+                        </span>
+                        <input
+                          type="checkbox"
+                          className="switch"
+                          checked={s.allDisplaysFit === "panHeight"}
+                          onChange={(e) => {
+                            s.setAllDisplaysFit(e.target.checked ? "panHeight" : "fit");
+                            s.focus();
+                          }}
+                        />
+                      </label>
                     </>
                   )}
+                  <label className="dd-item toggle">
+                    <span>
+                      {t("session.edgeSwitch")}
+                      <span className="muted small block">{t("session.edgeSwitchHint")}</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      checked={s.edgeSwitch}
+                      onChange={(e) => {
+                        s.setEdgeSwitch(e.target.checked);
+                        s.focus();
+                      }}
+                    />
+                  </label>
+                  <div className="dd-sep" />
+                  <div className="dd-foot muted small">{t("session.displayShortcuts")}</div>
                 </Dropdown>
               )}
             </div>
@@ -679,7 +1075,8 @@ export function SessionView({ s }: { s: RemoteSession }) {
       </header>
 
       <div
-        className={`stage ${dropping ? "dropping" : ""}`}
+        ref={stageRef}
+        className={`stage ${dropping ? "dropping" : ""} ${panHeight ? "pan-height" : ""}`}
         // 拖到画面上的文件（文件夹也行）：放进对方的剪贴板，在对方那里粘贴（见 files.ts）。桌面版的窗口里拖放由 Tauri 接管
         onDragOver={(e) => {
           if (api.kind !== "web" || !live || !e.dataTransfer.types.includes("Files")) return;
@@ -698,7 +1095,15 @@ export function SessionView({ s }: { s: RemoteSession }) {
           if (files && s.offerFiles(files)) setToast(t("session.filesOffered"));
         }}
       >
-        <CanvasHost s={s} interactive={s.state === "live"} />
+        <CanvasHost
+          s={s}
+          interactive={s.state === "live"}
+          hostRef={canvasHostRef}
+          overlays={tileOverlays}
+          onScreensPointerMove={onScreensPointerMove}
+          onScreensPointerLeave={onScreensPointerLeave}
+        />
+        {edgeHint && <div className={`edge-switch-hint ${edgeHint}`} />}
         {dropping && <div className="drop-hint">{t("session.dropFiles")}</div>}
 
         {s.state !== "live" && (

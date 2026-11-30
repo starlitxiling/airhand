@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { hitTest, layoutTiles, placeDisplays } from "../src/lib/screens.ts";
+import { findAdjacentDisplay, hitTest, layoutTiles, placeDisplays } from "../src/lib/screens.ts";
 
 const d = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
 
@@ -52,4 +52,62 @@ test("指针落在哪一路画面上：里面就是它，缝里、外面时找�
   // 外面：最近的那一块的边上
   assert.deepEqual(hitTest(rects, -20, 120), { index: 0, x: 0, y: 1 });
   assert.equal(hitTest([], 0, 0), null);
+});
+
+test("layoutTiles fitHeight 模式：铺满容器高度并保留相邻拼接，不留上下黑边", () => {
+  const wide = placeDisplays([d(0, 0, 1920, 1080), d(1920, 0, 1920, 1080)]);
+  const fit = layoutTiles(wide, { w: 1920, h: 1080 }, "fit");
+  assert.equal(fit.w, 1920);
+  assert.equal(fit.h, 540);
+  assert.equal(fit.scale, 0.5);
+
+  const fitH = layoutTiles(wide, { w: 1920, h: 1080 }, "fitHeight");
+  assert.equal(fitH.scale, 1);
+  assert.equal(fitH.h, 1080);
+  assert.equal(fitH.w, 3840);
+  assert.equal(fitH.tiles[0].x + fitH.tiles[0].w, fitH.tiles[1].x);
+
+  // 竖排双屏：fit 已经铺满高度，fitHeight 保持一致
+  const tall = placeDisplays([d(0, 0, 1920, 1080), d(0, 1080, 1920, 1080)]);
+  const tallFit = layoutTiles(tall, { w: 1920, h: 1080 }, "fit");
+  const tallFitH = layoutTiles(tall, { w: 1920, h: 1080 }, "fitHeight");
+  assert.deepEqual(tallFitH, tallFit);
+});
+
+test("findAdjacentDisplay：支持左右、上下、带间距选最近邻，无重叠或外边界返回 null", () => {
+  const row = [
+    { index: 0, x: 0, y: 0, width: 1920, height: 1080 },
+    { index: 1, x: 2000, y: 100, width: 1920, height: 1080 },
+    { index: 2, x: 4000, y: 0, width: 1920, height: 1080 },
+  ];
+  assert.equal(findAdjacentDisplay(row, 0, "right"), 1, "同侧有多个显示器时选间距最近的");
+  assert.equal(findAdjacentDisplay(row, 0, "left"), null);
+  assert.equal(findAdjacentDisplay(row, 1, "left"), 0);
+  assert.equal(findAdjacentDisplay(row, 1, "right"), 2);
+  assert.equal(findAdjacentDisplay(row, 2, "right"), null);
+  assert.equal(findAdjacentDisplay(row, 1, "top"), null);
+  assert.equal(findAdjacentDisplay(row, 1, "bottom"), null);
+
+  // 上下排列（包含负坐标）
+  const stacked = [
+    { index: 0, x: 0, y: 0, width: 2560, height: 1440 },
+    { index: 1, x: 320, y: -1080, width: 1920, height: 1080 },
+  ];
+  assert.equal(findAdjacentDisplay(stacked, 0, "top"), 1);
+  assert.equal(findAdjacentDisplay(stacked, 0, "bottom"), null);
+  assert.equal(findAdjacentDisplay(stacked, 1, "bottom"), 0);
+  assert.equal(findAdjacentDisplay(stacked, 1, "top"), null);
+  assert.equal(findAdjacentDisplay(stacked, 1, "left"), null);
+
+  // 仅对角接触（投影重叠为 0）不算相邻
+  const diagonal = [
+    { index: 0, x: 0, y: 0, width: 1920, height: 1080 },
+    { index: 1, x: 1920, y: 1080, width: 1920, height: 1080 },
+  ];
+  assert.equal(findAdjacentDisplay(diagonal, 0, "right"), null);
+  assert.equal(findAdjacentDisplay(diagonal, 0, "bottom"), null);
+
+  // 单屏或不存在的序号
+  assert.equal(findAdjacentDisplay([row[0]], 0, "right"), null);
+  assert.equal(findAdjacentDisplay(row, 99, "right"), null);
 });

@@ -90,6 +90,17 @@ export function isLockShortcut(e: KeyboardEvent): boolean {
   return e.code === "KeyM" && e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey;
 }
 
+export type DisplayShortcutAction = "all" | "cycle" | number;
+
+/** 多屏切换快捷键：Ctrl+Alt+1~9 切到对应显示器，Ctrl+Alt+0 切换全部显示器，Ctrl+Alt+` 轮切 */
+export function displayShortcutAction(e: KeyboardEvent): DisplayShortcutAction | null {
+  if (!e.ctrlKey || !e.altKey || e.shiftKey || e.metaKey) return null;
+  if (e.code === "Digit0") return "all";
+  if (e.code === "Backquote") return "cycle";
+  if (/^Digit[1-9]$/.test(e.code)) return Number(e.code.slice(5)) - 1;
+  return null;
+}
+
 type Lockable = HTMLElement & { requestPointerLock(options?: { unadjustedMovement?: boolean }): Promise<void> | void };
 
 /** 指针（屏幕坐标）在第几路画面上、在它上面的归一化坐标（0..1） */
@@ -169,6 +180,8 @@ export class RemoteInput {
   onModeChange: (() => void) | null = null;
   /** 鼠标模式变了（工具栏、快捷键）：会话据此让对方画不画光标、记进我的设备 */
   onMouseMode: ((mode: MouseMode) => void) | null = null;
+  /** 多屏快捷键（Ctrl+Alt+1~9 / 0 / `）：返回 true 时拦下不发给对方，单屏返回 false 照常透传 */
+  onDisplayShortcut: ((action: DisplayShortcutAction) => boolean) | null = null;
   /**
    * 粘贴键先让浏览器触发 paste 事件（网页版：里面可能有这里复制的文件，见 files.ts），这个键等它处理完再发。
    * 不设置时粘贴键和别的键一样直接发（桌面版的剪贴板由 Rust 端自己同步）
@@ -583,6 +596,15 @@ export class RemoteInput {
         if (!e.repeat) this.toggleGame();
         this.swallowed.add(code);
         return;
+      }
+      const displayAction = displayShortcutAction(e);
+      if (displayAction !== null) {
+        if (e.repeat) {
+          if (this.swallowed.has(code)) return;
+        } else if (this.onDisplayShortcut?.(displayAction) === true) {
+          this.swallowed.add(code);
+          return;
+        }
       }
       // 锁定时的 Esc（全屏时浏览器不再用它解除锁定）：照常发给对方，按住够久就解除，松开之前不发自动重复
       if (code === "Escape" && (this.escHeld || this.locked)) {

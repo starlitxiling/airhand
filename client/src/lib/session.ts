@@ -45,7 +45,7 @@ import * as media from "./media";
 import { AudioOutput } from "./audio";
 import { MicCapture, type MicError } from "./mic";
 import { ConnectionAttempt } from "./connection-attempt";
-import { RemoteInput } from "./input";
+import { RemoteInput, type DisplayShortcutAction } from "./input";
 import type { AvSyncStats } from "./avsync";
 import { bestCodec, codecUsable } from "./codec";
 import type { MediaView } from "./console";
@@ -55,12 +55,22 @@ import { CODEC_LABEL } from "./presets";
 import { store } from "./store";
 import { fitSize, viewMaxShort } from "./fit";
 import { renderPlan, type Area, type EnhanceLevel } from "./enhance";
-import { hitTest, layoutTiles, placeDisplays, type Rect } from "./screens";
+import { hitTest, layoutTiles, placeDisplays, type LayoutTileMode, type Rect } from "./screens";
 import { Popout } from "./popout";
 
 /** waiting = 对方掉线了，等它重新上线（服务器会通知，见 hostOnline） */
 export type SessionState = "connecting" | "live" | "reconnecting" | "waiting" | "closed";
 export type ScaleMode = "fit" | "native";
+export type AllDisplaysFit = "fit" | "panHeight";
+export interface TileRect {
+  /** 对方显示器的序号（DisplayInfo.index） */
+  index: number;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+export type DisplayToastEvent = { kind: "display"; index: number } | { kind: "all"; on: boolean };
 
 export interface Stats {
   fps: number;
@@ -106,6 +116,25 @@ const GIVE_UP = new Set<Problem["kind"]>([
 const NO_SERVER = new Set<Problem["kind"]>(["notConnected", "serverLost", "serverUnreachable", "consoleLost"]);
 
 let nextId = 1;
+
+const ALL_DISPLAYS_FIT_KEY = "airhand:allDisplaysFit";
+const EDGE_SWITCH_KEY = "airhand:edgeSwitch";
+
+function readPref(key: string): string | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writePref(key: string, value: string) {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
+  } catch {
+    /* 隐私模式或无 DOM 测试环境可能不可写 localStorage */
+  }
+}
 
 /** 本机与被控端跨越 macOS ↔ Windows / Linux 时，可启用 Ctrl ↔ Command 互换 */
 export function isCrossPlatformMac(hostPlatform: Platform | null, localOs: Os = OS): boolean {
@@ -254,9 +283,18 @@ export class RemoteSession {
 
   // 布局
   private hostEl: HTMLElement | null = null;
+  private mountEl: HTMLElement | null = null;
   private resizeObs: ResizeObserver | null = null;
   /** 画面的显示区域（设备像素）；还没挂到页面上时为 null */
   private viewport: { w: number; h: number } | null = null;
+  /** 多屏平铺时每一路画面相对 `.remote-screen` 左上角的位置与大小（CSS 像素）；单屏时为空 */
+  tileRects: TileRect[] = [];
+  /** 多屏平铺且开启"铺满高度"并且画面总宽度超出容器宽度（需要水平平移） */
+  panHeightActive = false;
+  private _allDisplaysFit: AllDisplaysFit | undefined;
+  private _edgeSwitch: boolean | undefined;
+  /** 通过快捷键切屏或切换全部显示器时的轻提示回调 */
+  onDisplayToast: ((ev: DisplayToastEvent) => void) | null = null;
   /**
    * 最近告诉被控端的看哪几个显示器（view 命令的 streams，每一路带着按显示区域要的短边上限，见 updateView）；
    * 还没告诉过时为 null
@@ -371,6 +409,7 @@ export class RemoteSession {
       this.emit();
       this.onInputSettingsChange?.(this);
     };
+    input.onDisplayShortcut = (action) => this.handleDisplayShortcut(action);
     // 网页版：在画面上按粘贴键时，浏览器给的剪贴板里有这里复制的文件就先公告给对方（见 files.ts），粘贴键随后才发。
     // 桌面版的本机剪贴板由 Rust 端自己同步
     if (api.kind === "web") {
@@ -879,10 +918,11 @@ export class RemoteSession {
 
   // ───────────────────────── 布局 ─────────────────────────
 
-  attach(host: HTMLElement) {
+  attach(host: HTMLElement, mount: HTMLElement = host) {
     this.detach();
     this.hostEl = host;
-    host.appendChild(this.screen);
+    this.mountEl = mount;
+    mount.appendChild(this.screen);
     this.resizeObs = new ResizeObserver(() => this.layout());
     this.resizeObs.observe(host);
     this.layout();
@@ -891,13 +931,46 @@ export class RemoteSession {
   detach() {
     this.resizeObs?.disconnect();
     this.resizeObs = null;
-    if (this.hostEl && this.screen.parentElement === this.hostEl) this.hostEl.removeChild(this.screen);
+    if (this.mountEl && this.screen.parentElement === this.mountEl) this.mountEl.removeChild(this.screen);
+    this.mountEl = null;
     this.hostEl = null;
   }
 
   setScaleMode(m: ScaleMode) {
     this.scaleMode = m;
     this.layout();
+    this.emit();
+  }
+
+  /** 全部显示器模式的适应方式："fit" 整体缩进窗口，"panHeight" 铺满高度并左右平移 */
+  get allDisplaysFit(): AllDisplaysFit {
+    if (this._allDisplaysFit === undefined) {
+      this._allDisplaysFit = readPref(ALL_DISPLAYS_FIT_KEY) === "panHeight" ? "panHeight" : "fit";
+    }
+    return this._allDisplaysFit;
+  }
+
+  setAllDisplaysFit(mode: AllDisplaysFit) {
+    if (this.allDisplaysFit === mode) return;
+    this._allDisplaysFit = mode;
+    writePref(ALL_DISPLAYS_FIT_KEY, mode);
+    this.layout();
+    this.updateView(true);
+    this.emit();
+  }
+
+  /** 单屏模式下鼠标碰到有相邻显示器的边缘时是否自动切换显示器（默认开启） */
+  get edgeSwitch(): boolean {
+    if (this._edgeSwitch === undefined) {
+      this._edgeSwitch = readPref(EDGE_SWITCH_KEY) !== "false";
+    }
+    return this._edgeSwitch;
+  }
+
+  setEdgeSwitch(v: boolean) {
+    if (this.edgeSwitch === v) return;
+    this._edgeSwitch = v;
+    writePref(EDGE_SWITCH_KEY, String(v));
     this.emit();
   }
 
@@ -922,11 +995,16 @@ export class RemoteSession {
    * 放在弹出窗口里的各自在自己的窗口里摆（layoutPopout）
    */
   private layout() {
+    const prevTiles = this.tileRects ?? [];
+    const prevPan = Boolean(this.panHeightActive);
     const main = this.layoutMain();
     for (const d of this.popouts.values()) this.layoutPopout(d);
     if (!main && !this.popouts.size) return;
     this.applyCursor();
     this.updateView();
+    if (prevPan !== Boolean(this.panHeightActive) || !sameTileRects(prevTiles, this.tileRects ?? [])) {
+      this.emit();
+    }
   }
 
   /** 摆好主窗口里的那几路画面。画面不在页面上（例如切到了别的标签）时什么也不做，返回 false */
@@ -941,6 +1019,9 @@ export class RemoteSession {
     const enhance = this.enhanceLevel;
     // 在主窗口里的是第几路；每一路占的那一块（设备像素，相对整个画面的左上角）、整个画面的大小，以及要不要对齐到设备像素
     const main = this.mainStreams;
+    const showingAll = this.allDisplays && main.length > 1;
+    const tileMode: LayoutTileMode =
+      this.interactive && showingAll && !this.nativeScale && this.allDisplaysFit === "panHeight" ? "fitHeight" : "fit";
     let tiles: Rect[] = [];
     let box = { w: 0, h: 0 };
     // 好几路时每一块都在整数设备像素上：整个画面对齐了，1:1 显示的那几路就不会发虚
@@ -955,13 +1036,14 @@ export class RemoteSession {
       snap = size.exact || renderPlan(fw, fh, area, enhance).enhance;
       this.sendLayout(m, area, enhance);
     } else if (main.length > 1) {
-      const placed = layoutTiles(placeDisplays(main.map((i) => this.displays[this.shown[i]])), area);
+      const placed = layoutTiles(placeDisplays(main.map((i) => this.displays[this.shown[i]])), area, tileMode);
       tiles = placed.tiles;
       box = placed;
     }
     const ss = this.screen.style;
     ss.width = `${box.w / dpr}px`;
     ss.height = `${box.h / dpr}px`;
+    const nextTiles: TileRect[] = [];
     this.canvases.forEach((c, i) => {
       // 在弹出窗口里：在那边摆
       if (this.canvasHome[i]) return;
@@ -980,11 +1062,21 @@ export class RemoteSession {
         size = fitSize(fw, fh, tile.w, tile.h);
         this.sendLayout(i, area ? { w: tile.w, h: tile.h } : null, enhance);
       }
-      st.left = `${(tile.x + Math.floor((tile.w - size.w) / 2)) / dpr}px`;
-      st.top = `${(tile.y + Math.floor((tile.h - size.h) / 2)) / dpr}px`;
-      st.width = `${size.w / dpr}px`;
-      st.height = `${size.h / dpr}px`;
+      const left = (tile.x + Math.floor((tile.w - size.w) / 2)) / dpr;
+      const top = (tile.y + Math.floor((tile.h - size.h) / 2)) / dpr;
+      const width = size.w / dpr;
+      const height = size.h / dpr;
+      st.left = `${left}px`;
+      st.top = `${top}px`;
+      st.width = `${width}px`;
+      st.height = `${height}px`;
+      if (showingAll) {
+        const disp = this.displays[this.shown[i]];
+        nextTiles.push({ index: disp?.index ?? this.shown[i], left, top, width, height });
+      }
     });
+    this.tileRects = nextTiles;
+    this.panHeightActive = tileMode === "fitHeight" && !!area && box.w > area.w;
     ss.left = ss.top = "";
     if (snap && !this.nativeScale) {
       // 1:1 显示时左上角要落在整数设备像素上：差半个像素浏览器也会插值，文字又糊了
@@ -1166,7 +1258,9 @@ export class RemoteSession {
     if (vp && !this.nativeScale && infos.length === 1) {
       limits[main[0]] = viewMaxShort(infos[0].width, infos[0].height, vp.w, vp.h);
     } else if (vp && !this.nativeScale && infos.length > 1) {
-      const { tiles } = layoutTiles(placeDisplays(infos), vp);
+      const tileMode: LayoutTileMode =
+        this.interactive && this.allDisplays && this.allDisplaysFit === "panHeight" ? "fitHeight" : "fit";
+      const { tiles } = layoutTiles(placeDisplays(infos), vp, tileMode);
       infos.forEach((d, j) => (limits[main[j]] = viewMaxShort(d.width, d.height, tiles[j].w, tiles[j].h)));
     }
     ds.forEach((display, k) => {
@@ -1478,6 +1572,56 @@ export class RemoteSession {
     this.allDisplays = on;
     this.updateView(true);
     this.emit();
+  }
+
+  /** 处理多屏快捷键（Ctrl+Alt+1~9 / 0 / `）；单屏或无对应显示器时返回 false 交还给被控端 */
+  private handleDisplayShortcut(action: DisplayShortcutAction): boolean {
+    if (this.displays.length <= 1) return false;
+    const showingAll = this.allDisplays && this.shown.length > 1;
+    if (action === "all") {
+      if (!this.canShowAll) return false;
+      const next = !showingAll;
+      this.setAllDisplays(next);
+      this.onDisplayToast?.({ kind: "all", on: next });
+      return true;
+    }
+    if (action === "cycle") {
+      const n = this.displays.length;
+      const curPos = this.displays.findIndex((d) => d.index === this.currentDisplay);
+      const start = curPos >= 0 ? curPos : 0;
+      for (let step = 1; step <= n; step++) {
+        const candidate = this.displays[(start + step) % n];
+        if (this.isPopped(candidate.index)) continue;
+        if (candidate.index === this.currentDisplay && !showingAll) continue;
+        this.selectDisplay(candidate.index);
+        this.onDisplayToast?.({ kind: "display", index: candidate.index });
+        return true;
+      }
+      return false;
+    }
+    const target = this.displays[action];
+    if (!target) return false;
+    if (this.isPopped(target.index)) {
+      this.focusPopout(target.index);
+    } else {
+      this.selectDisplay(target.index);
+    }
+    this.onDisplayToast?.({ kind: "display", index: target.index });
+    return true;
+  }
+
+  /** 把除当前主画面之外、所有可以弹出的副屏一键弹出到独立窗口，返回实际打开的个数 */
+  popOutOthers(): number {
+    let opened = 0;
+    for (const d of this.displays) {
+      if (d.index === this.currentDisplay) continue;
+      if (!this.canPopOut(d.index)) continue;
+      if (this.popOut(d.index)) opened++;
+    }
+    if (opened > 0 && this.allDisplays) {
+      this.setAllDisplays(false);
+    }
+    return opened;
   }
 
   // ───────────────────────── 弹出窗口（见 popout.ts） ─────────────────────────
@@ -1799,6 +1943,13 @@ interface CursorImage {
 
 function sameView(a: StreamView[], b: StreamView[]): boolean {
   return a.length === b.length && a.every((v, i) => v.display === b[i].display && v.maxShort === b[i].maxShort);
+}
+
+function sameTileRects(a: TileRect[], b: TileRect[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((t, i) => t.index === b[i].index && t.left === b[i].left && t.top === b[i].top && t.width === b[i].width && t.height === b[i].height)
+  );
 }
 
 function sameQuality(a: QualitySettings, b: QualitySettings): boolean {

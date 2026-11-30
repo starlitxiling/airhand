@@ -774,3 +774,60 @@ test("Win → Mac 开启 Ctrl/Command 互换时，纯 Ctrl+方向键豁免互换
 
   input.dispose();
 });
+
+test("多屏快捷键 Ctrl+Alt+1~9/0/`：命中处理时吞掉按下/重复/抬起，未命中时照常透传给远端", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const sent: string[] = [];
+  const actions: Array<"all" | "cycle" | number> = [];
+  const input = new RemoteInput(canvas, () => true, events => {
+    for (const e of events) if (e.type === "key") sent.push(`${e.code}${e.down ? "+" : "-"}`);
+  });
+  input.interactive = true;
+
+  let handle = true;
+  input.onDisplayShortcut = (action) => {
+    actions.push(action);
+    return handle;
+  };
+  const combo = (code: string, repeat = false, extra: Record<string, boolean> = {}) => ({
+    code,
+    ctrlKey: true,
+    altKey: true,
+    shiftKey: false,
+    metaKey: false,
+    repeat,
+    ...extra,
+  });
+
+  // 1) 多屏场景（回调返回 true）：Ctrl+Alt+1 / 2 / 0 / ` 被拦截，repeat 与 keyup 均不泄露到远端
+  for (const code of ["Digit1", "Digit2", "Digit0", "Backquote"]) {
+    fire("keydown", combo(code));
+    fire("keydown", combo(code, true));
+    fire("keyup", combo(code));
+  }
+  await Promise.resolve();
+  assert.deepEqual(actions.splice(0), [0, 1, "all", "cycle"]);
+  assert.deepEqual(sent.splice(0), []);
+
+  // 2) 带 Shift 或 Meta 时不触发显示器快捷键，照常发给远端
+  fire("keydown", combo("Digit1", false, { shiftKey: true }));
+  fire("keyup", combo("Digit1", false, { shiftKey: true }));
+  fire("keydown", combo("Digit0", false, { metaKey: true }));
+  fire("keyup", combo("Digit0", false, { metaKey: true }));
+  await Promise.resolve();
+  assert.deepEqual(actions.splice(0), []);
+  assert.deepEqual(sent.splice(0), ["Digit1+", "Digit1-", "Digit0+", "Digit0-"]);
+
+  // 3) 单屏或未命中场景（回调返回 false）：keydown / repeat / keyup 全部透传给远端
+  handle = false;
+  fire("keydown", combo("Digit1"));
+  fire("keydown", combo("Digit1", true));
+  fire("keyup", combo("Digit1"));
+  fire("keydown", combo("Backquote"));
+  fire("keyup", combo("Backquote"));
+  await Promise.resolve();
+  assert.deepEqual(actions.splice(0), [0, "cycle"]);
+  assert.deepEqual(sent.splice(0), ["Digit1+", "Digit1+", "Digit1-", "Backquote+", "Backquote-"]);
+
+  input.dispose();
+});
