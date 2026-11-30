@@ -263,6 +263,13 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::Audio { enabled } => Request::Audio(enabled),
         ControllerMsg::Mic { enabled } => Request::Mic(enabled),
         ControllerMsg::Privacy { enabled } => Request::Privacy(enabled),
+        ControllerMsg::Power { action } => {
+            if !action.is_known() {
+                return None;
+            }
+            Request::Power(action)
+        }
+        ControllerMsg::LockOnDisconnect { enabled } => Request::LockOnDisconnect(enabled),
         // 直连的回答交给直连任务，剪贴板里的文件交给 Files（都在读任务里）
         ControllerMsg::Direct(_) | ControllerMsg::Files(_) => return None,
     })
@@ -782,6 +789,22 @@ mod tests {
         assert_eq!(
             request(ControllerMsg::Privacy { enabled: false }),
             Some(Request::Privacy(false))
+        );
+        assert_eq!(
+            request(ControllerMsg::Power {
+                action: airhand_proto::session::PowerAction::Lock,
+            }),
+            Some(Request::Power(airhand_proto::session::PowerAction::Lock))
+        );
+        assert_eq!(
+            request(ControllerMsg::Power {
+                action: airhand_proto::session::PowerAction::Unknown(99),
+            }),
+            None
+        );
+        assert_eq!(
+            request(ControllerMsg::LockOnDisconnect { enabled: true }),
+            Some(Request::LockOnDisconnect(true))
         );
         let wild = QualitySettings {
             fps: 0,

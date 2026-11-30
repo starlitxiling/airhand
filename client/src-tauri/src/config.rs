@@ -1337,6 +1337,7 @@ mod tests {
             swap_ctrl_command: None,
             invert_scroll: None,
             auto_privacy: None,
+            lock_on_disconnect: None,
             host_key: None,
         }
     }

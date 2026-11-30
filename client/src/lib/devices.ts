@@ -28,6 +28,7 @@ export function remember(
     swapCtrlCommand?: boolean;
     invertScroll?: boolean;
     autoPrivacy?: boolean;
+    lockOnDisconnect?: boolean;
   },
   now: number,
 ): SavedDevice[] {
@@ -35,6 +36,7 @@ export function remember(
   const swapCtrlCommand = seen.swapCtrlCommand ?? old?.swapCtrlCommand;
   const invertScroll = seen.invertScroll ?? old?.invertScroll;
   const autoPrivacy = seen.autoPrivacy ?? old?.autoPrivacy;
+  const lockOnDisconnect = seen.lockOnDisconnect ?? old?.lockOnDisconnect;
   const d: SavedDevice = {
     code: seen.code,
     alias: old?.alias ?? null,
@@ -47,6 +49,7 @@ export function remember(
     ...(swapCtrlCommand !== undefined ? { swapCtrlCommand } : {}),
     ...(invertScroll !== undefined ? { invertScroll } : {}),
     ...(autoPrivacy !== undefined ? { autoPrivacy } : {}),
+    ...(lockOnDisconnect !== undefined ? { lockOnDisconnect } : {}),
     // 对方的公钥：连上时确认过的（第一次连上、或者用户信任了新的身份）代替旧的
     hostKey: seen.hostKey ?? old?.hostKey ?? null,
   };
@@ -57,7 +60,7 @@ export function remember(
 export function patchDevice(
   list: SavedDevice[],
   code: string,
-  patch: Partial<Pick<SavedDevice, "alias" | "quality" | "mouse" | "swapCtrlCommand" | "invertScroll" | "autoPrivacy">>,
+  patch: Partial<Pick<SavedDevice, "alias" | "quality" | "mouse" | "swapCtrlCommand" | "invertScroll" | "autoPrivacy" | "lockOnDisconnect">>,
 ) {
   if (!list.some((d) => d.code === code)) return list;
   return list.map((d) => (d.code === code ? { ...d, ...patch } : d));

@@ -11,8 +11,8 @@
 use airhand_link::controller::{Command, ConnectOptions};
 use airhand_proto::media::{self, AudioHeader, CursorSlot, CursorState, VideoHeader};
 use airhand_proto::session::{
-    Codec, CursorShape, CursorVisibility, InputEvent, MouseButton, QualitySettings, StreamView,
-    SystemAction, TouchPhase,
+    Codec, CursorShape, CursorVisibility, InputEvent, MouseButton, PowerAction, QualitySettings,
+    StreamView, SystemAction, TouchPhase,
 };
 use serde_json::{Value, json};
 
@@ -127,6 +127,20 @@ fn commands() -> Vec<(Value, Command)> {
         (
             json!({ "cmd": "privacy", "sid": 3, "enabled": true }),
             Command::Privacy {
+                sid: 3,
+                enabled: true,
+            },
+        ),
+        (
+            json!({ "cmd": "power", "sid": 3, "action": "lock" }),
+            Command::Power {
+                sid: 3,
+                action: PowerAction::Lock,
+            },
+        ),
+        (
+            json!({ "cmd": "lockOnDisconnect", "sid": 3, "enabled": true }),
+            Command::LockOnDisconnect {
                 sid: 3,
                 enabled: true,
             },

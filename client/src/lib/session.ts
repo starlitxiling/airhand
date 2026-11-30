@@ -33,6 +33,7 @@ import {
   type SessionEvent,
   type MicState,
   type Platform,
+  type PowerAction,
   type PrivacyState,
   type StreamView,
   type SystemAction,
@@ -187,6 +188,10 @@ export class RemoteSession {
   private autoPrivacyPref: boolean | undefined;
   /** 本次连接是否已处理过首次隐私屏状态（防止对方本机退出后在同一次会话内再次自动开启） */
   private autoPrivacyApplied = false;
+  /** 按设备记住的"断开后自动锁屏"偏好（undefined = 尚未显式设置，默认关闭） */
+  private lockOnDisconnectPref: boolean | undefined;
+  /** 本次连接是否已向被控端同步过断开后自动锁屏状态 */
+  private lockOnDisconnectSynced = false;
   onInputSettingsChange: ((s: RemoteSession) => void) | null = null;
 
   /** 变化计数，供 React useSyncExternalStore 使用 */
@@ -282,7 +287,10 @@ export class RemoteSession {
   constructor(
     code: string,
     settings: QualitySettings,
-    saved?: Pick<SavedDevice, "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand" | "invertScroll" | "autoPrivacy">,
+    saved?: Pick<
+      SavedDevice,
+      "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand" | "invertScroll" | "autoPrivacy" | "lockOnDisconnect"
+    >,
     pairing?: string | null,
   ) {
     this.code = code;
@@ -320,6 +328,7 @@ export class RemoteSession {
     this.swapCtrlCommandPref = typeof saved?.swapCtrlCommand === "boolean" ? saved.swapCtrlCommand : undefined;
     this.invertScrollPref = typeof saved?.invertScroll === "boolean" ? saved.invertScroll : undefined;
     this.autoPrivacyPref = typeof saved?.autoPrivacy === "boolean" ? saved.autoPrivacy : undefined;
+    this.lockOnDisconnectPref = typeof saved?.lockOnDisconnect === "boolean" ? saved.lockOnDisconnect : undefined;
     // 这台电脑上次用的鼠标模式（不算换：不用告诉谁）。之后用户换了（菜单、快捷键）：告诉对方画不画光标、记下来
     this.input.setMode(saved?.mouse ?? "auto", false);
     this.audio.onClock = (hostUs, localMs, appliedMs) => this.view.audioClock(hostUs, localMs, appliedMs);
@@ -413,6 +422,7 @@ export class RemoteSession {
     this.privacyState = null;
     this.privacyDetail = null;
     this.autoPrivacyApplied = false;
+    this.lockOnDisconnectSynced = false;
     this.attemptAt = performance.now();
     let info;
     // 开始时的画质、要不要声音、看哪几个显示器在端到端握手里就告诉对方：它一开始就按这个建编码器，
@@ -466,6 +476,7 @@ export class RemoteSession {
     this.applySyncState();
     this.syncAudio();
     this.applyAutoPrivacy();
+    this.syncLockOnDisconnect();
     this.emit();
     this.onConnected?.(this);
   }
@@ -519,6 +530,7 @@ export class RemoteSession {
     this.privacyState = null;
     this.privacyDetail = null;
     this.autoPrivacyApplied = false;
+    this.lockOnDisconnectSynced = false;
     this.syncAudio();
     this.syncMic();
     this.closedReason = reason;
@@ -604,6 +616,7 @@ export class RemoteSession {
     this.privacyState = null;
     this.privacyDetail = null;
     this.autoPrivacyApplied = false;
+    this.lockOnDisconnectSynced = false;
     this.state = "closed";
     this.audio.disable();
     this.syncMic();
@@ -636,6 +649,7 @@ export class RemoteSession {
         this.fitCodec();
         this.layout();
         this.updateView();
+        this.syncLockOnDisconnect();
         break;
       case "displays":
         this.setShown(ev.displays, ev.current, ev.shown);
@@ -711,6 +725,7 @@ export class RemoteSession {
         this.privacyState = null;
         this.privacyDetail = null;
         this.autoPrivacyApplied = false;
+        this.lockOnDisconnectSynced = false;
         if (ev.retry) {
           this.scheduleRetry(ev.reason);
         } else {
@@ -1242,6 +1257,50 @@ export class RemoteSession {
   setAutoPrivacy(enabled: boolean) {
     if (this.autoPrivacy === enabled) return;
     this.autoPrivacyPref = enabled;
+    this.onInputSettingsChange?.(this);
+    this.emit();
+  }
+
+  /** 发送远程电源操作（锁屏 / 睡眠 / 重启 / 关机；仅桌面端有效） */
+  sendPower(action: PowerAction) {
+    if (this.sid === null || this.disposed || this.hostPlatform === "android") return;
+    this.command({ cmd: "power", sid: this.sid, action });
+  }
+
+  /** 会话进入 live 且 sid 就绪时，若本设备开启了"断开后自动锁屏"则告知被控端一次 */
+  private syncLockOnDisconnect() {
+    if (
+      this.lockOnDisconnectSynced ||
+      this.sid === null ||
+      this.disposed ||
+      this.hostPlatform === null ||
+      this.hostPlatform === "android"
+    ) {
+      return;
+    }
+    this.lockOnDisconnectSynced = true;
+    if (this.lockOnDisconnect) {
+      this.command({ cmd: "lockOnDisconnect", sid: this.sid, enabled: true });
+    }
+  }
+
+  /** 断开连接时是否自动锁定远程电脑（默认关闭，按设备记住） */
+  get lockOnDisconnect(): boolean {
+    return this.lockOnDisconnectPref ?? false;
+  }
+
+  /** 已显式保存或修改的断开后自动锁屏偏好（未设置过时为 undefined，不写入设备配置） */
+  get lockOnDisconnectPreference(): boolean | undefined {
+    return this.lockOnDisconnectPref;
+  }
+
+  setLockOnDisconnect(enabled: boolean) {
+    if (this.hostPlatform === "android" || this.lockOnDisconnect === enabled) return;
+    this.lockOnDisconnectPref = enabled;
+    if (this.sid !== null && !this.disposed) {
+      this.lockOnDisconnectSynced = true;
+      this.command({ cmd: "lockOnDisconnect", sid: this.sid, enabled });
+    }
     this.onInputSettingsChange?.(this);
     this.emit();
   }

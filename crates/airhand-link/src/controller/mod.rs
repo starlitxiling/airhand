@@ -75,7 +75,7 @@ use airhand_proto::framing;
 use airhand_proto::handshake::SEAL_OVERHEAD;
 use airhand_proto::media;
 use airhand_proto::session::{
-    ControllerMsg, InputEvent, MAX_CLIPBOARD_TEXT, QualitySettings, StreamView,
+    ControllerMsg, InputEvent, MAX_CLIPBOARD_TEXT, PowerAction, QualitySettings, StreamView,
 };
 use airhand_proto::signal::{ClientMsg, ResumeToken, ServerMsg, SessionGrant, connect_outcome};
 use airhand_proto::{MAX_SIGNAL_MSG, Role};
@@ -215,6 +215,16 @@ pub enum Command {
         sid: u32,
         enabled: bool,
     },
+    /// 远程电源操作（锁屏 / 睡眠 / 重启 / 关机）
+    Power {
+        sid: u32,
+        action: PowerAction,
+    },
+    /// 断开会话时自动锁屏开关
+    LockOnDisconnect {
+        sid: u32,
+        enabled: bool,
+    },
     /// 把界面复制的文本发给被控端（网页版、Android：剪贴板由界面自己读）。走大块通道，网络慢、
     /// 前面还排着好几次没发完时丢掉这一次
     Clipboard {
@@ -256,6 +266,8 @@ impl Command {
             | Command::Audio { sid, .. }
             | Command::Mic { sid, .. }
             | Command::Privacy { sid, .. }
+            | Command::Power { sid, .. }
+            | Command::LockOnDisconnect { sid, .. }
             | Command::Clipboard { sid, .. }
             | Command::ClipboardSync { sid, .. }
             | Command::ClipboardCleared { sid }
@@ -613,6 +625,10 @@ impl ControllerService {
                 return s.tx.send(ControllerMsg::Mic { enabled });
             }
             Command::Privacy { sid, enabled } => (sid, ControllerMsg::Privacy { enabled }),
+            Command::Power { sid, action } => (sid, ControllerMsg::Power { action }),
+            Command::LockOnDisconnect { sid, enabled } => {
+                (sid, ControllerMsg::LockOnDisconnect { enabled })
+            }
             Command::Clipboard { sid, text } => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;

@@ -140,6 +140,7 @@ export function rememberSession(s: RemoteSession) {
     ...(s.swapCtrlCommandPreference !== undefined ? { swapCtrlCommand: s.swapCtrlCommandPreference } : {}),
     ...(s.invertScrollPreference !== undefined ? { invertScroll: s.invertScrollPreference } : {}),
     ...(s.autoPrivacyPreference !== undefined ? { autoPrivacy: s.autoPrivacyPreference } : {}),
+    ...(s.lockOnDisconnectPreference !== undefined ? { lockOnDisconnect: s.lockOnDisconnectPreference } : {}),
   };
   setDevices(devices.remember(store.get().devices, seen, Date.now()));
 }
@@ -157,6 +158,7 @@ function rememberInputSettings(s: RemoteSession) {
       ...(s.swapCtrlCommandPreference !== undefined ? { swapCtrlCommand: s.swapCtrlCommandPreference } : {}),
       ...(s.invertScrollPreference !== undefined ? { invertScroll: s.invertScrollPreference } : {}),
       ...(s.autoPrivacyPreference !== undefined ? { autoPrivacy: s.autoPrivacyPreference } : {}),
+      ...(s.lockOnDisconnectPreference !== undefined ? { lockOnDisconnect: s.lockOnDisconnectPreference } : {}),
     }),
   );
 }

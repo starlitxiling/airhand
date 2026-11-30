@@ -24,7 +24,9 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use airhand_proto::session::{ByeReason, HostMsg, InputEvent, QualitySettings, StreamView};
+use airhand_proto::session::{
+    ByeReason, HostMsg, InputEvent, PowerAction, QualitySettings, StreamView,
+};
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
@@ -153,6 +155,10 @@ pub enum Request {
     Mic(bool),
     /// 开启 / 关闭被控端隐私屏（防窥黑屏）
     Privacy(bool),
+    /// 执行远程电源操作（锁屏 / 睡眠 / 重启 / 关机）
+    Power(PowerAction),
+    /// 断开会话时自动锁屏开关
+    LockOnDisconnect(bool),
 }
 
 /// 控制端要看的显示器（[`Request::View`]）落到这台被控端上（`displays` 个显示器，最多同时发 `max` 路）：

@@ -166,6 +166,8 @@ export interface SavedDevice {
   invertScroll?: boolean;
   /** 连接上时是否自动开启防窥隐私屏；未设置时默认关闭 */
   autoPrivacy?: boolean;
+  /** 断开连接时是否自动锁定远程电脑；未设置时默认关闭 */
+  lockOnDisconnect?: boolean;
   /** 对方的端到端加密公钥（64 位十六进制，第一次连上时记下）：之后只认它 */
   hostKey: string | null;
 }
@@ -244,6 +246,9 @@ export type MicState = "unsupported" | "noDevice" | "ready" | "busy" | "failed" 
 
 /** 被控端防窥隐私屏状态（airhand_proto::session::PrivacyState） */
 export type PrivacyState = "unsupported" | "off" | "on" | "failed";
+
+/** 远程电源操作（airhand_proto::session::PowerAction） */
+export type PowerAction = "lock" | "sleep" | "reboot" | "shutdown";
 
 /** 系统操作（手机的导航键等），与 airhand_proto::session::SystemAction 对应 */
 export type SystemAction =
@@ -340,6 +345,10 @@ export type Command =
   | { cmd: "mic"; sid: number; enabled: boolean }
   /** 开启 / 关闭被控端的防窥隐私屏 */
   | { cmd: "privacy"; sid: number; enabled: boolean }
+  /** 远程电源操作（锁屏 / 睡眠 / 重启 / 关机） */
+  | { cmd: "power"; sid: number; action: PowerAction }
+  /** 断开连接时自动锁定远程电脑 */
+  | { cmd: "lockOnDisconnect"; sid: number; enabled: boolean }
   /** 把这里复制的文本发给被控端（网页版：浏览器自己读剪贴板） */
   | { cmd: "clipboard"; sid: number; text: string }
   /** 打开 / 关闭剪贴板同步 */

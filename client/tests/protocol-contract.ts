@@ -66,6 +66,16 @@ export const contract = {
       "sid": 3
     },
     {
+      "action": "lock",
+      "cmd": "power",
+      "sid": 3
+    },
+    {
+      "cmd": "lockOnDisconnect",
+      "enabled": true,
+      "sid": 3
+    },
+    {
       "cmd": "clipboard",
       "sid": 3,
       "text": "hi"

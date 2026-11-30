@@ -18,6 +18,7 @@
 //! 未设置时跨平台默认开启。
 //! `invert_scroll = true | false`：是否反转滚轮方向；未设置时跨平台（Mac ↔ Windows / Linux）默认开启。
 //! `auto_privacy = true | false`：连接上这台设备时是否自动开启防窥隐私屏；未设置时默认关闭。
+//! `lock_on_disconnect = true | false`：断开连接时是否自动锁定远程电脑；未设置时默认关闭。
 //!
 //! `host_key` 是那台电脑的端到端加密公钥（第一次连上时记下，见 `airhand_link::controller` 的"端到端加密"）：
 //! 之后只认它，对不上就警告。是公钥，不用加密。
@@ -84,6 +85,9 @@ pub struct Device {
     /// 连接上时是否自动开启防窥隐私屏（`None` 表示未显式设置，默认关闭）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_privacy: Option<bool>,
+    /// 断开连接时是否自动锁定远程电脑（`None` 表示未显式设置，默认关闭）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_on_disconnect: Option<bool>,
 }
 
 /// 认识的鼠标模式（自动是默认，不记）
@@ -189,6 +193,7 @@ fn from_table(t: &Table) -> Option<Device> {
         swap_ctrl_command: t.get("swap_ctrl_command").and_then(Item::as_bool),
         invert_scroll: t.get("invert_scroll").and_then(Item::as_bool),
         auto_privacy: t.get("auto_privacy").and_then(Item::as_bool),
+        lock_on_disconnect: t.get("lock_on_disconnect").and_then(Item::as_bool),
         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
     })
 }
@@ -291,6 +296,9 @@ pub fn to_table(d: &Device) -> Option<Table> {
     if let Some(auto_privacy) = d.auto_privacy {
         t["auto_privacy"] = toml_edit::value(auto_privacy);
     }
+    if let Some(lock_on_disconnect) = d.lock_on_disconnect {
+        t["lock_on_disconnect"] = toml_edit::value(lock_on_disconnect);
+    }
     if let Some(r) = &d.resume {
         t["resume"] = toml_edit::value(STANDARD.encode(r));
     }
@@ -388,6 +396,7 @@ mod tests {
             swap_ctrl_command: Some(true),
             invert_scroll: Some(true),
             auto_privacy: Some(true),
+            lock_on_disconnect: Some(true),
             host_key: Some("ab".repeat(32)),
         }
     }
@@ -424,6 +433,7 @@ mod tests {
             swap_ctrl_command: None,
             invert_scroll: None,
             auto_privacy: None,
+            lock_on_disconnect: None,
             last_used: 0,
             host_key: None,
             ..d.clone()
@@ -432,16 +442,19 @@ mod tests {
         assert!(!bare_table.contains_key("swap_ctrl_command"));
         assert!(!bare_table.contains_key("invert_scroll"));
         assert!(!bare_table.contains_key("auto_privacy"));
+        assert!(!bare_table.contains_key("lock_on_disconnect"));
         assert_eq!(from_table(&bare_table), Some(bare.clone()));
         let bare_json = serde_json::to_string(&bare).unwrap();
         assert!(!bare_json.contains("swapCtrlCommand"));
         assert!(!bare_json.contains("invertScroll"));
         assert!(!bare_json.contains("autoPrivacy"));
+        assert!(!bare_json.contains("lockOnDisconnect"));
         // 显式关闭（Some(false)）必须写进文件并原样读回，避免被跨平台默认开启覆盖
         let explicit_off = Device {
             swap_ctrl_command: Some(false),
             invert_scroll: Some(false),
             auto_privacy: Some(false),
+            lock_on_disconnect: Some(false),
             ..bare.clone()
         };
         let off_table = to_table(&explicit_off).unwrap();
@@ -457,14 +470,20 @@ mod tests {
             off_table.get("auto_privacy").and_then(Item::as_bool),
             Some(false)
         );
+        assert_eq!(
+            off_table.get("lock_on_disconnect").and_then(Item::as_bool),
+            Some(false)
+        );
         assert_eq!(from_table(&off_table), Some(explicit_off.clone()));
         let off_json = serde_json::to_string(&explicit_off).unwrap();
         assert!(off_json.contains("\"swapCtrlCommand\":false"));
         assert!(off_json.contains("\"invertScroll\":false"));
         assert!(off_json.contains("\"autoPrivacy\":false"));
+        assert!(off_json.contains("\"lockOnDisconnect\":false"));
         let on_json = serde_json::to_string(&d).unwrap();
         assert!(on_json.contains("\"invertScroll\":true"));
         assert!(on_json.contains("\"autoPrivacy\":true"));
+        assert!(on_json.contains("\"lockOnDisconnect\":true"));
         assert!(t.to_string().contains("mouse = \"game\""));
         // 自动（默认）和不认识的鼠标模式不写进文件，读回来是自动
         for m in ["auto", "warp"] {

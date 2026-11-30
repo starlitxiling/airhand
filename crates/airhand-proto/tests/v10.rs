@@ -202,6 +202,22 @@ fn session_messages_layout() {
     );
     golden(ControllerMsg::Privacy { enabled: true }, "820d81f5");
     golden(ControllerMsg::Privacy { enabled: false }, "820d81f4");
+    for (action, bytes) in [
+        (PowerAction::Lock, "820e8100"),
+        (PowerAction::Sleep, "820e8101"),
+        (PowerAction::Reboot, "820e8102"),
+        (PowerAction::Shutdown, "820e8103"),
+    ] {
+        golden(ControllerMsg::Power { action }, bytes);
+    }
+    golden(
+        ControllerMsg::LockOnDisconnect { enabled: true },
+        "820f81f5",
+    );
+    golden(
+        ControllerMsg::LockOnDisconnect { enabled: false },
+        "820f81f4",
+    );
     golden(
         HostMsg::Notice(Some(Notice::PrivacyLocalExit)),
         "820581820780",

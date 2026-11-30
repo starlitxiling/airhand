@@ -58,11 +58,30 @@ fn pipe_name(session: u32) -> String {
     format!(r"\\.\pipe\airhand-host-{session}")
 }
 
-/// 被控端 → 托盘
+/// 被控端 → 托盘的状态载荷
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStatus {
     pub host: HostStatus,
     pub autostart: bool,
+}
+
+/// 被控端 → 托盘
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ToTray {
+    Status(AgentStatus),
+    /// 请求交互用户会话里的托盘调用 `LockWorkStation()`（SYSTEM 服务进程直接调用可能失败）
+    LockWorkStation,
+}
+
+fn lock_bus() -> &'static tokio::sync::broadcast::Sender<()> {
+    static TX: std::sync::OnceLock<tokio::sync::broadcast::Sender<()>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| tokio::sync::broadcast::channel(8).0)
+}
+
+/// 通知已连接的交互用户托盘执行 `LockWorkStation()`；若当前有托盘在线并成功投递返回 `true`。
+pub fn request_lock_workstation() -> bool {
+    lock_bus().send(()).is_ok()
 }
 
 /// 托盘 → 被控端
@@ -213,6 +232,7 @@ async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Resu
     let mut lines = BufReader::new(r).lines();
     let mut hub_rx = hub.subscribe();
     let mut auto_rx = agent.autostart.subscribe();
+    let mut lock_rx = lock_bus().subscribe();
     let mut last: Option<AgentStatus> = None;
     loop {
         let status = AgentStatus {
@@ -220,12 +240,18 @@ async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Resu
             autostart: *auto_rx.borrow_and_update(),
         };
         if last.as_ref() != Some(&status) {
-            send_line(&mut w, &status).await?;
+            send_line(&mut w, &ToTray::Status(status.clone())).await?;
             last = Some(status);
         }
         tokio::select! {
             r = hub_rx.changed() => r?,
             r = auto_rx.changed() => r?,
+            r = lock_rx.recv() => match r {
+                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    send_line(&mut w, &ToTray::LockWorkStation).await?;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+            },
             line = lines.next_line() => {
                 let Some(line) = line? else { return Ok(()) };
                 match serde_json::from_str::<ToAgent>(&line) {
@@ -480,17 +506,25 @@ async fn talk(
         tokio::select! {
             line = lines.next_line() => {
                 let Some(line) = line? else { return Ok(()) };
-                let st: AgentStatus = serde_json::from_str(&line)?;
-                *seen_running = true;
-                hub.send_modify(|s| {
-                    s.host = st.host;
-                    s.service = Some(ServiceStatus {
-                        connected: true,
-                        running: true,
-                        elsewhere: false,
-                        autostart: st.autostart,
-                    });
-                });
+                match serde_json::from_str::<ToTray>(&line)? {
+                    ToTray::Status(st) => {
+                        *seen_running = true;
+                        hub.send_modify(|s| {
+                            s.host = st.host;
+                            s.service = Some(ServiceStatus {
+                                connected: true,
+                                running: true,
+                                elsewhere: false,
+                                autostart: st.autostart,
+                            });
+                        });
+                    }
+                    ToTray::LockWorkStation => {
+                        let _ = std::thread::Builder::new()
+                            .name("airhand-tray-lock".into())
+                            .spawn(crate::host::power::lock_workstation_local);
+                    }
+                }
             }
             msg = rx.recv() => {
                 let Some(msg) = msg else { return Ok(()) };
@@ -528,7 +562,7 @@ mod tests {
         };
         let (r, mut w) = tokio::io::split(pipe);
         let mut lines = BufReader::new(r).lines();
-        let mut next = async || -> AgentStatus {
+        let mut next = async || -> ToTray {
             let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
                 .await
                 .unwrap()
@@ -536,12 +570,20 @@ mod tests {
                 .unwrap();
             serde_json::from_str(&line).unwrap()
         };
-        let first = next().await;
+        let ToTray::Status(first) = next().await else {
+            panic!("expected initial AgentStatus");
+        };
         assert_eq!((first.host.code, first.host.controllers.len()), (None, 0));
         assert!(first.autostart);
 
         hub.send_modify(|s| s.host.code = Some(123_456));
-        assert_eq!(next().await.host.code, Some(123_456));
+        let ToTray::Status(updated) = next().await else {
+            panic!("expected updated AgentStatus");
+        };
+        assert_eq!(updated.host.code, Some(123_456));
+
+        assert!(request_lock_workstation());
+        assert_eq!(next().await, ToTray::LockWorkStation);
 
         send_line(&mut w, &ToAgent::NewCode).await.unwrap();
         let cmd = tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv())

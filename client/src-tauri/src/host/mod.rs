@@ -14,6 +14,7 @@ pub(crate) mod macos;
 pub(crate) mod mic;
 mod pace;
 mod pipeline;
+pub(crate) mod power;
 pub(crate) mod privacy;
 #[cfg(target_os = "macos")]
 pub(crate) mod sck;

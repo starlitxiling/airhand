@@ -64,7 +64,8 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
       command: async (c: any) => {
         calls.push(
           c.cmd === "settings" ? [c.cmd, c.sid, c.settings]
-          : c.cmd === "mic" || c.cmd === "privacy" ? [c.cmd, c.sid, c.enabled]
+          : c.cmd === "mic" || c.cmd === "privacy" || c.cmd === "lockOnDisconnect" ? [c.cmd, c.sid, c.enabled]
+          : c.cmd === "power" ? [c.cmd, c.sid, c.action]
           : c.cmd === "view" ? [c.cmd, c.sid, plain(c.streams)]
           : [c.cmd, c.sid],
         );
@@ -856,4 +857,91 @@ test("连接时自动开启隐私屏：默认关闭；开启后首次收到 off 
   // 后续本机退出同样不再重开
   h2.event({ type: "privacy", state: "off", detail: null });
   assert.deepEqual(cmds2(), [true]);
+});
+
+test("远程电源操作与断开后自动锁屏：按桌面端发送、重连自动同步一次、Android 忽略、支持早到 hello", async () => {
+  const h = sessionHarness(async () => granted);
+  const s = h.session;
+  let savedChanges = 0;
+  s.onInputSettingsChange = () => { savedChanges++; };
+  const powerCmds = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "power").map((c) => c[2]);
+  const lockCmds = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "lockOnDisconnect").map((c) => c[2]);
+
+  // 默认关闭；未连接时 sendPower 忽略
+  assert.equal(s.lockOnDisconnect, false);
+  assert.equal(s.lockOnDisconnectPreference, undefined);
+  s.sendPower("lock");
+  assert.deepEqual(powerCmds(), []);
+
+  // 连上桌面端（Windows）后：未开启 lockOnDisconnect 不发送同步命令
+  await s.start();
+  s.onEvent({
+    type: "hello", hostname: "pc", os: "Windows 11", version: "1",
+    displays: [], current: 0, shown: [], maxStreams: 1, codecs: ["h264"],
+    platform: "windows", touch: false, actions: [],
+  });
+  assert.deepEqual(lockCmds(), []);
+
+  // 立即发送电源操作
+  s.sendPower("lock");
+  s.sendPower("sleep");
+  s.sendPower("reboot");
+  s.sendPower("shutdown");
+  assert.deepEqual(powerCmds(), ["lock", "sleep", "reboot", "shutdown"]);
+
+  // 会话中切换断开后自动锁屏：立即通知对端并触发持久化
+  s.setLockOnDisconnect(true);
+  assert.equal(s.lockOnDisconnect, true);
+  assert.equal(s.lockOnDisconnectPreference, true);
+  assert.equal(savedChanges, 1);
+  assert.deepEqual(lockCmds(), [true]);
+
+  s.setLockOnDisconnect(false);
+  assert.equal(s.lockOnDisconnect, false);
+  assert.equal(s.lockOnDisconnectPreference, false);
+  assert.equal(savedChanges, 2);
+  assert.deepEqual(lockCmds(), [true, false]);
+
+  // 再开启后断开重连：重连进入 live 后自动补发一次 enabled=true
+  s.setLockOnDisconnect(true);
+  assert.deepEqual(lockCmds(), [true, false, true]);
+  s.onEvent({ type: "closed", reason: { kind: "hostEnded" }, retry: false });
+  await s.start();
+  s.onEvent({
+    type: "hello", hostname: "pc", os: "Windows 11", version: "1",
+    displays: [], current: 0, shown: [], maxStreams: 1, codecs: ["h264"],
+    platform: "windows", touch: false, actions: [],
+  });
+  assert.deepEqual(lockCmds(), [true, false, true, true]);
+
+  // 早到 hello（在 connect 返回 sid 之前到达）：拿到 sid 后自动同步一次
+  const h2 = sessionHarness();
+  const s2 = h2.session;
+  s2.lockOnDisconnectPref = true;
+  const lockCmds2 = () => h2.calls.filter((c) => Array.isArray(c) && c[0] === "lockOnDisconnect").map((c) => c[2]);
+  const connecting = s2.start();
+  h2.event({
+    type: "hello", hostname: "mac", os: "macOS 15", version: "1",
+    displays: [], current: 0, shown: [], maxStreams: 1, codecs: ["h264"],
+    platform: "mac", touch: false, actions: [],
+  });
+  assert.deepEqual(lockCmds2(), [], "拿到 sid 前不能发送");
+  h2.resolve();
+  await connecting;
+  assert.deepEqual(lockCmds2(), [true], "拿到 sid 后自动同步一次");
+
+  // Android 被控端：电源操作与断开自动锁屏全部忽略
+  const h3 = sessionHarness(async () => granted);
+  const s3 = h3.session;
+  s3.input = { mode: "auto", reset() {}, setMode() {} };
+  s3.lockOnDisconnectPref = true;
+  await s3.start();
+  s3.onEvent({
+    type: "hello", hostname: "phone", os: "Android 15", version: "1",
+    displays: [], current: 0, shown: [], maxStreams: 1, codecs: ["h264"],
+    platform: "android", touch: true, actions: [],
+  });
+  s3.sendPower("lock");
+  s3.setLockOnDisconnect(false);
+  assert.deepEqual(h3.calls.filter((c) => Array.isArray(c) && (c[0] === "power" || c[0] === "lockOnDisconnect")), []);
 });

@@ -1,6 +1,6 @@
 import { type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { closeTab, fmtCode, toggleFullscreen } from "../lib/actions";
-import { api, MOUSE_MODES, type MouseMode, type Platform } from "../lib/api";
+import { api, MOUSE_MODES, type MouseMode, type Platform, type PowerAction } from "../lib/api";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { LocalFiles } from "../lib/files";
 import { errorText, noticeText, problemText, sessionStateText } from "../lib/messages";
@@ -10,15 +10,18 @@ import { store, useSession, useSessionTitle, useStore } from "../lib/store";
 import {
   IconChevron,
   IconClipboard,
+  IconClose,
   IconCpu,
   IconExpand,
   IconEyeOff,
   IconFit,
   IconGamepad,
   IconKeyboard,
+  IconLock,
   IconMic,
   IconMicOff,
   IconMonitor,
+  IconMoon,
   IconMouse,
   IconPointer,
   IconPopIn,
@@ -95,7 +98,7 @@ const combosFor = (platform: Platform | null, os: string) => {
   return os === "" || /windows/i.test(os) ? WINDOWS_COMBOS : /^macos/i.test(os) ? MAC_COMBOS : LINUX_COMBOS;
 };
 
-type Menu = null | "quality" | "mouse" | "keys" | "display" | "clipboard" | "audio" | "mic" | "privacy" | "sessions";
+type Menu = null | "quality" | "mouse" | "keys" | "display" | "clipboard" | "audio" | "mic" | "privacy" | "power" | "sessions";
 
 /** 鼠标模式的图标（工具栏的鼠标按钮显示现在的） */
 const MOUSE_ICONS: Record<MouseMode, typeof IconMouse> = { auto: IconMouse, desktop: IconPointer, game: IconGamepad };
@@ -609,6 +612,20 @@ export function SessionView({ s }: { s: RemoteSession }) {
             </div>
           )}
           {s.hostPlatform !== "android" && (
+            // 远程电源操作（锁屏 / 睡眠 / 重启 / 关机）与断开后自动锁屏；手机端不显示
+            <div className="menu-anchor">
+              <button
+                className={`tb-btn icon ${menu === "power" ? "on" : ""}`}
+                title={t("session.power")}
+                onClick={() => toggleMenu("power")}
+              >
+                <IconLock size={17} />
+                {s.lockOnDisconnect && <span className="tb-dot" />}
+              </button>
+              {menu === "power" && <PowerMenu s={s} live={live} onClose={closeMenu} />}
+            </div>
+          )}
+          {s.hostPlatform !== "android" && (
             // 鼠标：自动 / 桌面 / 游戏（见 input.ts），还有画面里有光标时显不显示本机光标。手机是点触屏的，没有这些
             <div className="menu-anchor">
               <button
@@ -823,6 +840,96 @@ function MouseMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
       </label>
       <div className="dd-sep" />
       <div className="dd-foot muted small">{t("mouse.footer")}</div>
+    </Dropdown>
+  );
+}
+
+/** 远程电源菜单：锁屏、睡眠立即生效；重启和关机需要二次确认；支持断开后自动锁屏 */
+function PowerMenu({ s, live, onClose }: { s: RemoteSession; live: boolean; onClose: () => void }) {
+  const [confirm, setConfirm] = useState<"reboot" | "shutdown" | null>(null);
+  const run = (action: PowerAction) => {
+    s.sendPower(action);
+    onClose();
+  };
+  return (
+    <Dropdown onClose={onClose} className="mouse-menu">
+      <div className="dd-title pop-title">{t("power.title")}</div>
+      <button className="dd-item" disabled={!live} onClick={() => run("lock")}>
+        <span className="dd-main">
+          <IconLock size={16} />
+          <span>{t("power.lock")}</span>
+        </span>
+      </button>
+      <button className="dd-item" disabled={!live} onClick={() => run("sleep")}>
+        <span className="dd-main">
+          <IconMoon size={16} />
+          <span>{t("power.sleep")}</span>
+        </span>
+      </button>
+      <div className="dd-sep" />
+      {confirm === "reboot" ? (
+        <div className="dd-row">
+          <button
+            className="dd-item"
+            style={{ background: "var(--danger)", color: "#fff" }}
+            disabled={!live}
+            onClick={() => run("reboot")}
+          >
+            <span className="dd-main">
+              <IconRefresh size={16} />
+              <span>{t("power.confirmReboot")}</span>
+            </span>
+          </button>
+          <button className="dd-icon" title={t("confirm.cancel")} onClick={() => setConfirm(null)}>
+            <IconClose size={15} />
+          </button>
+        </div>
+      ) : (
+        <button className="dd-item" disabled={!live} onClick={() => setConfirm("reboot")}>
+          <span className="dd-main">
+            <IconRefresh size={16} />
+            <span>{t("power.reboot")}</span>
+          </span>
+        </button>
+      )}
+      {confirm === "shutdown" ? (
+        <div className="dd-row">
+          <button
+            className="dd-item"
+            style={{ background: "var(--danger)", color: "#fff" }}
+            disabled={!live}
+            onClick={() => run("shutdown")}
+          >
+            <span className="dd-main">
+              <IconPower size={16} />
+              <span>{t("power.confirmShutdown")}</span>
+            </span>
+          </button>
+          <button className="dd-icon" title={t("confirm.cancel")} onClick={() => setConfirm(null)}>
+            <IconClose size={15} />
+          </button>
+        </div>
+      ) : (
+        <button className="dd-item" disabled={!live} onClick={() => setConfirm("shutdown")}>
+          <span className="dd-main">
+            <IconPower size={16} />
+            <span>{t("power.shutdown")}</span>
+          </span>
+        </button>
+      )}
+      <div className="dd-sep" />
+      <label className="dd-item toggle">
+        <span>
+          {t("power.lockOnDisconnect")}
+          <span className="muted small block">{t("power.lockOnDisconnectHint")}</span>
+        </span>
+        <input
+          type="checkbox"
+          className="switch"
+          checked={s.lockOnDisconnect}
+          onChange={(e) => s.setLockOnDisconnect(e.target.checked)}
+        />
+      </label>
     </Dropdown>
   );
 }

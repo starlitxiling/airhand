@@ -574,6 +574,20 @@ impl Codec {
     }
 }
 
+open_enum! {
+    /// 控制端请求的远程电源操作。不认识的值（对方版本新增的）被控端忽略
+    pub enum PowerAction {
+        /// 锁屏
+        Lock = 0 => "lock",
+        /// 睡眠
+        Sleep = 1 => "sleep",
+        /// 重启
+        Reboot = 2 => "reboot",
+        /// 关机
+        Shutdown = 3 => "shutdown",
+    }
+}
+
 /// 控制端 → 被控端。变体的编号是线上的类型，不能改、不能复用。走哪条通道见模块说明
 #[derive(Encode, Decode, Debug, Clone)]
 pub enum ControllerMsg {
@@ -644,6 +658,18 @@ pub enum ControllerMsg {
         #[n(0)]
         enabled: bool,
     },
+    /// 请求被控端执行远程电源操作（锁屏 / 睡眠 / 重启 / 关机）
+    #[n(14)]
+    Power {
+        #[n(0)]
+        action: PowerAction,
+    },
+    /// 控制端断开会话时自动锁屏开关
+    #[n(15)]
+    LockOnDisconnect {
+        #[n(0)]
+        enabled: bool,
+    },
 }
 
 impl ControllerMsg {
@@ -660,7 +686,9 @@ impl ControllerMsg {
             | Self::Audio { .. }
             | Self::Direct(_)
             | Self::Mic { .. }
-            | Self::Privacy { .. } => SessionLane::Control,
+            | Self::Privacy { .. }
+            | Self::Power { .. }
+            | Self::LockOnDisconnect { .. } => SessionLane::Control,
         }
     }
 }
@@ -1161,7 +1189,10 @@ mod tests {
         );
         let exit = HostMsg::Notice(Some(Notice::PrivacyLocalExit));
         let back: HostMsg = minicbor::decode(&minicbor::to_vec(&exit).unwrap()).unwrap();
-        assert!(matches!(back, HostMsg::Notice(Some(Notice::PrivacyLocalExit))));
+        assert!(matches!(
+            back,
+            HostMsg::Notice(Some(Notice::PrivacyLocalExit))
+        ));
 
         // 按钮不认识的输入事件：解得出来，被控端不执行
         let e = InputEvent::MouseButton {

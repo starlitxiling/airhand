@@ -14,8 +14,8 @@ use airhand_link::host::{
 };
 use airhand_proto::MAX_STREAMS;
 use airhand_proto::session::{
-    DisplayInfo, HostHello, HostMsg, MicState, Notice, PrivacyState, QualitySettings, StreamView,
-    stricter_short,
+    DisplayInfo, HostHello, HostMsg, MicState, Notice, PowerAction, PrivacyState, QualitySettings,
+    StreamView, stricter_short,
 };
 use anyhow::Result;
 use bytes::Bytes;
@@ -181,6 +181,8 @@ struct Desktop {
     wake_guard: Option<super::desktop::DisplayWakeGuard>,
     mic: Mic,
     privacy: Privacy,
+    /// 控制端断开会话时自动锁屏（默认关闭，控制端开启后同步过来）
+    lock_on_disconnect: bool,
 }
 
 /// 被控端隐私屏（见 [`super::privacy`]）
@@ -288,6 +290,7 @@ impl Desktop {
                     local_exit_seq,
                 }
             },
+            lock_on_disconnect: false,
         }
     }
 
@@ -623,6 +626,25 @@ impl Platform for Desktop {
                 }
                 self.send_privacy(snap)?;
             }
+            Request::Power(action) => {
+                if let Err(e) = std::thread::Builder::new()
+                    .name("airhand-host-power".into())
+                    .spawn(move || super::power::execute(action))
+                {
+                    warn!(
+                        session_id = self.session_id,
+                        ?action,
+                        "can't spawn power action thread: {e}"
+                    );
+                }
+            }
+            Request::LockOnDisconnect(enabled) => {
+                info!(
+                    session_id = self.session_id,
+                    enabled, "lock on disconnect updated"
+                );
+                self.lock_on_disconnect = enabled;
+            }
         }
         Ok(())
     }
@@ -760,6 +782,38 @@ impl Platform for Desktop {
         #[cfg(windows)]
         {
             self.wake_guard = None;
+        }
+        if std::mem::take(&mut self.lock_on_disconnect) {
+            info!(
+                session_id = self.session_id,
+                "locking workstation on disconnect"
+            );
+            let _ = tokio::task::spawn_blocking(|| super::power::execute(PowerAction::Lock)).await;
+        }
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        if std::mem::take(&mut self.lock_on_disconnect) {
+            let release_privacy = self.privacy.lease.set_active(false);
+            let session_id = self.session_id;
+            info!(
+                session_id,
+                "locking workstation after unexpected session drop"
+            );
+            if let Err(e) = std::thread::Builder::new()
+                .name("airhand-host-lock-drop".into())
+                .spawn(move || {
+                    // 先撤下隐私屏再锁屏，避免锁屏界面被黑幕遮盖
+                    if release_privacy {
+                        privacy::set(session_id, false);
+                    }
+                    super::power::execute(PowerAction::Lock);
+                })
+            {
+                warn!(session_id, "can't spawn disconnect-lock thread: {e}");
+            }
         }
     }
 }
