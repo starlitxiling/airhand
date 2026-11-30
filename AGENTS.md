@@ -27,10 +27,11 @@ Always build and deploy macOS `Airhand.app` with `./scripts/build-macos-signed.s
 
 ## GitHub Actions CI & Releases
 
-`.github/workflows/build.yml` builds desktop packages for Windows x86_64 (`Airhand_*_x64-setup.exe`) and macOS arm64 (`.dmg` and `.app.tar.gz`) in parallel:
+`.github/workflows/build.yml` builds packages for Windows x86_64 (`Airhand_*_x64-setup.exe`), macOS arm64 (`.dmg` and `.app.tar.gz`), and Android arm64-v8a (`Airhand_*_arm64-v8a.apk`) in parallel:
 
-- **Tag push (`v*`)**: runs frontend tests (`npm test`), builds both platforms, uploads artifacts (`airhand-windows-x64`, `airhand-macos-arm64`), and publishes a GitHub Release attaching `.exe`, `.dmg`, and `.app.tar.gz`.
-- **Manual run (`workflow_dispatch`)**: builds and uploads both artifacts; set `create_release: true` (with optional `release_tag`) to also publish a GitHub Release.
+- **Tag push (`v*`)**: runs desktop frontend tests (`npm test`), builds all three platforms (`build-windows-x64`, `build-macos-arm64`, `build-android-arm64`), uploads artifacts (`airhand-windows-x64`, `airhand-macos-arm64`, `airhand-android-arm64`), and publishes a GitHub Release attaching `.exe`, `.dmg`, `.app.tar.gz`, and `.apk`.
+- **Manual run (`workflow_dispatch`)**: builds and uploads all three artifacts; set `create_release: true` (with optional `release_tag`) to also publish a GitHub Release.
+- **Android CI details (`build-android-arm64`)**: runs on `ubuntu-latest` with JDK 17, Gradle cache, Android SDK Platform 35, `build-tools;35.0.0`, `ndk;27.2.12479018`, Rust `aarch64-linux-android`, and `cargo-ndk`, invoking `./gradlew assembleRelease -Pairhand.abis=arm64-v8a` in `android/`.
 
 ### Repository Secrets (Optional — Never Commit to Git)
 
@@ -38,11 +39,15 @@ Because `origin` is a public fork, configure relay and signing values only via G
 
 | Secret | Purpose | When omitted |
 |---|---|---|
-| `AIRHAND_SERVER` | Built-in default relay `host:port` (UDP) | Unset during build; keeps default `127.0.0.1:4433` |
-| `AIRHAND_SERVER_FP` | Relay TLS SHA-256 certificate fingerprint (64 hex chars) | Unset during build; uses TOFU (`[server_trust]`) on first connection |
+| `AIRHAND_SERVER` | Built-in default relay `host:port` (UDP) for desktop & Android | Unset during build; keeps default `127.0.0.1:4433` |
+| `AIRHAND_SERVER_FP` | Relay TLS SHA-256 certificate fingerprint (64 hex chars) for desktop & Android | Unset during build; uses TOFU (`[server_trust]`) on first connection |
 | `MACOS_CERT_P12_BASE64` | Base64-encoded `.p12` of the persistent macOS signing identity | Keeps ad-hoc (`-`) signature |
 | `MACOS_CERT_P12_PASSWORD` | Password protecting `MACOS_CERT_P12_BASE64` (required if cert is set) | Keeps ad-hoc (`-`) signature |
 | `MACOS_SIGNING_IDENTITY` | Code signing identity name in the `.p12` | Defaults to `Airhand Local Dev` |
+| `ANDROID_KEYSTORE_BASE64` | Base64-encoded `.jks` / `.keystore` for persistent Android APK release signing (decoded to `$RUNNER_TEMP/airhand.jks` and cleaned up with `if: always()`) | Builds with Gradle's default debug keystore (installable, but use a persistent keystore for in-place upgrades) |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore password for `ANDROID_KEYSTORE_BASE64` (required when keystore is set) | Uses default debug signing |
+| `ANDROID_KEY_ALIAS` | Key alias inside `ANDROID_KEYSTORE_BASE64` (required when keystore is set) | Uses default debug signing |
+| `ANDROID_KEY_PASSWORD` | Key password for `ANDROID_KEY_ALIAS` (optional when keystore is set) | Falls back to `ANDROID_KEYSTORE_PASSWORD` in `android/app/build.gradle.kts` |
 
 To export the local macOS `Airhand Local Dev` identity and upload the macOS signing secrets safely (temp `.p12` files are overwritten and deleted on exit):
 

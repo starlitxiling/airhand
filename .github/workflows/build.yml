@@ -271,11 +271,151 @@ jobs:
             client/src-tauri/target/release/bundle/macos/*.app.tar.gz
           if-no-files-found: error
 
+  build-android-arm64:
+    name: Build Android arm64
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+
+      - name: Install Android SDK Platform 35, build-tools 35.0.0, and NDK 27.2.12479018
+        run: |
+          set -euo pipefail
+          ( set +o pipefail; yes | sdkmanager --licenses >/dev/null )
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+
+      - name: Setup Rust stable (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: android/native -> target
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install cargo-ndk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cargo binstall --no-confirm cargo-ndk || cargo install --locked cargo-ndk
+          cargo ndk --version
+
+      - name: Build Android arm64-v8a release APK
+        working-directory: android
+        env:
+          SECRET_AIRHAND_SERVER: ${{ secrets.AIRHAND_SERVER }}
+          SECRET_AIRHAND_SERVER_FP: ${{ secrets.AIRHAND_SERVER_FP }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # Keep AIRHAND_SERVER / AIRHAND_SERVER_FP unset when empty so Gradle
+          # preserves the built-in defaults (127.0.0.1:4433 and empty TOFU fingerprint).
+          unset AIRHAND_SERVER AIRHAND_SERVER_FP
+          unset AIRHAND_KEYSTORE AIRHAND_KEYSTORE_PASSWORD AIRHAND_KEY_ALIAS AIRHAND_KEY_PASSWORD
+
+          server="${SECRET_AIRHAND_SERVER:-}"
+          server="${server#"${server%%[![:space:]]*}"}"
+          server="${server%"${server##*[![:space:]]}"}"
+          fp="${SECRET_AIRHAND_SERVER_FP:-}"
+          fp="${fp#"${fp%%[![:space:]]*}"}"
+          fp="${fp%"${fp##*[![:space:]]}"}"
+          if [[ -n "$server" ]]; then
+            export AIRHAND_SERVER="$server"
+          fi
+          if [[ -n "$fp" ]]; then
+            export AIRHAND_SERVER_FP="$fp"
+          fi
+
+          keystore_b64="${ANDROID_KEYSTORE_BASE64:-}"
+          keystore_pass="${ANDROID_KEYSTORE_PASSWORD:-}"
+          key_alias="${ANDROID_KEY_ALIAS:-}"
+          key_alias="${key_alias#"${key_alias%%[![:space:]]*}"}"
+          key_alias="${key_alias%"${key_alias##*[![:space:]]}"}"
+          key_pass="${ANDROID_KEY_PASSWORD:-}"
+
+          if [[ -n "${keystore_b64//[[:space:]]/}" || -n "$keystore_pass" || -n "$key_alias" || -n "$key_pass" ]]; then
+            if [[ -z "${keystore_b64//[[:space:]]/}" || -z "$keystore_pass" || -z "$key_alias" ]]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS must all be set together for release signing." >&2
+              exit 1
+            fi
+            KEYSTORE_PATH="${RUNNER_TEMP}/airhand.jks"
+            (
+              umask 077
+              printf '%s' "$keystore_b64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
+            )
+            export AIRHAND_KEYSTORE="$KEYSTORE_PATH"
+            export AIRHAND_KEYSTORE_PASSWORD="$keystore_pass"
+            export AIRHAND_KEY_ALIAS="$key_alias"
+            if [[ -n "$key_pass" ]]; then
+              export AIRHAND_KEY_PASSWORD="$key_pass"
+            fi
+            echo "Release keystore configured for Android APK signing."
+          else
+            echo "Android release keystore secrets are not set; building with default debug signing."
+          fi
+
+          chmod +x gradlew
+          ./gradlew assembleRelease -Pairhand.abis=arm64-v8a
+
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/Airhand-*-release.apk)
+          if [[ ${#apks[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly 1 release APK matching Airhand-*-release.apk, found ${#apks[@]}." >&2
+            ls -la app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+          src_apk="${apks[0]}"
+          base="$(basename "$src_apk")"
+          version="${base#Airhand-}"
+          version="${version%-release.apk}"
+          rm -f app/build/outputs/apk/release/Airhand_*_arm64-v8a.apk
+          out_apk="app/build/outputs/apk/release/Airhand_${version}_arm64-v8a.apk"
+          cp -f "$src_apk" "$out_apk"
+          ls -lh "$out_apk"
+
+      - name: Clean up temporary Android signing keystore
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/airhand.jks"
+
+      - name: Upload Android arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: airhand-android-arm64
+          path: android/app/build/outputs/apk/release/Airhand_*_arm64-v8a.apk
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
     needs:
       - build-windows-x64
       - build-macos-arm64
+      - build-android-arm64
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release)
     steps:
@@ -292,14 +432,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          find release-assets -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.app.tar.gz' \) -exec cp -v {} dist/ \;
+          find release-assets -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.apk' \) -exec cp -v {} dist/ \;
           ls -lh dist/
           shopt -s nullglob
           exes=(dist/*.exe)
           dmgs=(dist/*.dmg)
           tars=(dist/*.app.tar.gz)
-          if [[ ${#exes[@]} -eq 0 || ${#dmgs[@]} -eq 0 || ${#tars[@]} -eq 0 ]]; then
-            echo "::error::Missing expected release assets (exe=${#exes[@]}, dmg=${#dmgs[@]}, tar.gz=${#tars[@]})" >&2
+          apks=(dist/*.apk)
+          if [[ ${#exes[@]} -eq 0 || ${#dmgs[@]} -eq 0 || ${#tars[@]} -eq 0 || ${#apks[@]} -eq 0 ]]; then
+            echo "::error::Missing expected release assets (exe=${#exes[@]}, dmg=${#dmgs[@]}, tar.gz=${#tars[@]}, apk=${#apks[@]})" >&2
             exit 1
           fi
 
@@ -331,3 +472,4 @@ jobs:
             dist/*.exe
             dist/*.dmg
             dist/*.app.tar.gz
+            dist/*.apk
