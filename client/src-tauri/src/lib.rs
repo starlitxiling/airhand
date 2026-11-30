@@ -25,6 +25,8 @@ mod fullscreen;
 pub mod host;
 #[cfg(target_os = "macos")]
 mod keygrab;
+#[cfg(windows)]
+mod keygrab_win;
 #[cfg(target_os = "macos")]
 mod login_item;
 mod popout;
@@ -356,6 +358,8 @@ fn on_console_destroyed(app: &AppHandle) {
         fullscreen::reset(app);
         show_in_dock(app, false);
     }
+    #[cfg(windows)]
+    keygrab_win::stop();
     let dirs: Vec<PathBuf> =
         std::mem::take(&mut *app.state::<AppState>().webview_dirs.lock().unwrap());
     for d in dirs {
@@ -668,9 +672,10 @@ async fn switch_to_host(app: AppHandle) -> Result<(), Problem> {
         .map_err(Problem::failed)
 }
 
-/// macOS 控制端：远程画面激活时通过 CGEventTap 拦截 Ctrl+方向键（切换桌面/调度中心）并转发给远端
+/// 控制端系统快捷键拦截：远程画面激活时在 macOS（`CGEventTap`）拦截 Ctrl+方向键 / Cmd+W/Q/H/M，
+/// 在 Windows（`WH_KEYBOARD_LL`）拦截 Win+方向键并转发给远端
 #[tauri::command]
-#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(unused_variables))]
 fn set_mac_shortcut_capture(app: AppHandle, active: bool) {
     #[cfg(target_os = "macos")]
     {
@@ -681,6 +686,16 @@ fn set_mac_shortcut_capture(app: AppHandle, active: bool) {
             keygrab::set_window_focused(CONSOLE, true);
         }
         keygrab::set_frontend_active(&app, active);
+    }
+    #[cfg(windows)]
+    {
+        if active
+            && let Some(w) = app.get_webview_window(CONSOLE)
+            && w.is_focused().unwrap_or(false)
+        {
+            keygrab_win::set_window_focused(CONSOLE, true);
+        }
+        keygrab_win::set_frontend_active(&app, active);
     }
 }
 
@@ -816,6 +831,10 @@ pub fn run() {
             if let WindowEvent::Focused(focused) = event {
                 keygrab::set_window_focused(window.label(), *focused);
             }
+            #[cfg(windows)]
+            if let WindowEvent::Focused(focused) = event {
+                keygrab_win::set_window_focused(window.label(), *focused);
+            }
             if window.label() == CONSOLE && matches!(event, WindowEvent::Destroyed) {
                 on_console_destroyed(window.app_handle());
             }
@@ -841,6 +860,8 @@ pub fn run() {
             host::privacy::shutdown();
             #[cfg(target_os = "macos")]
             keygrab::stop();
+            #[cfg(windows)]
+            keygrab_win::stop();
             let state = app.state::<AppState>();
             {
                 let mut sv = state.services.lock().unwrap();
