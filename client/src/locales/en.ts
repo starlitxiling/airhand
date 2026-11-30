@@ -181,6 +181,9 @@ const en: Record<MsgKey, Msg> = {
   "session.avSyncHint": "Video waits for the sound. Good for watching videos, but input feels slower",
   "session.mic": "Microphone",
   "session.micOn": "Microphone (sending to the remote computer)",
+  "session.privacy": "Privacy screen (black out the remote display)",
+  "session.privacyOn": "Privacy screen on (click to turn off)",
+  "session.privacyFailed": "Privacy screen failed ({detail}), click to retry",
   "session.mouse": "Mouse: {mode}",
   "session.mouseLocked": "The mouse is locked to the picture. Hold Esc to free it",
   "session.clickToLock": "Click the picture to lock the mouse",
@@ -288,6 +291,7 @@ const en: Record<MsgKey, Msg> = {
       : p.input
         ? "The remote Mac hasn't allowed Airhand Accessibility, so its keyboard and mouse can't be controlled. Someone at that Mac needs to allow Airhand in System Settings → Privacy & Security → Accessibility"
         : "The remote Mac hasn't allowed Airhand Screen & System Audio Recording, so there's no picture or sound. Someone at that Mac needs to allow Airhand in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen Airhand",
+  "notice.privacyLocalExit": "Privacy screen was turned off on the remote computer",
   "notice.h264Undecodable": "This computer can't decode the H.264 video",
   "notice.codecFallback": "This computer can't decode {codec} video. Switched to {to}",
   "notice.noOpus": "This computer can't decode Opus, so remote sound can't be played",

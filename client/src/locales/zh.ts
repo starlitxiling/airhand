@@ -188,6 +188,9 @@ export default {
   "session.avSyncHint": "画面等声音对齐，适合看视频；操作会变慢",
   "session.mic": "麦克风",
   "session.micOn": "麦克风（正在发给对方）",
+  "session.privacy": "防窥隐私屏（黑屏遮蔽对方显示器）",
+  "session.privacyOn": "防窥隐私屏已开启（点击关闭）",
+  "session.privacyFailed": "防窥隐私屏开启失败（{detail}），点击重试",
   "session.mouse": "鼠标：{mode}",
   "session.mouseLocked": "鼠标已锁定在画面上，长按 Esc 放开",
   "session.clickToLock": "点击画面锁定鼠标",
@@ -299,6 +302,7 @@ export default {
       : p.input
         ? "对方 Mac 没有允许 Airhand 使用“辅助功能”，不能操作键盘和鼠标。需要那台电脑的用户在“系统设置 → 隐私与安全性 → 辅助功能”里允许 Airhand"
         : "对方 Mac 没有允许 Airhand 使用“屏幕与系统录音”，看不到画面，也听不到声音。需要那台电脑的用户在“系统设置 → 隐私与安全性 → 屏幕与系统录音”里允许 Airhand，然后重新打开 Airhand",
+  "notice.privacyLocalExit": "对方本机已关闭防窥隐私屏",
   // 本机产生的提示
   "notice.h264Undecodable": "本机无法解码 H.264 画面",
   "notice.codecFallback": "本机无法解码 {codec} 画面，已改用 {to}",

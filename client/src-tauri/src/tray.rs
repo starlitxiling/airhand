@@ -298,6 +298,14 @@ fn host_items(app: &AppHandle, menu: &Menu<Wry>, st: &AppStatus) -> tauri::Resul
             )?)?;
             pairing_items(app, menu, st)?;
         }
+        if st.host.privacy_screen {
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+            menu.append(&item(
+                app,
+                "disable_privacy",
+                tr!("关闭隐私屏", "Disable privacy screen"),
+            )?)?;
+        }
         if !st.host.controllers.is_empty() {
             menu.append(&PredefinedMenuItem::separator(app)?)?;
             menu.append(&label(

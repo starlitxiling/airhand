@@ -137,7 +137,6 @@ impl SckCapturer {
     pub fn open(index: u8, fps: u8, max_short: u16, shows_cursor: bool) -> Result<Self> {
         macos::check_screen_permission()?;
         let display = macos::display(index)?;
-        let target = sck::shareable_display(display.id)?;
         let (w, h) = crate::host::encoder::target_size(display.width, display.height, max_short);
         let config = unsafe {
             let c = SCStreamConfiguration::new();
@@ -158,10 +157,9 @@ impl SckCapturer {
         };
         let inbox = Arc::new(Inbox::default());
         let (rx, stop) = (inbox.clone(), inbox.clone());
-        let stream = sck::Stream::start(
-            &target,
+        let stream = sck::Stream::start_video(
+            display.id,
             &config,
-            &[SCStreamOutputType::Screen],
             "app.airhand.capture",
             move |sb, kind| {
                 if kind != SCStreamOutputType::Screen

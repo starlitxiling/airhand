@@ -18,7 +18,7 @@ use crate::transport::write_lane;
 use airhand_proto::media::{self, VideoHeader};
 use airhand_proto::session::{
     ByeReason, Codec, ControllerDatagram, ControllerMsg, DirectOffer, DisplayInfo, HostMsg,
-    MicState, Notice, Platform, REPORT_EVERY, SystemAction, VideoReport,
+    MicState, Notice, Platform, PrivacyState, REPORT_EVERY, SystemAction, VideoReport,
 };
 use airhand_proto::{MAX_STREAMS, datagram};
 use anyhow::Result;
@@ -295,6 +295,12 @@ pub enum SessionEvent {
         state: MicState,
         detail: Option<String>,
     },
+    /// 被控端隐私屏（防窥黑屏）的状态：会话开始时一次，之后有变化再来。
+    /// 被控端不支持（版本旧）时不会有。`detail`：出错时给排查问题用的技术信息（英文）
+    Privacy {
+        state: PrivacyState,
+        detail: Option<String>,
+    },
     /// `retry=false` 表示对方主动断开，不应自动重连
     Closed { reason: Problem, retry: bool },
 }
@@ -325,6 +331,8 @@ pub enum NoticeView {
         screen: bool,
         input: bool,
     },
+    /// 被控端本机用户通过紧急退出方式（快捷键或托盘菜单）关闭了隐私屏
+    PrivacyLocalExit,
 }
 
 impl From<Notice> for NoticeView {
@@ -339,6 +347,7 @@ impl From<Notice> for NoticeView {
             Notice::MissingPermissions { screen, input } => {
                 NoticeView::MissingPermissions { screen, input }
             }
+            Notice::PrivacyLocalExit => NoticeView::PrivacyLocalExit,
         }
     }
 }
@@ -727,6 +736,15 @@ pub(super) async fn run(
                     };
                     let _ = out.event(SessionEvent::Mic { state, detail });
                 }
+                HostMsg::Privacy { state, detail } => {
+                    // 对方版本新增的状态：当作不支持
+                    let state = if state.is_known() {
+                        state
+                    } else {
+                        PrivacyState::Unsupported
+                    };
+                    let _ = out.event(SessionEvent::Privacy { state, detail });
+                }
             }
         }
         #[allow(unreachable_code)]
@@ -1037,6 +1055,29 @@ mod tests {
             })
             .unwrap(),
             json!({ "type": "mic", "state": "failed", "detail": "0x8889000A" })
+        );
+        assert_eq!(
+            serde_json::to_value(SessionEvent::Privacy {
+                state: PrivacyState::Off,
+                detail: None
+            })
+            .unwrap(),
+            json!({ "type": "privacy", "state": "off", "detail": null })
+        );
+        assert_eq!(
+            serde_json::to_value(SessionEvent::Privacy {
+                state: PrivacyState::Failed,
+                detail: Some("unsupported build".into())
+            })
+            .unwrap(),
+            json!({ "type": "privacy", "state": "failed", "detail": "unsupported build" })
+        );
+        assert_eq!(
+            serde_json::to_value(SessionEvent::Notice {
+                notice: Notice::PrivacyLocalExit.into(),
+            })
+            .unwrap(),
+            json!({ "type": "notice", "notice": { "kind": "privacyLocalExit" } })
         );
         let h = SessionEvent::Hello {
             hostname: "Pixel".into(),

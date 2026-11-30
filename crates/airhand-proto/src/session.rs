@@ -208,6 +208,29 @@ pub enum HostMsg {
     /// 不认识的（对方版本新增的）是 `None`：跳过
     #[n(13)]
     Files(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<FileMsg>),
+    /// 被控端隐私屏（防窥黑屏）的状态。Hello 之后发一次，之后有变化（开关、本机退出、失败）再发。
+    /// `detail`：出错时给排查问题用的技术信息（英文，同 [`Notice::CaptureFailed`]）
+    #[n(14)]
+    Privacy {
+        #[n(0)]
+        state: PrivacyState,
+        #[n(1)]
+        detail: Option<String>,
+    },
+}
+
+open_enum! {
+    /// 被控端隐私屏（防窥黑屏）的状态。不认识的值（对方版本新增的）控制端当作不支持
+    pub enum PrivacyState {
+        /// 这台被控端的平台或系统版本不支持（Linux、Android、Windows 10 2004 以下）
+        Unsupported = 0 => "unsupported",
+        /// 支持，当前未开启
+        Off = 1 => "off",
+        /// 当前已开启（本机物理屏幕黑屏，远端照常可见）
+        On = 2 => "on",
+        /// 开启失败，`detail` 给出原因
+        Failed = 3 => "failed",
+    }
 }
 
 open_enum! {
@@ -263,7 +286,8 @@ impl HostMsg {
             | HostMsg::Cursor { .. }
             | HostMsg::Bye(_)
             | HostMsg::Direct(_)
-            | HostMsg::Mic { .. } => SessionLane::Control,
+            | HostMsg::Mic { .. }
+            | HostMsg::Privacy { .. } => SessionLane::Control,
         }
     }
 }
@@ -320,6 +344,9 @@ pub enum Notice {
         #[n(1)]
         input: bool,
     },
+    /// 被控端本机用户通过紧急退出方式（快捷键或托盘菜单）关闭了隐私屏
+    #[n(7)]
+    PrivacyLocalExit,
 }
 
 open_enum! {
@@ -611,6 +638,12 @@ pub enum ControllerMsg {
     /// 不认识的（对方版本新增的）是 `None`：跳过
     #[n(12)]
     Files(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<FileMsg>),
+    /// 开启 / 关闭被控端隐私屏（防窥黑屏）
+    #[n(13)]
+    Privacy {
+        #[n(0)]
+        enabled: bool,
+    },
 }
 
 impl ControllerMsg {
@@ -626,7 +659,8 @@ impl ControllerMsg {
             | Self::View { .. }
             | Self::Audio { .. }
             | Self::Direct(_)
-            | Self::Mic { .. } => SessionLane::Control,
+            | Self::Mic { .. }
+            | Self::Privacy { .. } => SessionLane::Control,
         }
     }
 }
@@ -1107,6 +1141,28 @@ mod tests {
             SessionLane::Control
         );
 
+        // 隐私屏的状态：新版本加的状态留着原值，控制端当作不支持
+        let privacy = HostMsg::Privacy {
+            state: PrivacyState::Unknown(9),
+            detail: None,
+        };
+        let back: HostMsg = minicbor::decode(&minicbor::to_vec(&privacy).unwrap()).unwrap();
+        assert!(matches!(
+            back,
+            HostMsg::Privacy {
+                state: PrivacyState::Unknown(9),
+                detail: None
+            }
+        ));
+        assert_eq!(back.lane(), SessionLane::Control);
+        assert_eq!(
+            ControllerMsg::Privacy { enabled: true }.lane(),
+            SessionLane::Control
+        );
+        let exit = HostMsg::Notice(Some(Notice::PrivacyLocalExit));
+        let back: HostMsg = minicbor::decode(&minicbor::to_vec(&exit).unwrap()).unwrap();
+        assert!(matches!(back, HostMsg::Notice(Some(Notice::PrivacyLocalExit))));
+
         // 按钮不认识的输入事件：解得出来，被控端不执行
         let e = InputEvent::MouseButton {
             button: MouseButton::Unknown(12),
@@ -1189,6 +1245,16 @@ mod tests {
         assert_eq!(
             serde_json::to_value([MicState::NoDevice, MicState::Ready]).unwrap(),
             json!(["noDevice", "ready"])
+        );
+        assert_eq!(
+            serde_json::to_value([
+                PrivacyState::Unsupported,
+                PrivacyState::Off,
+                PrivacyState::On,
+                PrivacyState::Failed,
+            ])
+            .unwrap(),
+            json!(["unsupported", "off", "on", "failed"])
         );
         assert_eq!(
             serde_json::to_value(StreamView {

@@ -123,6 +123,16 @@ impl Hosting {
             }),
         }
     }
+
+    fn disable_privacy(&self) {
+        match self {
+            Hosting::InProcess(_) => {
+                std::thread::spawn(host::privacy::disable_all_local);
+            }
+            #[cfg(windows)]
+            Hosting::Service(link) => link.send(winsvc::ipc::ToAgent::DisablePrivacyScreen),
+        }
+    }
 }
 
 // ───────────────────────────── 模式切换 ─────────────────────────────
@@ -343,6 +353,11 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
         "to_host" => set_mode(app, Mode::Host),
         "lang_zh" => set_lang(app, Lang::Zh),
         "lang_en" => set_lang(app, Lang::En),
+        "disable_privacy" => {
+            if let Some(h) = &app.state::<AppState>().services.lock().unwrap().host {
+                h.disable_privacy();
+            }
+        }
         "kick_all" | "new_code" => {
             let cmd = if id == "kick_all" {
                 HostCmd::KickAll
@@ -701,6 +716,8 @@ pub fn run() {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
+            #[cfg(target_os = "macos")]
+            host::privacy::macos::init(handle.clone());
             if tray::available() {
                 tray::create(&handle)?;
             }
@@ -777,6 +794,7 @@ pub fn run() {
         } => api.prevent_exit(),
         RunEvent::Exit => {
             EXITING.store(true, Ordering::Release);
+            host::privacy::shutdown();
             #[cfg(target_os = "macos")]
             keygrab::stop();
             let state = app.state::<AppState>();
@@ -915,6 +933,7 @@ fn uninstall_app(app: &AppHandle) {
     }
     info!("uninstalling");
     EXITING.store(true, Ordering::Release);
+    host::privacy::shutdown();
     let state = app.state::<AppState>();
     {
         // 正在控制本机的连接断开，控制台的会话也断开

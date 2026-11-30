@@ -69,6 +69,9 @@ pub struct HostStatus {
     /// 配对过的控制端有几个
     #[serde(default)]
     pub paired: usize,
+    /// 当前是否开启了隐私屏（防窥黑屏）
+    #[serde(default)]
+    pub privacy_screen: bool,
 }
 
 impl Default for HostStatus {
@@ -80,6 +83,7 @@ impl Default for HostStatus {
             pairing: None,
             pairing_locked: false,
             paired: 0,
+            privacy_screen: false,
         }
     }
 }

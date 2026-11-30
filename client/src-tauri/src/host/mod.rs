@@ -14,6 +14,7 @@ pub(crate) mod macos;
 pub(crate) mod mic;
 mod pace;
 mod pipeline;
+pub(crate) mod privacy;
 #[cfg(target_os = "macos")]
 pub(crate) mod sck;
 mod session;
@@ -111,6 +112,7 @@ impl HostService {
     /// 启动被控端，状态写进 `hub` 的 [`AppStatus::host`](crate::status::AppStatus::host)。
     pub fn start(hub: StatusHub) -> Self {
         clock::init();
+        privacy::attach_hub(hub.clone());
         let gate = DesktopGate::load(hub.clone());
         let (cmd, rx) = mpsc::unbounded_channel();
         let task = tauri::async_runtime::spawn(run(hub, gate.clone(), rx));

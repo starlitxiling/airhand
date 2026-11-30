@@ -84,6 +84,8 @@ pub fn run(args: &[String]) -> i32 {
     info!("stopping the host");
     // 中止被控端：断开所有会话、关闭到服务器的连接（给 QUIC 一点时间把关闭帧发出去）
     drop(host);
+    // 兜底撤下隐私屏黑幕，避免服务退出时遗留窗口
+    crate::host::privacy::disable_all_local();
     std::thread::sleep(Duration::from_millis(300));
     for h in handles {
         unsafe {

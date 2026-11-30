@@ -127,7 +127,9 @@ export type RemoteNotice =
   /** 声音采集恢复：撤下 audioFailed（本身不显示） */
   | { kind: "audioRecovered" }
   /** 被控端（macOS）缺少的系统权限；两项都为 false 表示已经全部授予 */
-  | { kind: "missingPermissions"; screen: boolean; input: boolean };
+  | { kind: "missingPermissions"; screen: boolean; input: boolean }
+  /** 被控端本机用户通过快捷键或托盘菜单关闭了防窥隐私屏 */
+  | { kind: "privacyLocalExit" };
 
 export interface AppInfo {
   version: string;
@@ -236,6 +238,9 @@ export type Platform = "windows" | "mac" | "linux" | "android";
  */
 export type MicState = "unsupported" | "noDevice" | "ready" | "busy" | "failed" | "steamMissing" | "preparing" | "setupFailed";
 
+/** 被控端防窥隐私屏状态（airhand_proto::session::PrivacyState） */
+export type PrivacyState = "unsupported" | "off" | "on" | "failed";
+
 /** 系统操作（手机的导航键等），与 airhand_proto::session::SystemAction 对应 */
 export type SystemAction =
   | "back"
@@ -288,6 +293,8 @@ export type SessionEvent =
   | { type: "clipboard"; text: string }
   /** 被控端能不能接本机的麦克风：会话开始时一次，之后有变化再来；对方的版本旧时没有。detail：出错时的技术信息 */
   | { type: "mic"; state: MicState; detail: string | null }
+  /** 被控端防窥隐私屏状态：会话开始时一次，之后有变化再来；对方的版本旧时没有。detail：失败时的技术信息 */
+  | { type: "privacy"; state: PrivacyState; detail: string | null }
   /** 被控端复制了文件（只有网页版会收到；桌面版直接放进本机剪贴板）：要内容时用 remoteList / remoteRead 取 */
   | { type: "clipboardFiles"; clip: number; items: FileEntry[] }
   /** 剪贴板里的文件传不了（被控端那边的、这边的）：哪个文件、为什么 */
@@ -327,6 +334,8 @@ export type Command =
   | { cmd: "audio"; sid: number; enabled: boolean }
   /** 打开 / 关闭本机的麦克风（打开之后 Worker 把编好的声音包发给控制端服务，见 media.ts 的 micMessage） */
   | { cmd: "mic"; sid: number; enabled: boolean }
+  /** 开启 / 关闭被控端的防窥隐私屏 */
+  | { cmd: "privacy"; sid: number; enabled: boolean }
   /** 把这里复制的文本发给被控端（网页版：浏览器自己读剪贴板） */
   | { cmd: "clipboard"; sid: number; text: string }
   /** 打开 / 关闭剪贴板同步 */

@@ -262,6 +262,7 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::Clipboard { text } => Request::Clipboard(text),
         ControllerMsg::Audio { enabled } => Request::Audio(enabled),
         ControllerMsg::Mic { enabled } => Request::Mic(enabled),
+        ControllerMsg::Privacy { enabled } => Request::Privacy(enabled),
         // 直连的回答交给直连任务，剪贴板里的文件交给 Files（都在读任务里）
         ControllerMsg::Direct(_) | ControllerMsg::Files(_) => return None,
     })
@@ -773,6 +774,14 @@ mod tests {
         assert_eq!(
             request(ControllerMsg::Mic { enabled: true }),
             Some(Request::Mic(true))
+        );
+        assert_eq!(
+            request(ControllerMsg::Privacy { enabled: true }),
+            Some(Request::Privacy(true))
+        );
+        assert_eq!(
+            request(ControllerMsg::Privacy { enabled: false }),
+            Some(Request::Privacy(false))
         );
         let wild = QualitySettings {
             fps: 0,

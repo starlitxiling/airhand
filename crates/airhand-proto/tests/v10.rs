@@ -180,6 +180,32 @@ fn session_messages_layout() {
         );
     }
     golden(ControllerMsg::Mic { enabled: true }, "820a81f5");
+    for (state, bytes) in [
+        (PrivacyState::Unsupported, "820e8100"),
+        (PrivacyState::Off, "820e8101"),
+        (PrivacyState::On, "820e8102"),
+    ] {
+        golden(
+            HostMsg::Privacy {
+                state,
+                detail: None,
+            },
+            bytes,
+        );
+    }
+    golden(
+        HostMsg::Privacy {
+            state: PrivacyState::Failed,
+            detail: Some("x".into()),
+        },
+        "820e82036178",
+    );
+    golden(ControllerMsg::Privacy { enabled: true }, "820d81f5");
+    golden(ControllerMsg::Privacy { enabled: false }, "820d81f4");
+    golden(
+        HostMsg::Notice(Some(Notice::PrivacyLocalExit)),
+        "820581820780",
+    );
 }
 
 #[test]

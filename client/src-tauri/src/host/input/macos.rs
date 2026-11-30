@@ -191,6 +191,11 @@ impl MacInjector {
     }
 
     fn post(&self, ev: &CGEvent, flags: u64) {
+        CGEvent::set_integer_value_field(
+            Some(ev),
+            CGEventField::EventSourceUserData,
+            crate::host::privacy::macos::AIRHAND_INJECTED_TAG,
+        );
         CGEvent::set_flags(Some(ev), CGEventFlags(flags));
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(ev));
     }

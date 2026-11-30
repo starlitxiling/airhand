@@ -128,6 +128,17 @@ export const IconMicOff = (p: P) =>
       <path d="M5.5 11a6.5 6.5 0 0 0 10.4 5.2M18.4 12.6c.07-.5.1-1 .1-1.6M12 17.5V21M9 21h6M4 4l16 16" />
     </>,
   );
+/** 防窥隐私屏（眼睛加斜线） */
+export const IconEyeOff = (p: P) =>
+  base(
+    p,
+    <>
+      <path d="M10.6 5.1A9.8 9.8 0 0 1 12 5c5.2 0 9 4.5 9.8 7a11.3 11.3 0 0 1-3.1 4.3" />
+      <path d="M14.1 14.1a3 3 0 0 1-4.2-4.2" />
+      <path d="M6.6 6.6A11.4 11.4 0 0 0 2.2 12c.8 2.5 4.6 7 9.8 7 1.6 0 3.1-.4 4.4-1.1" />
+      <path d="M3.5 3.5l17 17" />
+    </>,
+  );
 export const IconExpand = (p: P) => base(p, <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />);
 export const IconShrink = (p: P) => base(p, <path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" />);
 export const IconPower = (p: P) => base(p, <path d="M12 3v8M6.4 6.6a8 8 0 1 0 11.2 0" />);

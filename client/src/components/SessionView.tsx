@@ -12,6 +12,7 @@ import {
   IconClipboard,
   IconCpu,
   IconExpand,
+  IconEyeOff,
   IconFit,
   IconGamepad,
   IconKeyboard,
@@ -562,6 +563,24 @@ export function SessionView({ s }: { s: RemoteSession }) {
               )}
             </div>
           )}
+          {s.privacyState !== null && s.privacyState !== "unsupported" && (
+            // 支持防窥隐私屏时才显示（老版本或不支持的平台不显示）
+            <button
+              className={`tb-btn icon ${s.privacyState === "on" ? "on" : ""}`}
+              title={privacyTitle(s)}
+              onClick={() => {
+                s.setPrivacyScreen(s.privacyState !== "on");
+                s.focus();
+              }}
+            >
+              <IconEyeOff size={17} />
+              {s.privacyState === "failed" ? (
+                <span className="tb-dot warn" />
+              ) : (
+                s.privacyState === "on" && <span className="tb-dot" />
+              )}
+            </button>
+          )}
           {s.hostPlatform !== "android" && (
             // 鼠标：自动 / 桌面 / 游戏（见 input.ts），还有画面里有光标时显不显示本机光标。手机是点触屏的，没有这些
             <div className="menu-anchor">
@@ -779,6 +798,17 @@ function audioHint(s: RemoteSession): string {
 /** 麦克风打开了、但声音没发过去（本机采集不了，或者对方现在接不了） */
 function micProblem(s: RemoteSession): boolean {
   return s.micError !== null || (s.micEnabled && s.micState !== "ready");
+}
+
+function privacyTitle(s: RemoteSession): string {
+  switch (s.privacyState) {
+    case "on":
+      return t("session.privacyOn");
+    case "failed":
+      return t("session.privacyFailed", { detail: s.privacyDetail ?? "—" });
+    default:
+      return t("session.privacy");
+  }
 }
 
 function micHint(s: RemoteSession): string {

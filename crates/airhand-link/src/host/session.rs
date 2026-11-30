@@ -151,6 +151,8 @@ pub enum Request {
     Audio(bool),
     /// 打开 / 关闭控制端的麦克风（见 [`MicSink`]）
     Mic(bool),
+    /// 开启 / 关闭被控端隐私屏（防窥黑屏）
+    Privacy(bool),
 }
 
 /// 控制端要看的显示器（[`Request::View`]）落到这台被控端上（`displays` 个显示器，最多同时发 `max` 路）：

@@ -91,6 +91,8 @@ pub enum ToAgent {
     SetLanguage {
         lang: crate::i18n::Lang,
     },
+    /// 本地用户在托盘菜单里关闭隐私屏
+    DisablePrivacyScreen,
 }
 
 async fn send_line<W: AsyncWrite + Unpin>(w: &mut W, msg: &impl Serialize) -> Result<()> {
@@ -291,6 +293,9 @@ async fn handle(msg: ToAgent, agent: &Agent) {
                 Ok(Err(e)) => warn!("can't save the devices: {e:#}"),
                 Err(e) => warn!("can't save the devices: {e}"),
             }
+        }
+        ToAgent::DisablePrivacyScreen => {
+            let _ = tokio::task::spawn_blocking(crate::host::privacy::disable_all_local).await;
         }
     }
 }

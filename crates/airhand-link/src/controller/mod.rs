@@ -210,6 +210,11 @@ pub enum Command {
         sid: u32,
         enabled: bool,
     },
+    /// 开启 / 关闭被控端隐私屏（防窥黑屏）
+    Privacy {
+        sid: u32,
+        enabled: bool,
+    },
     /// 把界面复制的文本发给被控端（网页版、Android：剪贴板由界面自己读）。走大块通道，网络慢、
     /// 前面还排着好几次没发完时丢掉这一次
     Clipboard {
@@ -250,6 +255,7 @@ impl Command {
             | Command::View { sid, .. }
             | Command::Audio { sid, .. }
             | Command::Mic { sid, .. }
+            | Command::Privacy { sid, .. }
             | Command::Clipboard { sid, .. }
             | Command::ClipboardSync { sid, .. }
             | Command::ClipboardCleared { sid }
@@ -606,6 +612,7 @@ impl ControllerService {
                 s.mic.on.store(enabled, Ordering::Relaxed);
                 return s.tx.send(ControllerMsg::Mic { enabled });
             }
+            Command::Privacy { sid, enabled } => (sid, ControllerMsg::Privacy { enabled }),
             Command::Clipboard { sid, text } => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;

@@ -14,7 +14,8 @@ use airhand_link::host::{
 };
 use airhand_proto::MAX_STREAMS;
 use airhand_proto::session::{
-    DisplayInfo, HostHello, HostMsg, MicState, Notice, QualitySettings, StreamView, stricter_short,
+    DisplayInfo, HostHello, HostMsg, MicState, Notice, PrivacyState, QualitySettings, StreamView,
+    stricter_short,
 };
 use anyhow::Result;
 use bytes::Bytes;
@@ -29,6 +30,7 @@ use super::gate::DesktopGate;
 use super::input::InjectorThread;
 use super::mic::{self, MicInput, MicLease};
 use super::pipeline::{self, Pipeline};
+use super::privacy::{self, PrivacyLease};
 use crate::clipboard::{self, ClipSync};
 use crate::config;
 use airhand_link::controller::Clip;
@@ -78,6 +80,14 @@ async fn mic_changed(mic: &mut Option<MicLease>) -> mic::Status {
         Some(m) => m.changed().await,
         None => std::future::pending().await,
     }
+}
+
+/// 等到全局隐私屏状态有变化
+async fn privacy_changed(rx: &mut watch::Receiver<privacy::Snapshot>) -> privacy::Snapshot {
+    if rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+    rx.borrow_and_update().clone()
 }
 
 /// `(缺少屏幕录制, 缺少辅助功能)` → 提示（两项都为 false 表示已经全部授予）
@@ -170,6 +180,15 @@ struct Desktop {
     #[cfg(windows)]
     wake_guard: Option<super::desktop::DisplayWakeGuard>,
     mic: Mic,
+    privacy: Privacy,
+}
+
+/// 被控端隐私屏（见 [`super::privacy`]）
+struct Privacy {
+    lease: PrivacyLease,
+    watch: watch::Receiver<privacy::Snapshot>,
+    sent: Option<privacy::Status>,
+    local_exit_seq: u64,
 }
 
 /// 控制端的麦克风（见 [`super::mic`]）
@@ -221,6 +240,8 @@ enum Tick {
     Mic(mic::Status),
     /// 别的会话放开了麦克风，或者该再找一次设备了
     MicCheck,
+    /// 全局隐私屏状态变化（其他会话切换、本机紧急退出等）
+    Privacy(privacy::Snapshot),
 }
 
 impl Desktop {
@@ -257,7 +278,35 @@ impl Desktop {
                 owner: mic::owner_changed(),
                 tick: ticker(MIC_CHECK),
             },
+            privacy: {
+                let watch = privacy::subscribe();
+                let local_exit_seq = watch.borrow().local_exit_seq;
+                Privacy {
+                    lease: PrivacyLease::new(session_id),
+                    watch,
+                    sent: None,
+                    local_exit_seq,
+                }
+            },
         }
+    }
+
+    /// 告诉控制端隐私屏当前状态，并在本机用户紧急退出时附带提示
+    fn send_privacy(&mut self, snap: privacy::Snapshot) -> Result<()> {
+        if snap.local_exit_seq > self.privacy.local_exit_seq {
+            self.privacy.local_exit_seq = snap.local_exit_seq;
+            if self.privacy.lease.set_active(false) {
+                self.out.send(&notice(Notice::PrivacyLocalExit))?;
+            }
+        }
+        let status = snap.status();
+        if self.privacy.sent.as_ref() == Some(&status) {
+            return Ok(());
+        }
+        let (state, detail) = status.clone();
+        self.out.send(&HostMsg::Privacy { state, detail })?;
+        self.privacy.sent = Some(status);
+        Ok(())
     }
 
     /// 告诉控制端麦克风现在怎么样（和上次说的一样就不说了）
@@ -493,6 +542,9 @@ impl Platform for Desktop {
         }
         let status = mic::probe(self.session_id).await;
         self.send_mic(status)?;
+        let privacy_snap = self.privacy.watch.borrow_and_update().clone();
+        self.privacy.local_exit_seq = privacy_snap.local_exit_seq;
+        self.send_privacy(privacy_snap)?;
         Ok(())
     }
 
@@ -557,6 +609,20 @@ impl Platform for Desktop {
                     self.send_mic(status)?;
                 }
             }
+            Request::Privacy(enabled) => {
+                let id = self.session_id;
+                let snap = tokio::task::spawn_blocking(move || privacy::set(id, enabled))
+                    .await
+                    .unwrap_or_else(|_| privacy::snapshot());
+                self.privacy
+                    .lease
+                    .set_active(enabled && snap.state == PrivacyState::On);
+                if enabled && snap.state == PrivacyState::Failed {
+                    // 允许控制端重试失败时再次收到提示
+                    self.privacy.sent = None;
+                }
+                self.send_privacy(snap)?;
+            }
         }
         Ok(())
     }
@@ -572,6 +638,7 @@ impl Platform for Desktop {
             // 只关心别的会话放开了麦克风：自己打开、放开的时候不在等
             _ = self.mic.owner.changed(), if self.mic.waiting() => Tick::MicCheck,
             _ = self.mic.tick.tick(), if self.mic.missing() => Tick::MicCheck,
+            snap = privacy_changed(&mut self.privacy.watch) => Tick::Privacy(snap),
         }
     }
 
@@ -646,6 +713,7 @@ impl Platform for Desktop {
                     self.apply_view(next).await;
                     // 只留最新的一个（见 airhand_link::host::queue）
                     self.out.send(&self.displays_msg())?;
+                    let _ = tokio::task::spawn_blocking(privacy::sync_displays).await;
                 }
             }
             Tick::Mic(status) => self.send_mic(status)?,
@@ -658,6 +726,7 @@ impl Platform for Desktop {
                     self.send_mic(status)?;
                 }
             }
+            Tick::Privacy(snap) => self.send_privacy(snap)?,
         }
         Ok(())
     }
@@ -683,6 +752,7 @@ impl Platform for Desktop {
         }
         self.sound = None;
         self.mic.lease = None;
+        self.privacy.lease.release().await;
         #[cfg(target_os = "macos")]
         {
             self.wake_guard = None;

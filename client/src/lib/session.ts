@@ -33,6 +33,7 @@ import {
   type SessionEvent,
   type MicState,
   type Platform,
+  type PrivacyState,
   type StreamView,
   type SystemAction,
   type FileEntry,
@@ -160,6 +161,10 @@ export class RemoteSession {
   micEnabled = false;
   /** 本机采集不了麦克风的原因（用户再打开时清掉） */
   micError: MicError | null = null;
+  /** 对方能不能开启防窥隐私屏（hello 之后对方会说）；旧版本还没说时为 null：不显示按钮 */
+  privacyState: PrivacyState | null = null;
+  /** 对方开启防窥隐私屏失败的原因（英文技术信息） */
+  privacyDetail: string | null = null;
   /** 对方复制的文件（网页版：等用户点下载，见 files.ts）；没有时为 null */
   remoteFiles: { clip: number; items: FileEntry[] } | null = null;
   /** 正在把对方复制的文件取下来：已经取了多少、一共多少（字节） */
@@ -392,10 +397,12 @@ export class RemoteSession {
     // 在连接之前清掉旧提示：被控端紧跟在 Hello 后面发的提示可能比 connect 的返回值先到
     this.notice = null;
     this.audioError = null;
-    // 新的会话：对方在 hello 之后重新说它能不能接麦克风，打开了的话那时再告诉它
+    // 新的会话：对方在 hello 之后重新说它能不能接麦克风、支不支持隐私屏
     this.micState = null;
     this.micDetail = null;
     this.micOn = false;
+    this.privacyState = null;
+    this.privacyDetail = null;
     this.attemptAt = performance.now();
     let info;
     // 开始时的画质、要不要声音、看哪几个显示器在端到端握手里就告诉对方：它一开始就按这个建编码器，
@@ -498,6 +505,8 @@ export class RemoteSession {
   private scheduleRetry(reason: Problem | null) {
     if (this.disposed) return;
     this.sid = null;
+    this.privacyState = null;
+    this.privacyDetail = null;
     this.syncAudio();
     this.syncMic();
     this.closedReason = reason;
@@ -580,6 +589,8 @@ export class RemoteSession {
     clearTimeout(this.viewTimer);
     if (this.sid !== null) this.command({ cmd: "disconnect", sid: this.sid });
     this.sid = null;
+    this.privacyState = null;
+    this.privacyDetail = null;
     this.state = "closed";
     this.audio.disable();
     this.syncMic();
@@ -644,6 +655,13 @@ export class RemoteSession {
         this.micDetail = ev.detail;
         this.syncMic();
         break;
+      case "privacy":
+        this.privacyState = ev.state;
+        this.privacyDetail = ev.detail;
+        if (ev.state === "on" && this.notice?.kind === "privacyLocalExit") {
+          this.notice = null;
+        }
+        break;
       case "clipboardFiles":
         this.remoteFiles = { clip: ev.clip, items: ev.items };
         break;
@@ -676,6 +694,8 @@ export class RemoteSession {
         this.attempt.invalidate();
         clearTimeout(this.retryTimer);
         for (const input of this.inputs) input.reset();
+        this.privacyState = null;
+        this.privacyDetail = null;
         if (ev.retry) {
           this.scheduleRetry(ev.reason);
         } else {
@@ -1173,6 +1193,16 @@ export class RemoteSession {
     if (v) this.micError = null;
     this.syncMic();
     this.emit();
+  }
+
+  /** 开启 / 关闭被控端的防窥隐私屏（对方不支持或尚未报告状态时忽略） */
+  setPrivacyScreen(enabled: boolean) {
+    if (this.sid === null || this.disposed || this.privacyState === null || this.privacyState === "unsupported") return;
+    if (enabled && this.notice?.kind === "privacyLocalExit") {
+      this.notice = null;
+      this.emit();
+    }
+    this.command({ cmd: "privacy", sid: this.sid, enabled });
   }
 
   /** 正在把本机麦克风发给对方 */

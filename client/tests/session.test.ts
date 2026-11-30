@@ -64,7 +64,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
       command: async (c: any) => {
         calls.push(
           c.cmd === "settings" ? [c.cmd, c.sid, c.settings]
-          : c.cmd === "mic" ? [c.cmd, c.sid, c.enabled]
+          : c.cmd === "mic" || c.cmd === "privacy" ? [c.cmd, c.sid, c.enabled]
           : c.cmd === "view" ? [c.cmd, c.sid, plain(c.streams)]
           : [c.cmd, c.sid],
         );
@@ -689,4 +689,58 @@ test("跨平台（Mac ↔ Windows/Linux）双向支持 Ctrl/Command 互换：未
     ["KeyW", true, "MetaLeft"],
     ["KeyW", false, null],
   ]);
+});
+
+test("防窥隐私屏：状态流转（off → on → 本机退出 → 重新开启清除提示）、不支持时忽略、断开后重置", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  s.sid = 7;
+  s.privacyState = null;
+  s.privacyDetail = null;
+  const cmds = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "privacy").map((c) => c[2]);
+
+  // 尚未收到对方隐私屏状态（旧版本）或对方不支持：调用忽略
+  s.setPrivacyScreen(true);
+  assert.deepEqual(cmds(), []);
+  s.onEvent({ type: "privacy", state: "unsupported", detail: null });
+  assert.equal(s.privacyState, "unsupported");
+  s.setPrivacyScreen(true);
+  assert.deepEqual(cmds(), []);
+
+  // 对方支持且当前关闭 → 开启 → 收到 on → 关闭
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  s.setPrivacyScreen(true);
+  assert.deepEqual(cmds(), [true]);
+  s.onEvent({ type: "privacy", state: "on", detail: null });
+  assert.equal(s.privacyState, "on");
+  s.setPrivacyScreen(false);
+  assert.deepEqual(cmds(), [true, false]);
+
+  // 对方本机通过逃生快捷键关闭：收到 privacyLocalExit 提示与 off 状态
+  s.onEvent({ type: "notice", notice: { kind: "privacyLocalExit" } });
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  assert.deepEqual(s.notice, { kind: "privacyLocalExit" });
+  assert.equal(s.privacyState, "off");
+
+  // 重新开启时自动撤下 privacyLocalExit 提示
+  s.setPrivacyScreen(true);
+  assert.equal(s.notice, null);
+  assert.deepEqual(cmds(), [true, false, true]);
+
+  // 即使由对端直接同步 state=on，也会撤下遗留的 privacyLocalExit 提示
+  s.onEvent({ type: "notice", notice: { kind: "privacyLocalExit" } });
+  s.onEvent({ type: "privacy", state: "on", detail: null });
+  assert.equal(s.notice, null);
+
+  // 开启失败保留 detail，仍允许点击重试
+  s.onEvent({ type: "privacy", state: "failed", detail: "WDA_EXCLUDEFROMCAPTURE failed" });
+  assert.equal(s.privacyState, "failed");
+  assert.equal(s.privacyDetail, "WDA_EXCLUDEFROMCAPTURE failed");
+  s.setPrivacyScreen(true);
+  assert.deepEqual(cmds(), [true, false, true, true]);
+
+  // 会话断开后重置隐私屏状态与错误详情
+  s.onEvent({ type: "closed", reason: { kind: "hostEnded" }, retry: false });
+  assert.equal(s.privacyState, null);
+  assert.equal(s.privacyDetail, null);
 });
