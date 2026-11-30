@@ -185,6 +185,11 @@ fn build_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Menu<Wry>> {
         menu.append(&MenuItem::with_id(app, id, title, enabled, None::<&str>)?)?;
     }
     menu.append(&language_menu(app)?)?;
+    menu.append(&item(
+        app,
+        "check_update",
+        tr!("检查更新…", "Check for Updates…"),
+    )?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     // macOS 的 App 没有卸载程序：在这里一次清理干净（见 crate::uninstall）。直接运行可执行文件（开发时）不提供
     #[cfg(target_os = "macos")]

@@ -36,6 +36,7 @@ mod sysinfo;
 mod tray;
 #[cfg(target_os = "macos")]
 mod uninstall;
+mod updater;
 #[cfg(windows)]
 mod winsvc;
 
@@ -374,6 +375,7 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
         "to_host" => set_mode(app, Mode::Host),
         "lang_zh" => set_lang(app, Lang::Zh),
         "lang_en" => set_lang(app, Lang::En),
+        "check_update" => updater::check_for_updates(app),
         "disable_privacy" => {
             if let Some(h) = &app.state::<AppState>().services.lock().unwrap().host {
                 h.disable_privacy();
