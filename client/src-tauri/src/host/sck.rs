@@ -128,7 +128,7 @@ pub fn shareable_display(id: u32) -> Result<Retained<SCDisplay>> {
         .ok_or_else(|| anyhow!("ScreenCaptureKit doesn't know display {id}"))
 }
 
-/// 按显示器 ID 和需要排除的窗口 ID 列表构造 `SCContentFilter`；同时返回实际匹配到的窗口数量。
+/// 按显示器 ID 和需要排除的窗口 ID 列表构造 `SCContentFilter`；同时返回实际匹配到的唯一窗口 ID 数量。
 fn build_filter(
     content: &SCShareableContent,
     display_id: u32,
@@ -139,21 +139,66 @@ fn build_filter(
         .map(|i| displays.objectAtIndex(i))
         .find(|d| unsafe { d.displayID() } == display_id)
         .ok_or_else(|| anyhow!("ScreenCaptureKit doesn't know display {display_id}"))?;
+    let mut matched_ids = Vec::new();
     let excluded: Vec<Retained<SCWindow>> = if exclude_window_ids.is_empty() {
         Vec::new()
     } else {
         let windows = unsafe { content.windows() };
         (0..windows.count())
             .map(|i| windows.objectAtIndex(i))
-            .filter(|w| exclude_window_ids.contains(&unsafe { w.windowID() }))
+            .filter(|w| {
+                let id = unsafe { w.windowID() };
+                if exclude_window_ids.contains(&id) {
+                    if !matched_ids.contains(&id) {
+                        matched_ids.push(id);
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
             .collect()
     };
-    let count = excluded.len();
+    let count = matched_ids.len();
     let arr = NSArray::from_retained_slice(&excluded);
     let filter = unsafe {
         SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &arr)
     };
     Ok((filter, count))
+}
+
+/// 计算 `required_window_ids` 中尚未出现在 `visible_window_ids` 里的去重 ID 列表。
+fn missing_window_ids(visible_window_ids: &[u32], required_window_ids: &[u32]) -> Vec<u32> {
+    let mut missing = Vec::new();
+    for &id in required_window_ids {
+        if !visible_window_ids.contains(&id) && !missing.contains(&id) {
+            missing.push(id);
+        }
+    }
+    missing
+}
+
+/// 统计切片中去重后的窗口 ID 数量。
+fn unique_window_id_count(ids: &[u32]) -> usize {
+    let mut unique = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if !unique.contains(&id) {
+            unique.push(id);
+        }
+    }
+    unique.len()
+}
+
+/// 判断新建视频流登记后是否需要再刷新一次 `SCContentFilter`：
+/// * 建流期间排除列表发生变化（隐私屏刚开启、关闭或热插拔更换了窗口 ID）；
+/// * 或建流初次匹配到的窗口数少于排除列表去重数量（新建黑屏窗口尚未发布到 `SCShareableContent`）。
+fn start_video_needs_filter_refresh(
+    initial_excluded: &[u32],
+    initial_matched: usize,
+    current_excluded: &[u32],
+) -> bool {
+    current_excluded != initial_excluded
+        || initial_matched < unique_window_id_count(initial_excluded)
 }
 
 /// 活动视频采集流登记项：隐私屏开关或显示器变化时在线调用 `updateContentFilter`，无需重启流
@@ -170,20 +215,26 @@ static VIDEO_STREAMS: LazyLock<Mutex<Vec<Weak<ActiveVideo>>>> = LazyLock::new(De
 
 /// 为全部活动视频采集流更新 `SCContentFilter`，排除 `exclude_window_ids` 中的窗口。
 ///
-/// 当 `exclude_window_ids` 非空时，先校验 `SCShareableContent` 已枚举到全部指定窗口再更新各路流，
+/// 当 `required_window_ids` 非空时，先校验 `SCShareableContent` 已枚举到全部指定窗口再更新各路流，
 /// 避免黑屏窗口尚未被 WindowServer 发布时漏排除导致控制端闪黑。
-pub fn exclude_windows_on_all_video_streams(exclude_window_ids: &[u32]) -> Result<()> {
+/// 热拔出显示器时，若某路即将退出的流对应的 `display_id` 已不在 `SCShareableContent` 中，会跳过该路
+/// 并继续更新其余活动显示器的流，避免单路失联阻塞整组多屏排除。
+pub fn exclude_windows_on_all_video_streams(
+    exclude_window_ids: &[u32],
+    required_window_ids: &[u32],
+) -> Result<()> {
     let content = shareable_content(false)?;
-    if !exclude_window_ids.is_empty() {
+    if !required_window_ids.is_empty() {
         let windows = unsafe { content.windows() };
-        let found = (0..windows.count())
-            .map(|i| windows.objectAtIndex(i))
-            .filter(|w| exclude_window_ids.contains(&unsafe { w.windowID() }))
-            .count();
-        if found < exclude_window_ids.len() {
+        let visible_ids: Vec<u32> = (0..windows.count())
+            .map(|i| unsafe { windows.objectAtIndex(i).windowID() })
+            .collect();
+        let missing = missing_window_ids(&visible_ids, required_window_ids);
+        if !missing.is_empty() {
             bail!(
-                "only {found}/{} curtain window(s) visible in SCShareableContent",
-                exclude_window_ids.len()
+                "curtain window(s) {missing:?} not yet visible in SCShareableContent ({}/{})",
+                unique_window_id_count(required_window_ids).saturating_sub(missing.len()),
+                unique_window_id_count(required_window_ids)
             );
         }
     }
@@ -192,13 +243,45 @@ pub fn exclude_windows_on_all_video_streams(exclude_window_ids: &[u32]) -> Resul
         guard.retain(|w| w.strong_count() > 0);
         guard.iter().filter_map(Weak::upgrade).collect()
     };
+    let live_displays: Vec<u32> = {
+        let displays = unsafe { content.displays() };
+        (0..displays.count())
+            .map(|i| unsafe { displays.objectAtIndex(i).displayID() })
+            .collect()
+    };
+    let mut first_err: Option<anyhow::Error> = None;
     for av in active {
-        let (filter, _) = build_filter(&content, av.display_id, exclude_window_ids)?;
-        wait(|done| unsafe {
+        if !live_displays.contains(&av.display_id) {
+            tracing::debug!(
+                display_id = av.display_id,
+                "skipping SCStream filter update for vanished display"
+            );
+            continue;
+        }
+        let (filter, _) = match build_filter(&content, av.display_id, exclude_window_ids) {
+            Ok(f) => f,
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                continue;
+            }
+        };
+        if let Err(e) = wait(|done| unsafe {
             av.stream
                 .updateContentFilter_completionHandler(&filter, Some(done))
-        })
-        .map_err(|e| anyhow!("SCStream updateContentFilter failed ({e})"))?;
+        }) {
+            let err = anyhow!(
+                "SCStream updateContentFilter failed on display {} ({e})",
+                av.display_id
+            );
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -244,7 +327,7 @@ impl Stream {
     ) -> Result<Self> {
         let initial_excluded = crate::host::privacy::macos::excluded_window_ids();
         let content = shareable_content(false)?;
-        let (filter, _) = build_filter(&content, display_id, &initial_excluded)?;
+        let (filter, initial_matched) = build_filter(&content, display_id, &initial_excluded)?;
         let stream = Self::start_with_filter(
             &filter,
             config,
@@ -254,17 +337,33 @@ impl Stream {
             on_sample,
             on_stop,
         )?;
-        // 登记完成后再复核一次排除列表，消除"建流瞬间隐私屏刚开启"的竞态窗口
+        // 登记完成后再复核一次排除列表，消除两类竞态窗口：
+        // 1) 建流瞬间隐私屏刚开启/关闭或热插拔更换了黑屏窗口 ID；
+        // 2) 建流初扫时新黑屏窗口尚未发布到 SCShareableContent（initial_matched < 去重后的排除 ID 数）。
         let current_excluded = crate::host::privacy::macos::excluded_window_ids();
-        if current_excluded != initial_excluded
-            && let Ok(content) = shareable_content(false)
-            && let Ok((updated, _)) = build_filter(&content, display_id, &current_excluded)
-        {
-            let _ = wait(|done| unsafe {
-                stream
-                    .stream
-                    .updateContentFilter_completionHandler(&updated, Some(done))
-            });
+        if start_video_needs_filter_refresh(&initial_excluded, initial_matched, &current_excluded) {
+            match shareable_content(false)
+                .and_then(|c| build_filter(&c, display_id, &current_excluded))
+            {
+                Ok((updated, _)) => {
+                    if let Err(e) = wait(|done| unsafe {
+                        stream
+                            .stream
+                            .updateContentFilter_completionHandler(&updated, Some(done))
+                    }) {
+                        tracing::debug!(
+                            display_id,
+                            "refreshing SCContentFilter after stream start failed: {e}"
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        display_id,
+                        "rebuilding SCContentFilter after stream start failed: {e:#}"
+                    );
+                }
+            }
         }
         Ok(stream)
     }
@@ -379,4 +478,51 @@ pub(crate) fn require_permission() -> bool {
         println!("没有屏幕录制权限，跳过（系统设置 → 隐私与安全性 → 屏幕与系统录音）");
     }
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_window_ids_deduplicates_and_tracks_visibility() {
+        assert!(missing_window_ids(&[10, 20, 30], &[10, 30]).is_empty());
+        assert_eq!(
+            missing_window_ids(&[10, 20], &[10, 30, 30, 40]),
+            vec![30, 40]
+        );
+        assert!(missing_window_ids(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn start_video_refresh_detects_concurrent_changes_and_partial_publish() {
+        // Steady state: no curtains or all initial curtains already matched
+        assert!(!start_video_needs_filter_refresh(&[], 0, &[]));
+        assert!(!start_video_needs_filter_refresh(
+            &[101, 102],
+            2,
+            &[101, 102]
+        ));
+        assert!(!start_video_needs_filter_refresh(
+            &[101, 101],
+            1,
+            &[101, 101]
+        ));
+
+        // Privacy enabled or hotplug swapped IDs while stream was starting
+        assert!(start_video_needs_filter_refresh(&[], 0, &[101, 102]));
+        assert!(start_video_needs_filter_refresh(
+            &[101, 102],
+            2,
+            &[101, 102, 201, 202]
+        ));
+        assert!(start_video_needs_filter_refresh(&[101], 1, &[]));
+
+        // Same excluded list, but second curtain wasn't published to SCShareableContent yet during initial build
+        assert!(start_video_needs_filter_refresh(
+            &[101, 102],
+            1,
+            &[101, 102]
+        ));
+    }
 }
