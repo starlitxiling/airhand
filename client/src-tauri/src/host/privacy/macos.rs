@@ -23,21 +23,32 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use objc2::rc::Retained;
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{
-    NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSColor, NSScreen,
-    NSScreenSaverWindowLevel, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::{
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject, NSRect};
+use objc2_app_kit::{
+    NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSColor,
+    NSGraphicsContext, NSImage, NSModalResponseOK, NSOpenPanel, NSScreen, NSScreenSaverWindowLevel,
+    NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
+};
+use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
+    CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+};
+use objc2_foundation::{
+    NSArray, NSNotification, NSNotificationCenter, NSObject, NSPoint, NSRect, NSString,
+};
 use tauri::AppHandle;
 use tracing::{debug, info, warn};
 
+use super::wallpaper::{self, MAX_WALLPAPER_DIM, MAX_WALLPAPER_FILE_BYTES, WallpaperImage};
 use crate::host::{macos, sck};
 
 /// 写入 `kCGEventSourceUserData` 的标记（"AHIN"），供本模块区分远端注入按键与本机物理键盘
@@ -125,12 +136,35 @@ static EXCLUDED_IDS: LazyLock<Mutex<Vec<u32>>> = LazyLock::new(Default::default)
 static ESCAPE_TAP: Mutex<Option<EscapeTap>> = Mutex::new(None);
 /// 合并高频屏幕参数变更通知，防止通知风暴时派生过多同步线程
 static SCREEN_SYNC: SyncCoalescer = SyncCoalescer::new();
+/// 隐私屏激活期间缓存的已解码壁纸原图（关闭隐私屏时清空释放内存）
+static LOADED_WALLPAPER: LazyLock<Mutex<Option<Arc<WallpaperImage>>>> =
+    LazyLock::new(Default::default);
+/// 避免同时打开多个壁纸选择面板
+static PICKING_WALLPAPER: AtomicBool = AtomicBool::new(false);
+
+/// macOS `NSOpenPanel` 允许选择的壁纸图片扩展名
+const WALLPAPER_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "heic", "tiff", "tif",
+];
+
+/// 主线程持有的单个显示器黑屏窗口与其绘制视图
+struct CurtainSlot {
+    window: Retained<AirhandCurtainWindow>,
+    view: Retained<AirhandCurtainView>,
+    scale: f64,
+}
+
+impl CurtainSlot {
+    fn close(self) {
+        self.window.close();
+    }
+}
 
 thread_local! {
     /// 主线程专属：当前已显现的黑屏窗口集合
-    static CURTAINS: RefCell<Vec<Retained<AirhandCurtainWindow>>> = const { RefCell::new(Vec::new()) };
+    static CURTAINS: RefCell<Vec<CurtainSlot>> = const { RefCell::new(Vec::new()) };
     /// 主线程专属：热插拔双缓冲过渡期间暂存的透明（alpha=0）新黑屏窗口集合
-    static PENDING_CURTAINS: RefCell<Vec<Retained<AirhandCurtainWindow>>> = const { RefCell::new(Vec::new()) };
+    static PENDING_CURTAINS: RefCell<Vec<CurtainSlot>> = const { RefCell::new(Vec::new()) };
     /// 主线程专属：当前活动黑屏对应的规范化多屏几何签名
     static CURRENT_LAYOUT: RefCell<Vec<ScreenSignature>> = const { RefCell::new(Vec::new()) };
     /// 主线程专属：`NSApplicationDidChangeScreenParametersNotification` 观察者
@@ -283,7 +317,241 @@ fn trigger_async_display_sync() {
     }
 }
 
+// ───────────────────────────── 壁纸加载与 Retina 渲染 ─────────────────────────────
+
+/// 根据显示器逻辑点尺寸与 `backingScaleFactor` 计算物理像素尺寸（限制在 `1..=MAX_WALLPAPER_DIM`）。
+fn physical_pixel_size(frame_w: f64, frame_h: f64, scale: f64) -> (u32, u32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let w = if frame_w.is_finite() && frame_w > 0.0 {
+        (frame_w * scale)
+            .round()
+            .clamp(1.0, f64::from(MAX_WALLPAPER_DIM)) as u32
+    } else {
+        1
+    };
+    let h = if frame_h.is_finite() && frame_h > 0.0 {
+        (frame_h * scale)
+            .round()
+            .clamp(1.0, f64::from(MAX_WALLPAPER_DIM)) as u32
+    } else {
+        1
+    };
+    (w, h)
+}
+
+/// macOS 兜底解码（支持 HEIC 等 AppKit 原生格式，同时遵守文件大小与尺寸上限）。
+fn decode_via_appkit(path: &Path) -> Option<WallpaperImage> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_WALLPAPER_FILE_BYTES {
+        return None;
+    }
+    let path_str = path.to_str()?;
+    autoreleasepool(|_| {
+        let ns_path = NSString::from_str(path_str);
+        let ns_image = NSImage::initWithContentsOfFile(NSImage::alloc(), &ns_path)?;
+        let cg = unsafe {
+            ns_image.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None)
+        }?;
+        let w = CGImage::width(Some(&cg));
+        let h = CGImage::height(Some(&cg));
+        if w == 0 || h == 0 || w > MAX_WALLPAPER_DIM as usize || h > MAX_WALLPAPER_DIM as usize {
+            return None;
+        }
+        let byte_len = w.checked_mul(h)?.checked_mul(4)?;
+        let mut rgba = vec![0u8; byte_len];
+        {
+            let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
+            let ctx = unsafe {
+                CGBitmapContextCreate(
+                    rgba.as_mut_ptr().cast(),
+                    w,
+                    h,
+                    8,
+                    w * 4,
+                    Some(&space),
+                    CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+                )
+            }?;
+            let r = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64));
+            CGContext::draw_image(Some(&ctx), r, Some(&cg));
+        }
+        // 已在零初始化（黑色透明）画布上绘制为预乘 RGBA，将 alpha 置为 255 即得纯黑底色的不透明 RGBA8
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        Some(WallpaperImage {
+            width: w as u32,
+            height: h as u32,
+            rgba,
+        })
+    })
+}
+
+/// 在后台线程加载当前配置的隐私屏壁纸；未设置或加载失败时返回 `None`（安全回退纯黑屏）。
+fn load_configured_wallpaper() -> Option<Arc<WallpaperImage>> {
+    let path = super::current_wallpaper()?;
+    match wallpaper::load(&path) {
+        Ok(img) => Some(Arc::new(img)),
+        Err(e) => {
+            if let Some(img) = decode_via_appkit(&path) {
+                debug!(
+                    path = %path.display(),
+                    w = img.width,
+                    h = img.height,
+                    "loaded macOS privacy wallpaper via AppKit fallback"
+                );
+                Some(Arc::new(img))
+            } else {
+                warn!(
+                    path = %path.display(),
+                    "failed to load privacy wallpaper, falling back to black screen: {e:#}"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// 将紧密自顶向下的全不透明 BGRA 像素缓冲封装为独立 `CGImage`。
+fn bgra_to_cgimage(mut bgra: Vec<u8>, width: u32, height: u32) -> Option<CFRetained<CGImage>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if bgra.len() != expected {
+        return None;
+    }
+    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
+    let ctx = unsafe {
+        CGBitmapContextCreate(
+            bgra.as_mut_ptr().cast(),
+            width as usize,
+            height as usize,
+            8,
+            width as usize * 4,
+            Some(&space),
+            // 小端 32-bit 下 [B, G, R, X] 对应 NoneSkipFirst | Order32Little
+            CGImageAlphaInfo::NoneSkipFirst.0 | CGImageByteOrderInfo::Order32Little.0,
+        )
+    }?;
+    CGBitmapContextCreateImage(Some(&ctx))
+}
+
+/// 按单个显示器的物理像素尺寸生成居中填满（cover）的壁纸 `CGImage`。
+fn render_screen_cgimage(
+    wallpaper: Option<&WallpaperImage>,
+    frame: NSRect,
+    scale: f64,
+) -> Option<CFRetained<CGImage>> {
+    let img = wallpaper?;
+    let (dst_w, dst_h) = physical_pixel_size(frame.size.width, frame.size.height, scale);
+    let bgra = wallpaper::render_bgra_cover(img, dst_w, dst_h);
+    bgra_to_cgimage(bgra, dst_w, dst_h)
+}
+
+/// 在主线程弹出系统图片选择面板；结果通过 `on_picked` 回调（取消时传入 `None`）。
+pub(crate) fn pick_wallpaper_file(
+    app: &AppHandle,
+    on_picked: impl FnOnce(Option<String>) + Send + 'static,
+) {
+    if PICKING_WALLPAPER.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Err(e) = app.run_on_main_thread(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            PICKING_WALLPAPER.store(false, Ordering::Release);
+            on_picked(None);
+            return;
+        };
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(false);
+        panel.setMessage(Some(&NSString::from_str(&tr!(
+            "选择用作隐私屏背景的图片文件。",
+            "Choose an image file to display on the privacy screen."
+        ))));
+        panel.setPrompt(Some(&NSString::from_str(&tr!("选择", "Choose"))));
+        let exts: Vec<Retained<NSString>> = WALLPAPER_EXTENSIONS
+            .iter()
+            .map(|ext| NSString::from_str(ext))
+            .collect();
+        let allowed = NSArray::from_retained_slice(&exts);
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(Some(&allowed));
+        crate::tray::front_panel(mtm, &panel);
+        let picked = (panel.runModal() == NSModalResponseOK)
+            .then(|| panel.URL().and_then(|u| u.to_file_path()))
+            .flatten()
+            .and_then(|p| p.to_str().map(str::to_string));
+        PICKING_WALLPAPER.store(false, Ordering::Release);
+        on_picked(picked);
+    }) {
+        PICKING_WALLPAPER.store(false, Ordering::Release);
+        warn!("failed to open macOS wallpaper picker on main thread: {e}");
+    }
+}
+
 // ───────────────────────────── 无边框黑屏窗口与屏幕变更观察者 ─────────────────────────────
+
+define_class!(
+    // SAFETY: 仅覆写 NSView 的绘制与不透明标志；MainThreadOnly 保证仅在主线程访问 RefCell。
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "AirhandCurtainView"]
+    #[ivars = RefCell<Option<CFRetained<CGImage>>>]
+    struct AirhandCurtainView;
+
+    impl AirhandCurtainView {
+        #[unsafe(method(isOpaque))]
+        fn is_opaque(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            let bounds = self.bounds();
+            let Some(ctx) = NSGraphicsContext::currentContext() else {
+                return;
+            };
+            let cg_ctx = ctx.CGContext();
+            let rect = CGRect::new(
+                CGPoint::new(bounds.origin.x, bounds.origin.y),
+                CGSize::new(bounds.size.width, bounds.size.height),
+            );
+            if let Some(img) = self.ivars().borrow().as_deref() {
+                CGContext::draw_image(Some(&cg_ctx), rect, Some(img));
+            } else {
+                CGContext::set_rgb_fill_color(Some(&cg_ctx), 0.0, 0.0, 0.0, 1.0);
+                CGContext::fill_rect(Some(&cg_ctx), rect);
+            }
+        }
+    }
+);
+
+impl AirhandCurtainView {
+    fn new(
+        frame: NSRect,
+        image: Option<CFRetained<CGImage>>,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let local = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
+        let this = Self::alloc(mtm).set_ivars(RefCell::new(image));
+        // SAFETY: 在主线程按标准 NSView initWithFrame: 初始化；ivars 随对象释放。
+        unsafe { msg_send![super(this), initWithFrame: local] }
+    }
+
+    fn set_image(&self, image: Option<CFRetained<CGImage>>) {
+        *self.ivars().borrow_mut() = image;
+        self.setNeedsDisplay(true);
+    }
+}
 
 define_class!(
     // SAFETY: 仅覆写 NSWindow 的尺寸约束与焦点策略；无自定义实例变量，沿用 NSWindow 生命周期。
@@ -313,7 +581,12 @@ define_class!(
 );
 
 impl AirhandCurtainWindow {
-    fn new(frame: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
+    fn new(
+        frame: NSRect,
+        scale: f64,
+        image: Option<CFRetained<CGImage>>,
+        mtm: MainThreadMarker,
+    ) -> CurtainSlot {
         // SAFETY: 在主线程按标准 NSWindow 初始化器构造无边框窗口；由 Retained 管理生命周期。
         let w: Retained<Self> = unsafe {
             let alloc = Self::alloc(mtm);
@@ -343,10 +616,16 @@ impl AirhandCurtainWindow {
                 | NSWindowCollectionBehavior::Stationary
                 | NSWindowCollectionBehavior::IgnoresCycle,
         );
+        let view = AirhandCurtainView::new(frame, image, mtm);
+        w.setContentView(Some(&view));
         // 显式按目标显示器全局坐标定位（覆盖负坐标副屏与混合 Retina 2x/1x 场景）
         w.setFrame_display(frame, true);
         w.orderFrontRegardless();
-        w
+        CurtainSlot {
+            window: w,
+            view,
+            scale,
+        }
     }
 }
 
@@ -426,7 +705,7 @@ fn on_main<T: Send + 'static>(
         .map_err(|_| "main thread dispatch timed out".to_string())?
 }
 
-fn collect_screen_frames(mtm: MainThreadMarker) -> (Vec<NSRect>, Vec<ScreenSignature>) {
+fn collect_screen_frames(mtm: MainThreadMarker) -> (Vec<(NSRect, f64)>, Vec<ScreenSignature>) {
     let screens = NSScreen::screens(mtm);
     let mut frames = Vec::with_capacity(screens.count());
     let mut raw = Vec::with_capacity(screens.count());
@@ -443,7 +722,7 @@ fn collect_screen_frames(mtm: MainThreadMarker) -> (Vec<NSRect>, Vec<ScreenSigna
         )
         .is_some()
         {
-            frames.push(frame);
+            frames.push((frame, scale));
             raw.push((
                 frame.origin.x,
                 frame.origin.y,
@@ -456,38 +735,46 @@ fn collect_screen_frames(mtm: MainThreadMarker) -> (Vec<NSRect>, Vec<ScreenSigna
     (frames, normalize_screen_layout(raw))
 }
 
-fn create_staged_windows(frames: &[NSRect], mtm: MainThreadMarker) -> Vec<u32> {
-    let mut windows = Vec::with_capacity(frames.len());
+fn create_staged_windows(
+    frames: &[(NSRect, f64)],
+    wallpaper: Option<&WallpaperImage>,
+    mtm: MainThreadMarker,
+) -> Vec<u32> {
+    let mut slots = Vec::with_capacity(frames.len());
     let mut ids = Vec::with_capacity(frames.len());
-    for &frame in frames {
-        let w = AirhandCurtainWindow::new(frame, mtm);
-        let id = w.windowNumber();
+    for &(frame, scale) in frames {
+        let image = render_screen_cgimage(wallpaper, frame, scale);
+        let slot = AirhandCurtainWindow::new(frame, scale, image, mtm);
+        let id = slot.window.windowNumber();
         if id > 0 {
             ids.push(id as u32);
-            windows.push(w);
+            slots.push(slot);
         } else {
             warn!(
                 ?frame,
                 "new macOS privacy curtain returned invalid windowNumber"
             );
-            w.close();
+            slot.close();
         }
     }
     PENDING_CURTAINS.with(|cell| {
-        let stale = std::mem::replace(&mut *cell.borrow_mut(), windows);
-        for w in stale {
-            w.close();
+        let stale = std::mem::replace(&mut *cell.borrow_mut(), slots);
+        for slot in stale {
+            slot.close();
         }
     });
     ids
 }
 
-fn stage_curtains_hidden(mtm: MainThreadMarker) -> (Vec<u32>, Vec<ScreenSignature>) {
+fn stage_curtains_hidden(
+    wallpaper: Option<&WallpaperImage>,
+    mtm: MainThreadMarker,
+) -> (Vec<u32>, Vec<ScreenSignature>) {
     let (frames, layout) = collect_screen_frames(mtm);
     if frames.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let ids = create_staged_windows(&frames, mtm);
+    let ids = create_staged_windows(&frames, wallpaper, mtm);
     (ids, layout)
 }
 
@@ -499,14 +786,17 @@ enum StageOutcome {
     },
 }
 
-fn stage_curtains_if_changed(mtm: MainThreadMarker) -> StageOutcome {
+fn stage_curtains_if_changed(
+    wallpaper: Option<&WallpaperImage>,
+    mtm: MainThreadMarker,
+) -> StageOutcome {
     let (frames, next_layout) = collect_screen_frames(mtm);
     let needs_rebuild =
         CURRENT_LAYOUT.with(|cell| layout_needs_rebuild(&cell.borrow(), &next_layout));
     if !needs_rebuild {
         return StageOutcome::Unchanged;
     }
-    let ids = create_staged_windows(&frames, mtm);
+    let ids = create_staged_windows(&frames, wallpaper, mtm);
     if ids.is_empty() {
         return StageOutcome::Unchanged;
     }
@@ -519,21 +809,21 @@ fn stage_curtains_if_changed(mtm: MainThreadMarker) -> StageOutcome {
 /// 先将所有暂存的新黑屏窗口显现并置顶，再关闭旧黑屏窗口，确保现有屏幕全程无缝覆盖
 fn commit_staged_curtains(_mtm: MainThreadMarker, layout: Vec<ScreenSignature>) {
     let staged = PENDING_CURTAINS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-    for w in &staged {
-        w.setAlphaValue(1.0);
-        w.orderFrontRegardless();
+    for slot in &staged {
+        slot.window.setAlphaValue(1.0);
+        slot.window.orderFrontRegardless();
     }
     let old = CURTAINS.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), staged));
-    for w in old {
-        w.close();
+    for slot in old {
+        slot.close();
     }
     CURRENT_LAYOUT.with(|cell| *cell.borrow_mut() = layout);
 }
 
 fn discard_staged_curtains(_mtm: MainThreadMarker) {
     PENDING_CURTAINS.with(|cell| {
-        for w in cell.borrow_mut().drain(..) {
-            w.close();
+        for slot in cell.borrow_mut().drain(..) {
+            slot.close();
         }
     });
 }
@@ -541,16 +831,32 @@ fn discard_staged_curtains(_mtm: MainThreadMarker) {
 fn teardown_curtains_and_observer(mtm: MainThreadMarker) {
     remove_screen_observer(mtm);
     PENDING_CURTAINS.with(|cell| {
-        for w in cell.borrow_mut().drain(..) {
-            w.close();
+        for slot in cell.borrow_mut().drain(..) {
+            slot.close();
         }
     });
     CURTAINS.with(|cell| {
-        for w in cell.borrow_mut().drain(..) {
-            w.close();
+        for slot in cell.borrow_mut().drain(..) {
+            slot.close();
         }
     });
     CURRENT_LAYOUT.with(|cell| cell.borrow_mut().clear());
+}
+
+/// 在主线程就地刷新已显现的隐私屏窗口壁纸（不重建窗口、不中断 SCK 排除、零闪烁）
+fn apply_wallpaper_to_live_curtains(wallpaper: Option<&WallpaperImage>, _mtm: MainThreadMarker) {
+    CURTAINS.with(|cell| {
+        for slot in cell.borrow().iter() {
+            let img = render_screen_cgimage(wallpaper, slot.window.frame(), slot.scale);
+            slot.view.set_image(img);
+        }
+    });
+    PENDING_CURTAINS.with(|cell| {
+        for slot in cell.borrow().iter() {
+            let img = render_screen_cgimage(wallpaper, slot.window.frame(), slot.scale);
+            slot.view.set_image(img);
+        }
+    });
 }
 
 fn wait_and_exclude(exclude_ids: &[u32], required_ids: &[u32]) -> Result<(), String> {
@@ -577,6 +883,7 @@ fn wait_and_exclude(exclude_ids: &[u32], required_ids: &[u32]) -> Result<(), Str
 
 fn rollback_curtains() {
     SCREEN_SYNC.clear_pending();
+    *LOADED_WALLPAPER.lock().unwrap() = None;
     *EXCLUDED_IDS.lock().unwrap() = Vec::new();
     let _ = on_main(teardown_curtains_and_observer);
     let _ = sck::exclude_windows_on_all_video_streams(&[], &[]);
@@ -592,6 +899,7 @@ pub(super) fn set_enabled(on: bool, on_local_exit: fn()) -> Result<(), String> {
             tap.stop();
         }
         let res = on_main(teardown_curtains_and_observer);
+        *LOADED_WALLPAPER.lock().unwrap() = None;
         *EXCLUDED_IDS.lock().unwrap() = Vec::new();
         if let Err(e) = sck::exclude_windows_on_all_video_streams(&[], &[]) {
             debug!("clearing ScreenCaptureKit exclusion filter: {e:#}");
@@ -612,8 +920,12 @@ pub(super) fn set_enabled(on: bool, on_local_exit: fn()) -> Result<(), String> {
         old.stop();
     }
 
+    // 在后台线程加载并缓存壁纸原图（失败则安全回退纯黑屏，不阻塞主线程）
+    let wallpaper = load_configured_wallpaper();
+    *LOADED_WALLPAPER.lock().unwrap() = wallpaper.clone();
+
     // 2. 在主线程创建 alpha=0 的全屏黑屏窗口，拿到 CGWindowID
-    let (ids, layout) = match on_main(stage_curtains_hidden) {
+    let (ids, layout) = match on_main(move |mtm| stage_curtains_hidden(wallpaper.as_deref(), mtm)) {
         Ok((ids, layout)) if !ids.is_empty() => (ids, layout),
         Ok(_) => {
             rollback_curtains();
@@ -649,6 +961,19 @@ pub(super) fn set_enabled(on: bool, on_local_exit: fn()) -> Result<(), String> {
     Ok(())
 }
 
+/// 隐私屏激活期间切换或清除壁纸：在后台解码后就地更新全部显示器视图（零闪烁、不触碰 SCK 过滤器）
+pub(super) fn reload_wallpaper() {
+    if EXCLUDED_IDS.lock().unwrap().is_empty() {
+        return;
+    }
+    let wallpaper = load_configured_wallpaper();
+    *LOADED_WALLPAPER.lock().unwrap() = wallpaper.clone();
+    if let Err(e) = on_main(move |mtm| apply_wallpaper_to_live_curtains(wallpaper.as_deref(), mtm))
+    {
+        warn!("reloading macOS privacy curtain wallpaper: {e}");
+    }
+}
+
 /// 显示器增删、排列或分辨率变化时，以双缓冲顺序无缝重建黑屏窗口并同步更新全部 SCK 视频流
 pub(super) fn sync_displays() {
     let old_ids = EXCLUDED_IDS.lock().unwrap().clone();
@@ -656,15 +981,17 @@ pub(super) fn sync_displays() {
         return;
     }
 
-    // 1. 保留旧黑屏不动，若屏幕布局确有变化则创建 alpha=0 的新黑屏窗口
-    let (new_ids, next_layout) = match on_main(stage_curtains_if_changed) {
-        Ok(StageOutcome::Unchanged) => return,
-        Ok(StageOutcome::Staged { ids, layout }) => (ids, layout),
-        Err(e) => {
-            warn!("staging macOS privacy curtains on display change: {e}");
-            return;
-        }
-    };
+    // 1. 保留旧黑屏不动，若屏幕布局确有变化则使用已缓存壁纸创建 alpha=0 的新黑屏窗口
+    let wallpaper = LOADED_WALLPAPER.lock().unwrap().clone();
+    let (new_ids, next_layout) =
+        match on_main(move |mtm| stage_curtains_if_changed(wallpaper.as_deref(), mtm)) {
+            Ok(StageOutcome::Unchanged) => return,
+            Ok(StageOutcome::Staged { ids, layout }) => (ids, layout),
+            Err(e) => {
+                warn!("staging macOS privacy curtains on display change: {e}");
+                return;
+            }
+        };
 
     // 2. 合并 old_ids + new_ids 写入排除表，等待 SCShareableContent 看到全部 new_ids 并刷新所有活动流
     let merged_ids = merge_window_ids(&old_ids, &new_ids);
@@ -1052,5 +1379,33 @@ mod tests {
         assert!(c.mark_and_try_acquire());
         c.abort_start();
         assert!(c.mark_and_try_acquire());
+    }
+
+    #[test]
+    fn physical_pixel_size_handles_retina_1x_and_clamping() {
+        assert_eq!(physical_pixel_size(1512.0, 982.0, 2.0), (3024, 1964));
+        assert_eq!(physical_pixel_size(1920.0, 1080.0, 1.0), (1920, 1080));
+        assert_eq!(physical_pixel_size(1440.0, 900.0, 1.5), (2160, 1350));
+        assert_eq!(physical_pixel_size(0.0, -10.0, 2.0), (1, 1));
+        assert_eq!(
+            physical_pixel_size(20_000.0, 20_000.0, 2.0),
+            (MAX_WALLPAPER_DIM, MAX_WALLPAPER_DIM)
+        );
+    }
+
+    #[test]
+    fn bgra_to_cgimage_creates_exact_dimensions_and_rejects_bad_lengths() {
+        let img = WallpaperImage {
+            width: 4,
+            height: 2,
+            rgba: vec![255; 4 * 2 * 4],
+        };
+        let bgra = wallpaper::render_bgra_cover(&img, 8, 6);
+        let cg = bgra_to_cgimage(bgra, 8, 6).expect("valid CGImage");
+        assert_eq!(CGImage::width(Some(&cg)), 8);
+        assert_eq!(CGImage::height(Some(&cg)), 6);
+
+        assert!(bgra_to_cgimage(vec![0; 10], 8, 6).is_none());
+        assert!(bgra_to_cgimage(Vec::new(), 0, 6).is_none());
     }
 }

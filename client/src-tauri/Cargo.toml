@@ -44,6 +44,8 @@ openh264 = "0.9"
 openh264-sys2 = "0.9"
 yuvutils-rs = "0.8"
 fast_image_resize = "6"
+# 隐私屏自定义壁纸解码（纯 Rust 解码 PNG/JPEG/WebP/BMP/GIF/TIFF）
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff"] }
 # 声音：libopus（随包源码静态编译）
 opus = "0.4"
 
@@ -91,6 +93,8 @@ windows = { version = "0.62", features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_HiDpi",
+  # 原生文件选择框（隐私屏壁纸挑选，见 src/host/privacy/windows.rs）
+  "Win32_UI_Controls_Dialogs",
   # 声音设备的属性（控制端的麦克风：按接口名找 Steam Streaming Microphone、读它的设备格式）
   "Win32_UI_Shell_PropertiesSystem",
   # 剪贴板里的文件：对方复制的文件以"虚拟文件"放进本机剪贴板（FILEDESCRIPTORW / FILECONTENTS，见 src/clipfiles/windows.rs）

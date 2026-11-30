@@ -105,6 +105,8 @@ pub struct Settings {
     pub autostart: bool,
     /// 界面语言（`language`）：托盘菜单、控制台里选过的。`None`：没选过，跟随系统语言
     pub language: Option<Lang>,
+    /// 隐私屏自定义壁纸路径（`privacy_wallpaper`）：`None` 表示纯黑屏
+    pub privacy_wallpaper: Option<String>,
     /// 服务器分配的控制码和加密过的密钥（`[code]`），用 [`Settings::code`] 解开
     saved_code: Option<(i64, String)>,
 }
@@ -116,6 +118,7 @@ impl Default for Settings {
             server_fp: DEFAULT_SERVER_FP.to_string(),
             autostart: true,
             language: None,
+            privacy_wallpaper: None,
             saved_code: None,
         }
     }
@@ -226,6 +229,12 @@ fn parse(text: &str) -> Result<Settings> {
         s.language = Lang::from_code(v);
         if s.language.is_none() {
             warn!("config.toml: unknown language {v:?}, following the system language");
+        }
+    }
+    if let Some(v) = doc.get("privacy_wallpaper").and_then(|v| v.as_str()) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            s.privacy_wallpaper = Some(trimmed.to_string());
         }
     }
     if let Some(t) = doc.get("code").and_then(|v| v.as_table_like()) {
@@ -489,6 +498,14 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     {
         put_language(&mut doc, lang);
     }
+    if let Some(wp) = old
+        .get("privacy_wallpaper")
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        put_privacy_wallpaper(&mut doc, wp);
+    }
     if let (Some(from), Some(to)) = (
         old.get("code").and_then(Item::as_table_like),
         doc.get_mut("code").and_then(Item::as_table_like_mut),
@@ -736,6 +753,41 @@ fn language_note() -> String {
     tr!(
         "# 界面语言：\"zh\"（简体中文）或 \"en\"（English），在托盘菜单或控制台里切换时记下。删掉这一项就跟随系统语言\n",
         "# UI language: \"zh\" (Simplified Chinese) or \"en\" (English), saved when you switch it in the tray menu or the console. Delete this line to follow the system language\n"
+    )
+}
+
+/// 保存隐私屏自定义壁纸路径（`None` 或空串表示清除并恢复纯黑屏）
+pub fn save_privacy_wallpaper(path: Option<&str>) -> Result<()> {
+    edit(|doc| {
+        apply_privacy_wallpaper(doc, path);
+        Ok(())
+    })
+}
+
+fn apply_privacy_wallpaper(doc: &mut DocumentMut, path: Option<&str>) {
+    match path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => put_privacy_wallpaper(doc, p),
+        None => {
+            doc.remove("privacy_wallpaper");
+        }
+    }
+}
+
+/// 写入 `privacy_wallpaper`（模板里没有：未设置时使用纯黑屏，加上时带一段说明）
+fn put_privacy_wallpaper(doc: &mut DocumentMut, path: &str) {
+    put_setting(
+        doc,
+        "privacy_wallpaper",
+        toml_edit::value(path),
+        privacy_wallpaper_note,
+    );
+}
+
+/// `privacy_wallpaper` 前面的说明
+fn privacy_wallpaper_note() -> String {
+    tr!(
+        "# 隐私屏自定义壁纸图片路径（PNG/JPEG/WebP/BMP 等）：在托盘菜单里设置；删掉这一项恢复默认纯黑屏\n",
+        "# Custom privacy screen wallpaper image path (PNG/JPEG/WebP/BMP, etc.), set from the tray menu. Delete this line to use the default black screen\n"
     )
 }
 
@@ -1618,5 +1670,67 @@ mod tests {
     fn bundle_id_matches_tauri_conf() {
         let conf = include_str!("../tauri.conf.json");
         assert!(conf.contains(&format!("\"identifier\": \"{BUNDLE_ID}\"")));
+    }
+
+    #[test]
+    fn privacy_wallpaper_is_saved() {
+        assert_eq!(parse("").unwrap().privacy_wallpaper, None);
+        assert_eq!(
+            parse("privacy_wallpaper = \"  \"")
+                .unwrap()
+                .privacy_wallpaper,
+            None
+        );
+        assert_eq!(
+            parse("privacy_wallpaper = \"/Users/alice/wall.png\"")
+                .unwrap()
+                .privacy_wallpaper
+                .as_deref(),
+            Some("/Users/alice/wall.png")
+        );
+
+        let tpl = template();
+        let mut doc: DocumentMut = tpl.parse().unwrap();
+        apply_privacy_wallpaper(&mut doc, Some("  /tmp/wall-1.png  "));
+        let text = doc.to_string();
+        let note = privacy_wallpaper_note();
+        let note_line = note.lines().next().unwrap();
+        assert!(text.starts_with(tpl.lines().next().unwrap()));
+        assert!(text.contains(note_line));
+        assert!(text.find(note_line).unwrap() < text.find("privacy_wallpaper").unwrap());
+        assert!(text.find("privacy_wallpaper").unwrap() < text.find("[code]").unwrap());
+        for line in tpl.lines().filter(|l| !l.is_empty()) {
+            assert!(text.contains(line), "missing template line {line:?}");
+        }
+        assert_eq!(
+            parse(&text).unwrap().privacy_wallpaper.as_deref(),
+            Some("/tmp/wall-1.png")
+        );
+
+        // 更新路径：只改值，注释保留一份
+        apply_privacy_wallpaper(&mut doc, Some("/tmp/wall-2.jpg"));
+        let text = doc.to_string();
+        assert_eq!(text.matches(note_line).count(), 1);
+        assert_eq!(
+            parse(&text).unwrap().privacy_wallpaper.as_deref(),
+            Some("/tmp/wall-2.jpg")
+        );
+
+        // 文件被删后重新生成也保留壁纸设置
+        let regen = regenerate(Some(&text)).unwrap().to_string();
+        assert_eq!(
+            parse(&regen).unwrap().privacy_wallpaper.as_deref(),
+            Some("/tmp/wall-2.jpg")
+        );
+
+        // 清除壁纸（None 或空白字符串均移除该键）
+        apply_privacy_wallpaper(&mut doc, None);
+        let cleared = doc.to_string();
+        assert_eq!(parse(&cleared).unwrap().privacy_wallpaper, None);
+        assert!(!cleared.contains("privacy_wallpaper ="));
+
+        apply_privacy_wallpaper(&mut doc, Some("/tmp/wall-3.webp"));
+        apply_privacy_wallpaper(&mut doc, Some("   "));
+        assert_eq!(parse(&doc.to_string()).unwrap().privacy_wallpaper, None);
     }
 }

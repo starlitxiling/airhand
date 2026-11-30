@@ -298,13 +298,27 @@ fn host_items(app: &AppHandle, menu: &Menu<Wry>, st: &AppStatus) -> tauri::Resul
             )?)?;
             pairing_items(app, menu, st)?;
         }
-        if st.host.privacy_screen {
+        if crate::host::privacy::supported() {
             menu.append(&PredefinedMenuItem::separator(app)?)?;
+            if st.host.privacy_screen {
+                menu.append(&item(
+                    app,
+                    "disable_privacy",
+                    tr!("关闭隐私屏", "Disable privacy screen"),
+                )?)?;
+            }
             menu.append(&item(
                 app,
-                "disable_privacy",
-                tr!("关闭隐私屏", "Disable privacy screen"),
+                "set_privacy_wallpaper",
+                tr!("设置隐私屏壁纸…", "Set Privacy Wallpaper…"),
             )?)?;
+            if st.host.privacy_wallpaper.is_some() {
+                menu.append(&item(
+                    app,
+                    "clear_privacy_wallpaper",
+                    tr!("清除隐私屏壁纸", "Clear Privacy Wallpaper"),
+                )?)?;
+            }
         }
         if !st.host.controllers.is_empty() {
             menu.append(&PredefinedMenuItem::separator(app)?)?;

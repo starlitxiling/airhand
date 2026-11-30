@@ -1,16 +1,20 @@
-//! Windows 防窥隐私屏：在 `winsta0\default` 上为每块物理显示器分别创建带 `WDA_EXCLUDEFROMCAPTURE` 的全屏黑幕窗口。
+//! Windows 防窥隐私屏：在 `winsta0\default` 上为每块物理显示器分别创建带 `WDA_EXCLUDEFROMCAPTURE` 的全屏黑幕/壁纸窗口。
 //!
 //! * 仅在 Windows 10 2004（Build 19041）及以上版本启用：`WDA_EXCLUDEFROMCAPTURE` 从该版本起才生效，
 //!   老版本会退回 `WDA_MONITOR`（会导致远端 DXGI 采集也变黑），因此启动前先通过 `RtlGetVersion` 校验版本号；
 //! * 每块显示器独立窗口：在 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` 专用 GUI 线程上通过
 //!   `EnumDisplayMonitors` + `GetMonitorInfoW` 枚举所有物理显示器矩形（枚举为空时回退虚拟桌面矩形），
-//!   按 `(left, top, right, bottom)` 确定性排序，完美覆盖混合 DPI 与 L 型多屏布局，并为逐屏壁纸绘制奠定基础；
+//!   按 `(left, top, right, bottom)` 确定性排序，完美覆盖混合 DPI 与 L 型多屏布局；
+//! * 逐屏壁纸绘制：启动或收到 `WM_APP_RELOAD_WALLPAPER` 时统一解码壁纸一次，再按每块显示器的物理像素尺寸
+//!   居中裁切缩放为 top-down BGRA32 缓冲，在 `WM_PAINT` 中通过 `SetDIBitsToDevice` / `StretchDIBits`
+//!   （负 `biHeight` + `BI_RGB` + `DIB_RGB_COLORS`，零 GDI 句柄泄漏）直接绘制；未配置壁纸或加载失败时平滑回退纯黑；
 //! * 独立隐藏控制窗口：使用顶层隐藏 `WS_POPUP` 控制窗口（不采用 `HWND_MESSAGE`，确保能收到 `WM_DISPLAYCHANGE`
-//!   广播）集中处理 `WM_DISPLAYCHANGE`、`WM_APP_SYNC_DISPLAYS`、`WM_TIMER`（500ms 遍历所有黑幕重申置顶）、
-//!   `WM_APP_STOP`、`WM_APP_LOCAL_EXIT` 与 `WH_KEYBOARD_LL` 回调目标；
-//! * 零闪屏开启顺序：先为所有显示器创建隐藏窗口 → `SetLayeredWindowAttributes(255, LWA_ALPHA)` →
+//!   广播）集中处理 `WM_DISPLAYCHANGE`、`WM_APP_SYNC_DISPLAYS`、`WM_APP_RELOAD_WALLPAPER`、
+//!   `WM_TIMER`（500ms 遍历所有黑幕重申置顶）、`WM_APP_STOP`、`WM_APP_LOCAL_EXIT` 与 `WH_KEYBOARD_LL` 回调目标；
+//! * 零闪屏开启顺序：先为所有显示器创建隐藏窗口并生成逐屏壁纸缓冲 → `SetLayeredWindowAttributes(255, LWA_ALPHA)` →
 //!   `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`（初次开启时任意一块失败即销毁全部并返回错误，
-//!   绝不显示未排除的窗口）→ `ShowWindow(SW_SHOWNOACTIVATE)` + `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW)`；
+//!   绝不显示未排除的窗口）→ 写入 `CURTAINS` → `ShowWindow(SW_SHOWNOACTIVATE)` +
+//!   `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW)`；
 //! * 窗口带 `WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，
 //!   本地鼠标与远端 `SendInput` 均直接穿透到底层应用，且不抢占焦点、不出现在任务栏/Alt+Tab；
 //! * 本机物理退出逃生通道：在同一条 GUI 消息循环线程上挂载 `WH_KEYBOARD_LL`，忽略 `LLKHF_INJECTED`
@@ -28,28 +32,37 @@ use windows::Win32::Foundation::{
     TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, EnumDisplayMonitors, GetMonitorInfoW, GetStockObject, HBRUSH, HDC, HMONITOR,
-    MONITORINFO,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, DIB_RGB_COLORS, EndPaint,
+    EnumDisplayMonitors, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HDC, HMONITOR,
+    InvalidateRect, MONITORINFO, PAINTSTRUCT, SRCCOPY, SetDIBitsToDevice, StretchDIBits,
+    UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, HC_ACTION, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED,
-    LLKHF_LOWER_IL_INJECTED, LWA_ALPHA, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetMessageW, GetSystemMetrics, HC_ACTION, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT,
+    KillTimer, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LWA_ALPHA, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
     SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
     WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WINDOWPOS, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_PAINT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{BOOL, PCWSTR, s, w};
+use windows::core::{BOOL, PCWSTR, PWSTR, s, w};
+
+use super::wallpaper::WallpaperImage;
 
 /// `WDA_EXCLUDEFROMCAPTURE` 要求的最低 Windows 10 构建号（2004 / 20H1）。
 const MIN_WIN10_BUILD: u32 = 19041;
@@ -63,6 +76,7 @@ const TOPMOST_INTERVAL_MS: u32 = 500;
 const WM_APP_SYNC_DISPLAYS: u32 = WM_APP + 1;
 const WM_APP_STOP: u32 = WM_APP + 2;
 const WM_APP_LOCAL_EXIT: u32 = WM_APP + 3;
+const WM_APP_RELOAD_WALLPAPER: u32 = WM_APP + 4;
 
 const CONTROLLER_CLASS: PCWSTR = w!("AirhandPrivacyController");
 const CURTAIN_CLASS: PCWSTR = w!("AirhandPrivacyCurtain");
@@ -124,6 +138,41 @@ fn normalize_monitor_rects(mut raw: Vec<MonitorRect>, fallback: MonitorRect) -> 
         raw.push(fallback);
     }
     raw
+}
+
+/// 校验并计算 top-down 32bpp BGRA 位图的 `(biWidth, biHeight, byte_len)`；
+/// `biHeight` 取负值表示自顶向下行序，防止溢出或 0 尺寸。
+fn top_down_bgra_dims(width: u32, height: u32) -> Option<(i32, i32, usize)> {
+    let w = i32::try_from(width).ok().filter(|&v| v > 0)?;
+    let h = i32::try_from(height).ok().filter(|&v| v > 0)?;
+    let neg_h = h.checked_neg()?;
+    let byte_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    Some((w, neg_h, byte_len))
+}
+
+/// 构造 `OPENFILENAMEW.lpstrFilter` 要求的双 NUL 结尾 UTF-16 过滤串：`label\0pattern\0...\0`。
+fn encode_open_file_filter(pairs: &[(&str, &str)]) -> Vec<u16> {
+    let mut out = Vec::new();
+    for (label, pattern) in pairs {
+        out.extend(label.encode_utf16());
+        out.push(0);
+        out.extend(pattern.encode_utf16());
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
+/// 从 `GetOpenFileNameW` 写回的 UTF-16 缓冲区解析出首个 NUL 之前的路径字符串。
+fn decode_utf16_z_path(buf: &[u16]) -> Option<String> {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if len == 0 {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..len]);
+    (!s.is_empty()).then_some(s)
 }
 
 /// 将当前黑幕列表对齐到最新显示器矩形列表的变更计划（纯逻辑，便于单元测试）。
@@ -296,9 +345,17 @@ pub(super) fn supported() -> bool {
     })
 }
 
+/// 单块显示器已按自身物理像素尺寸居中裁切缩放好的 top-down BGRA32 位图缓冲。
+struct CurtainSurface {
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+}
+
 struct CurtainWin {
     hwnd: HWND,
     rect: MonitorRect,
+    surface: Option<CurtainSurface>,
 }
 
 struct CurtainHandle {
@@ -325,10 +382,78 @@ struct HookCtx {
 thread_local! {
     static HOOK_CTX: RefCell<Option<HookCtx>> = const { RefCell::new(None) };
     static CURTAINS: RefCell<Vec<CurtainWin>> = const { RefCell::new(Vec::new()) };
+    static WALLPAPER_SRC: RefCell<Option<WallpaperImage>> = const { RefCell::new(None) };
     static THREAD_HINSTANCE: Cell<usize> = const { Cell::new(0) };
     static SYNCING_DISPLAYS: Cell<bool> = const { Cell::new(false) };
     static LOCAL_EXIT_REQUESTED: Cell<bool> = const { Cell::new(false) };
     static CONTROLLER_DESTROYED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn load_configured_wallpaper() -> Option<WallpaperImage> {
+    let path = super::current_wallpaper()?;
+    match super::wallpaper::load(&path) {
+        Ok(img) => {
+            debug!(
+                path = %path.display(),
+                width = img.width,
+                height = img.height,
+                "loaded Windows privacy curtain wallpaper"
+            );
+            Some(img)
+        }
+        Err(e) => {
+            warn!(
+                path = %path.display(),
+                "failed to load Windows privacy curtain wallpaper; falling back to solid black: {e:#}"
+            );
+            None
+        }
+    }
+}
+
+fn render_surface_for_rect(
+    src: Option<&WallpaperImage>,
+    rect: MonitorRect,
+) -> Option<CurtainSurface> {
+    let img = src?;
+    let w = u32::try_from(rect.width()).ok()?;
+    let h = u32::try_from(rect.height()).ok()?;
+    let (_, _, expected_len) = top_down_bgra_dims(w, h)?;
+    let bgra = super::wallpaper::render_bgra_cover(img, w, h);
+    if bgra.len() != expected_len {
+        warn!(
+            w,
+            h,
+            got = bgra.len(),
+            expected = expected_len,
+            "rendered BGRA buffer length mismatch; falling back to solid black"
+        );
+        return None;
+    }
+    Some(CurtainSurface {
+        width: w,
+        height: h,
+        bgra,
+    })
+}
+
+fn top_down_bgra_bitmap_info(width: u32, height: u32) -> Option<BITMAPINFO> {
+    let (w, neg_h, _) = top_down_bgra_dims(width, height)?;
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: neg_h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        biSizeImage: 0,
+        biXPelsPerMeter: 0,
+        biYPelsPerMeter: 0,
+        biClrUsed: 0,
+        biClrImportant: 0,
+    };
+    Some(bmi)
 }
 
 fn virtual_screen_rect() -> MonitorRect {
@@ -374,7 +499,11 @@ fn enumerate_monitor_rects() -> Vec<MonitorRect> {
     normalize_monitor_rects(raw, virtual_screen_rect())
 }
 
-fn create_hidden_curtain(hinstance: HINSTANCE, rect: MonitorRect) -> Result<CurtainWin, String> {
+fn create_hidden_curtain(
+    hinstance: HINSTANCE,
+    rect: MonitorRect,
+    surface: Option<CurtainSurface>,
+) -> Result<CurtainWin, String> {
     let ex_style =
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE;
     let hwnd = unsafe {
@@ -412,7 +541,11 @@ fn create_hidden_curtain(hinstance: HINSTANCE, rect: MonitorRect) -> Result<Curt
         ));
     }
 
-    Ok(CurtainWin { hwnd, rect })
+    Ok(CurtainWin {
+        hwnd,
+        rect,
+        surface,
+    })
 }
 
 fn reveal_curtain(hwnd: HWND, rect: MonitorRect) {
@@ -444,11 +577,22 @@ fn position_curtain(hwnd: HWND, rect: MonitorRect) {
     }
 }
 
-fn create_initial_curtains(hinstance: HINSTANCE) -> Result<Vec<CurtainWin>, String> {
+fn invalidate_curtain(hwnd: HWND) {
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = UpdateWindow(hwnd);
+    }
+}
+
+fn create_initial_curtains(
+    hinstance: HINSTANCE,
+    wallpaper: Option<&WallpaperImage>,
+) -> Result<Vec<CurtainWin>, String> {
     let rects = enumerate_monitor_rects();
     let mut created = Vec::with_capacity(rects.len());
     for rect in rects {
-        match create_hidden_curtain(hinstance, rect) {
+        let surface = render_surface_for_rect(wallpaper, rect);
+        match create_hidden_curtain(hinstance, rect, surface) {
             Ok(win) => created.push(win),
             Err(e) => {
                 for win in created {
@@ -459,10 +603,6 @@ fn create_initial_curtains(hinstance: HINSTANCE) -> Result<Vec<CurtainWin>, Stri
                 return Err(e);
             }
         }
-    }
-
-    for win in &created {
-        reveal_curtain(win.hwnd, win.rect);
     }
     Ok(created)
 }
@@ -476,58 +616,85 @@ fn destroy_all_curtains() {
     }
 }
 
-fn reconcile_curtains_in_place(
-    hinstance: HINSTANCE,
-    curtains: &mut Vec<CurtainWin>,
-    desired: &[MonitorRect],
-) {
-    let current_rects: Vec<MonitorRect> = curtains.iter().map(|c| c.rect).collect();
-    let plan = plan_reconcile(&current_rects, desired);
-    if plan.is_noop() {
+fn paint_curtain(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    // BeginPaint 可能同步派发 WM_ERASEBKGND，必须在借用 CURTAINS 之前调用
+    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+    if hdc.is_invalid() {
         return;
     }
 
-    debug!(
-        current = current_rects.len(),
-        desired = desired.len(),
-        updates = plan.update.len(),
-        creates = plan.create.len(),
-        destroys = plan.destroy.len(),
-        "reconciling Windows privacy curtains for display change"
-    );
-
-    // 1. 先为新接入显示器按零闪屏顺序建隐藏+排除再显示（新元素追加在末尾，不影响原有下标）
-    for rect in plan.create {
-        match create_hidden_curtain(hinstance, rect) {
-            Ok(win) => {
-                reveal_curtain(win.hwnd, win.rect);
-                curtains.push(win);
+    let mut client = RECT::default();
+    let has_client = unsafe { GetClientRect(hwnd, &mut client) }.is_ok();
+    let painted = CURTAINS.with(|cell| {
+        let Ok(list) = cell.try_borrow() else {
+            return false;
+        };
+        let Some(win) = list.iter().find(|c| c.hwnd == hwnd) else {
+            return false;
+        };
+        let Some(surface) = win.surface.as_ref() else {
+            return false;
+        };
+        let Some(bmi) = top_down_bgra_bitmap_info(surface.width, surface.height) else {
+            return false;
+        };
+        let src_w = surface.width as i32;
+        let src_h = surface.height as i32;
+        let (dst_w, dst_h) =
+            if has_client && client.right > client.left && client.bottom > client.top {
+                (client.right - client.left, client.bottom - client.top)
+            } else {
+                (src_w, src_h)
+            };
+        let res = unsafe {
+            if dst_w == src_w && dst_h == src_h {
+                SetDIBitsToDevice(
+                    hdc,
+                    0,
+                    0,
+                    surface.width,
+                    surface.height,
+                    0,
+                    0,
+                    0,
+                    surface.height,
+                    surface.bgra.as_ptr().cast(),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                )
+            } else {
+                StretchDIBits(
+                    hdc,
+                    0,
+                    0,
+                    dst_w,
+                    dst_h,
+                    0,
+                    0,
+                    src_w,
+                    src_h,
+                    Some(surface.bgra.as_ptr().cast()),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                )
             }
-            Err(e) => {
-                warn!(
-                    ?rect,
-                    "failed to create privacy curtain for hotplugged monitor: {e}"
-                );
-            }
-        }
-    }
+        };
+        res > 0
+    });
 
-    // 2. 就地更新需要移动/缩放的已有黑幕窗口（已具备 WDA_EXCLUDEFROMCAPTURE）
-    for (idx, rect) in plan.update {
-        let win = &mut curtains[idx];
-        win.rect = rect;
-        position_curtain(win.hwnd, rect);
-    }
-
-    // 3. 销毁已拔出显示器对应的多余黑幕窗口（索引已按降序排列）
-    for idx in plan.destroy {
-        let removed = curtains.remove(idx);
+    if !painted {
+        let fill_rc = if has_client { client } else { ps.rcPaint };
+        let brush = HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0);
         unsafe {
-            let _ = DestroyWindow(removed.hwnd);
+            let _ = FillRect(hdc, &fill_rc, brush);
         }
     }
 
-    curtains.sort_by_key(|c| c.rect);
+    unsafe {
+        let _ = EndPaint(hwnd, &ps);
+    }
 }
 
 fn sync_curtains_on_thread(controller_hwnd: HWND) {
@@ -556,20 +723,124 @@ fn sync_curtains_on_thread(controller_hwnd: HWND) {
 
     let hinstance = HINSTANCE(THREAD_HINSTANCE.get() as *mut core::ffi::c_void);
     let desired = enumerate_monitor_rects();
-    // 先移出线程局部 Vec 再调 Win32 API，杜绝 wnd_proc 同步重入触发 RefCell 借用冲突
+    // 先移出线程局部 Vec 再做变更规划，杜绝 wnd_proc 同步重入触发 RefCell 借用冲突
     let mut curtains = CURTAINS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-    reconcile_curtains_in_place(hinstance, &mut curtains, &desired);
+    let current_rects: Vec<MonitorRect> = curtains.iter().map(|c| c.rect).collect();
+    let plan = plan_reconcile(&current_rects, &desired);
 
-    if CONTROLLER_DESTROYED.get() {
-        for win in curtains {
-            unsafe {
-                let _ = DestroyWindow(win.hwnd);
+    if plan.is_noop() {
+        if CONTROLLER_DESTROYED.get() {
+            for win in curtains {
+                unsafe {
+                    let _ = DestroyWindow(win.hwnd);
+                }
+            }
+        } else {
+            CURTAINS.with(|cell| {
+                *cell.borrow_mut() = curtains;
+            });
+        }
+        return;
+    }
+
+    debug!(
+        current = current_rects.len(),
+        desired = desired.len(),
+        updates = plan.update.len(),
+        creates = plan.create.len(),
+        destroys = plan.destroy.len(),
+        "reconciling Windows privacy curtains for display change"
+    );
+
+    let mut to_reveal: Vec<(HWND, MonitorRect)> = Vec::with_capacity(plan.create.len());
+    let mut to_update: Vec<(HWND, MonitorRect)> = Vec::with_capacity(plan.update.len());
+    let mut to_destroy: Vec<HWND> = Vec::with_capacity(plan.destroy.len());
+
+    // 1. 先为新接入显示器创建隐藏+已排除的黑幕并生成逐屏壁纸缓冲（末尾追加不影响原有下标）
+    for rect in plan.create {
+        let surface =
+            WALLPAPER_SRC.with(|cell| render_surface_for_rect(cell.borrow().as_ref(), rect));
+        match create_hidden_curtain(hinstance, rect, surface) {
+            Ok(win) => {
+                to_reveal.push((win.hwnd, win.rect));
+                curtains.push(win);
+            }
+            Err(e) => {
+                warn!(
+                    ?rect,
+                    "failed to create privacy curtain for hotplugged monitor: {e}"
+                );
             }
         }
-    } else {
-        CURTAINS.with(|cell| {
-            *cell.borrow_mut() = curtains;
-        });
+    }
+
+    // 2. 为需要移动/缩放的已有黑幕重算逐屏壁纸缓冲（仍未显示/移动）
+    for (idx, rect) in plan.update {
+        let surface =
+            WALLPAPER_SRC.with(|cell| render_surface_for_rect(cell.borrow().as_ref(), rect));
+        let win = &mut curtains[idx];
+        win.rect = rect;
+        win.surface = surface;
+        to_update.push((win.hwnd, rect));
+    }
+
+    // 3. 从活动列表移除已拔出显示器对应的多余黑幕（索引已按降序排列，延后销毁）
+    for idx in plan.destroy {
+        let removed = curtains.remove(idx);
+        to_destroy.push(removed.hwnd);
+    }
+
+    curtains.sort_by_key(|c| c.rect);
+
+    // 先将最新 CURTAINS（含完整壁纸缓冲）归位，再统一显示/重定位/重绘，确保首次 WM_PAINT 零闪黑
+    if CONTROLLER_DESTROYED.get() {
+        for win in curtains {
+            to_destroy.push(win.hwnd);
+        }
+        for hwnd in to_destroy {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+        return;
+    }
+
+    CURTAINS.with(|cell| {
+        *cell.borrow_mut() = curtains;
+    });
+
+    for (hwnd, rect) in to_reveal {
+        reveal_curtain(hwnd, rect);
+        invalidate_curtain(hwnd);
+    }
+    for (hwnd, rect) in to_update {
+        position_curtain(hwnd, rect);
+        invalidate_curtain(hwnd);
+    }
+    for hwnd in to_destroy {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+fn reload_wallpaper_on_thread() {
+    if CONTROLLER_DESTROYED.get() {
+        return;
+    }
+    let src = load_configured_wallpaper();
+    let hwnds: Vec<HWND> = CURTAINS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        for win in list.iter_mut() {
+            win.surface = render_surface_for_rect(src.as_ref(), win.rect);
+        }
+        list.iter().map(|win| win.hwnd).collect()
+    });
+    WALLPAPER_SRC.with(|cell| {
+        *cell.borrow_mut() = src;
+    });
+    for hwnd in hwnds {
+        invalidate_curtain(hwnd);
     }
 }
 
@@ -580,6 +851,27 @@ unsafe extern "system" fn curtain_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => {
+            let has_surface = CURTAINS.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|list| {
+                        list.iter()
+                            .find(|c| c.hwnd == hwnd)
+                            .map(|c| c.surface.is_some())
+                    })
+                    .unwrap_or(false)
+            });
+            if has_surface {
+                LRESULT(1)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_PAINT => {
+            paint_curtain(hwnd);
+            LRESULT(0)
+        }
         WM_WINDOWPOSCHANGING => {
             if lparam.0 != 0 {
                 let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
@@ -602,6 +894,10 @@ unsafe extern "system" fn controller_wnd_proc(
     match msg {
         WM_DISPLAYCHANGE | WM_APP_SYNC_DISPLAYS => {
             sync_curtains_on_thread(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_RELOAD_WALLPAPER => {
+            reload_wallpaper_on_thread();
             LRESULT(0)
         }
         WM_TIMER => {
@@ -765,6 +1061,7 @@ fn run_curtain_thread(
     CONTROLLER_DESTROYED.set(false);
     SYNCING_DISPLAYS.set(false);
     CURTAINS.with(|cell| cell.borrow_mut().clear());
+    WALLPAPER_SRC.with(|cell| *cell.borrow_mut() = None);
 
     let hinstance = match unsafe { GetModuleHandleW(PCWSTR::null()) } {
         Ok(m) => HINSTANCE(m.0),
@@ -791,7 +1088,8 @@ fn run_curtain_thread(
         }
     };
 
-    let curtains = match create_initial_curtains(hinstance) {
+    let wallpaper = load_configured_wallpaper();
+    let curtains = match create_initial_curtains(hinstance, wallpaper.as_ref()) {
         Ok(curtains) => curtains,
         Err(e) => {
             unsafe {
@@ -803,9 +1101,19 @@ fn run_curtain_thread(
             return;
         }
     };
+    let reveal_targets: Vec<(HWND, MonitorRect)> =
+        curtains.iter().map(|win| (win.hwnd, win.rect)).collect();
+    WALLPAPER_SRC.with(|cell| {
+        *cell.borrow_mut() = wallpaper;
+    });
     CURTAINS.with(|cell| {
         *cell.borrow_mut() = curtains;
     });
+    // 先把 CURTAINS 与壁纸缓冲写入线程局部状态，再统一显示并重绘，确保首帧即呈壁纸无闪黑
+    for (hwnd, rect) in reveal_targets {
+        reveal_curtain(hwnd, rect);
+        invalidate_curtain(hwnd);
+    }
 
     unsafe {
         let _ = SetTimer(
@@ -843,6 +1151,7 @@ fn run_curtain_thread(
         }
         HOOK_CTX.with(|cell| *cell.borrow_mut() = None);
         destroy_all_curtains();
+        WALLPAPER_SRC.with(|cell| *cell.borrow_mut() = None);
         unsafe {
             if !CONTROLLER_DESTROYED.get() {
                 let _ = DestroyWindow(controller_hwnd);
@@ -868,6 +1177,7 @@ fn run_curtain_thread(
     }
     HOOK_CTX.with(|cell| *cell.borrow_mut() = None);
     destroy_all_curtains();
+    WALLPAPER_SRC.with(|cell| *cell.borrow_mut() = None);
     unsafe {
         if !CONTROLLER_DESTROYED.get() {
             let _ = DestroyWindow(controller_hwnd);
@@ -913,7 +1223,7 @@ pub(super) fn set_enabled(on: bool, on_local_exit: fn()) -> Result<(), String> {
             .spawn(move || run_curtain_thread(id, on_local_exit, ready_tx))
             .map_err(|e| format!("failed to spawn privacy curtain thread: {e}"))?;
 
-        match ready_rx.recv_timeout(Duration::from_secs(3)) {
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(controller_hwnd_raw)) => {
                 *guard = Some(CurtainHandle {
                     id,
@@ -961,6 +1271,49 @@ pub(super) fn sync_displays() {
             let _ = PostMessageW(Some(hwnd), WM_APP_SYNC_DISPLAYS, WPARAM(0), LPARAM(0));
         }
     }
+}
+
+/// 通知正在运行的隐私屏控制窗口重新加载壁纸并重绘全部显示器黑幕。
+pub(super) fn reload_wallpaper() {
+    let hwnd = {
+        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(CurtainHandle::controller_hwnd)
+    };
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_RELOAD_WALLPAPER, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// 打开 Windows 原生文件选择对话框，挑选隐私屏壁纸图片（阻塞调用，应在后台线程执行）。
+pub(crate) fn pick_wallpaper_file() -> Option<String> {
+    let filter_label = tr!(
+        "图片文件 (*.png;*.jpg;*.jpeg;*.bmp;*.webp)",
+        "Image Files (*.png;*.jpg;*.jpeg;*.bmp;*.webp)"
+    );
+    let filter = encode_open_file_filter(&[(&filter_label, "*.png;*.jpg;*.jpeg;*.bmp;*.webp")]);
+    let title: Vec<u16> = tr!("选择隐私屏壁纸", "Choose Privacy Screen Wallpaper")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut file_buf = vec![0u16; 4096];
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    if !unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+        return None;
+    }
+    decode_utf16_z_path(&file_buf)
 }
 
 #[cfg(test)]
@@ -1061,6 +1414,33 @@ mod tests {
             MonitorRect::new(100, 100, 50, 200),
         ];
         assert_eq!(normalize_monitor_rects(invalid, fallback), vec![fallback]);
+    }
+
+    #[test]
+    fn computes_top_down_bgra_dims_and_rejects_invalid() {
+        assert_eq!(
+            top_down_bgra_dims(1920, 1080),
+            Some((1920, -1080, 1920 * 1080 * 4))
+        );
+        assert_eq!(top_down_bgra_dims(0, 1080), None);
+        assert_eq!(top_down_bgra_dims(1920, 0), None);
+        assert_eq!(top_down_bgra_dims(u32::MAX, 1), None);
+    }
+
+    #[test]
+    fn encodes_open_file_filter_with_double_nul_and_decodes_utf16_path() {
+        let encoded = encode_open_file_filter(&[("Images", "*.png;*.jpg")]);
+        let expected: Vec<u16> = "Images\0*.png;*.jpg\0\0".encode_utf16().collect();
+        assert_eq!(encoded, expected);
+
+        let mut buf: Vec<u16> = r"C:\Users\Alice\壁纸.png".encode_utf16().collect();
+        buf.extend([0, 0, 0]);
+        assert_eq!(
+            decode_utf16_z_path(&buf),
+            Some(r"C:\Users\Alice\壁纸.png".to_string())
+        );
+        assert_eq!(decode_utf16_z_path(&[0, 0, 0]), None);
+        assert_eq!(decode_utf16_z_path(&[]), None);
     }
 
     #[test]

@@ -93,6 +93,10 @@ pub enum ToAgent {
     },
     /// 本地用户在托盘菜单里关闭隐私屏
     DisablePrivacyScreen,
+    /// 本地用户在托盘菜单里设置或清除隐私屏壁纸（写进 config.toml 并通知活动隐私屏热重载）
+    SetPrivacyWallpaper {
+        path: Option<String>,
+    },
 }
 
 async fn send_line<W: AsyncWrite + Unpin>(w: &mut W, msg: &impl Serialize) -> Result<()> {
@@ -296,6 +300,25 @@ async fn handle(msg: ToAgent, agent: &Agent) {
         }
         ToAgent::DisablePrivacyScreen => {
             let _ = tokio::task::spawn_blocking(crate::host::privacy::disable_all_local).await;
+        }
+        ToAgent::SetPrivacyWallpaper { path } => {
+            let saved = path.clone();
+            let r = tokio::task::spawn_blocking(move || {
+                crate::config::save_privacy_wallpaper(saved.as_deref())
+            })
+            .await;
+            match r {
+                Ok(Ok(())) => {
+                    let has_wallpaper = path.is_some();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::host::privacy::reload_wallpaper(path);
+                    })
+                    .await;
+                    info!(has_wallpaper, "privacy wallpaper updated");
+                }
+                Ok(Err(e)) => warn!("can't save the privacy wallpaper: {e:#}"),
+                Err(e) => warn!("can't save the privacy wallpaper: {e}"),
+            }
         }
     }
 }

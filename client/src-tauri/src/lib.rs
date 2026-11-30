@@ -133,6 +133,23 @@ impl Hosting {
             Hosting::Service(link) => link.send(winsvc::ipc::ToAgent::DisablePrivacyScreen),
         }
     }
+
+    fn set_privacy_wallpaper(&self, path: Option<String>) {
+        match self {
+            Hosting::InProcess(_) => {
+                std::thread::spawn(move || {
+                    if let Err(e) = config::save_privacy_wallpaper(path.as_deref()) {
+                        warn!("can't save privacy wallpaper: {e:#}");
+                    }
+                    host::privacy::reload_wallpaper(path);
+                });
+            }
+            #[cfg(windows)]
+            Hosting::Service(link) => {
+                link.send(winsvc::ipc::ToAgent::SetPrivacyWallpaper { path });
+            }
+        }
+    }
 }
 
 // ───────────────────────────── 模式切换 ─────────────────────────────
@@ -356,6 +373,33 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
         "disable_privacy" => {
             if let Some(h) = &app.state::<AppState>().services.lock().unwrap().host {
                 h.disable_privacy();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        "set_privacy_wallpaper" => {
+            let handle = app.clone();
+            host::privacy::macos::pick_wallpaper_file(app, move |picked| {
+                if let Some(path) = picked
+                    && let Some(h) = &handle.state::<AppState>().services.lock().unwrap().host
+                {
+                    h.set_privacy_wallpaper(Some(path));
+                }
+            });
+        }
+        #[cfg(windows)]
+        "set_privacy_wallpaper" => {
+            let handle = app.clone();
+            std::thread::spawn(move || {
+                if let Some(path) = host::privacy::windows::pick_wallpaper_file()
+                    && let Some(h) = &handle.state::<AppState>().services.lock().unwrap().host
+                {
+                    h.set_privacy_wallpaper(Some(path));
+                }
+            });
+        }
+        "clear_privacy_wallpaper" => {
+            if let Some(h) = &app.state::<AppState>().services.lock().unwrap().host {
+                h.set_privacy_wallpaper(None);
             }
         }
         "kick_all" | "new_code" => {

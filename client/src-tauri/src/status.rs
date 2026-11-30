@@ -72,6 +72,9 @@ pub struct HostStatus {
     /// 当前是否开启了隐私屏（防窥黑屏）
     #[serde(default)]
     pub privacy_screen: bool,
+    /// 当前配置的隐私屏自定义壁纸路径（`None` 表示默认纯黑屏）
+    #[serde(default)]
+    pub privacy_wallpaper: Option<String>,
 }
 
 impl Default for HostStatus {
@@ -84,6 +87,7 @@ impl Default for HostStatus {
             pairing_locked: false,
             paired: 0,
             privacy_screen: false,
+            privacy_wallpaper: None,
         }
     }
 }

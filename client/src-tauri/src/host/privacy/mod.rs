@@ -10,8 +10,10 @@
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) mod wallpaper;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -212,6 +214,26 @@ static STATE: LazyLock<Mutex<Coordinator>> =
 static WATCH: LazyLock<watch::Sender<Snapshot>> =
     LazyLock::new(|| watch::Sender::new(Snapshot::initial(platform_supported())));
 static HUB: Mutex<Option<StatusHub>> = Mutex::new(None);
+/// 当前生效的隐私屏自定义壁纸路径（启动时从 `config::settings()` 初始化，运行期由 `reload_wallpaper` 更新）
+static WALLPAPER: LazyLock<Mutex<Option<String>>> =
+    LazyLock::new(|| Mutex::new(crate::config::settings().privacy_wallpaper.clone()));
+
+/// 本平台是否支持隐私屏（macOS / Windows 支持）
+pub fn supported() -> bool {
+    platform_supported()
+}
+
+/// 当前配置的隐私屏自定义壁纸路径（`None` 表示使用默认纯黑屏）
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub fn current_wallpaper() -> Option<std::path::PathBuf> {
+    WALLPAPER
+        .lock()
+        .unwrap()
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
 
 fn platform_supported() -> bool {
     #[cfg(target_os = "macos")]
@@ -251,6 +273,13 @@ fn platform_sync_displays() {
     windows::sync_displays();
 }
 
+fn platform_reload_wallpaper() {
+    #[cfg(target_os = "macos")]
+    macos::reload_wallpaper();
+    #[cfg(windows)]
+    windows::reload_wallpaper();
+}
+
 /// 平台输入钩子检测到本机紧急退出热键时的回调：绝不在钩子回调线程里同步等锁，转交独立线程执行
 #[cfg(any(target_os = "macos", windows))]
 fn on_local_exit() {
@@ -282,18 +311,47 @@ fn publish(snap: &Snapshot) {
     }
 }
 
-/// 绑定状态中心（`HostService::start` 调用），使托盘菜单同步显示“关闭隐私屏”
+/// 绑定状态中心（`HostService::start` 调用），使托盘菜单同步显示“关闭隐私屏”与壁纸状态
 pub fn attach_hub(hub: StatusHub) {
     let on = WATCH.borrow().state == PrivacyState::On;
+    let wallpaper = WALLPAPER.lock().unwrap().clone();
     hub.send_if_modified(|st| {
-        if st.host.privacy_screen == on {
-            false
-        } else {
+        let mut changed = false;
+        if st.host.privacy_screen != on {
             st.host.privacy_screen = on;
-            true
+            changed = true;
         }
+        if st.host.privacy_wallpaper != wallpaper {
+            st.host.privacy_wallpaper = wallpaper.clone();
+            changed = true;
+        }
+        changed
     });
     *HUB.lock().unwrap() = Some(hub);
+}
+
+/// 更新隐私屏自定义壁纸路径、刷新托盘状态，并在隐私屏开启时实时重绘全部显示器
+pub fn reload_wallpaper(path: Option<String>) {
+    let normalized = path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let _op = OP_LOCK.lock().unwrap();
+    *WALLPAPER.lock().unwrap() = normalized.clone();
+    if let Some(hub) = HUB.lock().unwrap().as_ref() {
+        hub.send_if_modified(|st| {
+            if st.host.privacy_wallpaper == normalized {
+                false
+            } else {
+                st.host.privacy_wallpaper = normalized.clone();
+                true
+            }
+        });
+    }
+    if STATE.lock().unwrap().active {
+        platform_reload_wallpaper();
+    }
 }
 
 /// 订阅全局隐私屏状态变化
@@ -503,7 +561,10 @@ mod tests {
 
         // Unsupported host ignores all toggles
         let mut unsupported = Coordinator::new(false);
-        assert_eq!(unsupported.enable(1, |_| Ok(())).state, PrivacyState::Unsupported);
+        assert_eq!(
+            unsupported.enable(1, |_| Ok(())).state,
+            PrivacyState::Unsupported
+        );
         assert!(unsupported.disable_all_local(|_| Ok(())).is_none());
     }
 }
