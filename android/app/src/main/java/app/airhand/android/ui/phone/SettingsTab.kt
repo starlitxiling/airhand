@@ -1,7 +1,12 @@
 package app.airhand.android.ui.phone
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,6 +27,7 @@ import androidx.compose.material.icons.outlined.Smartphone
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
@@ -29,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -50,6 +57,8 @@ import app.airhand.android.R
 import app.airhand.android.core.Code
 import app.airhand.android.core.Native
 import app.airhand.android.core.Preset
+import app.airhand.android.core.UpdateChecker
+import app.airhand.android.core.UpdateResult
 import app.airhand.android.data.TouchMode
 import app.airhand.android.host.HostService
 import app.airhand.android.host.HostState
@@ -72,6 +81,31 @@ fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState) {
     val devices by app.devices.flow.collectAsState()
     val host by HostState.flow.collectAsState()
     var dialog by remember { mutableStateOf<String?>(null) }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var updateDialog by remember { mutableStateOf<UpdateResult?>(null) }
+
+    fun checkForUpdates() {
+        if (checkingUpdate) return
+        checkingUpdate = true
+        scope.launch {
+            try {
+                when (val result = UpdateChecker.checkLatest(BuildConfig.VERSION_NAME)) {
+                    is UpdateResult.UpToDate -> {
+                        Toast.makeText(
+                            ctx,
+                            ctx.getString(R.string.update_up_to_date, formatVersionLabel(result.current)),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                    is UpdateResult.Available, is UpdateResult.Failed -> {
+                        updateDialog = result
+                    }
+                }
+            } finally {
+                checkingUpdate = false
+            }
+        }
+    }
 
     Column(
         modifier
@@ -152,7 +186,17 @@ fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState) {
         )
 
         SectionTitle(stringResource(R.string.settings_about))
-        Item(Icons.Outlined.Info, stringResource(R.string.version), stringResource(R.string.version_value, BuildConfig.VERSION_NAME, Native.protocolVersion()))
+        Item(
+            Icons.Outlined.Info,
+            stringResource(R.string.version),
+            stringResource(
+                if (checkingUpdate) R.string.version_value_checking else R.string.version_value_check,
+                BuildConfig.VERSION_NAME,
+                Native.protocolVersion(),
+            ),
+            enabled = !checkingUpdate,
+            onClick = { checkForUpdates() },
+        )
         Spacer(Modifier.height(8.dp))
     }
 
@@ -268,6 +312,86 @@ fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState) {
                 app.devices.clear()
             },
         )
+    }
+
+    when (val res = updateDialog) {
+        is UpdateResult.Available -> AlertDialog(
+            onDismissRequest = { updateDialog = null },
+            title = { Text(stringResource(R.string.update_available_title)) },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.update_available_text,
+                        formatVersionLabel(res.current),
+                        formatVersionLabel(res.latest),
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        updateDialog = null
+                        openExternalUrl(ctx, res.apkUrl ?: res.releaseUrl)
+                    },
+                ) {
+                    Text(stringResource(if (res.apkUrl != null) R.string.update_download_apk else R.string.update_release_page))
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (res.apkUrl != null) {
+                        TextButton(
+                            onClick = {
+                                updateDialog = null
+                                openExternalUrl(ctx, res.releaseUrl)
+                            },
+                        ) {
+                            Text(stringResource(R.string.update_release_page))
+                        }
+                    }
+                    TextButton(onClick = { updateDialog = null }) {
+                        Text(stringResource(R.string.cancel))
+                    }
+                }
+            },
+        )
+        is UpdateResult.Failed -> AlertDialog(
+            onDismissRequest = { updateDialog = null },
+            title = { Text(stringResource(R.string.update_failed_title)) },
+            text = { Text(stringResource(R.string.update_failed_text, res.detail)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        updateDialog = null
+                        openExternalUrl(ctx, res.releaseUrl)
+                    },
+                ) {
+                    Text(stringResource(R.string.update_open_releases))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { updateDialog = null }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+        else -> {}
+    }
+}
+
+private fun formatVersionLabel(version: String): String {
+    val trimmed = version.trim()
+    return if (trimmed.startsWith('v') || trimmed.startsWith('V')) trimmed else "v$trimmed"
+}
+
+private fun openExternalUrl(ctx: Context, url: String) {
+    runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(intent)
+    }.onFailure {
+        Toast.makeText(ctx, ctx.getString(R.string.update_open_url_failed), Toast.LENGTH_SHORT).show()
     }
 }
 

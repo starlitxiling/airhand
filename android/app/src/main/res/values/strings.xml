@@ -204,6 +204,17 @@
     <string name="settings_about">About</string>
     <string name="version">Version</string>
     <string name="version_value">%1$s · protocol %2$d</string>
+    <string name="version_value_check">%1$s · protocol %2$d · tap to check for updates</string>
+    <string name="version_value_checking">%1$s · protocol %2$d · checking for updates…</string>
+    <string name="update_available_title">Update available</string>
+    <string name="update_available_text">New version %2$s is available (current: %1$s).</string>
+    <string name="update_download_apk">Download APK</string>
+    <string name="update_release_page">Release page</string>
+    <string name="update_up_to_date">Already up to date (%1$s)</string>
+    <string name="update_failed_title">Update check failed</string>
+    <string name="update_failed_text">Couldn\'t check GitHub Releases (%1$s). You can open the Releases page directly to check or download.</string>
+    <string name="update_open_releases">Open Releases</string>
+    <string name="update_open_url_failed">Couldn\'t open link</string>
 
     <!-- Quality presets (same as the desktop console) -->
     <string name="preset_saver">Data saver</string>
