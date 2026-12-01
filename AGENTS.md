@@ -58,3 +58,32 @@ To export the local macOS `Airhand Local Dev` identity and upload the macOS sign
 # Or run interactively / print for manual entry
 ./scripts/export-macos-cert-for-ci.sh
 ```
+
+### Android Persistent Release Keystore
+
+Maintain a single persistent 25-year RSA-2048 PKCS12 keystore at `~/.config/airhand-codesign/android-release.p12` (password at `~/.config/airhand-codesign/android-pass`, alias `airhand`, both `chmod 600`, never commit to Git) so Android APKs can upgrade in place across releases:
+
+```bash
+# Initialize keystore if missing and print only public certificate info (no secrets)
+./scripts/export-android-keystore-for-ci.sh --init-only
+
+# Upload ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS via gh
+./scripts/export-android-keystore-for-ci.sh --upload
+
+# Or print secrets for manual entry in GitHub Settings (clear terminal scrollback afterwards)
+./scripts/export-android-keystore-for-ci.sh --print
+```
+
+The script refuses to overwrite an existing keystore so signing continuity cannot be accidentally lost.
+
+### Release Versioning Policy
+
+Always bump the official SemVer across all manifests with `./scripts/bump-version.sh <X.Y.Z>` and release from a matching `v<X.Y.Z>` tag (for example `./scripts/bump-version.sh 0.3.2` → tag `v0.3.2`):
+
+```bash
+# Bumps Cargo, Tauri, npm, and Android manifests, increments appVersionCode, and refreshes Cargo.lock
+./scripts/bump-version.sh 0.3.2
+```
+
+- **Never reuse an existing product version with `-custom.x` tag suffixes** (such as tagging `v0.3.1-custom.N` while `tauri.conf.json` remains `0.3.1`): Windows NSIS `client/src-tauri/windows/hooks.nsh` treats running an installer whose `ProductVersion` equals the installed `${VERSION}` as an intentional uninstall and deletes `config.toml` (losing host code, relay settings, and saved devices).
+- Android in-place upgrades also require a strictly increasing `appVersionCode` (auto-incremented by `bump-version.sh`; override with `--android-code <N>` if needed).
