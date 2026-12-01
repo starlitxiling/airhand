@@ -166,6 +166,7 @@ fun PhoneSession(
     val name by session.hostName.collectAsState()
     val notices by session.notices.collectAsState()
     val audioError by session.audioError.collectAsState()
+    val decoderNotice by session.decoderNotice.collectAsState()
     val phase by session.phase.collectAsState()
     // 连上之后以对方报告的平台为准
     val os = hello?.platform?.takeIf { it != OsKind.UNKNOWN } ?: OsKind.of(hostOs)
@@ -239,7 +240,17 @@ fun PhoneSession(
 
         // 被控端的提示（采集失败、不能操作……）和本机的问题
         val messages = notices.entries.filter { it.key !in dismissed }.map { it.key to Messages.notice(ctx, it.value, os) } +
-            listOfNotNull(audioError?.let { "localAudio" to ctx.getString(R.string.audio_playback_failed, it) }).filter { it.first !in dismissed }
+            listOfNotNull(
+                audioError?.let { "localAudio" to ctx.getString(R.string.audio_playback_failed, it) },
+                decoderNotice?.let { n ->
+                    when (n) {
+                        is RemoteSession.DecoderNotice.CodecFallback ->
+                            "codecFallback:${n.from.wire}:${n.to.wire}" to ctx.getString(R.string.notice_codec_fallback, n.from.label, n.to.label)
+                        RemoteSession.DecoderNotice.H264Undecodable ->
+                            "h264Undecodable" to ctx.getString(R.string.notice_h264_undecodable)
+                    }
+                },
+            ).filter { it.first !in dismissed }
         if (editor == null) {
             Column(
                 Modifier
@@ -794,7 +805,7 @@ private fun Quality(session: RemoteSession) {
             val ok = c in hostCodecs && c in VideoDecoder.decodable
             FilterChip(
                 selected = q.codec == c,
-                onClick = { session.setQuality(q.copy(codec = c)) },
+                onClick = { session.selectCodec(c) },
                 enabled = ok,
                 label = { Text(c.label) },
             )

@@ -107,8 +107,17 @@ class RemoteSession(
     /** 锁定鼠标：鼠标一直只发移动了多少、不发位置（被控端隐藏光标时会自动这样，这是手动打开的） */
     val mouseLock = MutableStateFlow(false)
 
+    sealed interface DecoderNotice {
+        data class CodecFallback(val from: Codec, val to: Codec) : DecoderNotice
+        data object H264Undecodable : DecoderNotice
+    }
+
     /** 本机播放声音出错 */
     val audioError = MutableStateFlow<String?>(null)
+
+    /** 本机解码器自动回退或无法解码提示 */
+    val decoderNotice = MutableStateFlow<DecoderNotice?>(null)
+
     val quality = MutableStateFlow(
         Preset.of(app.settings.value.preset).quality(
             VideoDecoder.decodable.firstOrNull { it in Codec.PRIORITY } ?: Codec.H264,
@@ -155,11 +164,15 @@ class RemoteSession(
     private val wake = Object()
     private var woken = false
 
+    /** 本次会话中已判定本机无法解码的编码格式（避免自动重试同一失败格式，切换其他设备时互不影响） */
+    private val undecodableCodecs = mutableSetOf<Codec>()
+
     private val sync = AvSync()
     private val decoder = VideoDecoder(
         sync,
         requestKeyframe = { command { Commands.keyframe(it) } },
         onTooLarge = { c, w, h -> onTooLarge(c, w, h) },
+        onUndecodable = { onUndecodable(it) },
     )
 
     /** 收到过本机解码器放不下的画面：按画面尺寸算出的短边上限（只对那种格式有效；对方换了屏幕 / 转了屏就作废） */
@@ -612,24 +625,63 @@ class RemoteSession(
         }
     }
 
-    /** 双方都支持的编码格式（对方能编码、本机能硬件解码），压缩率从高到低；还没连上时为空 */
+    /** 双方都支持且本机可解码的编码格式（对方能编码、本机能硬件解码），压缩率从高到低；还没连上时为空 */
     fun usableCodecs(): List<Codec> = usableCodecs(hello.value?.codecs ?: emptyList())
 
-    private fun usableCodecs(host: List<Codec>): List<Codec> = Codec.PRIORITY.filter { it in host && it in VideoDecoder.decodable }
-
-    /** 要用的格式：用户在设置里选的（双方都支持时），否则双方都支持的压缩率最高的 */
-    private fun pickCodec(host: List<Codec>): Codec {
-        val usable = usableCodecs(host)
-        val preferred = Codec.fromWire(app.settings.value.codec)
-        return preferred?.takeIf { it in usable } ?: usable.firstOrNull() ?: Codec.H264
+    private fun usableCodecs(host: List<Codec>): List<Codec> {
+        val bad = synchronized(undecodableCodecs) { undecodableCodecs.toSet() }
+        return CodecFallback.usable(host, VideoDecoder.decodable, bad)
     }
 
-    /** 选编码格式（null = 自动）：记进设置，以后的会话（包括重连）也用它 */
+    /** 要用的格式：用户在设置里选的（双方都支持且未判定不可解码时），否则双方都支持的压缩率最高的 */
+    private fun pickCodec(host: List<Codec>): Codec {
+        val bad = synchronized(undecodableCodecs) { undecodableCodecs.toSet() }
+        return CodecFallback.pick(host, VideoDecoder.decodable, bad, Codec.fromWire(app.settings.value.codec))
+    }
+
+    /** 本机解码器无法输出任何画面时自动降级（AV1 → H.265 → H.264） */
+    private fun onUndecodable(codec: Codec) {
+        if (closed) return
+        if (codec == Codec.H264) {
+            Log.w(TAG, "can't decode ${codec.label} here")
+            decoderNotice.value = DecoderNotice.H264Undecodable
+            return
+        }
+        val bad = synchronized(undecodableCodecs) {
+            undecodableCodecs.add(codec)
+            undecodableCodecs.toSet()
+        }
+        val next = CodecFallback.nextAfterFailure(
+            failed = codec,
+            host = hello.value?.codecs ?: emptyList(),
+            decodable = VideoDecoder.decodable,
+            undecodable = bad,
+            preferred = Codec.fromWire(app.settings.value.codec),
+        )
+        Log.w(TAG, "can't decode ${codec.label} here, switching to ${next.label}")
+        if (quality.value.codec == codec && next != codec) {
+            decoderNotice.value = DecoderNotice.CodecFallback(codec, next)
+            setQuality(quality.value.copy(codec = next))
+        }
+    }
+
+    /** 选编码格式（null = 自动）：记进设置，以后的会话（包括重连）也用它；手动选某格式时允许重新尝试 */
     fun setCodec(c: Codec?) {
+        if (c != null) synchronized(undecodableCodecs) { undecodableCodecs.remove(c) }
+        decoderNotice.value = null
+        decoder.resetHealth()
         app.updateSettings { it.copy(codec = c?.wire ?: "") }
         val host = hello.value?.codecs ?: return
         val next = pickCodec(host)
         if (quality.value.codec != next) setQuality(quality.value.copy(codec = next))
+    }
+
+    /** 仅本次会话切换编码格式（手机画质菜单手动点选）：允许重试此前失败过的格式 */
+    fun selectCodec(c: Codec) {
+        synchronized(undecodableCodecs) { undecodableCodecs.remove(c) }
+        decoderNotice.value = null
+        decoder.resetHealth()
+        setQuality(quality.value.copy(codec = c))
     }
 
     fun selectDisplay(index: Int) {

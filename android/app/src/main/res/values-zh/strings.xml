@@ -415,6 +415,8 @@
     <string name="notice_mac_no_screen_input">对方 Mac 没有允许 Airhand 使用“屏幕与系统录音”和“辅助功能”：看不到画面、听不到声音，也不能操作</string>
     <string name="notice_mac_no_input">对方 Mac 没有允许 Airhand 使用“辅助功能”，不能操作键盘和鼠标</string>
     <string name="notice_mac_no_screen">对方 Mac 没有允许 Airhand 使用“屏幕与系统录音”，看不到画面，也听不到声音</string>
+    <string name="notice_codec_fallback">本机无法解码 %1$s 画面，已改用 %2$s</string>
+    <string name="notice_h264_undecodable">本机无法解码 H.264 画面</string>
 
     <!-- 问题（类型，见 Rust 的 problem.rs） -->
     <string name="problem_server_unreachable">无法连接服务器：%1$s</string>

@@ -51,6 +51,7 @@ class VideoDecoder(
     private val requestKeyframe: () -> Unit,
     private val onError: (String) -> Unit = {},
     private val onTooLarge: (Codec, Int, Int) -> Unit = { _, _, _ -> },
+    private val onUndecodable: (Codec) -> Unit = {},
 ) {
     private val thread = HandlerThread("airhand-decode").apply { start() }
     private val handler = Handler(thread.looper)
@@ -67,10 +68,20 @@ class VideoDecoder(
     private var decodeAvgNs = 0L
     private val decoding = LinkedHashMap<Long, Long>()
     private val feedTask = Runnable { feed() }
+    private val health = CodecHealth()
+    private val watchdogTask = Runnable { onWatchdog() }
 
     /** 开关改变、声音结束：重新计算等待时间，让画面及时恢复低延迟。 */
     fun refreshTiming() {
         handler.post { feed() }
+    }
+
+    /** 用户手动切换或重试编码格式时重置解码健康状态 */
+    fun resetHealth() {
+        handler.post {
+            handler.removeCallbacks(watchdogTask)
+            health.reset()
+        }
     }
 
     fun setSurface(s: Surface?) {
@@ -79,6 +90,8 @@ class VideoDecoder(
             surface = s
             pending.forEach { it.ack() }
             pending.clear()
+            handler.removeCallbacks(watchdogTask)
+            health.reset()
             releaseCodec()
             needKey = true
             if (s != null) askKeyframe(force = true)
@@ -93,6 +106,8 @@ class VideoDecoder(
     fun resetStream() {
         handler.post {
             pending.clear()
+            handler.removeCallbacks(watchdogTask)
+            health.reset()
             releaseCodec()
             needKey = true
         }
@@ -103,6 +118,8 @@ class VideoDecoder(
             released = true
             pending.forEach { it.ack() }
             pending.clear()
+            handler.removeCallbacks(watchdogTask)
+            health.reset()
             releaseCodec()
             thread.quitSafely()
         }
@@ -121,6 +138,9 @@ class VideoDecoder(
             p.ack()
             return
         }
+        if (health.ensureCodec(p.codec)) {
+            handler.removeCallbacks(watchdogTask)
+        }
         val c = config
         val changed = c == null || codec == null || c.first != p.codec || (p.key && (c.second != p.width || c.third != p.height))
         if (changed) {
@@ -136,6 +156,7 @@ class VideoDecoder(
             }
             if (!configure(p)) {
                 p.ack()
+                health.onConfigureFailed(p.codec)?.let { reportUndecodable(it, reset = false) }
                 return
             }
         }
@@ -154,11 +175,13 @@ class VideoDecoder(
         pendingBytes += p.length
         if (pending.size > (if (sync.enabled) MAX_SYNC_PENDING else MAX_PENDING) || pendingBytes > MAX_PENDING_BYTES) {
             // 解码器卡住了：丢掉排队的帧，等下一个关键帧
+            val current = config?.first ?: p.codec
             Log.w(TAG, "decoder is not keeping up (${pending.size} frames queued), waiting for a keyframe")
             pending.forEach { it.ack() }
             pending.clear()
             releaseCodec()
             needKey = true
+            health.onError(current)?.let { reportUndecodable(it, reset = false) }
             askKeyframe(force = true)
             return
         }
@@ -198,16 +221,46 @@ class VideoDecoder(
                 return
             }
             p.ack()
+            val (armWatchdog, undecodable) = health.onInputQueued(p.codec, p.key, SystemClock.elapsedRealtime())
+            if (armWatchdog) {
+                handler.removeCallbacks(watchdogTask)
+                handler.postDelayed(watchdogTask, WATCHDOG_MS)
+            }
+            if (undecodable != null) {
+                reportUndecodable(undecodable, reset = true)
+                return
+            }
         }
     }
 
     private fun fail(why: String) {
+        val current = config?.first ?: health.activeCodec
         releaseCodec()
         pending.forEach { it.ack() }
         pending.clear()
         needKey = true
         onError(why)
+        health.onError(current)?.let { reportUndecodable(it, reset = false) }
         askKeyframe(force = true)
+    }
+
+    private fun onWatchdog() {
+        if (released || surface == null) return
+        val undecodable = health.onWatchdog(SystemClock.elapsedRealtime()) ?: return
+        reportUndecodable(undecodable, reset = true)
+    }
+
+    private fun reportUndecodable(c: Codec, reset: Boolean) {
+        handler.removeCallbacks(watchdogTask)
+        Log.w(TAG, "${c.label} decoder produced no frames, marking undecodable")
+        if (reset) {
+            releaseCodec()
+            pending.forEach { it.ack() }
+            pending.clear()
+            needKey = true
+            askKeyframe(force = true)
+        }
+        onUndecodable(c)
     }
 
     private fun configure(p: VideoPacket): Boolean {
@@ -293,6 +346,10 @@ class VideoDecoder(
                 val render = info.size > 0 || (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) == 0
                 if (render && sync.enabled) codec.releaseOutputBuffer(index, sync.renderTimeNs(info.presentationTimeUs, now))
                 else codec.releaseOutputBuffer(index, render)
+                if (info.size > 0) {
+                    health.onFrameRendered(config?.first)
+                    handler.removeCallbacks(watchdogTask)
+                }
                 feed()
             } catch (e: Exception) {
                 Log.w(TAG, "releaseOutputBuffer: $e")
@@ -314,6 +371,7 @@ class VideoDecoder(
         private const val MAX_PENDING = 12
         private const val MAX_SYNC_PENDING = 120
         private const val MAX_PENDING_BYTES = 32 * 1024 * 1024
+        private const val WATCHDOG_MS = 2_200L
 
         /** 从关键帧里取出参数集，作为 csd-0 / csd-1（有的解码器只认这种方式） */
         fun csd(p: VideoPacket): List<ByteArray> {
@@ -407,5 +465,146 @@ object AnnexB {
         }
         if (start in offset until end) out += start until end
         return out
+    }
+}
+
+/**
+ * 追踪当前编码格式的解码健康度：用于识别声明支持、但实际无法输出任何真实画面的解码器
+ * （例如部分手机对 AV1 静默黑屏或持续报错）。切换格式 / 重置流时清零；同一格式至多上报一次不可解码。
+ */
+internal class CodecHealth(
+    private val stalledInputsThreshold: Int = 3,
+    private val stalledInputsMs: Long = 2_000L,
+    private val stalledKeyframesThreshold: Int = 2,
+    private val stalledKeyframesMs: Long = 1_000L,
+    private val errorsThreshold: Int = 2,
+    private val watchdogMinMs: Long = 2_000L,
+) {
+    var activeCodec: Codec? = null
+        private set
+    var renderedForCodec: Boolean = false
+        private set
+    var firstInputAtMs: Long = -1L
+        private set
+    var inputsWithoutOutput: Int = 0
+        private set
+    var keyframesWithoutOutput: Int = 0
+        private set
+    var errorsWithoutOutput: Int = 0
+        private set
+    var reportedUndecodable: Codec? = null
+        private set
+    private var watchdogArmed: Boolean = false
+
+    fun reset() {
+        activeCodec = null
+        renderedForCodec = false
+        firstInputAtMs = -1L
+        inputsWithoutOutput = 0
+        keyframesWithoutOutput = 0
+        errorsWithoutOutput = 0
+        reportedUndecodable = null
+        watchdogArmed = false
+    }
+
+    /** 确保统计归属到 `codec`；若格式发生了切换则重置统计并返回 true。 */
+    fun ensureCodec(codec: Codec): Boolean {
+        if (activeCodec == codec) return false
+        activeCodec = codec
+        renderedForCodec = false
+        firstInputAtMs = -1L
+        inputsWithoutOutput = 0
+        keyframesWithoutOutput = 0
+        errorsWithoutOutput = 0
+        reportedUndecodable = null
+        watchdogArmed = false
+        return true
+    }
+
+    /** 配置解码器失败（无解码器或低延迟/基础配置均无法启动）：若尚未渲染过，立即上报不可解码。 */
+    fun onConfigureFailed(codec: Codec): Codec? {
+        ensureCodec(codec)
+        if (renderedForCodec) return null
+        return markUndecodable(codec)
+    }
+
+    /** 成功向解码器送入一帧。返回 `(是否安排看门狗, 若达到无输出超时阈值则返回不可解码格式)`。 */
+    fun onInputQueued(codec: Codec, key: Boolean, nowMs: Long): Pair<Boolean, Codec?> {
+        ensureCodec(codec)
+        if (renderedForCodec) return false to null
+        if (firstInputAtMs < 0L) firstInputAtMs = nowMs
+        inputsWithoutOutput++
+        if (key) keyframesWithoutOutput++
+        val elapsed = nowMs - firstInputAtMs
+        val stalled =
+            (inputsWithoutOutput >= stalledInputsThreshold && elapsed >= stalledInputsMs) ||
+                (keyframesWithoutOutput >= stalledKeyframesThreshold && elapsed >= stalledKeyframesMs)
+        if (stalled) {
+            watchdogArmed = false
+            return false to markUndecodable(codec)
+        }
+        val arm = key && !watchdogArmed && reportedUndecodable != codec
+        if (arm) watchdogArmed = true
+        return arm to null
+    }
+
+    /** 解码出错：同一格式在从未渲染出有效画面前累计达到阈值即判定不可解码。 */
+    fun onError(codec: Codec?): Codec? {
+        val c = codec ?: activeCodec ?: return null
+        ensureCodec(c)
+        if (renderedForCodec) return null
+        errorsWithoutOutput++
+        return if (errorsWithoutOutput >= errorsThreshold) markUndecodable(c) else null
+    }
+
+    /** 首个关键帧送入后的看门狗触发：静态桌面不再发后续帧时也能在 2s+ 后识别 0 输出。 */
+    fun onWatchdog(nowMs: Long): Codec? {
+        watchdogArmed = false
+        val c = activeCodec ?: return null
+        if (renderedForCodec || inputsWithoutOutput <= 0 || firstInputAtMs < 0L) return null
+        if (nowMs - firstInputAtMs < watchdogMinMs) return null
+        return markUndecodable(c)
+    }
+
+    /** 渲染出真实画面帧（`info.size > 0`）：标记当前格式工作正常。 */
+    fun onFrameRendered(codec: Codec?) {
+        val c = codec ?: activeCodec ?: return
+        if (activeCodec == c) {
+            renderedForCodec = true
+            watchdogArmed = false
+        }
+    }
+
+    private fun markUndecodable(codec: Codec): Codec? {
+        if (reportedUndecodable == codec) return null
+        reportedUndecodable = codec
+        watchdogArmed = false
+        return codec
+    }
+}
+
+/** 编码格式协商与回退纯逻辑（便于 JVM 单元测试）。 */
+internal object CodecFallback {
+    /** 双方支持且未被本会话标记为不可解码的格式，按压缩率从高到低（AV1 → H.265 → H.264）。 */
+    fun usable(host: List<Codec>, decodable: List<Codec>, undecodable: Set<Codec>): List<Codec> =
+        Codec.PRIORITY.filter { it in host && it in decodable && it !in undecodable }
+
+    /** 按偏好与可用性选出编码格式，兜底 H.264。 */
+    fun pick(host: List<Codec>, decodable: List<Codec>, undecodable: Set<Codec>, preferred: Codec?): Codec {
+        val u = usable(host, decodable, undecodable)
+        return preferred?.takeIf { it in u } ?: u.firstOrNull() ?: Codec.H264
+    }
+
+    /** `failed` 在本机无法解码时排除它（若用户固定选的正是它则忽略该偏好），选出下一个可用格式。 */
+    fun nextAfterFailure(
+        failed: Codec,
+        host: List<Codec>,
+        decodable: List<Codec>,
+        undecodable: Set<Codec>,
+        preferred: Codec?,
+    ): Codec {
+        val excluded = undecodable + failed
+        val pref = preferred?.takeIf { it != failed }
+        return pick(host, decodable, excluded, pref)
     }
 }

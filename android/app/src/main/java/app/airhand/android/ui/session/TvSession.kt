@@ -94,6 +94,7 @@ fun TvSession(session: RemoteSession, view: RemoteView, onExit: () -> Unit) {
     val current by session.currentDisplay.collectAsState()
     val name by session.hostName.collectAsState()
     val notices by session.notices.collectAsState()
+    val decoderNotice by session.decoderNotice.collectAsState()
     val hello by session.hello.collectAsState()
     val os = OsKind.of(hello?.os)
     val settings by AirhandApp.instance.settings.flow.collectAsState()
@@ -118,6 +119,13 @@ fun TvSession(session: RemoteSession, view: RemoteView, onExit: () -> Unit) {
         if (toast != null) {
             delay(2500)
             toast = null
+        }
+    }
+    LaunchedEffect(decoderNotice) {
+        when (val n = decoderNotice) {
+            is RemoteSession.DecoderNotice.CodecFallback ->
+                toast = ctx.getString(R.string.notice_codec_fallback, n.from.label, n.to.label)
+            else -> {}
         }
     }
     LaunchedEffect(menu, confirmExit) { if (!menu && !confirmExit) runCatching { root.requestFocus() } }
@@ -173,6 +181,18 @@ fun TvSession(session: RemoteSession, view: RemoteView, onExit: () -> Unit) {
             notices.values.mapNotNull { Messages.forViewer(it) }.forEach { n ->
                 Text(
                     Messages.notice(ctx, n, os),
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    modifier = Modifier
+                        .padding(4.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xE6261E10))
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+            }
+            if (decoderNotice is RemoteSession.DecoderNotice.H264Undecodable) {
+                Text(
+                    stringResource(R.string.notice_h264_undecodable),
                     color = Color.White,
                     fontSize = 16.sp,
                     modifier = Modifier
