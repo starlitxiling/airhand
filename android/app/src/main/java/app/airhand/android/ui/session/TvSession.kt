@@ -31,7 +31,9 @@ import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.LinkOff
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Monitor
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material3.AlertDialog
@@ -71,6 +73,7 @@ import app.airhand.android.core.Code
 import app.airhand.android.core.Codec
 import app.airhand.android.core.OsKind
 import app.airhand.android.core.Preset
+import app.airhand.android.core.PrivacyState
 import app.airhand.android.data.ScaleMode
 import app.airhand.android.ui.Messages
 import app.airhand.android.ui.phone.presetName
@@ -313,6 +316,11 @@ private fun TvMenu(
     val current by session.currentDisplay.collectAsState()
     val q by session.quality.collectAsState()
     val hello by session.hello.collectAsState()
+    val hostOs by session.hostOs.collectAsState()
+    val privacyState by session.privacyState.collectAsState()
+    val autoPrivacy by session.autoPrivacy.collectAsState()
+    val lockOnDisconnect by session.lockOnDisconnect.collectAsState()
+    val os = hello?.platform?.takeIf { it != OsKind.UNKNOWN } ?: OsKind.of(hostOs)
     val app = AirhandApp.instance
     val settings by app.settings.flow.collectAsState()
     val first = remember { FocusRequester() }
@@ -362,6 +370,28 @@ private fun TvMenu(
         TvMenuItem(Icons.Outlined.AspectRatio, stringResource(R.string.tv_scale), scaleName(settings.tvScale)) {
             val next = ScaleMode.entries[(settings.tvScale.ordinal + 1) % ScaleMode.entries.size]
             app.updateSettings { it.copy(tvScale = next) }
+        }
+        if (privacyState != null && privacyState != PrivacyState.UNSUPPORTED) {
+            val privacyValue = when (privacyState) {
+                PrivacyState.ON -> stringResource(R.string.on)
+                PrivacyState.FAILED -> stringResource(R.string.privacy_failed_short)
+                else -> stringResource(R.string.off)
+            }
+            TvMenuItem(Icons.Outlined.VisibilityOff, stringResource(R.string.privacy_screen), privacyValue) {
+                session.setPrivacy(privacyState != PrivacyState.ON)
+            }
+            TvMenuItem(
+                Icons.Outlined.VisibilityOff,
+                stringResource(R.string.privacy_auto),
+                stringResource(if (autoPrivacy) R.string.on else R.string.off),
+            ) { session.setAutoPrivacy(!autoPrivacy) }
+        }
+        if (os != OsKind.ANDROID) {
+            TvMenuItem(
+                Icons.Outlined.Lock,
+                stringResource(R.string.lock_on_disconnect),
+                stringResource(if (lockOnDisconnect) R.string.on else R.string.off),
+            ) { session.setLockOnDisconnect(!lockOnDisconnect) }
         }
         TvMenuItem(Icons.Outlined.Info, stringResource(R.string.tv_info), stringResource(if (info) R.string.on else R.string.off)) { onInfo() }
         TvMenuItem(Icons.Outlined.LinkOff, stringResource(R.string.disconnect), null, danger = true) { onDisconnect() }

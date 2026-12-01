@@ -15,6 +15,7 @@ import app.airhand.android.core.Native
 import app.airhand.android.core.Notice
 import app.airhand.android.core.OsKind
 import app.airhand.android.core.Preset
+import app.airhand.android.core.PrivacyState
 import app.airhand.android.core.Problem
 import app.airhand.android.core.Quality
 import app.airhand.android.core.ServerState
@@ -107,6 +108,16 @@ class RemoteSession(
     /** 锁定鼠标：鼠标一直只发移动了多少、不发位置（被控端隐藏光标时会自动这样，这是手动打开的） */
     val mouseLock = MutableStateFlow(false)
 
+    /** 被控端防窥隐私屏状态（null = 对方未上报或版本不支持） */
+    val privacyState = MutableStateFlow<PrivacyState?>(null)
+    val privacyDetail = MutableStateFlow<String?>(null)
+
+    /** 连接上时是否自动开启防窥隐私屏（按设备记住） */
+    val autoPrivacy = MutableStateFlow(saved?.autoPrivacy ?: false)
+
+    /** 断开连接时是否自动锁定对方屏幕（按设备记住，仅电脑端有效） */
+    val lockOnDisconnect = MutableStateFlow(saved?.lockOnDisconnect ?: false)
+
     sealed interface DecoderNotice {
         data class CodecFallback(val from: Codec, val to: Codec) : DecoderNotice
         data object H264Undecodable : DecoderNotice
@@ -158,6 +169,12 @@ class RemoteSession(
     @Volatile
     private var background = false
     private var connectedOnce = false
+
+    @Volatile
+    private var autoPrivacyApplied = false
+
+    @Volatile
+    private var lockOnDisconnectSynced = false
 
     /** 被控端按槽位缓存的光标形状（动画光标反复用到的那几帧只传一次，见 [Media]）。只在一个会话里有效，只在会话线程上用 */
     private val cursorSlots = HashMap<Int, CursorState>()
@@ -258,6 +275,10 @@ class RemoteSession(
                     onConnected(h, ok)
                     val end = pump(h, ok.getInt("sid")) ?: break
                     sid = -1
+                    privacyState.value = null
+                    privacyDetail.value = null
+                    autoPrivacyApplied = false
+                    lockOnDisconnectSynced = false
                     decoder.resetStream()
                     stopAudio()
                     if (closed) break
@@ -341,6 +362,10 @@ class RemoteSession(
         sid = ok.getInt("sid")
         // 光标的槽位是被控端为一个会话分配的：新的会话从头开始
         cursorSlots.clear()
+        privacyState.value = null
+        privacyDetail.value = null
+        autoPrivacyApplied = false
+        lockOnDisconnectSynced = false
         resume = Resume.fromJson(ok.optJSONArray("resume")) ?: resume
         // 端到端握手确认过的对方公钥：之后重连只认它；配对码用过了
         ok.optString("hostKey").takeIf { it.isNotBlank() }?.let { hostKey = it }
@@ -463,6 +488,25 @@ class RemoteSession(
                 // 用户选的格式；自动时选双方都支持的压缩率最高的格式（对方能编码、本机能硬件解码）
                 val best = pickCodec(codecs)
                 if (quality.value.codec != best) setQuality(quality.value.copy(codec = best)) else refreshSettings()
+                if (lockOnDisconnect.value && os != OsKind.ANDROID && !lockOnDisconnectSynced) {
+                    lockOnDisconnectSynced = true
+                    command { Commands.lockOnDisconnect(it, true) }
+                }
+            }
+            "privacy" -> {
+                val st = PrivacyState.fromWire(e.optString("state")) ?: PrivacyState.UNSUPPORTED
+                val detail = e.optStringOrNull("detail")
+                privacyState.value = st
+                privacyDetail.value = detail
+                if (st == PrivacyState.ON && notices.value.containsKey("privacyLocalExit")) {
+                    notices.value = notices.value - "privacyLocalExit"
+                }
+                if (!autoPrivacyApplied && st != PrivacyState.UNSUPPORTED) {
+                    autoPrivacyApplied = true
+                    if (autoPrivacy.value && st != PrivacyState.ON) {
+                        setPrivacy(true)
+                    }
+                }
             }
             "encoder" -> encoder.value = EncoderInfo(
                 Codec.fromWire(e.optString("codec")) ?: Codec.H264,
@@ -691,6 +735,36 @@ class RemoteSession(
     fun setAudio(on: Boolean) {
         audioOn.value = on
         if (on) startAudio() else stopAudio()
+    }
+
+    /** 开启 / 关闭被控端防窥隐私屏 */
+    fun setPrivacy(enabled: Boolean) {
+        val st = privacyState.value
+        if (st == null || st == PrivacyState.UNSUPPORTED) return
+        if (enabled && notices.value.containsKey("privacyLocalExit")) {
+            notices.value = notices.value - "privacyLocalExit"
+        }
+        command { Commands.privacy(it, enabled) }
+    }
+
+    /** 设置并记住该设备的“连接时自动开启隐私屏”；若当前在线且未开启，打开时顺带立即开启 */
+    fun setAutoPrivacy(enabled: Boolean) {
+        autoPrivacy.value = enabled
+        app.devices.setAutoPrivacy(code, enabled)
+        if (enabled && _phase.value == Phase.Live && privacyState.value == PrivacyState.OFF) {
+            setPrivacy(true)
+        }
+    }
+
+    /** 设置并记住该设备的“断开后自动锁屏”；若当前在线立即同步给被控端 */
+    fun setLockOnDisconnect(enabled: Boolean) {
+        if (os == OsKind.ANDROID) return
+        lockOnDisconnect.value = enabled
+        app.devices.setLockOnDisconnect(code, enabled)
+        if (_phase.value == Phase.Live) {
+            lockOnDisconnectSynced = true
+            command { Commands.lockOnDisconnect(it, enabled) }
+        }
     }
 
     @Synchronized

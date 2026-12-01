@@ -34,4 +34,23 @@ class SettingsTest {
         )
         assertEquals("AA:BB:CC:DD:EE:FF", normalized.mac)
     }
+
+    /** SavedDevice 的 autoPrivacy / lockOnDisconnect 默认关闭，向后兼容旧 JSON，且可正确往返序列化 */
+    @Test
+    fun savedDevicePrivacyAndLockPrefsRoundtripAndBackwardCompat() {
+        val legacy = SavedDevice.parse(JSONObject().put("code", "654321").put("hostName", "Mac"))
+        assertFalse(legacy.autoPrivacy)
+        assertFalse(legacy.lockOnDisconnect)
+
+        val enabled = SavedDevice(
+            code = "654321",
+            hostName = "Mac",
+            autoPrivacy = true,
+            lockOnDisconnect = true,
+        )
+        val parsed = SavedDevice.parse(enabled.toJson())
+        assertTrue(parsed.autoPrivacy)
+        assertTrue(parsed.lockOnDisconnect)
+        assertEquals(enabled, parsed)
+    }
 }

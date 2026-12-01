@@ -217,6 +217,10 @@ data class SavedDevice(
     val hostKey: String? = null,
     /** 对方的主物理网卡 MAC 地址（大写冒号分隔），用于局域网 Wake-on-LAN 远程开机 */
     val mac: String? = null,
+    /** 连接上时是否自动开启防窥隐私屏 */
+    val autoPrivacy: Boolean = false,
+    /** 断开连接时是否自动锁定远程电脑 */
+    val lockOnDisconnect: Boolean = false,
 ) {
     fun title(): String = alias?.takeIf { it.isNotBlank() } ?: hostName.takeIf { it.isNotBlank() } ?: ""
 
@@ -229,6 +233,8 @@ data class SavedDevice(
         .put("lastUsed", lastUsed)
         .put("hostKey", hostKey ?: JSONObject.NULL)
         .put("mac", mac ?: JSONObject.NULL)
+        .put("autoPrivacy", autoPrivacy)
+        .put("lockOnDisconnect", lockOnDisconnect)
 
     companion object {
         fun parse(o: JSONObject) = SavedDevice(
@@ -240,6 +246,8 @@ data class SavedDevice(
             lastUsed = o.optLong("lastUsed"),
             hostKey = o.optStringOrNull("hostKey"),
             mac = o.optStringOrNull("mac")?.let { WakeOnLan.normalizeMac(it) },
+            autoPrivacy = o.optBoolean("autoPrivacy", false),
+            lockOnDisconnect = o.optBoolean("lockOnDisconnect", false),
         )
     }
 }
@@ -299,6 +307,18 @@ class DeviceStore(context: Context) {
         val existing = get(code) ?: return
         if (!existing.mac.isNullOrBlank()) return
         set(_flow.value.map { if (it.code == code) it.copy(mac = normalized) else it })
+    }
+
+    /** 记住这台设备的“连接时自动开启隐私屏”偏好 */
+    @Synchronized
+    fun setAutoPrivacy(code: String, enabled: Boolean) {
+        set(_flow.value.map { if (it.code == code) it.copy(autoPrivacy = enabled) else it })
+    }
+
+    /** 记住这台设备的“断开后自动锁屏”偏好 */
+    @Synchronized
+    fun setLockOnDisconnect(code: String, enabled: Boolean) {
+        set(_flow.value.map { if (it.code == code) it.copy(lockOnDisconnect = enabled) else it })
     }
 
     @Synchronized

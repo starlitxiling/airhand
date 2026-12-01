@@ -232,4 +232,28 @@ mod tests {
         q.close();
         assert!(task.join().unwrap().is_none());
     }
+
+    #[test]
+    fn privacy_event_serializes_for_kotlin() {
+        let q = SessionQueue::default();
+        q.event(SessionEvent::Privacy {
+            state: airhand_proto::session::PrivacyState::On,
+            detail: None,
+        })
+        .unwrap();
+        q.event(SessionEvent::Privacy {
+            state: airhand_proto::session::PrivacyState::Failed,
+            detail: Some("display busy".into()),
+        })
+        .unwrap();
+        let on: serde_json::Value =
+            serde_json::from_slice(&q.pop(Duration::ZERO).unwrap()).unwrap();
+        assert_eq!(on["type"], "privacy");
+        assert_eq!(on["state"], "on");
+        let failed: serde_json::Value =
+            serde_json::from_slice(&q.pop(Duration::ZERO).unwrap()).unwrap();
+        assert_eq!(failed["type"], "privacy");
+        assert_eq!(failed["state"], "failed");
+        assert_eq!(failed["detail"], "display busy");
+    }
 }

@@ -277,6 +277,24 @@ mod tests {
         // 第一次连：只有控制码
         let c: Cmd = serde_json::from_str(r#"{"cmd":"connect","code":"123456"}"#).unwrap();
         assert!(matches!(c, Cmd::Connect { opts, .. } if opts == ConnectOptions::default()));
+        // 隐私屏与断开后锁屏命令直通给 airhand_link::controller::Command
+        let p: Cmd = serde_json::from_str(r#"{"cmd":"privacy","sid":3,"enabled":true}"#).unwrap();
+        assert!(matches!(
+            p,
+            Cmd::Session(Command::Privacy {
+                sid: 3,
+                enabled: true
+            })
+        ));
+        let l: Cmd =
+            serde_json::from_str(r#"{"cmd":"lockOnDisconnect","sid":3,"enabled":true}"#).unwrap();
+        assert!(matches!(
+            l,
+            Cmd::Session(Command::LockOnDisconnect {
+                sid: 3,
+                enabled: true
+            })
+        ));
     }
 
     #[test]

@@ -163,6 +163,18 @@ data class EncoderInfo(val codec: Codec, val name: String, val hardware: Boolean
 /** 被控端发来的提示（`NoticeView`） */
 data class Notice(val kind: String, val detail: String? = null, val screen: Boolean = false, val input: Boolean = false)
 
+/** 被控端隐私屏（防窥黑屏）状态，与 Rust 的 `airhand_proto::session::PrivacyState` 对应 */
+enum class PrivacyState(val wire: String) {
+    OFF("off"),
+    ON("on"),
+    UNSUPPORTED("unsupported"),
+    FAILED("failed");
+
+    companion object {
+        fun fromWire(s: String?): PrivacyState? = entries.firstOrNull { it.wire == s }
+    }
+}
+
 /**
  * `direct`：画面是从直连来的（两台设备之间打通的路，不经过服务器），否则经过中转。
  */

@@ -55,6 +55,7 @@ import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material.icons.outlined.StayCurrentLandscape
 import androidx.compose.material.icons.outlined.StayCurrentPortrait
 import androidx.compose.material.icons.outlined.TouchApp
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -68,6 +69,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -107,6 +109,7 @@ import app.airhand.android.core.Code
 import app.airhand.android.core.Codec
 import app.airhand.android.core.OsKind
 import app.airhand.android.core.Preset
+import app.airhand.android.core.PrivacyState
 import app.airhand.android.core.SystemAction
 import app.airhand.android.data.TouchMode
 import app.airhand.android.ui.ConfirmDialog
@@ -506,6 +509,10 @@ private fun MainMenu(
     val audioOn by session.audioOn.collectAsState()
     val avSyncOn by session.avSyncOn.collectAsState()
     val mouseLock by session.mouseLock.collectAsState()
+    val privacyState by session.privacyState.collectAsState()
+    val privacyDetail by session.privacyDetail.collectAsState()
+    val autoPrivacy by session.autoPrivacy.collectAsState()
+    val lockOnDisconnect by session.lockOnDisconnect.collectAsState()
     val hostOs by session.hostOs.collectAsState()
     val safety by session.safety.collectAsState()
 
@@ -597,6 +604,81 @@ private fun MainMenu(
         // 补齐最后一行，保持格子宽度一致
         val items = 10 + (if (displays.size > 1) 1 else 0) + (if (lockable) 2 else 0)
         repeat((4 - items % 4) % 4) { Spacer(cell) }
+    }
+
+    val canPrivacy = privacyState != null && privacyState != PrivacyState.UNSUPPORTED
+    val isDesktop = os != OsKind.ANDROID
+    if (canPrivacy || isDesktop) {
+        HorizontalDivider(Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+        if (canPrivacy) {
+            val privacySubtitle = when (privacyState) {
+                PrivacyState.ON -> stringResource(R.string.privacy_status_on)
+                PrivacyState.FAILED -> privacyDetail?.takeIf { it.isNotBlank() }
+                    ?.let { stringResource(R.string.privacy_status_failed, it) }
+                    ?: stringResource(R.string.privacy_status_failed_generic)
+                else -> stringResource(R.string.privacy_status_off)
+            }
+            SessionSwitchRow(
+                icon = Icons.Outlined.VisibilityOff,
+                title = stringResource(R.string.privacy_screen),
+                subtitle = privacySubtitle,
+                subtitleError = privacyState == PrivacyState.FAILED,
+                checked = privacyState == PrivacyState.ON,
+                onCheckedChange = { session.setPrivacy(it) },
+            )
+            SessionSwitchRow(
+                icon = null,
+                title = stringResource(R.string.privacy_auto),
+                subtitle = stringResource(R.string.privacy_auto_desc),
+                checked = autoPrivacy,
+                onCheckedChange = { session.setAutoPrivacy(it) },
+            )
+        }
+        if (isDesktop) {
+            SessionSwitchRow(
+                icon = Icons.Outlined.Lock,
+                title = stringResource(R.string.lock_on_disconnect),
+                subtitle = stringResource(R.string.lock_on_disconnect_desc),
+                checked = lockOnDisconnect,
+                onCheckedChange = { session.setLockOnDisconnect(it) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SessionSwitchRow(
+    icon: ImageVector?,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    subtitleError: Boolean = false,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val c = MaterialTheme.colorScheme
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 20.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (icon != null) {
+            Icon(icon, null, tint = if (checked) c.primary else c.onSurfaceVariant, modifier = Modifier.size(22.dp))
+            Spacer(Modifier.width(14.dp))
+        } else {
+            Spacer(Modifier.width(36.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (subtitleError) c.error else c.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 

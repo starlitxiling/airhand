@@ -80,6 +80,7 @@ object Messages {
             n.input -> R.string.notice_mac_no_input
             else -> R.string.notice_mac_no_screen
         }
+        "privacyLocalExit" -> R.string.notice_privacy_local_exit
         else -> null
     }
 

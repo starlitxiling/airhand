@@ -256,6 +256,16 @@
     <string name="clipboard_sent">Sent to the remote clipboard</string>
     <string name="clipboard_type">Type it in</string>
     <string name="clipboard_type_desc">Types the text you copied into the focused field on the other side</string>
+    <string name="privacy_screen">Privacy screen</string>
+    <string name="privacy_status_on">On · remote display is covered</string>
+    <string name="privacy_status_off">Off · black out the remote display to keep others from watching</string>
+    <string name="privacy_status_failed">Failed: %1$s</string>
+    <string name="privacy_status_failed_generic">Failed to turn on; toggle on to retry</string>
+    <string name="privacy_failed_short">Failed</string>
+    <string name="privacy_auto">Auto-enable privacy screen on connect</string>
+    <string name="privacy_auto_desc">Remembered for this device; won\'t re-enable in the same session if exited remotely</string>
+    <string name="lock_on_disconnect">Lock on disconnect</string>
+    <string name="lock_on_disconnect_desc">Automatically lock the remote screen when disconnecting</string>
 
     <!-- Game keys: buttons and a joystick over the picture when controlling a computer -->
     <string name="menu_game">Game keys</string>
@@ -420,6 +430,7 @@
     <string name="notice_mac_no_screen_input">The other Mac hasn\'t allowed Airhand “Screen &amp; System Audio Recording” and “Accessibility”: no picture, no sound and no control</string>
     <string name="notice_mac_no_input">The other Mac hasn\'t allowed Airhand “Accessibility”, so the keyboard and mouse can\'t be controlled</string>
     <string name="notice_mac_no_screen">The other Mac hasn\'t allowed Airhand “Screen &amp; System Audio Recording”: no picture and no sound</string>
+    <string name="notice_privacy_local_exit">Privacy screen was turned off on the remote computer</string>
     <string name="notice_codec_fallback">Can\'t decode %1$s here, switched to %2$s</string>
     <string name="notice_h264_undecodable">This device can\'t decode H.264 video</string>
 

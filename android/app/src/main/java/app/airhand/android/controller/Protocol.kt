@@ -133,6 +133,8 @@ object Commands {
     fun keyframe(sid: Int): JSONObject = cmd("keyframe", sid)
     fun display(sid: Int, index: Int): JSONObject = cmd("display", sid).put("index", index)
     fun audio(sid: Int, enabled: Boolean): JSONObject = cmd("audio", sid).put("enabled", enabled)
+    fun privacy(sid: Int, enabled: Boolean): JSONObject = cmd("privacy", sid).put("enabled", enabled)
+    fun lockOnDisconnect(sid: Int, enabled: Boolean): JSONObject = cmd("lockOnDisconnect", sid).put("enabled", enabled)
     fun clipboard(sid: Int, text: String): JSONObject = cmd("clipboard", sid).put("text", text)
     fun disconnect(sid: Int): JSONObject = cmd("disconnect", sid)
 }

@@ -379,7 +379,7 @@ jobs:
           fi
 
           chmod +x gradlew
-          ./gradlew assembleRelease -Pairhand.abis=arm64-v8a
+          ./gradlew testDebugUnitTest assembleRelease -Pairhand.abis=arm64-v8a
 
           shopt -s nullglob
           apks=(app/build/outputs/apk/release/Airhand-*-release.apk)

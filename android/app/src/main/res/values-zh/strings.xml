@@ -251,6 +251,16 @@
     <string name="clipboard_sent">已发送到对方的剪贴板</string>
     <string name="clipboard_type">作为键盘输入发送</string>
     <string name="clipboard_type_desc">直接把本机复制的文字打到对方当前的输入框里</string>
+    <string name="privacy_screen">隐私屏</string>
+    <string name="privacy_status_on">已开启 · 对方显示器已遮蔽</string>
+    <string name="privacy_status_off">已关闭 · 黑屏遮蔽对方显示器，防止旁人窥视</string>
+    <string name="privacy_status_failed">开启失败：%1$s</string>
+    <string name="privacy_status_failed_generic">开启失败，重新打开开关以重试</string>
+    <string name="privacy_failed_short">失败</string>
+    <string name="privacy_auto">连接时自动开启隐私屏</string>
+    <string name="privacy_auto_desc">按这台设备记住；对方本机退出后本次会话不会自动重新开启</string>
+    <string name="lock_on_disconnect">断开后自动锁屏</string>
+    <string name="lock_on_disconnect_desc">断开这台电脑的连接时自动锁定对方屏幕</string>
 
     <!-- 游戏按键：控制电脑时叠在画面上的按钮和摇杆 -->
     <string name="menu_game">游戏按键</string>
@@ -415,6 +425,7 @@
     <string name="notice_mac_no_screen_input">对方 Mac 没有允许 Airhand 使用“屏幕与系统录音”和“辅助功能”：看不到画面、听不到声音，也不能操作</string>
     <string name="notice_mac_no_input">对方 Mac 没有允许 Airhand 使用“辅助功能”，不能操作键盘和鼠标</string>
     <string name="notice_mac_no_screen">对方 Mac 没有允许 Airhand 使用“屏幕与系统录音”，看不到画面，也听不到声音</string>
+    <string name="notice_privacy_local_exit">对方本机已关闭防窥隐私屏</string>
     <string name="notice_codec_fallback">本机无法解码 %1$s 画面，已改用 %2$s</string>
     <string name="notice_h264_undecodable">本机无法解码 H.264 画面</string>
 
