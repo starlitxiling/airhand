@@ -35,7 +35,8 @@ use objc2::{
 use objc2_app_kit::{
     NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSColor,
     NSGraphicsContext, NSImage, NSModalResponseOK, NSOpenPanel, NSScreen, NSScreenSaverWindowLevel,
-    NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowLevel,
+    NSWindowStyleMask, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -43,7 +44,7 @@ use objc2_core_graphics::{
     CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{
-    NSArray, NSNotification, NSNotificationCenter, NSObject, NSPoint, NSRect, NSString,
+    NSArray, NSNotification, NSNotificationCenter, NSNumber, NSObject, NSPoint, NSRect, NSString,
 };
 use tauri::AppHandle;
 use tracing::{debug, info, warn};
@@ -72,6 +73,7 @@ const MOD_MASK: u64 = FLAG_SHIFT | FLAG_CONTROL | FLAG_OPTION | FLAG_COMMAND;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
+    fn CGShieldingWindowLevel() -> i32;
     fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -83,6 +85,183 @@ unsafe extern "C" {
     fn CGEventTapEnable(tap: *mut c_void, enable: bool);
     fn CGEventGetFlags(event: *mut c_void) -> u64;
     fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
+}
+
+/// 隐私屏窗口层级：使用 `CGShieldingWindowLevel()`（`2147483628`），高于系统 `loginwindow`、
+/// Dock 调度中心（Mission Control）与空间切换过渡层，避免 `NSScreenSaverWindowLevel`（`1000`）
+/// 在 `Ctrl + 方向键` 切空间时被过渡动画遮挡。
+fn curtain_window_level() -> NSWindowLevel {
+    let shield = unsafe { CGShieldingWindowLevel() } as NSWindowLevel;
+    shield.max(NSScreenSaverWindowLevel)
+}
+
+/// SkyLight 系统覆盖空间类型（独立于用户桌面空间与全屏应用空间）与绝对层级（高于 Mission Control / 锁屏过渡）
+const SLS_SPACE_TYPE_SYSTEM: i32 = 1;
+const SLS_SPACE_ABSOLUTE_LEVEL_BOOT_PROGRESS: i32 = 400;
+
+struct SkyLightApi {
+    main_connection_id: unsafe extern "C" fn() -> i32,
+    space_create: unsafe extern "C" fn(cid: i32, space_type: i32, options: *const c_void) -> u64,
+    space_destroy: unsafe extern "C" fn(cid: i32, sid: u64),
+    space_set_absolute_level: unsafe extern "C" fn(cid: i32, sid: u64, level: i32) -> i32,
+    show_spaces: unsafe extern "C" fn(cid: i32, spaces: *const c_void),
+    hide_spaces: unsafe extern "C" fn(cid: i32, spaces: *const c_void),
+    add_windows_to_spaces: unsafe extern "C" fn(cid: i32, windows: *const c_void, spaces: *const c_void),
+    remove_windows_from_spaces:
+        unsafe extern "C" fn(cid: i32, windows: *const c_void, spaces: *const c_void),
+}
+
+// 函数指针均为只读静态地址，跨线程共享安全
+unsafe impl Send for SkyLightApi {}
+unsafe impl Sync for SkyLightApi {}
+
+static SKYLIGHT: OnceLock<Option<SkyLightApi>> = OnceLock::new();
+
+fn skylight() -> Option<&'static SkyLightApi> {
+    SKYLIGHT
+        .get_or_init(|| unsafe {
+            let path = c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight";
+            let handle = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            if handle.is_null() {
+                debug!("SkyLight.framework unavailable; falling back to standard AppKit spaces");
+                return None;
+            }
+            macro_rules! load_sym {
+                ($name:literal, $ty:ty) => {{
+                    let ptr = libc::dlsym(handle, $name.as_ptr());
+                    if ptr.is_null() {
+                        debug!(symbol = ?$name, "missing SkyLight symbol; falling back to standard AppKit spaces");
+                        return None;
+                    }
+                    std::mem::transmute::<*mut c_void, $ty>(ptr)
+                }};
+            }
+            Some(SkyLightApi {
+                main_connection_id: load_sym!(c"SLSMainConnectionID", unsafe extern "C" fn() -> i32),
+                space_create: load_sym!(
+                    c"SLSSpaceCreate",
+                    unsafe extern "C" fn(i32, i32, *const c_void) -> u64
+                ),
+                space_destroy: load_sym!(c"SLSSpaceDestroy", unsafe extern "C" fn(i32, u64)),
+                space_set_absolute_level: load_sym!(
+                    c"SLSSpaceSetAbsoluteLevel",
+                    unsafe extern "C" fn(i32, u64, i32) -> i32
+                ),
+                show_spaces: load_sym!(c"SLSShowSpaces", unsafe extern "C" fn(i32, *const c_void)),
+                hide_spaces: load_sym!(c"SLSHideSpaces", unsafe extern "C" fn(i32, *const c_void)),
+                add_windows_to_spaces: load_sym!(
+                    c"SLSAddWindowsToSpaces",
+                    unsafe extern "C" fn(i32, *const c_void, *const c_void)
+                ),
+                remove_windows_from_spaces: load_sym!(
+                    c"SLSRemoveWindowsFromSpaces",
+                    unsafe extern "C" fn(i32, *const c_void, *const c_void)
+                ),
+            })
+        })
+        .as_ref()
+}
+
+/// 独立的 SkyLight 系统覆盖空间：将隐私屏窗口从用户桌面空间解耦，
+/// 保证 `Ctrl + 方向键` 切换桌面 / 全屏空间 / 调度中心（Mission Control）动画期间全程不闪烁、不露屏。
+struct OverlaySpace {
+    api: &'static SkyLightApi,
+    cid: i32,
+    sid: u64,
+}
+
+impl OverlaySpace {
+    fn create() -> Option<Self> {
+        let api = skylight()?;
+        let cid = unsafe { (api.main_connection_id)() };
+        if cid == 0 {
+            return None;
+        }
+        let sid = unsafe { (api.space_create)(cid, SLS_SPACE_TYPE_SYSTEM, std::ptr::null()) };
+        if sid == 0 {
+            debug!("SLSSpaceCreate returned 0; falling back to standard AppKit spaces");
+            return None;
+        }
+        let err = unsafe {
+            (api.space_set_absolute_level)(cid, sid, SLS_SPACE_ABSOLUTE_LEVEL_BOOT_PROGRESS)
+        };
+        if err != 0 {
+            debug!(
+                sid,
+                err, "SLSSpaceSetAbsoluteLevel failed; destroying overlay space and falling back"
+            );
+            unsafe { (api.space_destroy)(cid, sid) };
+            return None;
+        }
+        debug!(sid, "created macOS SkyLight overlay space for privacy curtains");
+        Some(Self { api, cid, sid })
+    }
+
+    fn space_array(&self) -> Retained<NSArray<NSNumber>> {
+        NSArray::from_retained_slice(&[NSNumber::new_u64(self.sid)])
+    }
+
+    fn attach_windows(&self, window_ids: &[u32]) {
+        if window_ids.is_empty() {
+            return;
+        }
+        let nums: Vec<Retained<NSNumber>> = window_ids
+            .iter()
+            .filter(|&&id| id != 0)
+            .map(|&id| NSNumber::new_u32(id))
+            .collect();
+        if nums.is_empty() {
+            return;
+        }
+        let wins = NSArray::from_retained_slice(&nums);
+        let spaces = self.space_array();
+        unsafe {
+            (self.api.add_windows_to_spaces)(
+                self.cid,
+                Retained::as_ptr(&wins).cast(),
+                Retained::as_ptr(&spaces).cast(),
+            );
+        }
+    }
+
+    fn remove_windows(&self, window_ids: &[u32]) {
+        if window_ids.is_empty() {
+            return;
+        }
+        let nums: Vec<Retained<NSNumber>> = window_ids
+            .iter()
+            .filter(|&&id| id != 0)
+            .map(|&id| NSNumber::new_u32(id))
+            .collect();
+        if nums.is_empty() {
+            return;
+        }
+        let wins = NSArray::from_retained_slice(&nums);
+        let spaces = self.space_array();
+        unsafe {
+            (self.api.remove_windows_from_spaces)(
+                self.cid,
+                Retained::as_ptr(&wins).cast(),
+                Retained::as_ptr(&spaces).cast(),
+            );
+        }
+    }
+
+    fn show(&self) {
+        let spaces = self.space_array();
+        unsafe {
+            (self.api.show_spaces)(self.cid, Retained::as_ptr(&spaces).cast());
+        }
+    }
+
+    fn destroy(self) {
+        let spaces = self.space_array();
+        unsafe {
+            (self.api.hide_spaces)(self.cid, Retained::as_ptr(&spaces).cast());
+            (self.api.space_destroy)(self.cid, self.sid);
+        }
+        debug!(sid = self.sid, "destroyed macOS SkyLight overlay space");
+    }
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -151,6 +330,7 @@ const WALLPAPER_EXTENSIONS: &[&str] = &[
 struct CurtainSlot {
     window: Retained<AirhandCurtainWindow>,
     view: Retained<AirhandCurtainView>,
+    window_id: u32,
     scale: f64,
 }
 
@@ -165,9 +345,11 @@ thread_local! {
     static CURTAINS: RefCell<Vec<CurtainSlot>> = const { RefCell::new(Vec::new()) };
     /// 主线程专属：热插拔双缓冲过渡期间暂存的透明（alpha=0）新黑屏窗口集合
     static PENDING_CURTAINS: RefCell<Vec<CurtainSlot>> = const { RefCell::new(Vec::new()) };
+    /// 主线程专属：SkyLight 独立系统覆盖空间（若可用，隔离于用户桌面切换与 Mission Control）
+    static OVERLAY_SPACE: RefCell<Option<OverlaySpace>> = const { RefCell::new(None) };
     /// 主线程专属：当前活动黑屏对应的规范化多屏几何签名
     static CURRENT_LAYOUT: RefCell<Vec<ScreenSignature>> = const { RefCell::new(Vec::new()) };
-    /// 主线程专属：`NSApplicationDidChangeScreenParametersNotification` 观察者
+    /// 主线程专属：`NSApplicationDidChangeScreenParametersNotification` 与空间切换观察者
     static SCREEN_OBSERVER: RefCell<Option<Retained<ScreenParamObserver>>> = const { RefCell::new(None) };
 }
 
@@ -581,10 +763,11 @@ define_class!(
 );
 
 impl AirhandCurtainWindow {
-    fn new(
+    fn create_slot(
         frame: NSRect,
         scale: f64,
         image: Option<CFRetained<CGImage>>,
+        in_overlay_space: bool,
         mtm: MainThreadMarker,
     ) -> CurtainSlot {
         // SAFETY: 在主线程按标准 NSWindow 初始化器构造无边框窗口；由 Retained 管理生命周期。
@@ -609,28 +792,51 @@ impl AirhandCurtainWindow {
         w.setIgnoresMouseEvents(true);
         w.setExcludedFromWindowsMenu(true);
         w.setAnimationBehavior(NSWindowAnimationBehavior::None);
-        w.setLevel(NSScreenSaverWindowLevel);
-        w.setCollectionBehavior(
+        w.setLevel(curtain_window_level());
+        // 使用独立 SkyLight 覆盖空间时不设 CanJoinAllSpaces，避免 AppKit 在切空间时把窗口拉回用户空间
+        let behavior = if in_overlay_space {
+            NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle
+        } else {
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::FullScreenAuxiliary
                 | NSWindowCollectionBehavior::Stationary
-                | NSWindowCollectionBehavior::IgnoresCycle,
-        );
+                | NSWindowCollectionBehavior::IgnoresCycle
+        };
+        w.setCollectionBehavior(behavior);
         let view = AirhandCurtainView::new(frame, image, mtm);
         w.setContentView(Some(&view));
         // 显式按目标显示器全局坐标定位（覆盖负坐标副屏与混合 Retina 2x/1x 场景）
         w.setFrame_display(frame, true);
         w.orderFrontRegardless();
+        let raw_id = w.windowNumber();
+        let window_id = if raw_id > 0 { raw_id as u32 } else { 0 };
         CurtainSlot {
             window: w,
             view,
+            window_id,
             scale,
         }
     }
 }
 
+/// 空间切换完成后的兜底加固：确保覆盖空间保持显示且所有活动黑屏窗口维持在 shielding 层级最前
+fn reinforce_curtains_on_space_change() {
+    let level = curtain_window_level();
+    OVERLAY_SPACE.with(|cell| {
+        if let Some(space) = cell.borrow().as_ref() {
+            space.show();
+        }
+    });
+    CURTAINS.with(|cell| {
+        for slot in cell.borrow().iter() {
+            slot.window.setLevel(level);
+            slot.window.orderFrontRegardless();
+        }
+    });
+}
+
 define_class!(
-    // SAFETY: 仅作为 NSNotificationCenter 观察者转发屏幕参数变更事件到后台线程；无自定义实例变量。
+    // SAFETY: 仅作为 NSNotificationCenter / NSWorkspace 观察者转发屏幕参数与空间切换事件；无自定义实例变量。
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "AirhandScreenParamObserver"]
@@ -640,6 +846,11 @@ define_class!(
         #[unsafe(method(screenParametersChanged:))]
         fn screen_parameters_changed(&self, _notification: Option<&NSNotification>) {
             trigger_async_display_sync();
+        }
+
+        #[unsafe(method(activeSpaceDidChange:))]
+        fn active_space_did_change(&self, _notification: Option<&NSNotification>) {
+            reinforce_curtains_on_space_change();
         }
     }
 );
@@ -659,11 +870,18 @@ fn install_screen_observer(mtm: MainThreadMarker) {
         }
         let observer = ScreenParamObserver::new(mtm);
         let center = NSNotificationCenter::defaultCenter();
+        let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
         unsafe {
             center.addObserver_selector_name_object(
                 &observer,
                 sel!(screenParametersChanged:),
                 Some(NSApplicationDidChangeScreenParametersNotification),
+                None,
+            );
+            ws_center.addObserver_selector_name_object(
+                &observer,
+                sel!(activeSpaceDidChange:),
+                Some(NSWorkspaceActiveSpaceDidChangeNotification),
                 None,
             );
         }
@@ -675,8 +893,10 @@ fn remove_screen_observer(_mtm: MainThreadMarker) {
     SCREEN_OBSERVER.with(|cell| {
         if let Some(observer) = cell.borrow_mut().take() {
             let center = NSNotificationCenter::defaultCenter();
+            let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
             unsafe {
                 center.removeObserver(&observer);
+                ws_center.removeObserver(&observer);
             }
         }
     });
@@ -735,19 +955,48 @@ fn collect_screen_frames(mtm: MainThreadMarker) -> (Vec<(NSRect, f64)>, Vec<Scre
     (frames, normalize_screen_layout(raw))
 }
 
+fn ensure_overlay_space() -> bool {
+    OVERLAY_SPACE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = OverlaySpace::create();
+        }
+        slot.is_some()
+    })
+}
+
+fn close_slots(slots: Vec<CurtainSlot>) {
+    if slots.is_empty() {
+        return;
+    }
+    let ids: Vec<u32> = slots
+        .iter()
+        .map(|s| s.window_id)
+        .filter(|&id| id != 0)
+        .collect();
+    OVERLAY_SPACE.with(|cell| {
+        if let Some(space) = cell.borrow().as_ref() {
+            space.remove_windows(&ids);
+        }
+    });
+    for slot in slots {
+        slot.close();
+    }
+}
+
 fn create_staged_windows(
     frames: &[(NSRect, f64)],
     wallpaper: Option<&WallpaperImage>,
     mtm: MainThreadMarker,
 ) -> Vec<u32> {
+    let in_overlay_space = ensure_overlay_space();
     let mut slots = Vec::with_capacity(frames.len());
     let mut ids = Vec::with_capacity(frames.len());
     for &(frame, scale) in frames {
         let image = render_screen_cgimage(wallpaper, frame, scale);
-        let slot = AirhandCurtainWindow::new(frame, scale, image, mtm);
-        let id = slot.window.windowNumber();
-        if id > 0 {
-            ids.push(id as u32);
+        let slot = AirhandCurtainWindow::create_slot(frame, scale, image, in_overlay_space, mtm);
+        if slot.window_id > 0 {
+            ids.push(slot.window_id);
             slots.push(slot);
         } else {
             warn!(
@@ -757,12 +1006,16 @@ fn create_staged_windows(
             slot.close();
         }
     }
-    PENDING_CURTAINS.with(|cell| {
-        let stale = std::mem::replace(&mut *cell.borrow_mut(), slots);
-        for slot in stale {
-            slot.close();
-        }
-    });
+    if in_overlay_space && !ids.is_empty() {
+        OVERLAY_SPACE.with(|cell| {
+            if let Some(space) = cell.borrow().as_ref() {
+                space.attach_windows(&ids);
+                space.show();
+            }
+        });
+    }
+    let stale = PENDING_CURTAINS.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), slots));
+    close_slots(stale);
     ids
 }
 
@@ -809,35 +1062,42 @@ fn stage_curtains_if_changed(
 /// 先将所有暂存的新黑屏窗口显现并置顶，再关闭旧黑屏窗口，确保现有屏幕全程无缝覆盖
 fn commit_staged_curtains(_mtm: MainThreadMarker, layout: Vec<ScreenSignature>) {
     let staged = PENDING_CURTAINS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    OVERLAY_SPACE.with(|cell| {
+        if let Some(space) = cell.borrow().as_ref() {
+            space.show();
+        }
+    });
     for slot in &staged {
         slot.window.setAlphaValue(1.0);
         slot.window.orderFrontRegardless();
     }
     let old = CURTAINS.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), staged));
-    for slot in old {
-        slot.close();
-    }
+    close_slots(old);
     CURRENT_LAYOUT.with(|cell| *cell.borrow_mut() = layout);
 }
 
 fn discard_staged_curtains(_mtm: MainThreadMarker) {
-    PENDING_CURTAINS.with(|cell| {
-        for slot in cell.borrow_mut().drain(..) {
-            slot.close();
-        }
-    });
+    let stale = PENDING_CURTAINS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    close_slots(stale);
+    let has_live = CURTAINS.with(|cell| !cell.borrow().is_empty());
+    if !has_live {
+        OVERLAY_SPACE.with(|cell| {
+            if let Some(space) = cell.borrow_mut().take() {
+                space.destroy();
+            }
+        });
+    }
 }
 
 fn teardown_curtains_and_observer(mtm: MainThreadMarker) {
     remove_screen_observer(mtm);
-    PENDING_CURTAINS.with(|cell| {
-        for slot in cell.borrow_mut().drain(..) {
-            slot.close();
-        }
-    });
-    CURTAINS.with(|cell| {
-        for slot in cell.borrow_mut().drain(..) {
-            slot.close();
+    let pending = PENDING_CURTAINS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let live = CURTAINS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    close_slots(pending);
+    close_slots(live);
+    OVERLAY_SPACE.with(|cell| {
+        if let Some(space) = cell.borrow_mut().take() {
+            space.destroy();
         }
     });
     CURRENT_LAYOUT.with(|cell| cell.borrow_mut().clear());
@@ -1407,5 +1667,25 @@ mod tests {
 
         assert!(bgra_to_cgimage(vec![0; 10], 8, 6).is_none());
         assert!(bgra_to_cgimage(Vec::new(), 0, 6).is_none());
+    }
+
+    #[test]
+    fn curtain_window_level_exceeds_screen_saver_level() {
+        let level = curtain_window_level();
+        assert!(
+            level > NSScreenSaverWindowLevel,
+            "expected shielding level > NSScreenSaverWindowLevel ({NSScreenSaverWindowLevel}), got {level}"
+        );
+    }
+
+    #[test]
+    fn overlay_space_create_and_destroy_lifecycle() {
+        if let Some(space) = OverlaySpace::create() {
+            assert_ne!(space.sid, 0);
+            space.attach_windows(&[]);
+            space.remove_windows(&[]);
+            space.show();
+            space.destroy();
+        }
     }
 }
