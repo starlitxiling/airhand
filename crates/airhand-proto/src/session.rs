@@ -217,6 +217,30 @@ pub enum HostMsg {
         #[n(1)]
         detail: Option<String>,
     },
+    /// 被控端外放静音（声音仅传给控制端，被控端物理扬声器不出声）的状态。Hello 之后发一次，之后有变化再发。
+    #[n(15)]
+    HostMute {
+        #[n(0)]
+        state: HostMuteState,
+        #[n(1)]
+        detail: Option<String>,
+    },
+}
+
+open_enum! {
+    /// 被控端外放静音的状态。不认识的值（对方版本新增的）控制端当作不支持
+    pub enum HostMuteState {
+        /// 这台被控端的平台或系统版本不支持（Linux、Android、macOS 14.2 以下）
+        Unsupported = 0 => "unsupported",
+        /// 支持，当前未静音（被控端正常外放）
+        Off = 1 => "off",
+        /// 当前已静音被控端外放（声音仅传给控制端）
+        On = 2 => "on",
+        /// 开启失败，`detail` 给出原因
+        Failed = 3 => "failed",
+        /// Windows 端未检测到可用的虚拟扬声器（如 VB-Cable），无法在静音外放的同时采集声音
+        NeedsVirtualAudio = 4 => "needsVirtualAudio",
+    }
 }
 
 open_enum! {
@@ -287,7 +311,8 @@ impl HostMsg {
             | HostMsg::Bye(_)
             | HostMsg::Direct(_)
             | HostMsg::Mic { .. }
-            | HostMsg::Privacy { .. } => SessionLane::Control,
+            | HostMsg::Privacy { .. }
+            | HostMsg::HostMute { .. } => SessionLane::Control,
         }
     }
 }
@@ -673,6 +698,12 @@ pub enum ControllerMsg {
         #[n(0)]
         enabled: bool,
     },
+    /// 开启 / 关闭被控端外放静音（声音仅传给控制端，被控端扬声器不出声）
+    #[n(16)]
+    HostMute {
+        #[n(0)]
+        enabled: bool,
+    },
 }
 
 impl ControllerMsg {
@@ -691,7 +722,8 @@ impl ControllerMsg {
             | Self::Mic { .. }
             | Self::Privacy { .. }
             | Self::Power { .. }
-            | Self::LockOnDisconnect { .. } => SessionLane::Control,
+            | Self::LockOnDisconnect { .. }
+            | Self::HostMute { .. } => SessionLane::Control,
         }
     }
 }

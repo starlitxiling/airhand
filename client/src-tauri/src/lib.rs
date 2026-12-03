@@ -758,6 +758,10 @@ pub fn run() {
     if let Err(e) = host::mic::cleanup_stale() {
         warn!("removing a stale virtual microphone: {e}");
     }
+    #[cfg(any(target_os = "macos", windows))]
+    if let Err(e) = host::audio::mute::cleanup_stale() {
+        warn!("cleaning up stale host audio mute state: {e}");
+    }
     #[cfg(target_os = "linux")]
     ephemeral::isolate_caches();
 

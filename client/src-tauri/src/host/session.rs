@@ -14,8 +14,8 @@ use airhand_link::host::{
 };
 use airhand_proto::MAX_STREAMS;
 use airhand_proto::session::{
-    DisplayInfo, HostHello, HostMsg, MicState, Notice, PowerAction, PrivacyState, QualitySettings,
-    StreamView, stricter_short,
+    DisplayInfo, HostHello, HostMsg, HostMuteState, MicState, Notice, PowerAction, PrivacyState,
+    QualitySettings, StreamView, stricter_short,
 };
 use anyhow::Result;
 use bytes::Bytes;
@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Interval, MissedTickBehavior};
 use tracing::{info, warn};
 
+use super::audio::mute::{self as host_mute, HostMuteLease};
 use super::audio::{self, AudioSubscription};
 use super::capture;
 use super::cursor::SharedCursor;
@@ -84,6 +85,14 @@ async fn mic_changed(mic: &mut Option<MicLease>) -> mic::Status {
 
 /// 等到全局隐私屏状态有变化
 async fn privacy_changed(rx: &mut watch::Receiver<privacy::Snapshot>) -> privacy::Snapshot {
+    if rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+    rx.borrow_and_update().clone()
+}
+
+/// 等到全局被控端外放静音状态有变化
+async fn host_mute_changed(rx: &mut watch::Receiver<host_mute::Snapshot>) -> host_mute::Snapshot {
     if rx.changed().await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -181,8 +190,16 @@ struct Desktop {
     wake_guard: Option<super::desktop::DisplayWakeGuard>,
     mic: Mic,
     privacy: Privacy,
+    host_mute: HostMute,
     /// 控制端断开会话时自动锁屏（默认关闭，控制端开启后同步过来）
     lock_on_disconnect: bool,
+}
+
+/// 被控端外放静音（见 [`super::audio::mute`]）
+struct HostMute {
+    lease: HostMuteLease,
+    watch: watch::Receiver<host_mute::Snapshot>,
+    sent: Option<host_mute::Status>,
 }
 
 /// 被控端隐私屏（见 [`super::privacy`]）
@@ -244,6 +261,8 @@ enum Tick {
     MicCheck,
     /// 全局隐私屏状态变化（其他会话切换、本机紧急退出等）
     Privacy(privacy::Snapshot),
+    /// 全局被控端外放静音状态变化
+    HostMute(host_mute::Snapshot),
 }
 
 impl Desktop {
@@ -290,6 +309,11 @@ impl Desktop {
                     local_exit_seq,
                 }
             },
+            host_mute: HostMute {
+                lease: HostMuteLease::new(session_id),
+                watch: host_mute::subscribe(),
+                sent: None,
+            },
             lock_on_disconnect: false,
         }
     }
@@ -309,6 +333,18 @@ impl Desktop {
         let (state, detail) = status.clone();
         self.out.send(&HostMsg::Privacy { state, detail })?;
         self.privacy.sent = Some(status);
+        Ok(())
+    }
+
+    /// 告诉控制端被控端外放静音当前状态
+    fn send_host_mute(&mut self, snap: host_mute::Snapshot) -> Result<()> {
+        let status = snap.status();
+        if self.host_mute.sent.as_ref() == Some(&status) {
+            return Ok(());
+        }
+        let (state, detail) = status.clone();
+        self.out.send(&HostMsg::HostMute { state, detail })?;
+        self.host_mute.sent = Some(status);
         Ok(())
     }
 
@@ -551,6 +587,8 @@ impl Platform for Desktop {
         let privacy_snap = self.privacy.watch.borrow_and_update().clone();
         self.privacy.local_exit_seq = privacy_snap.local_exit_seq;
         self.send_privacy(privacy_snap)?;
+        let mute_snap = self.host_mute.watch.borrow_and_update().clone();
+        self.send_host_mute(mute_snap)?;
         Ok(())
     }
 
@@ -648,6 +686,25 @@ impl Platform for Desktop {
                 );
                 self.lock_on_disconnect = enabled;
             }
+            Request::HostMute(enabled) => {
+                let id = self.session_id;
+                let snap = tokio::task::spawn_blocking(move || host_mute::set(id, enabled))
+                    .await
+                    .unwrap_or_else(|_| host_mute::snapshot());
+                self.host_mute
+                    .lease
+                    .set_active(enabled && snap.state == HostMuteState::On);
+                if enabled
+                    && matches!(
+                        snap.state,
+                        HostMuteState::Failed | HostMuteState::NeedsVirtualAudio
+                    )
+                {
+                    // 允许控制端再次重试时重新收到最新状态
+                    self.host_mute.sent = None;
+                }
+                self.send_host_mute(snap)?;
+            }
         }
         Ok(())
     }
@@ -664,6 +721,7 @@ impl Platform for Desktop {
             _ = self.mic.owner.changed(), if self.mic.waiting() => Tick::MicCheck,
             _ = self.mic.tick.tick(), if self.mic.missing() => Tick::MicCheck,
             snap = privacy_changed(&mut self.privacy.watch) => Tick::Privacy(snap),
+            snap = host_mute_changed(&mut self.host_mute.watch) => Tick::HostMute(snap),
         }
     }
 
@@ -752,6 +810,7 @@ impl Platform for Desktop {
                 }
             }
             Tick::Privacy(snap) => self.send_privacy(snap)?,
+            Tick::HostMute(snap) => self.send_host_mute(snap)?,
         }
         Ok(())
     }
@@ -778,6 +837,7 @@ impl Platform for Desktop {
         self.sound = None;
         self.mic.lease = None;
         self.privacy.lease.release().await;
+        self.host_mute.lease.release().await;
         #[cfg(target_os = "macos")]
         {
             self.wake_guard = None;

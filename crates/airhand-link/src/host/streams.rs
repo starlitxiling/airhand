@@ -270,6 +270,7 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
             Request::Power(action)
         }
         ControllerMsg::LockOnDisconnect { enabled } => Request::LockOnDisconnect(enabled),
+        ControllerMsg::HostMute { enabled } => Request::HostMute(enabled),
         // 直连的回答交给直连任务，剪贴板里的文件交给 Files（都在读任务里）
         ControllerMsg::Direct(_) | ControllerMsg::Files(_) => return None,
     })

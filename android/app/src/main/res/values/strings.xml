@@ -275,6 +275,13 @@
     <string name="privacy_failed_short">Failed</string>
     <string name="privacy_auto">Auto-enable privacy screen on connect</string>
     <string name="privacy_auto_desc">Remembered for this device; won\'t re-enable in the same session if exited remotely</string>
+    <string name="host_mute">Mute remote speakers</string>
+    <string name="host_mute_status_on">On · remote speakers are silenced while audio streams to you</string>
+    <string name="host_mute_status_off">Off · silence remote speakers while still hearing audio here (auto-enabled with privacy screen)</string>
+    <string name="host_mute_needs_virtual">Install a virtual audio driver (e.g. VB-Cable) on the remote Windows PC first</string>
+    <string name="host_mute_needs_virtual_short">No virtual audio</string>
+    <string name="host_mute_status_failed">Failed: %1$s</string>
+    <string name="host_mute_status_failed_generic">Failed to mute remote speakers; toggle on to retry</string>
     <string name="lock_on_disconnect">Lock on disconnect</string>
     <string name="lock_on_disconnect_desc">Automatically lock the remote screen when disconnecting</string>
 

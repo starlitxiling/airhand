@@ -295,6 +295,15 @@ mod tests {
                 enabled: true
             })
         ));
+        let hm: Cmd =
+            serde_json::from_str(r#"{"cmd":"hostMute","sid":3,"enabled":true}"#).unwrap();
+        assert!(matches!(
+            hm,
+            Cmd::Session(Command::HostMute {
+                sid: 3,
+                enabled: true
+            })
+        ));
     }
 
     #[test]

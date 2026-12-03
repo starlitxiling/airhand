@@ -159,6 +159,8 @@ pub enum Request {
     Power(PowerAction),
     /// 断开会话时自动锁屏开关
     LockOnDisconnect(bool),
+    /// 开启 / 关闭被控端外放静音（声音仅传给控制端，被控端扬声器不出声）
+    HostMute(bool),
 }
 
 /// 控制端要看的显示器（[`Request::View`]）落到这台被控端上（`displays` 个显示器，最多同时发 `max` 路）：

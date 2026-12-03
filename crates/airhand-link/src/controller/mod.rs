@@ -225,6 +225,11 @@ pub enum Command {
         sid: u32,
         enabled: bool,
     },
+    /// 开启 / 关闭被控端外放静音（声音仅传给控制端，被控端扬声器不出声）
+    HostMute {
+        sid: u32,
+        enabled: bool,
+    },
     /// 把界面复制的文本发给被控端（网页版、Android：剪贴板由界面自己读）。走大块通道，网络慢、
     /// 前面还排着好几次没发完时丢掉这一次
     Clipboard {
@@ -268,6 +273,7 @@ impl Command {
             | Command::Privacy { sid, .. }
             | Command::Power { sid, .. }
             | Command::LockOnDisconnect { sid, .. }
+            | Command::HostMute { sid, .. }
             | Command::Clipboard { sid, .. }
             | Command::ClipboardSync { sid, .. }
             | Command::ClipboardCleared { sid }
@@ -629,6 +635,7 @@ impl ControllerService {
             Command::LockOnDisconnect { sid, enabled } => {
                 (sid, ControllerMsg::LockOnDisconnect { enabled })
             }
+            Command::HostMute { sid, enabled } => (sid, ControllerMsg::HostMute { enabled }),
             Command::Clipboard { sid, text } => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;

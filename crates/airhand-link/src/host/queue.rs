@@ -73,9 +73,10 @@ impl Place {
             | HostMsg::Clipboard { .. }
             | HostMsg::Bye(_)
             | HostMsg::Direct(_)
-            // 麦克风和隐私屏的状态很少变，跟在 Hello 后面按顺序发
+            // 麦克风、隐私屏与外放静音的状态很少变，跟在 Hello 后面按顺序发
             | HostMsg::Mic { .. }
             | HostMsg::Privacy { .. }
+            | HostMsg::HostMute { .. }
             | HostMsg::Files(_) => queued(None),
         }
     }

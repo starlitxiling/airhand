@@ -107,6 +107,7 @@ import app.airhand.android.controller.RemoteSession
 import app.airhand.android.controller.VideoDecoder
 import app.airhand.android.core.Code
 import app.airhand.android.core.Codec
+import app.airhand.android.core.HostMuteState
 import app.airhand.android.core.OsKind
 import app.airhand.android.core.Preset
 import app.airhand.android.core.PrivacyState
@@ -513,6 +514,8 @@ private fun MainMenu(
     val privacyDetail by session.privacyDetail.collectAsState()
     val autoPrivacy by session.autoPrivacy.collectAsState()
     val lockOnDisconnect by session.lockOnDisconnect.collectAsState()
+    val hostMuteState by session.hostMuteState.collectAsState()
+    val hostMuteDetail by session.hostMuteDetail.collectAsState()
     val hostOs by session.hostOs.collectAsState()
     val safety by session.safety.collectAsState()
 
@@ -607,9 +610,28 @@ private fun MainMenu(
     }
 
     val canPrivacy = privacyState != null && privacyState != PrivacyState.UNSUPPORTED
+    val canHostMute = hostMuteState != null && hostMuteState != HostMuteState.UNSUPPORTED
     val isDesktop = os != OsKind.ANDROID
-    if (canPrivacy || isDesktop) {
+    if (canHostMute || canPrivacy || isDesktop) {
         HorizontalDivider(Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+        if (canHostMute) {
+            val hostMuteSubtitle = when (hostMuteState) {
+                HostMuteState.ON -> stringResource(R.string.host_mute_status_on)
+                HostMuteState.NEEDS_VIRTUAL_AUDIO -> stringResource(R.string.host_mute_needs_virtual)
+                HostMuteState.FAILED -> hostMuteDetail?.takeIf { it.isNotBlank() }
+                    ?.let { stringResource(R.string.host_mute_status_failed, it) }
+                    ?: stringResource(R.string.host_mute_status_failed_generic)
+                else -> stringResource(R.string.host_mute_status_off)
+            }
+            SessionSwitchRow(
+                icon = Icons.AutoMirrored.Outlined.VolumeOff,
+                title = stringResource(R.string.host_mute),
+                subtitle = hostMuteSubtitle,
+                subtitleError = hostMuteState == HostMuteState.FAILED || hostMuteState == HostMuteState.NEEDS_VIRTUAL_AUDIO,
+                checked = hostMuteState == HostMuteState.ON,
+                onCheckedChange = { session.setHostMute(it) },
+            )
+        }
         if (canPrivacy) {
             val privacySubtitle = when (privacyState) {
                 PrivacyState.ON -> stringResource(R.string.privacy_status_on)

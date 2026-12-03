@@ -270,6 +270,13 @@
     <string name="privacy_failed_short">失败</string>
     <string name="privacy_auto">连接时自动开启隐私屏</string>
     <string name="privacy_auto_desc">按这台设备记住；对方本机退出后本次会话不会自动重新开启</string>
+    <string name="host_mute">静音被控端声音</string>
+    <string name="host_mute_status_on">已开启 · 对方外放已静音，本机正常收听</string>
+    <string name="host_mute_status_off">已关闭 · 关闭对方扬声器外放，仅本机收听（开隐私屏时默认联动）</string>
+    <string name="host_mute_needs_virtual">Windows 被控端需先安装虚拟声卡（如 VB-Cable）</string>
+    <string name="host_mute_needs_virtual_short">缺少虚拟声卡</string>
+    <string name="host_mute_status_failed">静音失败：%1$s</string>
+    <string name="host_mute_status_failed_generic">开启失败，重新打开开关以重试</string>
     <string name="lock_on_disconnect">断开后自动锁屏</string>
     <string name="lock_on_disconnect_desc">断开这台电脑的连接时自动锁定对方屏幕</string>
 

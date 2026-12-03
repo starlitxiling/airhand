@@ -1,0 +1,365 @@
+//! 被控端外放静音（只把声音传给控制端，被控端物理扬声器不出声）协调器：
+//! 跨会话引用计数、全局状态广播、异常退出自愈。
+//!
+//! * 任意一个控制端会话请求开启即静音；最后一个开启该选项的会话关闭或断开（[`HostMuteLease`] Drop）
+//!   时自动恢复被控端扬声器；
+//! * macOS 14.2+：通过 CoreAudio Process Tap（`CATapMuted`）零驱动原地静音硬件外放并直出未静音 PCM；
+//! * Windows：切换到系统已安装的虚拟扬声器（如免费轻量的 VB-Cable，不依赖 Steam），断开时还原默认设备。
+
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+#[cfg(windows)]
+mod windows;
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+
+use airhand_proto::session::HostMuteState;
+use tokio::sync::watch;
+use tracing::{info, warn};
+
+/// 发给控制端的状态与可选排查信息
+pub type Status = (HostMuteState, Option<String>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub state: HostMuteState,
+    pub detail: Option<String>,
+}
+
+impl Snapshot {
+    fn initial(supported: bool) -> Self {
+        Self {
+            state: if supported {
+                HostMuteState::Off
+            } else {
+                HostMuteState::Unsupported
+            },
+            detail: None,
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        (self.state, self.detail.clone())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum MuteError {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    NeedsVirtualAudio,
+    Failed(String),
+}
+
+struct Coordinator {
+    supported: bool,
+    wanted: HashSet<u64>,
+    active: bool,
+    state: HostMuteState,
+    detail: Option<String>,
+}
+
+impl Coordinator {
+    fn new(supported: bool) -> Self {
+        Self {
+            supported,
+            wanted: HashSet::new(),
+            active: false,
+            state: if supported {
+                HostMuteState::Off
+            } else {
+                HostMuteState::Unsupported
+            },
+            detail: None,
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            state: self.state,
+            detail: self.detail.clone(),
+        }
+    }
+
+    fn begin_enable(&mut self, session_id: u64) -> bool {
+        if !self.supported {
+            return false;
+        }
+        if self.active {
+            self.wanted.insert(session_id);
+            self.state = HostMuteState::On;
+            self.detail = None;
+            return false;
+        }
+        true
+    }
+
+    fn finish_enable(&mut self, session_id: u64, res: Result<(), MuteError>) -> Snapshot {
+        match res {
+            Ok(()) => {
+                self.wanted.insert(session_id);
+                self.active = true;
+                self.state = HostMuteState::On;
+                self.detail = None;
+            }
+            Err(MuteError::NeedsVirtualAudio) => {
+                self.wanted.remove(&session_id);
+                self.active = false;
+                self.state = HostMuteState::NeedsVirtualAudio;
+                self.detail = None;
+            }
+            Err(MuteError::Failed(detail)) => {
+                self.wanted.remove(&session_id);
+                self.active = false;
+                self.state = HostMuteState::Failed;
+                self.detail = Some(detail);
+            }
+        }
+        self.snapshot()
+    }
+
+    fn begin_disable(&mut self, session_id: u64) -> bool {
+        if !self.supported {
+            return false;
+        }
+        self.wanted.remove(&session_id);
+        if !self.active {
+            if self.wanted.is_empty() {
+                self.state = HostMuteState::Off;
+                self.detail = None;
+            }
+            return false;
+        }
+        self.wanted.is_empty()
+    }
+
+    fn finish_disable(&mut self, res: Result<(), MuteError>) -> Snapshot {
+        if let Err(e) = res {
+            warn!(?e, "restoring host audio output failed");
+        }
+        self.active = false;
+        self.state = HostMuteState::Off;
+        self.detail = None;
+        self.snapshot()
+    }
+}
+
+fn platform_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::supported()
+    }
+    #[cfg(windows)]
+    {
+        windows::supported()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        false
+    }
+}
+
+fn platform_set_enabled(on: bool) -> Result<(), MuteError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_enabled(on)
+    }
+    #[cfg(windows)]
+    {
+        windows::set_enabled(on)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = on;
+        Err(MuteError::Failed("host audio mute unsupported".into()))
+    }
+}
+
+pub(crate) fn cleanup_stale() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::cleanup_stale()
+    }
+    #[cfg(windows)]
+    {
+        windows::cleanup_stale()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Ok(())
+    }
+}
+
+static STATE: LazyLock<Mutex<Coordinator>> =
+    LazyLock::new(|| Mutex::new(Coordinator::new(platform_supported())));
+static OP_LOCK: Mutex<()> = Mutex::new(());
+static BROADCAST: LazyLock<watch::Sender<Snapshot>> =
+    LazyLock::new(|| watch::Sender::new(Snapshot::initial(platform_supported())));
+static ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// 当前被控端外放是否处于静音态
+pub(crate) fn is_active() -> bool {
+    ACTIVE_FLAG.load(Ordering::Acquire)
+}
+
+/// 每次开启或关闭被控端外放静音时递增，供 `audio::capture_loop` 即时切换采集源
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+pub fn subscribe() -> watch::Receiver<Snapshot> {
+    BROADCAST.subscribe()
+}
+
+pub fn snapshot() -> Snapshot {
+    BROADCAST.borrow().clone()
+}
+
+fn publish(snap: &Snapshot) {
+    let now_active = snap.state == HostMuteState::On;
+    let prev_active = ACTIVE_FLAG.swap(now_active, Ordering::AcqRel);
+    if now_active != prev_active {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+    BROADCAST.send_if_modified(|cur| {
+        if cur != snap {
+            *cur = snap.clone();
+            true
+        } else {
+            false
+        }
+    });
+}
+
+/// 会话请求开启或关闭被控端外放静音（在 `spawn_blocking` 上调用）。
+pub fn set(session_id: u64, enabled: bool) -> Snapshot {
+    let _op = OP_LOCK.lock().unwrap();
+    let snap = if enabled {
+        let need_call = {
+            let mut g = STATE.lock().unwrap();
+            let need = g.begin_enable(session_id);
+            if !need {
+                let s = g.snapshot();
+                drop(g);
+                publish(&s);
+                return s;
+            }
+            need
+        };
+        let res = if need_call {
+            platform_set_enabled(true)
+        } else {
+            Ok(())
+        };
+        let mut g = STATE.lock().unwrap();
+        let s = g.finish_enable(session_id, res);
+        info!(session = session_id, state = ?s.state, "host audio mute enable processed");
+        s
+    } else {
+        let need_call = {
+            let mut g = STATE.lock().unwrap();
+            let need = g.begin_disable(session_id);
+            if !need {
+                let s = g.snapshot();
+                drop(g);
+                publish(&s);
+                return s;
+            }
+            need
+        };
+        let res = if need_call {
+            platform_set_enabled(false)
+        } else {
+            Ok(())
+        };
+        let mut g = STATE.lock().unwrap();
+        let s = g.finish_disable(res);
+        info!(session = session_id, state = ?s.state, "host audio mute disable processed");
+        s
+    };
+    publish(&snap);
+    snap
+}
+
+/// 单个会话的被控端外放静音租约：Drop 时自动撤销请求，防止异常断开后被控端一直没声音。
+pub struct HostMuteLease {
+    session_id: u64,
+    active: bool,
+}
+
+impl HostMuteLease {
+    pub fn new(session_id: u64) -> Self {
+        Self {
+            session_id,
+            active: false,
+        }
+    }
+
+    pub fn set_active(&mut self, active: bool) -> bool {
+        let prev = self.active;
+        self.active = active;
+        prev
+    }
+
+    pub async fn release(&mut self) {
+        if std::mem::take(&mut self.active) {
+            let id = self.session_id;
+            let _ = tokio::task::spawn_blocking(move || set(id, false)).await;
+        }
+    }
+}
+
+impl Drop for HostMuteLease {
+    fn drop(&mut self) {
+        if std::mem::take(&mut self.active) {
+            let id = self.session_id;
+            let _ = std::thread::Builder::new()
+                .name("airhand-hostmute-drop".into())
+                .spawn(move || {
+                    let _ = set(id, false);
+                });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_session_refcount_and_error_recovery() {
+        let mut c = Coordinator::new(true);
+        assert_eq!(c.snapshot().state, HostMuteState::Off);
+
+        // Session 1 enables -> needs platform call
+        assert!(c.begin_enable(1));
+        let s = c.finish_enable(1, Ok(()));
+        assert_eq!(s.state, HostMuteState::On);
+
+        // Session 2 also enables -> already active, no duplicate platform call
+        assert!(!c.begin_enable(2));
+        assert_eq!(c.snapshot().state, HostMuteState::On);
+
+        // Session 1 disconnects -> Session 2 still holds lease, stay On
+        assert!(!c.begin_disable(1));
+        assert_eq!(c.snapshot().state, HostMuteState::On);
+
+        // Session 2 disconnects -> last holder gone, disable platform mute
+        assert!(c.begin_disable(2));
+        let s = c.finish_disable(Ok(()));
+        assert_eq!(s.state, HostMuteState::Off);
+
+        // Missing virtual audio on Windows -> reports NeedsVirtualAudio cleanly without leaking wanted
+        assert!(c.begin_enable(3));
+        let s = c.finish_enable(3, Err(MuteError::NeedsVirtualAudio));
+        assert_eq!(s.state, HostMuteState::NeedsVirtualAudio);
+        assert!(!c.active);
+        assert!(c.wanted.is_empty());
+
+        // Disabling resets cleanly to Off
+        assert!(!c.begin_disable(3));
+        assert_eq!(c.snapshot().state, HostMuteState::Off);
+    }
+}

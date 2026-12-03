@@ -914,8 +914,10 @@ export function SessionView({ s }: { s: RemoteSession }) {
               {s.audioEnabled ? <IconVolume size={17} /> : <IconVolumeOff size={17} />}
               {s.audioEnabled && s.audioError !== null ? (
                 <span className="tb-dot warn" />
+              ) : s.hostMuteState === "failed" || s.hostMuteState === "needsVirtualAudio" ? (
+                <span className="tb-dot warn" />
               ) : (
-                s.audioEnabled && s.avSync && <span className="tb-dot" />
+                ((s.audioEnabled && s.avSync) || s.hostMuteState === "on") && <span className="tb-dot" />
               )}
             </button>
             {menu === "audio" && (
@@ -932,6 +934,20 @@ export function SessionView({ s }: { s: RemoteSession }) {
                     onChange={(e) => s.setAudioEnabled(e.target.checked)}
                   />
                 </label>
+                {s.hostMuteState !== null && s.hostMuteState !== "unsupported" && (
+                  <label className="dd-item toggle">
+                    <span>
+                      {t("audio.muteHost")}
+                      <span className="muted small block">{hostMuteHint(s)}</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      checked={s.hostMuteState === "on"}
+                      onChange={(e) => s.setHostMute(e.target.checked)}
+                    />
+                  </label>
+                )}
                 <label className={`dd-item toggle ${s.audioEnabled ? "" : "disabled"}`}>
                   <span>
                     {t("session.avSync")}
@@ -1402,6 +1418,19 @@ function audioHint(s: RemoteSession): string {
   if (s.audioError !== null) return t("notice.audioFailed", { detail: s.audioError });
   const st = s.audio.stats;
   return st ? t("audio.jitter", { ms: Math.round(st.targetMs) }) : t("audio.remote");
+}
+
+function hostMuteHint(s: RemoteSession): string {
+  switch (s.hostMuteState) {
+    case "on":
+      return t("audio.muteHostOn");
+    case "needsVirtualAudio":
+      return t("audio.muteHostNeedsVirtual");
+    case "failed":
+      return t("audio.muteHostFailed", { detail: s.hostMuteDetail ?? "—" });
+    default:
+      return t("audio.muteHostOff");
+  }
 }
 
 /** 麦克风打开了、但声音没发过去（本机采集不了，或者对方现在接不了） */

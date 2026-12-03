@@ -71,26 +71,29 @@ test("反转滚轮、自动隐私屏与断开后自动锁屏按设备独立记�
   assert.equal(list.find((d) => d.code === "731205")?.invertScroll, undefined);
   assert.equal(list.find((d) => d.code === "731205")?.autoPrivacy, undefined);
   assert.equal(list.find((d) => d.code === "731205")?.lockOnDisconnect, undefined);
+  assert.equal(list.find((d) => d.code === "731205")?.muteHostAudio, undefined);
 
-  list = patchDevice(list, "482913", { invertScroll: false, autoPrivacy: true, lockOnDisconnect: true });
+  list = patchDevice(list, "482913", { invertScroll: false, autoPrivacy: true, lockOnDisconnect: true, muteHostAudio: true });
   list = remember(list, seen("482913"), 3);
   assert.deepEqual(
-    list.map((d) => [d.code, d.invertScroll, d.autoPrivacy, d.lockOnDisconnect]),
+    list.map((d) => [d.code, d.invertScroll, d.autoPrivacy, d.lockOnDisconnect, d.muteHostAudio]),
     [
-      ["482913", false, true, true],
-      ["731205", undefined, undefined, undefined],
+      ["482913", false, true, true, true],
+      ["731205", undefined, undefined, undefined, undefined],
     ],
   );
 
   // 通过 remember 更新并显式关闭后，下次未带该字段重连仍保留显式值
-  list = remember(list, { ...seen("482913"), invertScroll: true, autoPrivacy: false, lockOnDisconnect: false }, 4);
+  list = remember(list, { ...seen("482913"), invertScroll: true, autoPrivacy: false, lockOnDisconnect: false, muteHostAudio: false }, 4);
   assert.equal(list[0].invertScroll, true);
   assert.equal(list[0].autoPrivacy, false);
   assert.equal(list[0].lockOnDisconnect, false);
+  assert.equal(list[0].muteHostAudio, false);
   list = remember(list, seen("482913"), 5);
   assert.equal(list[0].invertScroll, true);
   assert.equal(list[0].autoPrivacy, false);
   assert.equal(list[0].lockOnDisconnect, false);
+  assert.equal(list[0].muteHostAudio, false);
 });
 
 test("WOL MAC 地址校验与规范化，以及按设备保存/重连保留/清除", () => {

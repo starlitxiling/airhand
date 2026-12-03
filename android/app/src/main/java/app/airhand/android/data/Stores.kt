@@ -221,6 +221,8 @@ data class SavedDevice(
     val autoPrivacy: Boolean = false,
     /** 断开连接时是否自动锁定远程电脑 */
     val lockOnDisconnect: Boolean = false,
+    /** 远控时是否静音被控端外放声音 */
+    val muteHostAudio: Boolean = false,
 ) {
     fun title(): String = alias?.takeIf { it.isNotBlank() } ?: hostName.takeIf { it.isNotBlank() } ?: ""
 
@@ -235,6 +237,7 @@ data class SavedDevice(
         .put("mac", mac ?: JSONObject.NULL)
         .put("autoPrivacy", autoPrivacy)
         .put("lockOnDisconnect", lockOnDisconnect)
+        .put("muteHostAudio", muteHostAudio)
 
     companion object {
         fun parse(o: JSONObject) = SavedDevice(
@@ -248,6 +251,7 @@ data class SavedDevice(
             mac = o.optStringOrNull("mac")?.let { WakeOnLan.normalizeMac(it) },
             autoPrivacy = o.optBoolean("autoPrivacy", false),
             lockOnDisconnect = o.optBoolean("lockOnDisconnect", false),
+            muteHostAudio = o.optBoolean("muteHostAudio", false),
         )
     }
 }
@@ -319,6 +323,12 @@ class DeviceStore(context: Context) {
     @Synchronized
     fun setLockOnDisconnect(code: String, enabled: Boolean) {
         set(_flow.value.map { if (it.code == code) it.copy(lockOnDisconnect = enabled) else it })
+    }
+
+    /** 记住这台设备的“静音被控端声音”偏好 */
+    @Synchronized
+    fun setMuteHostAudio(code: String, enabled: Boolean) {
+        set(_flow.value.map { if (it.code == code) it.copy(muteHostAudio = enabled) else it })
     }
 
     @Synchronized

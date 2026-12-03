@@ -7,6 +7,7 @@
 //! * 默认输出设备变化（例如插上耳机）或设备失效时自动重新打开；打不开时把原因告诉订阅者
 //!   （会话据此给控制端发 `Notice::AudioFailed` / `AudioRecovered`）。
 
+pub(crate) mod mute;
 #[cfg(target_os = "linux")]
 pub(crate) mod pulse;
 #[cfg(target_os = "macos")]
@@ -350,12 +351,15 @@ fn capture_loop(shared: Arc<Shared>) {
     let mut last_data = Instant::now();
     let mut flushed = true;
     let mut last_check = Instant::now();
+    let mut last_mute_gen = mute::generation();
     info!("audio capture started");
 
     while !shared.stop.load(Ordering::Acquire) {
         let c = match cap.as_mut() {
             Some(c) => c,
-            None => match backend::Loopback::open() {
+            None => {
+                last_mute_gen = mute::generation();
+                match backend::Loopback::open() {
                 Ok(c) => {
                     failures = 0;
                     last_check = Instant::now();
@@ -374,14 +378,17 @@ fn capture_loop(shared: Arc<Shared>) {
                     }
                     // 设备可能稍后出现（例如插上耳机），定期重试
                     for _ in 0..20 {
-                        if shared.stop.load(Ordering::Acquire) {
+                        if shared.stop.load(Ordering::Acquire)
+                            || mute::generation() != last_mute_gen
+                        {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
                     continue;
                 }
-            },
+                }
+            }
         };
 
         pcm.clear();
@@ -392,6 +399,14 @@ fn capture_loop(shared: Arc<Shared>) {
                 (true, None)
             }
         };
+        if !lost {
+            let cur_mute_gen = mute::generation();
+            if cur_mute_gen != last_mute_gen {
+                last_mute_gen = cur_mute_gen;
+                info!("host audio mute mode changed, switching capture source");
+                lost = true;
+            }
+        }
         if !lost && last_check.elapsed() > Duration::from_secs(1) {
             last_check = Instant::now();
             if c.default_changed() {

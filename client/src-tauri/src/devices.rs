@@ -89,6 +89,9 @@ pub struct Device {
     /// 断开连接时是否自动锁定远程电脑（`None` 表示未显式设置，默认关闭）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_on_disconnect: Option<bool>,
+    /// 连接上时是否自动静音被控端外放（声音仅传给控制端；`None` 表示未显式设置，默认关闭）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mute_host_audio: Option<bool>,
     /// 局域网 Wake-on-LAN MAC 地址（规范化为大写 `AA:BB:CC:DD:EE:FF`；空或无效值省略）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
@@ -204,6 +207,7 @@ fn from_table(t: &Table) -> Option<Device> {
         invert_scroll: t.get("invert_scroll").and_then(Item::as_bool),
         auto_privacy: t.get("auto_privacy").and_then(Item::as_bool),
         lock_on_disconnect: t.get("lock_on_disconnect").and_then(Item::as_bool),
+        mute_host_audio: t.get("mute_host_audio").and_then(Item::as_bool),
         mac: t.get("mac").and_then(Item::as_str).and_then(device_mac),
         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
     })
@@ -310,6 +314,9 @@ pub fn to_table(d: &Device) -> Option<Table> {
     if let Some(lock_on_disconnect) = d.lock_on_disconnect {
         t["lock_on_disconnect"] = toml_edit::value(lock_on_disconnect);
     }
+    if let Some(mute_host_audio) = d.mute_host_audio {
+        t["mute_host_audio"] = toml_edit::value(mute_host_audio);
+    }
     if let Some(mac) = d.mac.as_deref().and_then(device_mac) {
         t["mac"] = toml_edit::value(mac);
     }
@@ -411,6 +418,7 @@ mod tests {
             invert_scroll: Some(true),
             auto_privacy: Some(true),
             lock_on_disconnect: Some(true),
+            mute_host_audio: Some(true),
             mac: Some("AA:BB:CC:DD:EE:FF".into()),
             host_key: Some("ab".repeat(32)),
         }
@@ -449,6 +457,7 @@ mod tests {
             invert_scroll: None,
             auto_privacy: None,
             lock_on_disconnect: None,
+            mute_host_audio: None,
             mac: None,
             last_used: 0,
             host_key: None,
@@ -459,6 +468,7 @@ mod tests {
         assert!(!bare_table.contains_key("invert_scroll"));
         assert!(!bare_table.contains_key("auto_privacy"));
         assert!(!bare_table.contains_key("lock_on_disconnect"));
+        assert!(!bare_table.contains_key("mute_host_audio"));
         assert!(!bare_table.contains_key("mac"));
         assert_eq!(from_table(&bare_table), Some(bare.clone()));
         let bare_json = serde_json::to_string(&bare).unwrap();
@@ -466,6 +476,7 @@ mod tests {
         assert!(!bare_json.contains("invertScroll"));
         assert!(!bare_json.contains("autoPrivacy"));
         assert!(!bare_json.contains("lockOnDisconnect"));
+        assert!(!bare_json.contains("muteHostAudio"));
         assert!(!bare_json.contains("\"mac\""));
         // 显式关闭（Some(false)）必须写进文件并原样读回，避免被跨平台默认开启覆盖
         let explicit_off = Device {

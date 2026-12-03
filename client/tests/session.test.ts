@@ -67,7 +67,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
       command: async (c: any) => {
         calls.push(
           c.cmd === "settings" ? [c.cmd, c.sid, c.settings]
-          : c.cmd === "mic" || c.cmd === "privacy" || c.cmd === "lockOnDisconnect" ? [c.cmd, c.sid, c.enabled]
+          : c.cmd === "mic" || c.cmd === "privacy" || c.cmd === "lockOnDisconnect" || c.cmd === "hostMute" ? [c.cmd, c.sid, c.enabled]
           : c.cmd === "power" ? [c.cmd, c.sid, c.action]
           : c.cmd === "view" ? [c.cmd, c.sid, plain(c.streams)]
           : [c.cmd, c.sid],
@@ -749,26 +749,30 @@ test("防窥隐私屏：状态流转（off → on → 本机退出 → 重新开
   assert.equal(s.privacyDetail, null);
 });
 
-test("反转滚轮方向：跨平台 Mac ↔ Windows/Linux 默认开启，同平台默认关闭但可任意桌面端切换并持久化，Android 不生效", () => {
+test("反转滚轮方向：全桌面端（含跨平台 Mac ↔ Windows/Linux）默认关闭，可按设备手动切换并持久化，Android 不生效", () => {
   // 1) Mac 控制端
   const macH = sessionHarness(undefined, "mac");
   const macS = macH.session;
   let savedChanges = 0;
   macS.onInputSettingsChange = () => { savedChanges++; };
 
-  // Mac → Windows：跨平台默认开启，未显式修改前 preference 为 undefined
+  // Mac → Windows：浏览器 deltaY 已归一化为内容滚动方向，默认关闭，未显式修改前 preference 为 undefined
   macS.hostPlatform = "windows";
   assert.equal(macS.canInvertScroll, true);
-  assert.equal(macS.invertScroll, true);
+  assert.equal(macS.invertScroll, false);
   assert.equal(macS.invertScrollPreference, undefined);
 
-  // 手动关闭：记录显式 false 并通知持久化
+  // 手动开启再关闭：记录显式偏好并通知持久化
+  macS.setInvertScroll(true);
+  assert.equal(macS.invertScroll, true);
+  assert.equal(macS.invertScrollPreference, true);
+  assert.equal(savedChanges, 1);
   macS.setInvertScroll(false);
   assert.equal(macS.invertScroll, false);
   assert.equal(macS.invertScrollPreference, false);
-  assert.equal(savedChanges, 1);
+  assert.equal(savedChanges, 2);
 
-  // Mac → Mac：同平台默认关闭，但仍允许用户手动开启并保存
+  // Mac → Mac：默认关闭，允许用户手动开启并保存
   macS.hostPlatform = "mac";
   macS.invertScrollPref = undefined;
   assert.equal(macS.canInvertScroll, true);
@@ -776,7 +780,7 @@ test("反转滚轮方向：跨平台 Mac ↔ Windows/Linux 默认开启，同平
   macS.setInvertScroll(true);
   assert.equal(macS.invertScroll, true);
   assert.equal(macS.invertScrollPreference, true);
-  assert.equal(savedChanges, 2);
+  assert.equal(savedChanges, 3);
 
   // Android 端：不启用滚轮反转，切换被忽略
   macS.hostPlatform = "android";
@@ -784,13 +788,14 @@ test("反转滚轮方向：跨平台 Mac ↔ Windows/Linux 默认开启，同平
   assert.equal(macS.invertScroll, false);
   macS.setInvertScroll(true);
   assert.equal(macS.invertScroll, false);
-  assert.equal(savedChanges, 2);
+  assert.equal(savedChanges, 3);
 
-  // 2) Windows 控制端
+  // 2) Windows 控制端：控制 Mac 与控制 Windows 均默认关闭（与本机滚轮方向一致）
   const winH = sessionHarness(undefined, "win");
   const winS = winH.session;
   winS.hostPlatform = "mac";
-  assert.equal(winS.invertScroll, true);
+  assert.equal(winS.invertScroll, false);
+  assert.equal(winS.invertScrollPreference, undefined);
   winS.hostPlatform = "windows";
   assert.equal(winS.invertScroll, false);
   winS.setInvertScroll(true);
@@ -1179,4 +1184,57 @@ test("hello 携带合法单播 MAC 时写入 hostMac 并触发 onHostMac；非�
   s.onEvent({ ...baseHello, mac: "ec-1a-c3-5f-cf-6c" });
   assert.equal(s.hostMac, "EC:1A:C3:5F:CF:6C");
   assert.deepEqual(saved, ["EC:1A:C3:5F:CF:6C"]);
+});
+
+test("被控端外放静音：独立开关按设备记住，开启隐私屏默认联动静音，手动关闭优先，关闭隐私屏仅还原联动静音", async () => {
+  const h = sessionHarness(async () => granted);
+  const s = h.session;
+  let savedChanges = 0;
+  s.onInputSettingsChange = () => { savedChanges++; };
+  const cmds = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "hostMute").map((c) => c[2]);
+
+  await s.start();
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  s.onEvent({ type: "hostMute", state: "off", detail: null });
+  assert.deepEqual(cmds(), []);
+
+  // 1) 开启隐私屏 → 自动联动静音被控端外放
+  s.onEvent({ type: "privacy", state: "on", detail: null });
+  assert.deepEqual(cmds(), [true]);
+  s.onEvent({ type: "hostMute", state: "on", detail: null });
+
+  // 2) 关闭隐私屏 → 因为静音仅由联动触发且设备偏好未开，自动还原外放
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  assert.deepEqual(cmds(), [true, false]);
+  s.onEvent({ type: "hostMute", state: "off", detail: null });
+
+  // 3) 再次开隐私屏联动静音后，用户手动关闭静音 → 持久化 false 且关闭隐私屏不再误发
+  s.onEvent({ type: "privacy", state: "on", detail: null });
+  assert.deepEqual(cmds(), [true, false, true]);
+  s.onEvent({ type: "hostMute", state: "on", detail: null });
+  s.setHostMute(false);
+  assert.equal(s.muteHostAudio, false);
+  assert.equal(s.muteHostAudioPreference, false);
+  assert.equal(savedChanges, 1);
+  assert.deepEqual(cmds(), [true, false, true, false]);
+  s.onEvent({ type: "hostMute", state: "off", detail: null });
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  assert.deepEqual(cmds(), [true, false, true, false]);
+
+  // 4) 用户主动开启设备静音偏好 → 开关隐私屏不会关掉用户显式开启的静音
+  s.setHostMute(true);
+  assert.equal(s.muteHostAudio, true);
+  assert.equal(s.muteHostAudioPreference, true);
+  assert.equal(savedChanges, 2);
+  assert.deepEqual(cmds(), [true, false, true, false, true]);
+  s.onEvent({ type: "hostMute", state: "on", detail: null });
+  s.onEvent({ type: "privacy", state: "on", detail: null });
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  assert.deepEqual(cmds(), [true, false, true, false, true]);
+
+  // 5) 断线重连后设备偏好为 true → 收到 hostMute=off 自动开启一次
+  s.onEvent({ type: "closed", reason: { kind: "hostEnded" }, retry: false });
+  await s.start();
+  s.onEvent({ type: "hostMute", state: "off", detail: null });
+  assert.deepEqual(cmds(), [true, false, true, false, true, true]);
 });

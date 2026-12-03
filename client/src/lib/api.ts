@@ -162,12 +162,14 @@ export interface SavedDevice {
   mouse?: MouseMode | null;
   /** 跨平台（Mac ↔ Windows / Linux）操作时互换物理 Ctrl 和 Command 键；未设置时跨平台默认开启 */
   swapCtrlCommand?: boolean;
-  /** 是否反转滚轮方向；未设置时跨平台（Mac ↔ Windows / Linux）默认开启 */
+  /** 是否反转滚轮方向；未设置时默认关闭（与本机滚动方向一致） */
   invertScroll?: boolean;
   /** 连接上时是否自动开启防窥隐私屏；未设置时默认关闭 */
   autoPrivacy?: boolean;
   /** 断开连接时是否自动锁定远程电脑；未设置时默认关闭 */
   lockOnDisconnect?: boolean;
+  /** 连接上时是否自动静音被控端外放；未设置时默认关闭 */
+  muteHostAudio?: boolean;
   /** 网络唤醒（WOL）MAC 地址（规范为 AA:BB:CC:DD:EE:FF）；未设置时不写 */
   mac?: string;
   /** 对方的端到端加密公钥（64 位十六进制，第一次连上时记下）：之后只认它 */
@@ -249,6 +251,9 @@ export type MicState = "unsupported" | "noDevice" | "ready" | "busy" | "failed" 
 /** 被控端防窥隐私屏状态（airhand_proto::session::PrivacyState） */
 export type PrivacyState = "unsupported" | "off" | "on" | "failed";
 
+/** 被控端外放静音状态（airhand_proto::session::HostMuteState） */
+export type HostMuteState = "unsupported" | "off" | "on" | "failed" | "needsVirtualAudio";
+
 /** 远程电源操作（airhand_proto::session::PowerAction） */
 export type PowerAction = "lock" | "sleep" | "reboot" | "shutdown";
 
@@ -308,6 +313,8 @@ export type SessionEvent =
   | { type: "mic"; state: MicState; detail: string | null }
   /** 被控端防窥隐私屏状态：会话开始时一次，之后有变化再来；对方的版本旧时没有。detail：失败时的技术信息 */
   | { type: "privacy"; state: PrivacyState; detail: string | null }
+  /** 被控端外放静音状态：会话开始时一次，之后有变化再来；对方的版本旧时没有。detail：失败时的技术信息 */
+  | { type: "hostMute"; state: HostMuteState; detail: string | null }
   /** 被控端复制了文件（只有网页版会收到；桌面版直接放进本机剪贴板）：要内容时用 remoteList / remoteRead 取 */
   | { type: "clipboardFiles"; clip: number; items: FileEntry[] }
   /** 剪贴板里的文件传不了（被控端那边的、这边的）：哪个文件、为什么 */
@@ -353,6 +360,8 @@ export type Command =
   | { cmd: "power"; sid: number; action: PowerAction }
   /** 断开连接时自动锁定远程电脑 */
   | { cmd: "lockOnDisconnect"; sid: number; enabled: boolean }
+  /** 开启 / 关闭被控端外放静音（声音仅传给控制端，被控端扬声器不出声） */
+  | { cmd: "hostMute"; sid: number; enabled: boolean }
   /** 把这里复制的文本发给被控端（网页版：浏览器自己读剪贴板） */
   | { cmd: "clipboard"; sid: number; text: string }
   /** 打开 / 关闭剪贴板同步 */

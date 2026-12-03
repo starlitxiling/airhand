@@ -31,6 +31,7 @@ import {
   type ResumeToken,
   type SavedDevice,
   type SessionEvent,
+  type HostMuteState,
   type MicState,
   type Platform,
   type PowerAction,
@@ -196,6 +197,10 @@ export class RemoteSession {
   privacyState: PrivacyState | null = null;
   /** 对方开启防窥隐私屏失败的原因（英文技术信息） */
   privacyDetail: string | null = null;
+  /** 对方被控端外放静音状态（hello 之后对方会说）；旧版本还没说时为 null：不显示开关 */
+  hostMuteState: HostMuteState | null = null;
+  /** 对方外放静音失败的原因（英文技术信息） */
+  hostMuteDetail: string | null = null;
   /** 对方复制的文件（网页版：等用户点下载，见 files.ts）；没有时为 null */
   remoteFiles: { clip: number; items: FileEntry[] } | null = null;
   /** 正在把对方复制的文件取下来：已经取了多少、一共多少（字节） */
@@ -218,7 +223,7 @@ export class RemoteSession {
   onSettingsChange: ((s: RemoteSession) => void) | null = null;
   /** 按设备记住的显式偏好（undefined = 尚未显式设置，跨平台默认开启） */
   private swapCtrlCommandPref: boolean | undefined;
-  /** 按设备记住的滚轮反转显式偏好（undefined = 尚未显式设置，跨平台默认开启） */
+  /** 按设备记住的滚轮反转显式偏好（undefined = 尚未显式设置，默认关闭） */
   private invertScrollPref: boolean | undefined;
   /** 按设备记住的"连接时自动开启隐私屏"偏好（undefined = 尚未显式设置，默认关闭） */
   private autoPrivacyPref: boolean | undefined;
@@ -228,6 +233,12 @@ export class RemoteSession {
   private lockOnDisconnectPref: boolean | undefined;
   /** 本次连接是否已向被控端同步过断开后自动锁屏状态 */
   private lockOnDisconnectSynced = false;
+  /** 按设备记住的"静音被控端声音"偏好（undefined = 尚未显式设置，默认关闭） */
+  private muteHostAudioPref: boolean | undefined;
+  /** 本次连接是否已处理过首次外放静音偏好应用 */
+  private hostMuteApplied = false;
+  /** 当前外放静音是否仅由"开启隐私屏"自动联动触发（退出隐私屏时自动还原） */
+  private privacyLinkedHostMute = false;
   onInputSettingsChange: ((s: RemoteSession) => void) | null = null;
 
   /** 变化计数，供 React useSyncExternalStore 使用 */
@@ -334,7 +345,7 @@ export class RemoteSession {
     settings: QualitySettings,
     saved?: Pick<
       SavedDevice,
-      "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand" | "invertScroll" | "autoPrivacy" | "lockOnDisconnect"
+      "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand" | "invertScroll" | "autoPrivacy" | "lockOnDisconnect" | "muteHostAudio"
     >,
     pairing?: string | null,
   ) {
@@ -374,6 +385,7 @@ export class RemoteSession {
     this.invertScrollPref = typeof saved?.invertScroll === "boolean" ? saved.invertScroll : undefined;
     this.autoPrivacyPref = typeof saved?.autoPrivacy === "boolean" ? saved.autoPrivacy : undefined;
     this.lockOnDisconnectPref = typeof saved?.lockOnDisconnect === "boolean" ? saved.lockOnDisconnect : undefined;
+    this.muteHostAudioPref = typeof saved?.muteHostAudio === "boolean" ? saved.muteHostAudio : undefined;
     // 这台电脑上次用的鼠标模式（不算换：不用告诉谁）。之后用户换了（菜单、快捷键）：告诉对方画不画光标、记下来
     this.input.setMode(saved?.mouse ?? "auto", false);
     this.audio.onClock = (hostUs, localMs, appliedMs) => this.view.audioClock(hostUs, localMs, appliedMs);
@@ -470,6 +482,10 @@ export class RemoteSession {
     this.privacyDetail = null;
     this.autoPrivacyApplied = false;
     this.lockOnDisconnectSynced = false;
+    this.hostMuteState = null;
+    this.hostMuteDetail = null;
+    this.hostMuteApplied = false;
+    this.privacyLinkedHostMute = false;
     this.attemptAt = performance.now();
     let info;
     // 开始时的画质、要不要声音、看哪几个显示器在端到端握手里就告诉对方：它一开始就按这个建编码器，
@@ -523,6 +539,7 @@ export class RemoteSession {
     this.applySyncState();
     this.syncAudio();
     this.applyAutoPrivacy();
+    this.applyAutoHostMute();
     this.syncLockOnDisconnect();
     this.emit();
     this.onConnected?.(this);
@@ -578,6 +595,10 @@ export class RemoteSession {
     this.privacyDetail = null;
     this.autoPrivacyApplied = false;
     this.lockOnDisconnectSynced = false;
+    this.hostMuteState = null;
+    this.hostMuteDetail = null;
+    this.hostMuteApplied = false;
+    this.privacyLinkedHostMute = false;
     this.cancelFileTransfer();
     this.syncAudio();
     this.syncMic();
@@ -665,6 +686,10 @@ export class RemoteSession {
     this.privacyDetail = null;
     this.autoPrivacyApplied = false;
     this.lockOnDisconnectSynced = false;
+    this.hostMuteState = null;
+    this.hostMuteDetail = null;
+    this.hostMuteApplied = false;
+    this.privacyLinkedHostMute = false;
     this.cancelFileTransfer();
     this.state = "closed";
     this.audio.disable();
@@ -738,13 +763,28 @@ export class RemoteSession {
         this.micDetail = ev.detail;
         this.syncMic();
         break;
-      case "privacy":
+      case "privacy": {
+        const prev = this.privacyState;
         this.privacyState = ev.state;
         this.privacyDetail = ev.detail;
         if (ev.state === "on" && this.notice?.kind === "privacyLocalExit") {
           this.notice = null;
         }
         this.applyAutoPrivacy();
+        if (ev.state === "on" && prev !== "on") {
+          this.linkHostMuteForPrivacy(true);
+        } else if (ev.state === "off" && prev === "on") {
+          this.linkHostMuteForPrivacy(false);
+        }
+        break;
+      }
+      case "hostMute":
+        this.hostMuteState = ev.state;
+        this.hostMuteDetail = ev.detail;
+        if (ev.state !== "on" && !this.muteHostAudio) {
+          this.privacyLinkedHostMute = false;
+        }
+        this.applyAutoHostMute();
         break;
       case "clipboardFiles":
         this.remoteFiles = { clip: ev.clip, items: ev.items };
@@ -1373,6 +1413,69 @@ export class RemoteSession {
     this.emit();
   }
 
+  /** 是否记住开启"静音被控端声音"（默认关闭，按设备记住） */
+  get muteHostAudio(): boolean {
+    return this.muteHostAudioPref ?? false;
+  }
+
+  /** 已显式保存或修改的被控端静音偏好 */
+  get muteHostAudioPreference(): boolean | undefined {
+    return this.muteHostAudioPref;
+  }
+
+  /** 开启 / 关闭被控端外放静音（同时按设备记住偏好，手动操作覆盖隐私屏自动联动） */
+  setHostMute(enabled: boolean) {
+    this.privacyLinkedHostMute = false;
+    if (this.muteHostAudioPref !== enabled) {
+      this.muteHostAudioPref = enabled;
+      this.onInputSettingsChange?.(this);
+    }
+    if (this.sid !== null && !this.disposed && this.hostMuteState !== null && this.hostMuteState !== "unsupported") {
+      this.command({ cmd: "hostMute", sid: this.sid, enabled });
+    }
+    this.emit();
+  }
+
+  /** 连接首次收到被控端外放静音能力时，若设备偏好开启（或隐私屏已开启）则自动开启一次 */
+  private applyAutoHostMute() {
+    if (
+      this.hostMuteApplied ||
+      this.sid === null ||
+      this.disposed ||
+      this.hostMuteState === null ||
+      this.hostMuteState === "unsupported"
+    ) {
+      return;
+    }
+    this.hostMuteApplied = true;
+    if (this.hostMuteState === "off") {
+      if (this.muteHostAudio) {
+        this.command({ cmd: "hostMute", sid: this.sid, enabled: true });
+      } else if (this.privacyState === "on") {
+        this.privacyLinkedHostMute = true;
+        this.command({ cmd: "hostMute", sid: this.sid, enabled: true });
+      }
+    }
+  }
+
+  /** 隐私屏开关时的默认联动：开启隐私屏默认静音被控端外放，关闭隐私屏时还原仅由联动开启的静音 */
+  private linkHostMuteForPrivacy(privacyOn: boolean) {
+    if (this.sid === null || this.disposed || this.hostMuteState === null || this.hostMuteState === "unsupported") {
+      return;
+    }
+    if (privacyOn) {
+      if (this.hostMuteState === "off") {
+        if (!this.muteHostAudio) this.privacyLinkedHostMute = true;
+        this.command({ cmd: "hostMute", sid: this.sid, enabled: true });
+      }
+    } else if (this.privacyLinkedHostMute && !this.muteHostAudio) {
+      this.privacyLinkedHostMute = false;
+      if (this.hostMuteState === "on") {
+        this.command({ cmd: "hostMute", sid: this.sid, enabled: false });
+      }
+    }
+  }
+
   /** 发送远程电源操作（锁屏 / 睡眠 / 重启 / 关机；仅桌面端有效） */
   sendPower(action: PowerAction) {
     if (this.sid === null || this.disposed || this.hostPlatform === "android") return;
@@ -1896,10 +1999,15 @@ export class RemoteSession {
     return this.hostPlatform !== "android";
   }
 
-  /** 当前是否反转滚轮方向（未显式设置时，跨平台 Mac ↔ Windows / Linux 默认开启） */
+  /**
+   * 当前是否反转滚轮方向（未显式设置时默认关闭，按设备记住）。
+   * 浏览器 `WheelEvent.deltaY` 已按本机系统滚动偏好归一化为“页面滚动方向”（正值 = 向下滚），
+   * 且各平台被控端（macOS `CGEvent`、Windows `MOUSEEVENTF_WHEEL`、Linux X11）均统一把 `dy < 0` 注入为向下滚，
+   * 因此跨平台 Mac ↔ Windows / Linux 也无需默认反转；仅在用户手动开启时才翻转。
+   */
   get invertScroll(): boolean {
     if (!this.canInvertScroll) return false;
-    return this.invertScrollPref ?? isCrossPlatformMac(this.hostPlatform);
+    return this.invertScrollPref ?? false;
   }
 
   /** 已显式保存或修改的滚轮反转偏好（未设置过时为 undefined，不写入设备配置） */

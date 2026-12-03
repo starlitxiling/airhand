@@ -1392,6 +1392,7 @@ mod tests {
             invert_scroll: None,
             auto_privacy: None,
             lock_on_disconnect: None,
+            mute_host_audio: None,
             mac: None,
             host_key: None,
         }

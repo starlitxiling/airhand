@@ -71,6 +71,7 @@ import app.airhand.android.R
 import app.airhand.android.controller.RemoteSession
 import app.airhand.android.core.Code
 import app.airhand.android.core.Codec
+import app.airhand.android.core.HostMuteState
 import app.airhand.android.core.OsKind
 import app.airhand.android.core.Preset
 import app.airhand.android.core.PrivacyState
@@ -320,6 +321,7 @@ private fun TvMenu(
     val privacyState by session.privacyState.collectAsState()
     val autoPrivacy by session.autoPrivacy.collectAsState()
     val lockOnDisconnect by session.lockOnDisconnect.collectAsState()
+    val hostMuteState by session.hostMuteState.collectAsState()
     val os = hello?.platform?.takeIf { it != OsKind.UNKNOWN } ?: OsKind.of(hostOs)
     val app = AirhandApp.instance
     val settings by app.settings.flow.collectAsState()
@@ -347,6 +349,17 @@ private fun TvMenu(
         ) { session.setAudio(!audioOn) }
         TvMenuItem(Icons.Outlined.Sync, stringResource(R.string.av_sync), stringResource(if (avSyncOn) R.string.on else R.string.off)) {
             session.setAvSync(!avSyncOn)
+        }
+        if (hostMuteState != null && hostMuteState != HostMuteState.UNSUPPORTED) {
+            val hostMuteValue = when (hostMuteState) {
+                HostMuteState.ON -> stringResource(R.string.on)
+                HostMuteState.NEEDS_VIRTUAL_AUDIO -> stringResource(R.string.host_mute_needs_virtual_short)
+                HostMuteState.FAILED -> stringResource(R.string.privacy_failed_short)
+                else -> stringResource(R.string.off)
+            }
+            TvMenuItem(Icons.AutoMirrored.Outlined.VolumeOff, stringResource(R.string.host_mute), hostMuteValue) {
+                session.setHostMute(hostMuteState != HostMuteState.ON)
+            }
         }
         if (displays.size > 1) {
             TvMenuItem(Icons.Outlined.Monitor, stringResource(R.string.menu_displays), stringResource(R.string.display_n, current + 1)) { onDisplay() }

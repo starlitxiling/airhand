@@ -175,6 +175,19 @@ enum class PrivacyState(val wire: String) {
     }
 }
 
+/** 被控端外放静音状态，与 Rust 的 `airhand_proto::session::HostMuteState` 对应 */
+enum class HostMuteState(val wire: String) {
+    OFF("off"),
+    ON("on"),
+    UNSUPPORTED("unsupported"),
+    FAILED("failed"),
+    NEEDS_VIRTUAL_AUDIO("needsVirtualAudio");
+
+    companion object {
+        fun fromWire(s: String?): HostMuteState? = entries.firstOrNull { it.wire == s }
+    }
+}
+
 /**
  * `direct`：画面是从直连来的（两台设备之间打通的路，不经过服务器），否则经过中转。
  */

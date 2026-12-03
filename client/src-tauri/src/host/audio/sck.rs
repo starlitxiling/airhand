@@ -17,6 +17,7 @@ use objc2_core_media::{
 };
 use objc2_screen_capture_kit::{SCStreamConfiguration, SCStreamOutputType};
 
+use super::mute;
 use crate::host::{macos, sck};
 
 /// `kAudioFormatFlagIsFloat`
@@ -37,13 +38,27 @@ struct Inbox {
     format_warned: bool,
 }
 
-pub struct Loopback {
-    _stream: sck::Stream,
-    inbox: Arc<Mutex<Inbox>>,
+enum LoopbackInner {
+    Sck {
+        _stream: sck::Stream,
+        inbox: Arc<Mutex<Inbox>>,
+    },
+    /// 被控端外放静音激活时，直接从 CoreAudio `CATapMuted` Process Tap 读出未静音原声 PCM
+    MutedTap {
+        resampler: mute::macos::StereoResampler,
+    },
 }
+
+pub struct Loopback(LoopbackInner);
 
 impl Loopback {
     pub fn open() -> Result<Self> {
+        if mute::is_active() {
+            tracing::info!("audio capture opened (CoreAudio muted process tap)");
+            return Ok(Self(LoopbackInner::MutedTap {
+                resampler: mute::macos::StereoResampler::default(),
+            }));
+        }
         macos::check_screen_permission()?;
         let display = macos::displays()
             .into_iter()
@@ -80,22 +95,30 @@ impl Loopback {
             move |e| stop.lock().unwrap().stopped = Some(e),
         )?;
         tracing::info!("audio capture opened (ScreenCaptureKit)");
-        Ok(Self {
+        Ok(Self(LoopbackInner::Sck {
             _stream: stream,
             inbox,
-        })
+        }))
     }
 
     /// 读出当前已采集的全部数据（48 kHz 立体声交错 float），追加到 `out`。没有数据时立即返回。
     ///
     /// 返回追加的第一个采样的采集时间。
     pub fn read(&mut self, out: &mut Vec<f32>) -> Result<Option<Instant>> {
-        let mut inbox = self.inbox.lock().unwrap();
-        if let Some(e) = inbox.stopped.take() {
-            bail!("the system stopped the audio capture ({e})");
+        match &mut self.0 {
+            LoopbackInner::Sck { inbox, .. } => {
+                let mut inbox = inbox.lock().unwrap();
+                if let Some(e) = inbox.stopped.take() {
+                    bail!("the system stopped the audio capture ({e})");
+                }
+                out.append(&mut inbox.pcm);
+                Ok(inbox.first.take())
+            }
+            LoopbackInner::MutedTap { resampler } => match mute::macos::read_stereo_48k(out, resampler) {
+                Some(ts) => Ok(ts),
+                None => bail!("muted audio tap closed"),
+            },
         }
-        out.append(&mut inbox.pcm);
-        Ok(inbox.first.take())
     }
 
     /// ScreenCaptureKit 录的是系统混音，与输出设备无关，换设备不需要重新打开。

@@ -9,13 +9,16 @@ fn main() {
     let mic = "src/host/mic";
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => {
+            let mute = "src/host/audio/mute";
             println!("cargo:rerun-if-changed={mic}/pcm.h");
             println!("cargo:rerun-if-changed={mic}/tap.m");
+            println!("cargo:rerun-if-changed={mute}/tap_mute.m");
             cc::Build::new()
                 .std("gnu11")
                 .flag("-fobjc-arc")
                 .flag("-fblocks")
                 .file(format!("{mic}/tap.m"))
+                .file(format!("{mute}/tap_mute.m"))
                 .compile("airhand_mic");
             for framework in ["AVFAudio", "CoreAudio", "Foundation"] {
                 println!("cargo:rustc-link-lib=framework={framework}");

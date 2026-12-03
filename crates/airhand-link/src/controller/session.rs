@@ -18,7 +18,8 @@ use crate::transport::write_lane;
 use airhand_proto::media::{self, VideoHeader};
 use airhand_proto::session::{
     ByeReason, Codec, ControllerDatagram, ControllerMsg, DirectOffer, DisplayInfo, HostMsg,
-    MicState, Notice, Platform, PrivacyState, REPORT_EVERY, SystemAction, VideoReport,
+    HostMuteState, MicState, Notice, Platform, PrivacyState, REPORT_EVERY, SystemAction,
+    VideoReport,
 };
 use airhand_proto::{MAX_STREAMS, datagram};
 use anyhow::Result;
@@ -302,6 +303,12 @@ pub enum SessionEvent {
     /// 被控端不支持（版本旧）时不会有。`detail`：出错时给排查问题用的技术信息（英文）
     Privacy {
         state: PrivacyState,
+        detail: Option<String>,
+    },
+    /// 被控端外放静音状态：会话开始时一次，之后有变化再来。
+    /// 被控端不支持（版本旧）时不会有。`detail`：出错时给排查问题用的技术信息（英文）
+    HostMute {
+        state: HostMuteState,
         detail: Option<String>,
     },
     /// `retry=false` 表示对方主动断开，不应自动重连
@@ -748,6 +755,14 @@ pub(super) async fn run(
                         PrivacyState::Unsupported
                     };
                     let _ = out.event(SessionEvent::Privacy { state, detail });
+                }
+                HostMsg::HostMute { state, detail } => {
+                    let state = if state.is_known() {
+                        state
+                    } else {
+                        HostMuteState::Unsupported
+                    };
+                    let _ = out.event(SessionEvent::HostMute { state, detail });
                 }
             }
         }

@@ -11,6 +11,7 @@ import app.airhand.android.core.Codec
 import app.airhand.android.core.DisplayInfo
 import app.airhand.android.core.EncoderInfo
 import app.airhand.android.core.HostHello
+import app.airhand.android.core.HostMuteState
 import app.airhand.android.core.Native
 import app.airhand.android.core.Notice
 import app.airhand.android.core.OsKind
@@ -118,6 +119,13 @@ class RemoteSession(
     /** 断开连接时是否自动锁定对方屏幕（按设备记住，仅电脑端有效） */
     val lockOnDisconnect = MutableStateFlow(saved?.lockOnDisconnect ?: false)
 
+    /** 被控端外放静音状态（null = 对方未上报或版本不支持） */
+    val hostMuteState = MutableStateFlow<HostMuteState?>(null)
+    val hostMuteDetail = MutableStateFlow<String?>(null)
+
+    /** 远控时是否静音被控端外放（按设备记住） */
+    val muteHostAudio = MutableStateFlow(saved?.muteHostAudio ?: false)
+
     sealed interface DecoderNotice {
         data class CodecFallback(val from: Codec, val to: Codec) : DecoderNotice
         data object H264Undecodable : DecoderNotice
@@ -175,6 +183,12 @@ class RemoteSession(
 
     @Volatile
     private var lockOnDisconnectSynced = false
+
+    @Volatile
+    private var hostMuteApplied = false
+
+    @Volatile
+    private var privacyLinkedHostMute = false
 
     /** 被控端按槽位缓存的光标形状（动画光标反复用到的那几帧只传一次，见 [Media]）。只在一个会话里有效，只在会话线程上用 */
     private val cursorSlots = HashMap<Int, CursorState>()
@@ -279,6 +293,10 @@ class RemoteSession(
                     privacyDetail.value = null
                     autoPrivacyApplied = false
                     lockOnDisconnectSynced = false
+                    hostMuteState.value = null
+                    hostMuteDetail.value = null
+                    hostMuteApplied = false
+                    privacyLinkedHostMute = false
                     decoder.resetStream()
                     stopAudio()
                     if (closed) break
@@ -366,6 +384,10 @@ class RemoteSession(
         privacyDetail.value = null
         autoPrivacyApplied = false
         lockOnDisconnectSynced = false
+        hostMuteState.value = null
+        hostMuteDetail.value = null
+        hostMuteApplied = false
+        privacyLinkedHostMute = false
         resume = Resume.fromJson(ok.optJSONArray("resume")) ?: resume
         // 端到端握手确认过的对方公钥：之后重连只认它；配对码用过了
         ok.optString("hostKey").takeIf { it.isNotBlank() }?.let { hostKey = it }
@@ -494,6 +516,7 @@ class RemoteSession(
                 }
             }
             "privacy" -> {
+                val prev = privacyState.value
                 val st = PrivacyState.fromWire(e.optString("state")) ?: PrivacyState.UNSUPPORTED
                 val detail = e.optStringOrNull("detail")
                 privacyState.value = st
@@ -507,6 +530,21 @@ class RemoteSession(
                         setPrivacy(true)
                     }
                 }
+                if (st == PrivacyState.ON && prev != PrivacyState.ON) {
+                    linkHostMuteForPrivacy(true)
+                } else if (st == PrivacyState.OFF && prev == PrivacyState.ON) {
+                    linkHostMuteForPrivacy(false)
+                }
+            }
+            "hostMute" -> {
+                val st = HostMuteState.fromWire(e.optString("state")) ?: HostMuteState.UNSUPPORTED
+                val detail = e.optStringOrNull("detail")
+                hostMuteState.value = st
+                hostMuteDetail.value = detail
+                if (st != HostMuteState.ON && !muteHostAudio.value) {
+                    privacyLinkedHostMute = false
+                }
+                applyAutoHostMute()
             }
             "encoder" -> encoder.value = EncoderInfo(
                 Codec.fromWire(e.optString("codec")) ?: Codec.H264,
@@ -764,6 +802,50 @@ class RemoteSession(
         if (_phase.value == Phase.Live) {
             lockOnDisconnectSynced = true
             command { Commands.lockOnDisconnect(it, enabled) }
+        }
+    }
+
+    /** 开启 / 关闭被控端外放静音（同时按设备记住偏好，手动操作覆盖隐私屏自动联动） */
+    fun setHostMute(enabled: Boolean) {
+        privacyLinkedHostMute = false
+        muteHostAudio.value = enabled
+        app.devices.setMuteHostAudio(code, enabled)
+        val st = hostMuteState.value
+        if (st != null && st != HostMuteState.UNSUPPORTED) {
+            command { Commands.hostMute(it, enabled) }
+        }
+    }
+
+    /** 首次收到被控端外放静音能力时，若设备偏好开启（或隐私屏已开启）则自动开启一次 */
+    private fun applyAutoHostMute() {
+        val st = hostMuteState.value
+        if (hostMuteApplied || st == null || st == HostMuteState.UNSUPPORTED) return
+        hostMuteApplied = true
+        if (st != HostMuteState.ON) {
+            if (muteHostAudio.value) {
+                privacyLinkedHostMute = false
+                command { Commands.hostMute(it, true) }
+            } else if (privacyState.value == PrivacyState.ON) {
+                privacyLinkedHostMute = true
+                command { Commands.hostMute(it, true) }
+            }
+        }
+    }
+
+    /** 隐私屏开关时的默认联动：开启隐私屏默认静音被控端外放，关闭隐私屏时还原仅由联动开启的静音 */
+    private fun linkHostMuteForPrivacy(privacyOn: Boolean) {
+        val st = hostMuteState.value
+        if (st == null || st == HostMuteState.UNSUPPORTED) return
+        if (privacyOn) {
+            if (st == HostMuteState.OFF) {
+                if (!muteHostAudio.value) privacyLinkedHostMute = true
+                command { Commands.hostMute(it, true) }
+            }
+        } else if (privacyLinkedHostMute) {
+            privacyLinkedHostMute = false
+            if (st == HostMuteState.ON && !muteHostAudio.value) {
+                command { Commands.hostMute(it, false) }
+            }
         }
     }
 
