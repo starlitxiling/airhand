@@ -135,6 +135,8 @@ impl WinInjector {
     pub fn handle(&mut self, events: &[InputEvent], display: &DisplayInfo) {
         self.batch.clear();
         let mut trigger_sas = false;
+        let mut buttons_down_in_batch: HashSet<MouseButton> = HashSet::new();
+        let mut keys_down_in_batch: HashSet<Key> = HashSet::new();
         for ev in events {
             match ev {
                 InputEvent::MouseMove { x, y, .. } => {
@@ -158,8 +160,13 @@ impl WinInjector {
                     }
                     if *down {
                         self.buttons.insert(*button);
+                        buttons_down_in_batch.insert(*button);
                     } else {
                         self.buttons.remove(button);
+                        if buttons_down_in_batch.remove(button) {
+                            self.flush();
+                            let _ = INJECTOR.send(InjectOp::SleepMs(28));
+                        }
                     }
                     let (f, data) = button_flags(*button, *down);
                     self.batch.push(mouse(f, 0, 0, data));
@@ -189,17 +196,26 @@ impl WinInjector {
                         if is_repeat && k == KEY_DELETE && has_ctrl_and_alt(&self.keys) {
                             continue;
                         }
+                        keys_down_in_batch.insert(k);
                     } else if !self.keys.remove(&k) {
                         // 没按下过的键不发送抬起，避免干扰本地用户
                         continue;
+                    } else if keys_down_in_batch.remove(&k) {
+                        self.flush();
+                        let _ = INJECTOR.send(InjectOp::SleepMs(28));
                     }
                     self.batch.push(key_input(k, *down));
                 }
                 InputEvent::Text { text } => {
                     for unit in text.encode_utf16() {
+                        self.flush();
                         self.batch.push(keybd(0, unit, KEYEVENTF_UNICODE));
+                        self.flush();
+                        let _ = INJECTOR.send(InjectOp::SleepMs(18));
                         self.batch
                             .push(keybd(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                        self.flush();
+                        let _ = INJECTOR.send(InjectOp::SleepMs(22));
                     }
                 }
                 InputEvent::ReleaseAll => self.push_release_all(),
@@ -300,6 +316,7 @@ fn send_sas() {
 
 enum InjectOp {
     Batch(Vec<INPUT>),
+    SleepMs(u64),
     SendSas,
 }
 
@@ -316,6 +333,9 @@ static INJECTOR: LazyLock<mpsc::Sender<InjectOp>> = LazyLock::new(|| {
                         crate::host::dpi_aware(|| unsafe {
                             SendInput(&batch, std::mem::size_of::<INPUT>() as i32);
                         });
+                    }
+                    InjectOp::SleepMs(ms) => {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
                     }
                     InjectOp::SendSas => {
                         send_sas();

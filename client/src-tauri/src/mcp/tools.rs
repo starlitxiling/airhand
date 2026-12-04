@@ -9,8 +9,7 @@ use airhand_link::Problem;
 use airhand_link::controller::{Command, ControllerService};
 use airhand_link::files::LocalFs;
 use airhand_proto::session::{
-    CropRect, ImageFormat, InputEvent, MAX_CLIPBOARD_TEXT, MouseButton, Platform, PowerAction,
-    WindowEntry,
+    CropRect, ImageFormat, MAX_CLIPBOARD_TEXT, MouseButton, Platform, PowerAction, WindowEntry,
 };
 use airhand_proto::signal::WolRelayPeer;
 use anyhow::{Context, Result, anyhow, bail};
@@ -18,6 +17,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
+use super::human;
 use super::keys;
 use super::session::{ActiveSession, McpManager};
 use super::store;
@@ -365,38 +365,11 @@ async fn tool_unlock(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
 }
 
 async fn send_key_tap(svc: &ControllerService, sid: u32, code: &str) -> Result<()> {
-    svc.command(Command::Input {
-        sid,
-        events: vec![
-            InputEvent::Key {
-                code: code.to_string(),
-                down: true,
-            },
-            InputEvent::Key {
-                code: code.to_string(),
-                down: false,
-            },
-        ],
-    })
-    .map_err(|e| anyhow!("{e}"))
+    human::key_press(svc, sid, code).await
 }
 
 async fn send_chord(svc: &ControllerService, sid: u32, codes: &[String]) -> Result<()> {
-    let mut events = Vec::with_capacity(codes.len() * 2);
-    for c in codes {
-        events.push(InputEvent::Key {
-            code: c.clone(),
-            down: true,
-        });
-    }
-    for c in codes.iter().rev() {
-        events.push(InputEvent::Key {
-            code: c.clone(),
-            down: false,
-        });
-    }
-    svc.command(Command::Input { sid, events })
-        .map_err(|e| anyhow!("{e}"))
+    human::hotkey(svc, sid, codes).await
 }
 
 async fn perform_unlock(
@@ -485,12 +458,16 @@ async fn perform_unlock(
     send_key_tap(svc, sid, "Backspace").await?;
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // 4. Inject hardware scancodes character-by-character
-    for ch in secret.chars() {
-        let evs = keys::char_to_key_events(ch);
-        svc.command(Command::Input { sid, events: evs })
-            .map_err(|e| anyhow!("{e}"))?;
-        tokio::time::sleep(Duration::from_millis(22)).await;
+    // 4. Inject hardware scancodes character-by-character with natural hold & inter-key flight
+    if secret.is_ascii() {
+        human::type_text(svc, sess, &secret, Some("scancode")).await?;
+    } else {
+        for ch in secret.chars() {
+            let evs = keys::char_to_key_events(ch);
+            svc.command(Command::Input { sid, events: evs })
+                .map_err(|e| anyhow!("{e}"))?;
+            tokio::time::sleep(Duration::from_millis(55)).await;
+        }
     }
 
     // 5. Windows Hello PIN auto-submits on the final digit without Enter! Check before pressing Enter
@@ -674,20 +651,12 @@ fn resolve_step_coords(
     Ok((obs.display, nx, ny))
 }
 
-fn flush_events(svc: &ControllerService, sid: u32, buf: &mut Vec<InputEvent>) -> Result<()> {
-    if buf.is_empty() {
-        return Ok(());
-    }
-    let events = std::mem::take(buf);
-    svc.command(Command::Input { sid, events })
-        .map_err(|e| anyhow!("{e}"))
-}
-
 async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     let sid_arg = opt_u32(&args, "session_id")?;
     let sess = mgr.get_session(sid_arg)?;
     let sid = sess.sid();
     let default_obs_id = args.get("observation_id").and_then(Value::as_str);
+    let top_typing_mode = args.get("typing_mode").and_then(Value::as_str);
 
     let steps: Vec<Value> = if let Some(seq) = args.get("sequence").filter(|v| !v.is_null()) {
         let arr = seq
@@ -704,9 +673,9 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     };
 
     let (svc, _, _) = mgr.ensure_service().await?;
-    let mut batch: Vec<InputEvent> = Vec::new();
     let mut touched_display: Option<u8> = None;
     let mut executed = 0usize;
+    let mut prev_was_text = false;
 
     for step in &steps {
         let action = step
@@ -716,79 +685,29 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
         match action {
             "move" => {
                 let (disp, nx, ny) = resolve_step_coords(&sess, step, default_obs_id, "x", "y")?;
-                if touched_display != Some(disp) {
-                    flush_events(&svc, sid, &mut batch)?;
-                    ensure_stream0_display(&svc, &sess, disp).await?;
-                    touched_display = Some(disp);
-                }
-                batch.push(InputEvent::MouseMove {
-                    x: nx,
-                    y: ny,
-                    stream: 0,
-                });
+                ensure_stream0_display(&svc, &sess, disp).await?;
+                touched_display = Some(disp);
+                human::move_cursor(&svc, &sess, disp, nx, ny).await?;
+                prev_was_text = false;
             }
             "click" | "right_click" | "middle_click" => {
                 let (disp, nx, ny) = resolve_step_coords(&sess, step, default_obs_id, "x", "y")?;
-                if touched_display != Some(disp) {
-                    flush_events(&svc, sid, &mut batch)?;
-                    ensure_stream0_display(&svc, &sess, disp).await?;
-                    touched_display = Some(disp);
-                }
+                ensure_stream0_display(&svc, &sess, disp).await?;
+                touched_display = Some(disp);
                 let button = match action {
                     "right_click" => MouseButton::Right,
                     "middle_click" => MouseButton::Middle,
                     _ => MouseButton::Left,
                 };
-                batch.push(InputEvent::MouseMove {
-                    x: nx,
-                    y: ny,
-                    stream: 0,
-                });
-                batch.push(InputEvent::MouseButton { button, down: true });
-                batch.push(InputEvent::MouseButton {
-                    button,
-                    down: false,
-                });
+                human::click(&svc, &sess, disp, nx, ny, button).await?;
+                prev_was_text = false;
             }
             "double_click" => {
                 let (disp, nx, ny) = resolve_step_coords(&sess, step, default_obs_id, "x", "y")?;
-                flush_events(&svc, sid, &mut batch)?;
                 ensure_stream0_display(&svc, &sess, disp).await?;
                 touched_display = Some(disp);
-                svc.command(Command::Input {
-                    sid,
-                    events: vec![
-                        InputEvent::MouseMove {
-                            x: nx,
-                            y: ny,
-                            stream: 0,
-                        },
-                        InputEvent::MouseButton {
-                            button: MouseButton::Left,
-                            down: true,
-                        },
-                        InputEvent::MouseButton {
-                            button: MouseButton::Left,
-                            down: false,
-                        },
-                    ],
-                })
-                .map_err(|e| anyhow!("{e}"))?;
-                tokio::time::sleep(Duration::from_millis(65)).await;
-                svc.command(Command::Input {
-                    sid,
-                    events: vec![
-                        InputEvent::MouseButton {
-                            button: MouseButton::Left,
-                            down: true,
-                        },
-                        InputEvent::MouseButton {
-                            button: MouseButton::Left,
-                            down: false,
-                        },
-                    ],
-                })
-                .map_err(|e| anyhow!("{e}"))?;
+                human::double_click(&svc, &sess, disp, nx, ny).await?;
+                prev_was_text = false;
             }
             "drag" => {
                 let (disp1, sx, sy) = resolve_step_coords(&sess, step, default_obs_id, "x", "y")?;
@@ -797,64 +716,18 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
                 if disp1 != disp2 {
                     bail!("drag start and destination must be on the same display");
                 }
-                flush_events(&svc, sid, &mut batch)?;
                 ensure_stream0_display(&svc, &sess, disp1).await?;
                 touched_display = Some(disp1);
-
-                svc.command(Command::Input {
-                    sid,
-                    events: vec![
-                        InputEvent::MouseMove {
-                            x: sx,
-                            y: sy,
-                            stream: 0,
-                        },
-                        InputEvent::MouseButton {
-                            button: MouseButton::Left,
-                            down: true,
-                        },
-                    ],
-                })
-                .map_err(|e| anyhow!("{e}"))?;
-                tokio::time::sleep(Duration::from_millis(35)).await;
-                for i in 1..=4 {
-                    let t = (i as f32) / 4.0;
-                    let mx = sx + (ex - sx) * t;
-                    let my = sy + (ey - sy) * t;
-                    svc.command(Command::Input {
-                        sid,
-                        events: vec![InputEvent::MouseMove {
-                            x: mx,
-                            y: my,
-                            stream: 0,
-                        }],
-                    })
-                    .map_err(|e| anyhow!("{e}"))?;
-                    tokio::time::sleep(Duration::from_millis(16)).await;
-                }
-                svc.command(Command::Input {
-                    sid,
-                    events: vec![InputEvent::MouseButton {
-                        button: MouseButton::Left,
-                        down: false,
-                    }],
-                })
-                .map_err(|e| anyhow!("{e}"))?;
+                human::drag(&svc, &sess, disp1, sx, sy, ex, ey).await?;
+                prev_was_text = false;
             }
             "scroll" => {
                 if step.get("x").is_some() && step.get("y").is_some() {
                     let (disp, nx, ny) =
                         resolve_step_coords(&sess, step, default_obs_id, "x", "y")?;
-                    if touched_display != Some(disp) {
-                        flush_events(&svc, sid, &mut batch)?;
-                        ensure_stream0_display(&svc, &sess, disp).await?;
-                        touched_display = Some(disp);
-                    }
-                    batch.push(InputEvent::MouseMove {
-                        x: nx,
-                        y: ny,
-                        stream: 0,
-                    });
+                    ensure_stream0_display(&svc, &sess, disp).await?;
+                    touched_display = Some(disp);
+                    human::move_cursor(&svc, &sess, disp, nx, ny).await?;
                 }
                 let dx = if let Some(cx) = step.get("clicks_x").and_then(Value::as_f64) {
                     (cx * 120.0).round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
@@ -872,23 +745,20 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
                         .unwrap_or(0)
                         .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
                 };
-                batch.push(InputEvent::Wheel { dx, dy });
+                human::scroll(&svc, sid, dx, dy).await?;
+                prev_was_text = false;
             }
             "type_text" => {
                 let text = step
                     .get("text")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("`type_text` requires `text`"))?;
-                if text.contains(['\r', '\n']) {
-                    bail!(
-                        "`type_text` does not allow embedded CR/LF (which can prematurely send chat messages in WeChat); split lines and use hotkey [\"Shift\", \"Enter\"] for newline or key_press \"Enter\" to submit"
-                    );
-                }
-                if !text.is_empty() {
-                    batch.push(InputEvent::Text {
-                        text: text.to_string(),
-                    });
-                }
+                let mode = step
+                    .get("typing_mode")
+                    .and_then(Value::as_str)
+                    .or(top_typing_mode);
+                human::type_text(&svc, &sess, text, mode).await?;
+                prev_was_text = true;
             }
             "key_press" => {
                 let raw = step
@@ -896,11 +766,12 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("`key_press` requires `key`"))?;
                 let code = keys::normalize_key_code(raw)?;
-                batch.push(InputEvent::Key {
-                    code: code.clone(),
-                    down: true,
-                });
-                batch.push(InputEvent::Key { code, down: false });
+                if prev_was_text && code == "Enter" {
+                    // Extra natural reaction pause before submitting a chat message
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                }
+                human::key_press(&svc, sid, &code).await?;
+                prev_was_text = false;
             }
             "hotkey" => {
                 let arr = step
@@ -917,34 +788,22 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
                         .ok_or_else(|| anyhow!("each item in `keys` must be a string"))?;
                     codes.push(keys::normalize_key_code(s)?);
                 }
-                for c in &codes {
-                    batch.push(InputEvent::Key {
-                        code: c.clone(),
-                        down: true,
-                    });
-                }
-                for c in codes.iter().rev() {
-                    batch.push(InputEvent::Key {
-                        code: c.clone(),
-                        down: false,
-                    });
-                }
+                human::hotkey(&svc, sid, &codes).await?;
+                prev_was_text = false;
             }
             "wait_ms" => {
-                flush_events(&svc, sid, &mut batch)?;
                 let ms = step
                     .get("ms")
                     .and_then(Value::as_u64)
                     .unwrap_or(200)
                     .min(10_000);
                 tokio::time::sleep(Duration::from_millis(ms)).await;
+                prev_was_text = false;
             }
             other => bail!("unknown step action: {other:?}"),
         }
         executed += 1;
     }
-
-    flush_events(&svc, sid, &mut batch)?;
 
     let observe_after = args
         .get("observe_after")

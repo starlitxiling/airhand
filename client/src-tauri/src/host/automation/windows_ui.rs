@@ -240,6 +240,10 @@ fn focus_window_win32(raw_hwnd: u64) -> (bool, Option<String>) {
         let class_name = String::from_utf16_lossy(&class_buf[..class_len.min(class_buf.len())]);
 
         let visible = IsWindowVisible(hwnd).as_bool();
+        if visible && !IsIconic(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            // Already visible and focused: avoid unnecessary SYSTEM -> UI window messages
+            return (true, None);
+        }
         if !visible {
             // Avoid raw SW_SHOW on Qt6 Weixin.exe (leaves unpainted black surface); request SC_RESTORE
             let _ = PostMessageW(
@@ -260,9 +264,12 @@ fn focus_window_win32(raw_hwnd: u64) -> (bool, Option<String>) {
             std::thread::sleep(Duration::from_millis(60));
         }
 
-        SwitchToThisWindow(hwnd, true);
         let _ = SetForegroundWindow(hwnd);
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(30));
+        if GetForegroundWindow() != hwnd {
+            SwitchToThisWindow(hwnd, true);
+            std::thread::sleep(Duration::from_millis(30));
+        }
         let ok = GetForegroundWindow() == hwnd || IsWindowVisible(hwnd).as_bool();
         (ok, (!ok).then(|| "foreground activation blocked by OS".into()))
     }

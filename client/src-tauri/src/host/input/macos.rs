@@ -89,6 +89,8 @@ pub struct MacInjector {
 impl MacInjector {
     pub fn handle(&mut self, events: &[InputEvent], display: &DisplayInfo) {
         self.check_permission();
+        let mut buttons_down_in_batch: HashSet<MouseButton> = HashSet::new();
+        let mut keys_down_in_batch: HashSet<u16> = HashSet::new();
         for ev in events {
             match ev {
                 InputEvent::MouseMove { x, y, .. } => {
@@ -103,8 +105,11 @@ impl MacInjector {
                     }
                     if *down {
                         self.buttons.insert(*button);
+                        buttons_down_in_batch.insert(*button);
                     } else if !self.buttons.remove(button) {
                         continue;
+                    } else if buttons_down_in_batch.remove(button) {
+                        std::thread::sleep(Duration::from_millis(28));
                     }
                     self.mouse_button(*button, *down);
                 }
@@ -114,8 +119,12 @@ impl MacInjector {
                         continue;
                     };
                     let repeat = if *down {
+                        keys_down_in_batch.insert(kc);
                         !self.keys.insert(kc)
                     } else if self.keys.remove(&kc) {
+                        if keys_down_in_batch.remove(&kc) {
+                            std::thread::sleep(Duration::from_millis(28));
+                        }
                         false
                     } else {
                         // 没按下过的键不发送抬起，避免干扰本地用户
@@ -407,7 +416,10 @@ impl MacInjector {
             return;
         }
         let src = self.source();
-        for down in [true, false] {
+        for (i, down) in [true, false].into_iter().enumerate() {
+            if i == 1 {
+                std::thread::sleep(Duration::from_millis(18));
+            }
             if let Some(ev) = CGEvent::new_keyboard_event(src.as_deref(), 0, down) {
                 unsafe {
                     CGEvent::keyboard_set_unicode_string(

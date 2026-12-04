@@ -3,6 +3,7 @@
 //! 必须在 `single_instance::acquire()` 与临时目录/虚拟音频清扫之前分支退出，以便与正在后台运行的
 //! `Airhand.app` / Windows 托盘与服务零冲突并存。
 
+pub mod human;
 pub mod keys;
 pub mod schema;
 pub mod session;

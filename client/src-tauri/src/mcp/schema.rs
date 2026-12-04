@@ -213,7 +213,13 @@ pub fn tool_definitions() -> Value {
                     "clicks_y": { "type": "number", "description": "Vertical scroll notches (negative = scroll down, positive = scroll up; 1 notch = 120 wheel units)." },
                     "dx": { "type": "integer", "description": "Raw horizontal wheel delta (120 = 1 notch)." },
                     "dy": { "type": "integer", "description": "Raw vertical wheel delta (-120 = 1 notch down)." },
-                    "text": { "type": "string", "description": "Single-line Unicode text to type (no CR/LF; use Shift+Enter or Enter explicitly)." },
+                    "text": { "type": "string", "description": "Single-line Unicode text to enter (no CR/LF; defaults to clipboard + humanized Ctrl+V / Cmd+V so zero VK_PACKET is emitted and IME never intercepts characters)." },
+                    "typing_mode": {
+                        "type": "string",
+                        "enum": ["auto", "paste", "scancode"],
+                        "default": "auto",
+                        "description": "Text entry mode: 'auto'/'paste' uses clipboard + humanized physical Ctrl+V/Cmd+V (safe for WeChat/QQ and CJK IMEs); 'scancode' types ASCII keys one-by-one with natural hold/flight jitter."
+                    },
                     "key": { "type": "string", "description": "Key name for key_press (e.g. Enter, Escape, Tab, Backspace, KeyA, F5)." },
                     "keys": {
                         "type": "array",

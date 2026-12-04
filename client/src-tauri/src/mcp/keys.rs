@@ -18,7 +18,7 @@ pub struct Observation {
     pub created_at: Instant,
 }
 
-pub const OBSERVATION_TTL: Duration = Duration::from_secs(60);
+pub const OBSERVATION_TTL: Duration = Duration::from_secs(300);
 pub const MAX_OBSERVATIONS: usize = 32;
 
 impl Observation {

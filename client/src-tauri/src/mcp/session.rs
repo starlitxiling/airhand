@@ -62,6 +62,7 @@ pub struct SessionState {
     pub observations: VecDeque<Observation>,
     pub next_obs_seq: u64,
     pub legacy_frame: Option<LegacyFrame>,
+    pub last_cursor: Option<(u8, f32, f32)>,
 }
 
 pub struct ActiveSession {
@@ -555,6 +556,7 @@ impl McpManager {
                 observations: VecDeque::new(),
                 next_obs_seq: 0,
                 legacy_frame: None,
+                last_cursor: None,
             }),
             hello_notify: Notify::new(),
             pending: Mutex::new(PendingReplies::default()),
