@@ -1,5 +1,9 @@
-//! 本机解锁凭据存储（macOS 系统登录钥匙串、Windows 账户级加密存储、Linux 0600 本地目录）。
-//! 凭据仅在本机 CLI 交互配置与本机 MCP 后台解锁时读写，绝不写入 `config.toml` 或返回给大模型。
+//! 本机解锁凭据存储：
+//! * Windows：账户级 DPAPI（`CRYPTPROTECT_UI_FORBIDDEN`）加密存储于 `%APPDATA%\airhand\app.airhand.mcp.unlock\`；
+//! * macOS / Linux：使用绑定「本机硬件 UUID + 当前账户 UID + 本机 Airhand 控制器私钥」派生的密钥进行 AES-256-GCM
+//!   认证加密，保存在独立 `0700` 目录、`0600` 权限文件中（`~/Library/Application Support/app.airhand.client/app.airhand.mcp.unlock/`），
+//!   即使在 `tmux` / SSH / 无 GUI 的后台会话中也不会触发 macOS Keychain `OSStatus -25308 (errSecInteractionNotAllowed)`，
+//!   且绝不写入 `config.toml`、绝不返回给大模型，文件被拷走也无法在其它机器或账户解密。
 
 use anyhow::{Context, Result, bail};
 
@@ -16,38 +20,17 @@ pub fn save_unlock_secret(code: &str, secret: &str) -> Result<()> {
     if trimmed.is_empty() {
         bail!("unlock secret cannot be empty");
     }
-    #[cfg(target_os = "macos")]
-    {
-        macos_keychain::save(code, trimmed)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        file_store::save(code, trimmed)
-    }
+    vault_store::save(code, trimmed)
 }
 
 /// 读取指定 6 位控制码的远端解锁凭据（未配置时返回 `Ok(None)`）。
 pub fn load_unlock_secret(code: &str) -> Result<Option<String>> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_keychain::load(code)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        file_store::load(code)
-    }
+    vault_store::load(code)
 }
 
 /// 删除指定 6 位控制码的远端解锁凭据。
 pub fn delete_unlock_secret(code: &str) -> Result<bool> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_keychain::delete(code)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        file_store::delete(code)
-    }
+    vault_store::delete(code)
 }
 
 /// 从交互终端（关闭回显）或标准输入读取一行凭据。
@@ -129,150 +112,138 @@ pub fn read_secret_interactive(prompt: &str, from_stdin: bool) -> Result<String>
     }
 }
 
-#[cfg(target_os = "macos")]
-mod macos_keychain {
-    use std::ffi::c_void;
-    use anyhow::{Result, bail};
-    use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFRetained, CFString, CFType};
-
-    use super::SERVICE_NAME;
-
-    const ERR_SEC_SUCCESS: i32 = 0;
-    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
-    const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
-
-    #[link(name = "Security", kind = "framework")]
-    unsafe extern "C" {
-        static kSecClass: *const CFString;
-        static kSecClassGenericPassword: *const CFString;
-        static kSecAttrService: *const CFString;
-        static kSecAttrAccount: *const CFString;
-        static kSecValueData: *const CFString;
-        static kSecReturnData: *const CFString;
-        static kSecMatchLimit: *const CFString;
-        static kSecMatchLimitOne: *const CFString;
-        static kSecUseAuthenticationUI: *const CFString;
-        static kSecUseAuthenticationUIFail: *const CFString;
-
-        fn SecItemAdd(attributes: *const CFDictionary, result: *mut *const c_void) -> i32;
-        fn SecItemCopyMatching(query: *const CFDictionary, result: *mut *const c_void) -> i32;
-        fn SecItemDelete(query: *const CFDictionary) -> i32;
-    }
-
-    fn as_type<T: ?Sized + objc2_core_foundation::Type>(r: &CFRetained<T>) -> &CFType {
-        unsafe { &*(CFRetained::as_ptr(r).as_ptr() as *const CFType) }
-    }
-
-    pub fn save(account: &str, secret: &str) -> Result<()> {
-        let _ = delete(account);
-        unsafe {
-            let service = CFString::from_str(SERVICE_NAME);
-            let acct = CFString::from_str(account);
-            let data = CFData::from_bytes(secret.as_bytes());
-            let keys: [&CFString; 4] = [
-                &*kSecClass,
-                &*kSecAttrService,
-                &*kSecAttrAccount,
-                &*kSecValueData,
-            ];
-            let cls: &CFType = &*(kSecClassGenericPassword as *const CFType);
-            let vals: [&CFType; 4] = [cls, as_type(&service), as_type(&acct), as_type(&data)];
-            let dict = CFDictionary::from_slices(&keys, &vals);
-            let status = SecItemAdd(
-                CFRetained::as_ptr(&dict).as_ptr().cast(),
-                std::ptr::null_mut(),
-            );
-            if status != ERR_SEC_SUCCESS {
-                bail!("macOS Keychain SecItemAdd failed (OSStatus {status})");
-            }
-            Ok(())
-        }
-    }
-
-    pub fn load(account: &str) -> Result<Option<String>> {
-        unsafe {
-            let service = CFString::from_str(SERVICE_NAME);
-            let acct = CFString::from_str(account);
-            let yes = CFBoolean::new(true);
-            let keys: [&CFString; 6] = [
-                &*kSecClass,
-                &*kSecAttrService,
-                &*kSecAttrAccount,
-                &*kSecReturnData,
-                &*kSecMatchLimit,
-                &*kSecUseAuthenticationUI,
-            ];
-            let cls: &CFType = &*(kSecClassGenericPassword as *const CFType);
-            let limit: &CFType = &*(kSecMatchLimitOne as *const CFType);
-            let ui_fail: &CFType = &*(kSecUseAuthenticationUIFail as *const CFType);
-            let yes_cf: &CFType = &*(yes as *const CFBoolean as *const CFType);
-            let vals: [&CFType; 6] = [
-                cls,
-                as_type(&service),
-                as_type(&acct),
-                yes_cf,
-                limit,
-                ui_fail,
-            ];
-            let dict = CFDictionary::from_slices(&keys, &vals);
-            let mut out: *const c_void = std::ptr::null();
-            let status =
-                SecItemCopyMatching(CFRetained::as_ptr(&dict).as_ptr().cast(), &mut out);
-            match status {
-                ERR_SEC_SUCCESS if !out.is_null() => {
-                    let cf_data: CFRetained<CFData> = CFRetained::from_raw(
-                        std::ptr::NonNull::new_unchecked(out.cast_mut().cast()),
-                    );
-                    let text = String::from_utf8(cf_data.to_vec())?;
-                    Ok(Some(text))
-                }
-                ERR_SEC_ITEM_NOT_FOUND => Ok(None),
-                ERR_SEC_INTERACTION_NOT_ALLOWED => bail!(
-                    "Keychain item requires interactive authorization (OSStatus -25308); please re-run `airhand mcp set-unlock {account}` in your terminal"
-                ),
-                other => bail!("macOS Keychain SecItemCopyMatching failed (OSStatus {other})"),
-            }
-        }
-    }
-
-    pub fn delete(account: &str) -> Result<bool> {
-        unsafe {
-            let service = CFString::from_str(SERVICE_NAME);
-            let acct = CFString::from_str(account);
-            let keys: [&CFString; 3] = [&*kSecClass, &*kSecAttrService, &*kSecAttrAccount];
-            let cls: &CFType = &*(kSecClassGenericPassword as *const CFType);
-            let vals: [&CFType; 3] = [cls, as_type(&service), as_type(&acct)];
-            let dict = CFDictionary::from_slices(&keys, &vals);
-            let status = SecItemDelete(CFRetained::as_ptr(&dict).as_ptr().cast());
-            match status {
-                ERR_SEC_SUCCESS => Ok(true),
-                ERR_SEC_ITEM_NOT_FOUND => Ok(false),
-                other => bail!("macOS Keychain SecItemDelete failed (OSStatus {other})"),
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod file_store {
+mod vault_store {
     use std::path::PathBuf;
-    use anyhow::{Context, Result};
+    use anyhow::{Context, Result, anyhow, bail};
 
     use super::SERVICE_NAME;
 
     fn dir() -> Result<PathBuf> {
         #[cfg(windows)]
-        let base = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .ok_or_else(|| anyhow::anyhow!("APPDATA is not set"))?;
-        #[cfg(not(windows))]
-        let base = dirs::config_dir().ok_or_else(|| anyhow::anyhow!("config_dir unavailable"))?;
-        Ok(base.join("airhand").join(SERVICE_NAME))
+        {
+            let base = std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow!("APPDATA is not set"))?;
+            Ok(base.join("airhand").join(SERVICE_NAME))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let base = dirs::config_dir().ok_or_else(|| anyhow!("config_dir unavailable"))?;
+            Ok(base.join("app.airhand.client").join(SERVICE_NAME))
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let base = dirs::config_dir().ok_or_else(|| anyhow!("config_dir unavailable"))?;
+            Ok(base.join("airhand").join(SERVICE_NAME))
+        }
     }
 
     fn file_for(code: &str) -> Result<PathBuf> {
         let safe: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+        if safe.is_empty() {
+            bail!("invalid device code");
+        }
         Ok(dir()?.join(format!("{safe}.sec")))
+    }
+
+    #[cfg(not(windows))]
+    fn machine_binding() -> Vec<u8> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut uuid = [0u8; 16];
+            let ts = libc::timespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            };
+            let rc = unsafe { libc::gethostuuid(uuid.as_mut_ptr(), &ts) };
+            let uid = unsafe { libc::getuid() };
+            let mut out = Vec::with_capacity(20);
+            if rc == 0 {
+                out.extend_from_slice(&uuid);
+            }
+            out.extend_from_slice(&uid.to_le_bytes());
+            out
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut out = std::fs::read("/etc/machine-id").unwrap_or_default();
+            let uid = unsafe { libc::getuid() };
+            out.extend_from_slice(&uid.to_le_bytes());
+            out
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn derive_aead_key(
+        controller_priv: &[u8; 32],
+        machine: &[u8],
+        code: &str,
+    ) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"airhand.mcp.unlock.aead.v1:");
+        h.update(controller_priv);
+        h.update(b":");
+        h.update(machine);
+        h.update(b":");
+        h.update(code.as_bytes());
+        h.finalize().into()
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn seal_aead(key_bytes: &[u8; 32], code: &str, plaintext: &[u8]) -> Result<String> {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        use aes_gcm::{Aes256Gcm, Nonce};
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        let cipher = Aes256Gcm::new_from_slice(key_bytes).map_err(|e| anyhow!("{e}"))?;
+        let nonce_bytes: [u8; 12] = rand::random();
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext,
+                    aad: code.as_bytes(),
+                },
+            )
+            .map_err(|_| anyhow!("AES-256-GCM seal failed"))?;
+        let mut blob = Vec::with_capacity(12 + ct.len());
+        blob.extend_from_slice(&nonce_bytes);
+        blob.extend_from_slice(&ct);
+        Ok(format!("v1:{}", STANDARD.encode(blob)))
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn open_aead(key_bytes: &[u8; 32], code: &str, encoded: &str) -> Result<Vec<u8>> {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        use aes_gcm::{Aes256Gcm, Nonce};
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        let b64 = encoded
+            .trim()
+            .strip_prefix("v1:")
+            .ok_or_else(|| anyhow!("unrecognized unlock credential format"))?;
+        let blob = STANDARD.decode(b64).context("decoding unlock credential")?;
+        if blob.len() < 12 + 16 {
+            bail!("truncated unlock credential");
+        }
+        let (nonce_bytes, ct) = blob.split_at(12);
+        let cipher = Aes256Gcm::new_from_slice(key_bytes).map_err(|e| anyhow!("{e}"))?;
+        cipher
+            .decrypt(
+                Nonce::from_slice(nonce_bytes),
+                Payload {
+                    msg: ct,
+                    aad: code.as_bytes(),
+                },
+            )
+            .map_err(|_| {
+                anyhow!(
+                    "cannot decrypt unlock credential (controller identity or machine changed); re-run `airhand mcp set-unlock {code}`"
+                )
+            })
     }
 
     pub fn save(code: &str, secret: &str) -> Result<()> {
@@ -290,19 +261,39 @@ mod file_store {
             #[cfg(not(unix))]
             std::fs::create_dir_all(parent).context("creating unlock secret directory")?;
         }
-        let sealed =
-            crate::config::secret::seal_bytes(secret.as_bytes(), crate::config::secret::Kind::ControllerKey)?;
+
+        #[cfg(windows)]
+        let sealed = crate::config::secret::seal_bytes(
+            secret.as_bytes(),
+            crate::config::secret::Kind::ControllerKey,
+        )?;
+
+        #[cfg(not(windows))]
+        let sealed = {
+            let (id, unsaved) = crate::config::controller_identity();
+            if let Some(s) = unsaved {
+                let _ = crate::config::save_controller_key(&s);
+            }
+            let key = derive_aead_key(id.private(), &machine_binding(), code);
+            seal_aead(&key, code, secret.as_bytes())?
+        };
+
         #[cfg(unix)]
         {
             use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let tmp = path.with_extension("sec.tmp");
+            let _ = std::fs::remove_file(&tmp);
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
-                .open(&path)?;
+                .open(&tmp)
+                .context("creating temporary secret file")?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             f.write_all(sealed.as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &path).context("committing unlock secret file")?;
         }
         #[cfg(not(unix))]
         std::fs::write(&path, sealed)?;
@@ -316,11 +307,26 @@ mod file_store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let bytes = crate::config::secret::open_bytes(
-            &text,
-            crate::config::secret::Kind::ControllerKey,
-        )?;
-        Ok(Some(String::from_utf8(bytes)?))
+
+        #[cfg(windows)]
+        {
+            let bytes = crate::config::secret::open_bytes(
+                &text,
+                crate::config::secret::Kind::ControllerKey,
+            )?;
+            Ok(Some(String::from_utf8(bytes)?))
+        }
+
+        #[cfg(not(windows))]
+        {
+            let (id, unsaved) = crate::config::controller_identity();
+            if unsaved.is_some() {
+                bail!("controller identity missing in config.toml");
+            }
+            let key = derive_aead_key(id.private(), &machine_binding(), code);
+            let bytes = open_aead(&key, code, &text)?;
+            Ok(Some(String::from_utf8(bytes)?))
+        }
     }
 
     pub fn delete(code: &str) -> Result<bool> {
@@ -330,5 +336,27 @@ mod file_store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vault_store::{derive_aead_key, open_aead, seal_aead};
+
+    #[test]
+    fn aead_vault_roundtrip_and_rejects_wrong_device_or_machine() {
+        let priv_key = [0x42u8; 32];
+        let machine = b"mac-uuid-1234";
+        let key = derive_aead_key(&priv_key, machine, "620796");
+        let ct = seal_aead(&key, "620796", b"MyPin1234!").expect("seal");
+        assert!(!ct.contains("MyPin"));
+
+        let pt = open_aead(&key, "620796", &ct).expect("open");
+        assert_eq!(pt, b"MyPin1234!");
+
+        // Wrong code AAD or wrong machine binding must fail AEAD authentication
+        assert!(open_aead(&key, "931258", &ct).is_err());
+        let wrong_machine_key = derive_aead_key(&priv_key, b"other-mac", "620796");
+        assert!(open_aead(&wrong_machine_key, "620796", &ct).is_err());
     }
 }

@@ -33,6 +33,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 toml_edit = "0.25"
 base64 = "0.23"
 sha2 = "0.10"
+aes-gcm = "0.10"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = "0.9"
 anyhow = "1"
