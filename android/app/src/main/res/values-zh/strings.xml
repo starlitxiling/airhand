@@ -60,6 +60,7 @@
     <string name="wol_wake">唤醒</string>
     <string name="wol_waking">唤醒中…</string>
     <string name="wol_sent">已向 %1$s 发送唤醒包</string>
+    <string name="wol_sent_relayed">已向 %1$s 发送唤醒包（含 %2$d 台在线设备跨网代发）</string>
     <string name="wol_failed">唤醒失败：%1$s</string>
     <string name="copy_code">复制控制码</string>
     <string name="device_delete_title">删除设备？</string>

@@ -1,5 +1,5 @@
 import { type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { closeTab, fmtCode, toggleFullscreen } from "../lib/actions";
+import { closeTab, fmtCode, toggleFullscreen, wakeDeviceWithRelay } from "../lib/actions";
 import { api, MOUSE_MODES, type MouseMode, type Platform, type PowerAction } from "../lib/api";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { fmtBytes, fmtSpeed, LocalFiles } from "../lib/files";
@@ -281,11 +281,11 @@ export function SessionView({ s }: { s: RemoteSession }) {
   };
 
   const wakeRemote = async () => {
-    if (!api.sendWol || !deviceMac || waking) return;
+    if ((!api.sendWol && !api.wakeRelay) || !deviceMac || waking) return;
     setWaking(true);
     try {
-      await api.sendWol(deviceMac);
-      setToast(t("wol.sent", { mac: deviceMac }));
+      const { forwarded } = await wakeDeviceWithRelay(deviceMac, s.code);
+      setToast(forwarded > 0 ? t("wol.sentRelayed", { mac: deviceMac, n: forwarded }) : t("wol.sent", { mac: deviceMac }));
     } catch (e) {
       setToast(t("wol.failed", { detail: errorText(e) }));
     } finally {
@@ -1161,7 +1161,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
                       <IconRefresh size={16} />
                       {t("session.reconnect")}
                     </button>
-                    {api.sendWol && deviceMac && (
+                    {(api.sendWol || api.wakeRelay) && deviceMac && (
                       <button className="ghost-btn" disabled={waking} onClick={() => void wakeRemote()}>
                         <IconBolt size={15} />
                         {t("wol.wake")}
@@ -1180,7 +1180,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
               <div className="overlay-title">{t("session.waiting")}</div>
               <div className="muted small">{t("session.waitingHint")}</div>
               <div className="overlay-actions">
-                {api.sendWol && deviceMac && (
+                {(api.sendWol || api.wakeRelay) && deviceMac && (
                   <button className="primary-btn small" disabled={waking} onClick={() => void wakeRemote()}>
                     <IconBolt size={15} />
                     {t("wol.wake")}

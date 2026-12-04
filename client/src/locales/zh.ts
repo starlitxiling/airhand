@@ -103,6 +103,7 @@ export default {
   "devices.macInvalid": "MAC 地址格式无效（如 AA:BB:CC:DD:EE:FF）",
   "wol.wake": "唤醒 (WOL)",
   "wol.sent": "已向 {mac} 发送 WOL 唤醒包",
+  "wol.sentRelayed": "已向 {mac} 发送唤醒包（含 {n} 台在线设备跨网代发）",
   "wol.failed": "发送 WOL 唤醒包失败：{detail}",
 
   // 画质预设

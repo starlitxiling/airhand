@@ -219,4 +219,26 @@ impl HostEvents for TrayStatus {
             self.1.reset();
         }
     }
+
+    fn wake_lan(&self, mac: [u8; 6], from: &str) {
+        let from = from.to_string();
+        if let Err(e) = std::thread::Builder::new()
+            .name("airhand-wol-relay".into())
+            .spawn(move || match crate::wol::send_mac(mac) {
+                Ok(sent) => tracing::info!(
+                    from = %from,
+                    mac = %airhand_proto::format_mac(mac),
+                    sent,
+                    "broadcasted relayed Wake-on-LAN magic packets"
+                ),
+                Err(e) => warn!(
+                    from = %from,
+                    mac = %airhand_proto::format_mac(mac),
+                    "relayed Wake-on-LAN broadcast failed: {e}"
+                ),
+            })
+        {
+            warn!("can't spawn relayed WOL thread: {e}");
+        }
+    }
 }

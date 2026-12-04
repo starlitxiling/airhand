@@ -439,31 +439,41 @@ impl Broker {
         let mut waiting: Vec<u32> = Vec::new();
         let result = async {
             while let Some(msg) = read_msg::<_, ClientMsg>(&mut recv, MAX_SIGNAL_MSG, buf).await? {
-                let ClientMsg::Connect {
-                    req_id,
-                    code,
-                    resume,
-                    init,
-                } = msg
-                else {
-                    warn!(%peer, "invalid message from controller");
-                    continue;
-                };
-                // 握手的第一条消息原样交给被控端：太大的话被控端读不了通知（我们的客户端不会发这么大的）
-                if init.len() > MAX_MSG {
-                    bail!("an oversized handshake message");
-                }
-                let result = self.connect(&ctrl, code, resume, init, &mut waiting);
-                if let Err(denied) = result {
-                    if denied == Denied::Unknown {
-                        self.record_failure(ctrl.ip);
-                        // 放慢猜码速度
-                        tokio::time::sleep(Duration::from_millis(400)).await;
+                match msg {
+                    ClientMsg::Connect {
+                        req_id,
+                        code,
+                        resume,
+                        init,
+                    } => {
+                        // 握手的第一条消息原样交给被控端：太大的话被控端读不了通知（我们的客户端不会发这么大的）
+                        if init.len() > MAX_MSG {
+                            bail!("an oversized handshake message");
+                        }
+                        let result = self.connect(&ctrl, code, resume, init, &mut waiting);
+                        if let Err(denied) = result {
+                            if denied == Denied::Unknown {
+                                self.record_failure(ctrl.ip);
+                                // 放慢猜码速度
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                            }
+                            info!(%peer, code, "connect request failed: {denied:?}");
+                        }
+                        let result = result.map_err(Denied::error);
+                        let _ = tx.send(ServerMsg::connect_result(req_id, result));
                     }
-                    info!(%peer, code, "connect request failed: {denied:?}");
+                    ClientMsg::WakeRelay {
+                        req_id,
+                        mac,
+                        relays,
+                    } => {
+                        let forwarded = self.wake_relay(&ctrl, mac, &relays);
+                        let _ = tx.send(ServerMsg::WakeRelayResult { req_id, forwarded });
+                    }
+                    _ => {
+                        warn!(%peer, "invalid message from controller");
+                    }
                 }
-                let result = result.map_err(Denied::error);
-                let _ = tx.send(ServerMsg::connect_result(req_id, result));
             }
             anyhow::Ok(())
         }
@@ -473,6 +483,61 @@ impl Broker {
             forget_waiter(&mut all, code, conn_id);
         }
         result
+    }
+
+    /// 跨网代发 Wake-on-LAN：只向控制端出示了有效重连凭证的在线被控端转发，防未授权触发或广播风暴。
+    fn wake_relay(
+        &self,
+        ctrl: &Ctrl,
+        mac: [u8; 6],
+        relays: &[airhand_proto::signal::WolRelayPeer],
+    ) -> u16 {
+        if !airhand_proto::is_valid_unicast_mac(mac) || relays.is_empty() {
+            return 0;
+        }
+        if self.wakes.count(ctrl.ip) >= super::limits::WAKE_LIMIT {
+            warn!(peer = %ctrl.peer, "rate limited wake-on-lan relay request");
+            return 0;
+        }
+        let hosts = self.hosts.lock();
+        let mut seen = std::collections::HashSet::new();
+        let mut forwarded = 0u16;
+        for peer in relays.iter().take(airhand_proto::signal::MAX_WOL_RELAYS) {
+            if !seen.insert(peer.code) {
+                continue;
+            }
+            if !self.vouches(peer.code, &peer.resume) {
+                continue;
+            }
+            let Some(host) = hosts.get(&peer.code) else {
+                continue;
+            };
+            if !host.ready || !ct_eq(&self.resume_token(peer.code, &host.secrets.cur), &peer.resume)
+            {
+                continue;
+            }
+            if host
+                .tx
+                .send(ServerMsg::WakeLan {
+                    mac,
+                    from: ctrl.name.to_string(),
+                })
+                .is_ok()
+            {
+                forwarded = forwarded.saturating_add(1);
+            }
+        }
+        drop(hosts);
+        if forwarded > 0 {
+            self.wakes.hit(ctrl.ip);
+            info!(
+                peer = %ctrl.peer,
+                mac = %airhand_proto::format_mac(mac),
+                forwarded,
+                "relayed wake-on-lan request to online host(s)"
+            );
+        }
+        forwarded
     }
 
     /// `resume` 是控制端带来的重连凭证（见 [`Broker::resume_token`]）。

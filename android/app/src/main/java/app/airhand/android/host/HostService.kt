@@ -23,6 +23,7 @@ import app.airhand.android.controller.ControllerClient
 import app.airhand.android.core.ClipFiles
 import app.airhand.android.core.Code
 import app.airhand.android.core.Native
+import app.airhand.android.core.WakeOnLan
 import app.airhand.android.core.Problem
 import app.airhand.android.core.ServerState
 import app.airhand.android.data.HostCode
@@ -222,6 +223,18 @@ class HostService : Service() {
             "clipboard" -> app.clipboard.write(e.optString("text"))
             // 控制端复制了文件：放进手机的剪贴板（别的应用读的时候才取），通知里可以保存到下载
             "clipboardFiles" -> e.optJSONArray("items")?.let { ClipFiles.apply(this, e.optLong("key"), it) }
+            // 服务器转发的跨网 Wake-on-LAN 代发请求：在本机 Wi-Fi 局域网广播魔术包
+            "wakeLan" -> {
+                val mac = e.optString("mac")
+                val from = e.optString("from")
+                if (mac.isNotBlank()) {
+                    scope?.launch {
+                        WakeOnLan.send(mac)
+                            .onSuccess { Log.i(TAG, "relayed WOL broadcast to $it (from $from)") }
+                            .onFailure { Log.w(TAG, "relayed WOL broadcast to $mac failed: $it") }
+                    }
+                }
+            }
             // 第一次连上服务器：记下它的证书指纹（不重新连接）
             "serverTrust" -> app.settings.learnTrust(e.optString("server"), e.optString("fp"))
             "identity" -> app.settings.learnIdentity(e.optString("key"))

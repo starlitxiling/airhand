@@ -98,6 +98,7 @@ const en: Record<MsgKey, Msg> = {
   "devices.macInvalid": "Invalid MAC address (e.g. AA:BB:CC:DD:EE:FF)",
   "wol.wake": "Wake (WOL)",
   "wol.sent": "Sent WOL magic packet to {mac}",
+  "wol.sentRelayed": "Sent WOL packet to {mac} (+ relayed via {n} online device(s))",
   "wol.failed": "Failed to send WOL packet: {detail}",
 
   "preset.saver": "Data saver",

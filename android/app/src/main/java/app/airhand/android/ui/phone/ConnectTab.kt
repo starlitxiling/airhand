@@ -117,10 +117,13 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
         if (wakingCode == d.code) return
         wakingCode = d.code
         scope.launch {
-            val result = WakeOnLan.send(mac)
+            val result = app.wakeDevice(mac, d.code)
             wakingCode = null
             val message = result.fold(
-                onSuccess = { ctx.getString(R.string.wol_sent, it) },
+                onSuccess = { (normMac, forwarded) ->
+                    if (forwarded > 0) ctx.getString(R.string.wol_sent_relayed, normMac, forwarded)
+                    else ctx.getString(R.string.wol_sent, normMac)
+                },
                 onFailure = { ctx.getString(R.string.wol_failed, it.message ?: it.toString()) },
             )
             snackbar.showSnackbar(message)

@@ -490,10 +490,15 @@ pub fn broadcast_targets() -> Vec<Ipv4Addr> {
 /// 向所有局域网广播目标的 UDP 9 / 7 端口发送 WOL 魔术包，返回成功发送的报文数量。
 pub fn send(mac: &str) -> Result<usize, String> {
     let bytes = parse_mac(mac)?;
-    let normalized = format!(
-        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
-    );
+    send_mac(bytes)
+}
+
+/// 按已解析的 6 字节 MAC 地址向所有局域网广播目标发送 WOL 魔术包，返回成功发送的报文数量。
+pub fn send_mac(bytes: [u8; 6]) -> Result<usize, String> {
+    if !is_valid_unicast_mac(bytes) {
+        return Err("MAC address must be a valid unicast physical address".into());
+    }
+    let normalized = format_mac(bytes);
     let packet = magic_packet(bytes);
 
     let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))

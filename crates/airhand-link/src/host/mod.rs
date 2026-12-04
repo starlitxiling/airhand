@@ -93,6 +93,8 @@ pub trait HostEvents: Send + Sync + 'static {
     fn offline(&self);
     /// 本机用户断开了所有控制端（包括更换控制码），会话正在结束
     fn kicked(&self, _cmd: HostCmd) {}
+    /// 收到服务器转发的跨网 Wake-on-LAN 代发请求：在本机局域网内向 `mac` 广播魔术包
+    fn wake_lan(&self, _mac: [u8; 6], _from: &str) {}
 }
 
 /// 有控制端要连进来（交给 `run` 的 `session`）
@@ -273,6 +275,14 @@ where
                         write_msg(&mut sig.send, &ClientMsg::Rekey { secret }).await?;
                     }
                     info!(code, "the server changed this host's secret, old reconnect tokens are void");
+                }
+                Some(ServerMsg::WakeLan { mac, from }) => {
+                    info!(
+                        mac = %airhand_proto::format_mac(mac),
+                        from = %from,
+                        "received relayed Wake-on-LAN request"
+                    );
+                    events.wake_lan(mac, &from);
                 }
                 Some(other) => warn!("ignoring server message: {other:?}"),
                 None => match sig.conn.close_reason() {

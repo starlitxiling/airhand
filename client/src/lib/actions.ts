@@ -1,5 +1,5 @@
 // 跨组件的操作：连接、我的设备、重新打开关闭的会话、关闭控制台 / 切换为被控端（先确认）、全屏。
-import { api, toProblem, type QualitySettings, type SavedDevice } from "./api";
+import { api, toProblem, type QualitySettings, type SavedDevice, type WolRelayPeer } from "./api";
 import * as devices from "./devices";
 import { OS } from "./platform";
 import { RemoteSession } from "./session";
@@ -188,6 +188,49 @@ export function setDeviceMac(code: string, mac: string | undefined): boolean {
 }
 export const forgetDevice = (code: string) => setDevices(devices.forgetDevice(store.get().devices, code));
 export const restoreDevice = (d: SavedDevice) => setDevices(devices.restoreDevice(store.get().devices, d));
+
+/** 收集其他已保存设备的有效重连凭证作为跨网代发 WOL 候选节点（排除目标自身） */
+export function wolRelayPeers(targetCode: string): WolRelayPeer[] {
+  const targetDigits = targetCode.replace(/\D/g, "");
+  const peers: WolRelayPeer[] = [];
+  for (const d of store.get().devices) {
+    const digits = d.code.replace(/\D/g, "");
+    if (!digits || digits === targetDigits || !d.resume?.length) continue;
+    const code = Number(digits);
+    if (!Number.isInteger(code) || code < 100_000 || code > 999_999) continue;
+    peers.push({ code, resume: d.resume });
+    if (peers.length >= 16) break;
+  }
+  return peers;
+}
+
+/**
+ * 唤醒目标设备：本机直发局域网 WOL 魔术包（若在同局域网立刻生效），
+ * 并同时通过中转服务器请其他在线的已配对设备跨网代发（在家留有在线 Mac/手机时外网也能唤醒）。
+ */
+export async function wakeDeviceWithRelay(
+  mac: string,
+  targetCode: string,
+): Promise<{ local: boolean; forwarded: number }> {
+  const relays = wolRelayPeers(targetCode);
+  const localTask = api.sendWol ? api.sendWol(mac) : null;
+  const relayTask = api.wakeRelay && relays.length > 0 ? api.wakeRelay(mac, relays) : null;
+  if (!localTask && !relayTask) {
+    throw new Error("Wake-on-LAN isn't available here");
+  }
+  const [localRes, relayRes] = await Promise.allSettled([
+    localTask ?? Promise.resolve(undefined),
+    relayTask ?? Promise.resolve({ forwarded: 0 }),
+  ]);
+  const localOk = Boolean(localTask) && localRes.status === "fulfilled";
+  const forwarded = relayTask && relayRes.status === "fulfilled" ? relayRes.value.forwarded : 0;
+  if (!localOk && forwarded === 0) {
+    if (localTask && localRes.status === "rejected") throw localRes.reason;
+    if (relayTask && relayRes.status === "rejected") throw relayRes.reason;
+    throw new Error("no online paired device could relay WOL");
+  }
+  return { local: localOk, forwarded };
+}
 
 /** 等正在保存的存完（关闭控制台之前） */
 const devicesSaved = () => Promise.race([saving, new Promise((r) => setTimeout(r, 1500))]);

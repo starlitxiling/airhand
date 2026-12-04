@@ -30,13 +30,15 @@ pub(super) enum Rank {
     Connects,
     /// 新分配控制码的计数
     NewCodes,
+    /// 跨网代发唤醒请求的计数
+    Wakes,
     /// 每个来源有几条连接
     Conns,
 }
 
 impl Rank {
     #[cfg(debug_assertions)]
-    const ALL: [Rank; 9] = [
+    const ALL: [Rank; 10] = [
         Rank::Hosts,
         Rank::Reserved,
         Rank::Sessions,
@@ -45,6 +47,7 @@ impl Rank {
         Rank::Failures,
         Rank::Connects,
         Rank::NewCodes,
+        Rank::Wakes,
         Rank::Conns,
     ];
 }

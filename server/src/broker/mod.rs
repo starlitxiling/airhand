@@ -162,6 +162,8 @@ pub struct Broker {
     connects: Limiter<(std::net::IpAddr, u32)>,
     /// 新分配的控制码（按 [`limits::registration_key`]）
     new_codes: Limiter,
+    /// 跨网代发 Wake-on-LAN 请求（按 [`limiter_key`]）
+    wakes: Limiter,
     /// 每个来源（[`limiter_key`]）现在有几条连接
     conns: Ranked<HashMap<std::net::IpAddr, usize>>,
     next_conn: AtomicU64,
@@ -191,6 +193,7 @@ impl Broker {
             failures: Limiter::new(Rank::Failures, limits::FAIL_WINDOW),
             connects: Limiter::new(Rank::Connects, limits::CONNECT_WINDOW),
             new_codes: Limiter::new(Rank::NewCodes, limits::NEW_CODE_WINDOW),
+            wakes: Limiter::new(Rank::Wakes, limits::WAKE_WINDOW),
             conns: Ranked::default_with(Rank::Conns),
             next_conn: AtomicU64::new(1),
             file_bytes: Arc::default(),
@@ -209,6 +212,7 @@ impl Broker {
             self.failures.cleanup();
             self.connects.cleanup();
             self.new_codes.cleanup();
+            self.wakes.cleanup();
             if now >= next_expiry {
                 self.expire_bindings();
                 next_expiry = now + Duration::from_secs(3600);

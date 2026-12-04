@@ -192,6 +192,12 @@ pub enum Call {
     },
     /// 测量控制台到这里的往返时间
     Ping,
+    /// 跨网代发 Wake-on-LAN（经中转服务器转发给在线且已认证的其他被控端）
+    WakeRelay {
+        mac: String,
+        #[serde(default)]
+        relays: Vec<airhand_proto::signal::WolRelayPeer>,
+    },
     /// 控制台这边复制了文件（用户选中的那几项）：公告给被控端（见模块说明的"剪贴板里的文件"）
     OfferFiles {
         sid: u32,
@@ -664,6 +670,23 @@ impl Console {
                 return;
             }
             Call::Ping => Ok(Value::Null),
+            Call::WakeRelay { mac, relays } => {
+                let Some(mac) = airhand_proto::parse_mac(&mac) else {
+                    self.out
+                        .reply(req.id, Err(Problem::failed("invalid MAC address")));
+                    return;
+                };
+                while self.tasks.try_join_next().is_some() {}
+                let (svc, out) = (self.svc.clone(), self.out.clone());
+                self.tasks.spawn(async move {
+                    let r = svc
+                        .wake_relay(mac, relays)
+                        .await
+                        .map(|forwarded| serde_json::json!({ "forwarded": forwarded }));
+                    out.reply(req.id, r);
+                });
+                return;
+            }
             Call::OfferFiles { sid, items } => {
                 let files = ConsoleFiles {
                     link: self.local.clone(),

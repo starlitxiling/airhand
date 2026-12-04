@@ -19,6 +19,7 @@ import type {
   ServerState,
   SessionEvent,
   SessionInfo,
+  WolRelayPeer,
 } from "./api";
 import { FILE_ERRORS, type LocalFiles } from "./files";
 
@@ -432,6 +433,10 @@ export class ConsoleLink {
       this.unbind(ch);
       throw e;
     }
+  }
+
+  async wakeRelay(mac: string, relays: WolRelayPeer[]): Promise<{ forwarded: number }> {
+    return this.call<{ forwarded: number }>("wakeRelay", { mac, relays });
   }
 
   // ───────────────────────── 剪贴板里的文件（见 files.ts） ─────────────────────────

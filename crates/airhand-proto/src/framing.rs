@@ -407,11 +407,30 @@ mod tests {
                 code: 123_456,
                 secret: [4; 16],
             },
+            ServerMsg::WakeLan {
+                mac: [0x80, 0xFA, 0x5B, 0x9D, 0x81, 0x80],
+                from: "MacBook Air".into(),
+            },
+            ServerMsg::WakeRelayResult {
+                req_id: 11,
+                forwarded: 2,
+            },
         ] {
             let wire = encode(&m);
             let back: ServerMsg = take_msg(&mut &wire[..], 1024).unwrap().unwrap();
             assert_eq!(format!("{back:?}"), format!("{m:?}"));
         }
+        let wake = ClientMsg::WakeRelay {
+            req_id: 11,
+            mac: [0x80, 0xFA, 0x5B, 0x9D, 0x81, 0x80],
+            relays: vec![WolRelayPeer {
+                code: 931_258,
+                resume: token,
+            }],
+        };
+        let wire = encode(&wake);
+        let back: ClientMsg = take_msg(&mut &wire[..], 1024).unwrap().unwrap();
+        assert_eq!(format!("{back:?}"), format!("{wake:?}"));
     }
 
     /// 会话开始、结束、触摸和系统操作

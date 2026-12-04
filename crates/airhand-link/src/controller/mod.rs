@@ -77,7 +77,9 @@ use airhand_proto::media;
 use airhand_proto::session::{
     ControllerMsg, InputEvent, MAX_CLIPBOARD_TEXT, PowerAction, QualitySettings, StreamView,
 };
-use airhand_proto::signal::{ClientMsg, ResumeToken, ServerMsg, SessionGrant, connect_outcome};
+use airhand_proto::signal::{
+    ClientMsg, ResumeToken, ServerMsg, SessionGrant, WolRelayPeer, connect_outcome,
+};
 use airhand_proto::{MAX_SIGNAL_MSG, Role};
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
@@ -284,6 +286,7 @@ impl Command {
 }
 
 type Pending = Arc<Mutex<HashMap<u32, oneshot::Sender<Result<SessionGrant, Problem>>>>>;
+type PendingWol = Arc<Mutex<HashMap<u32, oneshot::Sender<u16>>>>;
 
 /// 怎样连这台被控端（除了控制码），开始时的画质和声音。界面保管这些，下次连时带上。
 ///
@@ -320,6 +323,7 @@ struct Live {
     router: Arc<Router>,
     tx: mpsc::Sender<ClientMsg>,
     pending: Pending,
+    pending_wol: PendingWol,
     /// 一次粘贴经中转最多传多少（服务器在版本握手里说的，见 `airhand_proto::files`）
     file_limit: Option<u64>,
 }
@@ -782,6 +786,60 @@ impl ControllerService {
         Ok(())
     }
 
+    /// 跨网代发 Wake-on-LAN：请中继服务器向 `relays` 中在线且重连凭证有效的被控端转发局域网广播唤醒请求。
+    /// 返回本次实际已通知代发的在线节点数。
+    pub async fn wake_relay(
+        &self,
+        mac: [u8; 6],
+        relays: Vec<WolRelayPeer>,
+    ) -> Result<u16, Problem> {
+        if !airhand_proto::is_valid_unicast_mac(mac) {
+            return Err(Problem::failed("invalid MAC address"));
+        }
+        if relays.is_empty() {
+            return Ok(0);
+        }
+        let relays: Vec<WolRelayPeer> = relays
+            .into_iter()
+            .take(airhand_proto::signal::MAX_WOL_RELAYS)
+            .collect();
+        let live = self
+            .inner
+            .live
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(Problem::NotConnected)?;
+        let req_id = self.inner.next_req.fetch_add(1, Ordering::Relaxed);
+        let (otx, orx) = oneshot::channel();
+        {
+            let mut pending = live.pending_wol.lock().unwrap();
+            if pending.len() >= 32 {
+                return Err(Problem::failed("too many pending wake requests"));
+            }
+            pending.insert(req_id, otx);
+        }
+        struct WolGuard(PendingWol, u32);
+        impl Drop for WolGuard {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().remove(&self.1);
+            }
+        }
+        let _guard = WolGuard(live.pending_wol.clone(), req_id);
+        live.tx
+            .try_send(ClientMsg::WakeRelay {
+                req_id,
+                mac,
+                relays,
+            })
+            .map_err(|_| server_gone())?;
+        match tokio::time::timeout(Duration::from_secs(5), orx).await {
+            Ok(Ok(forwarded)) => Ok(forwarded),
+            Ok(Err(_)) => Err(server_gone()),
+            Err(_) => Err(Problem::ServerTimeout),
+        }
+    }
+
     /// 断开会话（[`Command::Disconnect`]）
     pub fn disconnect(&self, sid: u32) {
         if let Some(s) = self.inner.sessions.lock().unwrap().remove(&sid) {
@@ -833,8 +891,9 @@ async fn run(inner: Arc<Inner>, report: Report) {
             .and_then(|()| Err(anyhow!("the server closed the control stream")));
         let live = inner.live.lock().unwrap().take();
         if let Some(live) = live {
-            // 让所有等待中的连接请求立即失败
+            // 让所有等待中的连接与唤醒请求立即失败
             live.pending.lock().unwrap().clear();
+            live.pending_wol.lock().unwrap().clear();
         }
         reconnect.end("controller", result).await;
     }
@@ -844,6 +903,7 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
     let sig = net::connect_signal(&inner.cfg, Role::Controller, None).await?;
     let (tx, mut rx) = mpsc::channel::<ClientMsg>(64);
     let pending: Pending = Arc::default();
+    let pending_wol: PendingWol = Arc::default();
     // 被控端的通道、数据报按会话 ID 交给会话（见模块说明的"通道和数据报"）
     let (router, _router): (_, OwnedTask<()>) = Router::start(&sig.conn);
     *inner.live.lock().unwrap() = Some(Live {
@@ -852,6 +912,7 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
         router,
         tx,
         pending: pending.clone(),
+        pending_wol: pending_wol.clone(),
         file_limit: sig.file_limit,
     });
     report(ServerState::Connected);
@@ -882,6 +943,11 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
                 ServerMsg::HostOnline { code } => {
                     info!(code, "a host we were waiting for is back");
                     (inner.host_online)(code);
+                }
+                ServerMsg::WakeRelayResult { req_id, forwarded } => {
+                    if let Some(tx) = pending_wol.lock().unwrap().remove(&req_id) {
+                        let _ = tx.send(forwarded);
+                    }
                 }
                 other => warn!("ignoring server message: {other:?}"),
             }

@@ -403,6 +403,14 @@ impl HostEvents for Shared {
             self.pairing.reset();
         }
     }
+
+    fn wake_lan(&self, mac: [u8; 6], from: &str) {
+        self.event(json!({
+            "type": "wakeLan",
+            "mac": airhand_proto::format_mac(mac),
+            "from": from,
+        }));
+    }
 }
 
 #[cfg(test)]

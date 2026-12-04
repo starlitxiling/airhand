@@ -131,6 +131,12 @@ pub enum Cmd {
         sid: u32,
         files: Vec<crate::files::FdFile>,
     },
+    /// 跨网代发 Wake-on-LAN（经中转服务器转发给在线且已认证的其他被控端）
+    WakeRelay {
+        mac: String,
+        #[serde(default)]
+        relays: Vec<airhand_proto::signal::WolRelayPeer>,
+    },
     /// 对会话的操作
     #[serde(untagged)]
     Session(Command),
@@ -199,6 +205,15 @@ impl Ctl {
                 } else {
                     self.svc.offer_files(sid, Arc::new(provider))
                 }
+            }
+            Cmd::WakeRelay { mac, relays } => {
+                let Some(bytes) = airhand_proto::parse_mac(&mac) else {
+                    return err(Problem::failed("invalid MAC address"));
+                };
+                return match rt().block_on(self.svc.wake_relay(bytes, relays)) {
+                    Ok(forwarded) => json!({ "ok": { "forwarded": forwarded } }).to_string(),
+                    Err(p) => err(p),
+                };
             }
             Cmd::Session(c) => {
                 if let Command::Disconnect { sid } = c

@@ -23,6 +23,10 @@ pub(super) const NEW_CODE_WINDOW: Duration = Duration::from_secs(10 * 60);
 /// 同一个来源向同一台被控端发起会话的统计窗口（上限见 [`super::Config::connects_per_minute`]）
 pub(super) const CONNECT_WINDOW: Duration = Duration::from_secs(60);
 
+/// 同一个来源跨网代发 Wake-on-LAN 的统计窗口与上限（防广播风暴）
+pub(super) const WAKE_WINDOW: Duration = Duration::from_secs(60);
+pub(super) const WAKE_LIMIT: usize = 12;
+
 /// 会话槽位，Drop 时自动归还。
 pub(super) struct SlotGuard(Arc<AtomicUsize>);
 

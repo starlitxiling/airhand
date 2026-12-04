@@ -62,7 +62,6 @@ import app.airhand.android.R
 import app.airhand.android.controller.RemoteSession
 import app.airhand.android.core.Code
 import app.airhand.android.core.DisplayInfo
-import app.airhand.android.core.WakeOnLan
 import app.airhand.android.ui.Messages
 import app.airhand.android.ui.theme.AirhandTheme
 import app.airhand.android.ui.theme.Brand
@@ -227,10 +226,14 @@ fun SessionStatus(session: RemoteSession, big: Boolean, onExit: () -> Unit): Boo
         wolSending = true
         wolStatus = null
         scope.launch {
-            val result = WakeOnLan.send(mac)
+            val result = AirhandApp.instance.wakeDevice(mac, session.code)
             wolSending = false
             wolStatus = result.fold(
-                onSuccess = { ctx.getString(R.string.wol_sent, it) to false },
+                onSuccess = { (normMac, forwarded) ->
+                    val text = if (forwarded > 0) ctx.getString(R.string.wol_sent_relayed, normMac, forwarded)
+                    else ctx.getString(R.string.wol_sent, normMac)
+                    text to false
+                },
                 onFailure = { ctx.getString(R.string.wol_failed, it.message ?: it.toString()) to true },
             )
         }

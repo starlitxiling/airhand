@@ -394,6 +394,12 @@ export interface NativeKeyEvent {
   modifier: NativeKeyModifier | null;
 }
 
+/** 跨网代发 WOL 时用于向服务器证明控制权的可信在线节点（控制码 + 该节点颁发的重连凭证） */
+export interface WolRelayPeer {
+  code: number;
+  resume: ResumeToken;
+}
+
 /** 控制台与控制端服务之间的通道。会话的部分两种运行方式共用（console.ts 的 ConsoleLink） */
 export interface Backend {
   /** desktop = 桌面版（Tauri 窗口）；web = 网页版（浏览器） */
@@ -446,6 +452,8 @@ export interface Backend {
   saveDevices(devices: SavedDevice[]): Promise<void>;
   /** 发送局域网 Wake-on-LAN 魔术包（仅桌面版支持） */
   sendWol?(mac: string): Promise<void>;
+  /** 跨网代发 Wake-on-LAN：经中转服务器转发给在线且已认证的其他设备（桌面版与网页版均支持） */
+  wakeRelay?(mac: string, relays: WolRelayPeer[]): Promise<{ forwarded: number }>;
   /**
    * 剪贴板里的文件（见 files.ts）。这里复制的文件（粘贴到画面上、拖到画面上的）公告给被控端，它粘贴时才来取
    * （由 `files` 读）；桌面版的本机剪贴板由 Rust 端自己同步，只有拖放走这里

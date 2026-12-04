@@ -13,7 +13,14 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import app.airhand.android.controller.ControllerClient
 import app.airhand.android.controller.RemoteSession
 import app.airhand.android.core.Native
+import app.airhand.android.core.WakeOnLan
+import app.airhand.android.controller.Resume
 import app.airhand.android.data.DeviceStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import app.airhand.android.data.GameStore
 import app.airhand.android.data.HostCodeStore
 import app.airhand.android.data.PairingStore
@@ -82,6 +89,38 @@ class AirhandApp : Application() {
     fun endSession(s: RemoteSession? = _session.value) {
         s?.close()
         if (s != null && _session.value === s) _session.value = null
+    }
+
+    /** 跨网 + 本地并发唤醒目标设备：本机局域网广播的同时，经中继服务器请其他在线的已配对设备代发 */
+    suspend fun wakeDevice(mac: String, targetCode: String): Result<Pair<String, Int>> = withContext(Dispatchers.IO) {
+        val normalized = WakeOnLan.normalizeMac(mac)
+            ?: return@withContext Result.failure(IllegalArgumentException("Invalid MAC address"))
+        val localJob = async { WakeOnLan.send(normalized) }
+        val relayJob = async {
+            val h = controller.handle()
+            if (h == 0L) return@async 0
+            val relays = JSONArray()
+            for (d in devices.flow.value) {
+                if (d.code == targetCode) continue
+                val codeInt = d.code.toIntOrNull() ?: continue
+                if (codeInt !in 100_000..999_999) continue
+                val resume = Resume.toJson(d.resume)
+                if (resume === JSONObject.NULL) continue
+                relays.put(JSONObject().put("code", codeInt).put("resume", resume))
+                if (relays.length() >= 16) break
+            }
+            if (relays.length() == 0) return@async 0
+            val cmd = JSONObject().put("cmd", "wakeRelay").put("mac", normalized).put("relays", relays)
+            val resp = runCatching { JSONObject(Native.ctlCall(h, cmd.toString())) }.getOrNull()
+            resp?.optJSONObject("ok")?.optInt("forwarded", 0) ?: 0
+        }
+        val localRes = localJob.await()
+        val forwarded = relayJob.await()
+        if (localRes.isSuccess || forwarded > 0) {
+            Result.success(normalized to forwarded)
+        } else {
+            Result.failure(localRes.exceptionOrNull() ?: IllegalStateException("Wake failed"))
+        }
     }
 
     /** 忘掉配对过的控制端：在共享就交给 Rust（它改完发回来再保存），没在共享就直接改保存的 */

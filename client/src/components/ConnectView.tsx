@@ -3,7 +3,16 @@
 // 输入的内容放在 store 里（Draft），切到别的标签再回来时还在。
 import { useEffect, useRef, useState } from "react";
 import { api, type SavedDevice } from "../lib/api";
-import { fmtCode, forgetDevice, openSession, renameDevice, resetDraft, restoreDevice, setDeviceMac } from "../lib/actions";
+import {
+  fmtCode,
+  forgetDevice,
+  openSession,
+  renameDevice,
+  resetDraft,
+  restoreDevice,
+  setDeviceMac,
+  wakeDeviceWithRelay,
+} from "../lib/actions";
 import { deviceTitle, matchDevice, relativeTime } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
 import { errorText, problemText, sessionStateText } from "../lib/messages";
@@ -265,11 +274,13 @@ function MyDevices({ onOpen, disabled }: { onOpen: (d: SavedDevice) => void; dis
   }, [wolNotice]);
 
   const wakeDevice = async (d: SavedDevice) => {
-    if (!api.sendWol || !d.mac || waking) return;
+    if ((!api.sendWol && !api.wakeRelay) || !d.mac || waking) return;
     setWaking(d.code);
     try {
-      await api.sendWol(d.mac);
-      setWolNotice({ text: t("wol.sent", { mac: d.mac }) });
+      const { forwarded } = await wakeDeviceWithRelay(d.mac, d.code);
+      setWolNotice({
+        text: forwarded > 0 ? t("wol.sentRelayed", { mac: d.mac, n: forwarded }) : t("wol.sent", { mac: d.mac }),
+      });
     } catch (e) {
       setWolNotice({ text: t("wol.failed", { detail: errorText(e) }), error: true });
     } finally {
@@ -484,7 +495,7 @@ function DeviceItem({
       </span>
       {!editing && (
         <span className="device-actions">
-          {api.sendWol && d.mac && (
+          {(api.sendWol || api.wakeRelay) && d.mac && (
             <button
               className="icon-btn subtle"
               title={t("devices.wake", { mac: d.mac })}
@@ -497,7 +508,7 @@ function DeviceItem({
               <IconBolt size={13} />
             </button>
           )}
-          {api.sendWol && (
+          {(api.sendWol || api.wakeRelay) && (
             <button
               className="icon-btn subtle"
               title={d.mac ? t("devices.editMac", { mac: d.mac }) : t("devices.setMac")}

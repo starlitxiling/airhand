@@ -167,6 +167,29 @@ pub enum ClientMsg {
         #[cbor(n(0), with = "minicbor::bytes")]
         secret: [u8; 16],
     },
+    /// 跨网代发 Wake-on-LAN：请服务器校验 `relays` 中的重连凭证，向在线且凭证有效的被控端转发局域网广播唤醒请求。
+    #[n(5)]
+    WakeRelay {
+        #[n(0)]
+        req_id: u32,
+        #[cbor(n(1), with = "minicbor::bytes")]
+        mac: [u8; 6],
+        #[n(2)]
+        relays: Vec<WolRelayPeer>,
+    },
+}
+
+/// 单次跨网代发唤醒最多携带的候选在线中继主机数量
+pub const MAX_WOL_RELAYS: usize = 16;
+
+/// 控制端用来证明自己有权请某台在线被控端代发局域网唤醒包的凭证（同一台被控端此前颁发的重连凭证）
+#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WolRelayPeer {
+    #[n(0)]
+    pub code: u32,
+    #[cbor(n(1), with = "minicbor::bytes")]
+    pub resume: ResumeToken,
 }
 
 /// 重连凭证（见模块说明）。对客户端来说是不透明的，原样带回即可
@@ -228,6 +251,22 @@ pub enum ServerMsg {
     Rekeyed {
         #[cbor(n(0), with = "minicbor::bytes")]
         secret: [u8; 16],
+    },
+    /// 请在线被控端在本机局域网内广播 Wake-on-LAN 魔术包（来自已认证控制端的跨网唤醒请求）
+    #[n(6)]
+    WakeLan {
+        #[cbor(n(0), with = "minicbor::bytes")]
+        mac: [u8; 6],
+        #[n(1)]
+        from: String,
+    },
+    /// 对 [`ClientMsg::WakeRelay`] 的应答：`forwarded` 是本次实际已通知代发的在线可信节点数
+    #[n(7)]
+    WakeRelayResult {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        forwarded: u16,
     },
 }
 

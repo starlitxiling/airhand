@@ -61,6 +61,7 @@
     <string name="wol_wake">Wake (WOL)</string>
     <string name="wol_waking">Waking…</string>
     <string name="wol_sent">Wake packet sent to %1$s</string>
+    <string name="wol_sent_relayed">Wake packet sent to %1$s (+ relayed via %2$d online device(s))</string>
     <string name="wol_failed">Wake failed: %1$s</string>
     <string name="copy_code">Copy control code</string>
     <string name="device_delete_title">Remove device?</string>

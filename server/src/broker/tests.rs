@@ -2357,3 +2357,74 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
     assert!(frames > 100, "{frames}");
     drop(svc);
 }
+
+#[tokio::test]
+async fn wake_relay_forwards_only_to_hosts_with_valid_resume_token() {
+    use airhand_proto::signal::WolRelayPeer;
+
+    let (_broker, cfg) = start().await;
+    let (mut host_ok, id_ok) = register(&cfg, None).await;
+    let (mut host_bad, id_bad) = register(&cfg, None).await;
+    let mut ctrl = connect_signal(&cfg, Role::Controller, None).await.unwrap();
+
+    // 拿到 host_ok 的有效重连凭证
+    let grant = ask(&mut ctrl, 1, id_ok.code, None).await.unwrap();
+    assert!(matches!(next(&mut host_ok).await, ServerMsg::Incoming { .. }));
+
+    let target_mac = [0x80, 0xFA, 0x5B, 0x9D, 0x81, 0x80];
+    // 1) host_ok 用真凭证、host_bad 用伪造凭证：只转发给 host_ok，forwarded == 1
+    write_msg(
+        &mut ctrl.send,
+        &ClientMsg::WakeRelay {
+            req_id: 2,
+            mac: target_mac,
+            relays: vec![
+                WolRelayPeer {
+                    code: id_ok.code,
+                    resume: grant.resume,
+                },
+                WolRelayPeer {
+                    code: id_bad.code,
+                    resume: [0xAB; 16],
+                },
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    match next(&mut ctrl).await {
+        ServerMsg::WakeRelayResult { req_id: 2, forwarded } => assert_eq!(forwarded, 1),
+        other => panic!("unexpected reply: {other:?}"),
+    }
+    match next(&mut host_ok).await {
+        ServerMsg::WakeLan { mac, .. } => assert_eq!(mac, target_mac),
+        other => panic!("host_ok expected WakeLan, got {other:?}"),
+    }
+    // host_bad 不应收到任何唤醒指令
+    let mut bad_buf = Vec::new();
+    let got_bad = timeout(
+        Duration::from_millis(120),
+        read_msg::<_, ServerMsg>(&mut host_bad.recv, airhand_proto::MAX_SIGNAL_MSG, &mut bad_buf),
+    )
+    .await;
+    assert!(got_bad.is_err(), "unauthenticated host must not receive WakeLan");
+
+    // 2) 非法多播 / 全零 MAC 直接拒绝
+    write_msg(
+        &mut ctrl.send,
+        &ClientMsg::WakeRelay {
+            req_id: 3,
+            mac: [0x01, 0x00, 0x5E, 0x00, 0x00, 0x01],
+            relays: vec![WolRelayPeer {
+                code: id_ok.code,
+                resume: grant.resume,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    match next(&mut ctrl).await {
+        ServerMsg::WakeRelayResult { req_id: 3, forwarded } => assert_eq!(forwarded, 0),
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}

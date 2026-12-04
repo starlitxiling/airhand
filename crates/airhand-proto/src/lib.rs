@@ -95,6 +95,58 @@ pub fn parse_pairing(input: &str) -> Option<String> {
     (digits.len() == PAIRING_DIGITS).then_some(digits)
 }
 
+/// 校验 6 字节 MAC 是否为合法单播物理地址：拒绝全零、广播以及多播位（`(mac[0] & 1) != 0`）。
+pub fn is_valid_unicast_mac(mac: [u8; 6]) -> bool {
+    mac != [0u8; 6] && mac != [0xFFu8; 6] && (mac[0] & 1) == 0
+}
+
+/// 将 6 字节 MAC 格式化为大写冒号分隔格式（`AA:BB:CC:DD:EE:FF`）。
+pub fn format_mac(m: [u8; 6]) -> String {
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        m[0], m[1], m[2], m[3], m[4], m[5]
+    )
+}
+
+/// 解析 MAC 地址为 6 字节单播物理地址（支持 `AA:BB:CC:DD:EE:FF`、`AA-BB-CC-DD-EE-FF`、`AABB.CCDD.EEFF` 和 12 位十六进制）。
+pub fn parse_mac(input: &str) -> Option<[u8; 6]> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hex: String = if trimmed.contains(':') {
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        if parts.len() != 6 || parts.iter().any(|p| p.len() != 2) {
+            return None;
+        }
+        parts.concat()
+    } else if trimmed.contains('-') {
+        let parts: Vec<&str> = trimmed.split('-').collect();
+        if parts.len() != 6 || parts.iter().any(|p| p.len() != 2) {
+            return None;
+        }
+        parts.concat()
+    } else if trimmed.contains('.') {
+        let parts: Vec<&str> = trimmed.split('.').collect();
+        if parts.len() != 3 || parts.iter().any(|p| p.len() != 4) {
+            return None;
+        }
+        parts.concat()
+    } else if trimmed.len() == 12 {
+        trimmed.to_owned()
+    } else {
+        return None;
+    };
+    if hex.len() != 12 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    is_valid_unicast_mac(out).then_some(out)
+}
+
 fn digits_of(input: &str) -> Option<String> {
     let digits: String = input
         .chars()
@@ -118,5 +170,20 @@ mod tests {
         assert_eq!(parse_pairing("012 345").as_deref(), Some("012345"));
         assert_eq!(parse_pairing("01234"), None);
         assert_eq!(parse_pairing("01234x"), None);
+        assert_eq!(
+            parse_mac("80:fa:5b:9d:81:80"),
+            Some([0x80, 0xFA, 0x5B, 0x9D, 0x81, 0x80])
+        );
+        assert_eq!(
+            parse_mac("80-FA-5B-9D-81-80"),
+            Some([0x80, 0xFA, 0x5B, 0x9D, 0x81, 0x80])
+        );
+        assert_eq!(parse_mac("00:00:00:00:00:00"), None);
+        assert_eq!(parse_mac("ff:ff:ff:ff:ff:ff"), None);
+        assert_eq!(parse_mac("01:00:5e:00:00:01"), None);
+        assert_eq!(
+            format_mac([0x80, 0xFA, 0x5B, 0x9D, 0x81, 0x80]),
+            "80:FA:5B:9D:81:80"
+        );
     }
 }

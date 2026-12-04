@@ -410,6 +410,44 @@ jobs:
           path: android/app/build/outputs/apk/release/Airhand_*_arm64-v8a.apk
           if-no-files-found: error
 
+  build-server-linux-x64:
+    name: Build Relay Server Linux x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Setup Rust stable (x86_64-unknown-linux-musl)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: server-musl
+
+      - name: Run protocol, link, and server tests
+        run: cargo test -p airhand-proto -p airhand-link -p airhand-server
+
+      - name: Build static Linux x86_64 airhand-server
+        run: |
+          cargo build --release -p airhand-server --target x86_64-unknown-linux-musl
+          strip target/x86_64-unknown-linux-musl/release/airhand-server
+          ls -lh target/x86_64-unknown-linux-musl/release/airhand-server
+
+      - name: Upload Linux server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: airhand-server-linux-x64
+          path: target/x86_64-unknown-linux-musl/release/airhand-server
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
     needs:
