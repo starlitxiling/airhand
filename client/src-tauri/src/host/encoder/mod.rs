@@ -190,6 +190,21 @@ pub fn available_codecs() -> Vec<Codec> {
         .clone()
 }
 
+/// 被控端硬件编码器是否支持 HEVC 4:4:4 全色度模式
+pub fn supports_chroma_444() -> bool {
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let ok = vt::has_hardware_444();
+        #[cfg(windows)]
+        let ok = mf::has_hardware_444();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let ok = false;
+        info!(chroma_444 = ok, "hardware 4:4:4 support");
+        ok
+    })
+}
+
 #[cfg(windows)]
 fn has_hardware(codec: Codec) -> bool {
     mf::has_hardware(codec)
@@ -206,9 +221,12 @@ fn hardware_encoder(
     (w, h): (u32, u32),
     fps: u8,
     kbps: u32,
+    chroma_444: bool,
     gpu: Option<&GpuFrame>,
 ) -> Result<Box<dyn VideoEncoder>> {
-    Ok(Box::new(mf::MfEncoder::new(codec, w, h, fps, kbps, gpu)?))
+    Ok(Box::new(mf::MfEncoder::new(
+        codec, w, h, fps, kbps, chroma_444, gpu,
+    )?))
 }
 
 #[cfg(target_os = "macos")]
@@ -217,9 +235,12 @@ fn hardware_encoder(
     (w, h): (u32, u32),
     fps: u8,
     kbps: u32,
+    chroma_444: bool,
     gpu: Option<&GpuFrame>,
 ) -> Result<Box<dyn VideoEncoder>> {
-    Ok(Box::new(vt::VtEncoder::new(codec, w, h, fps, kbps, gpu)?))
+    Ok(Box::new(vt::VtEncoder::new(
+        codec, w, h, fps, kbps, chroma_444, gpu,
+    )?))
 }
 
 /// 缩放 + 编码。持有可复用的缩放缓冲区。
@@ -233,6 +254,7 @@ pub struct Encoder {
     fps: u8,
     max_short: u16,
     codec: Codec,
+    chroma_444: bool,
     /// 创建时画面来自哪一路 GPU 采集（[`GpuFrame::source`]）。采集重新打开了就重建：
     /// GPU 零拷贝的编码器只能处理创建时那个设备上的画面，内存里的编码器也趁这个机会试试 GPU 零拷贝
     source: Option<u64>,
@@ -269,12 +291,19 @@ impl Encoder {
                 if codec != Codec::H264 && !available_codecs().contains(&codec) {
                     continue;
                 }
-                match hardware_encoder(codec, (w, h), s.fps, kbps, gpu) {
-                    Ok(e) => {
-                        inner = Some(e);
-                        break;
+                let want_444 = s.chroma_444 && codec == Codec::H265;
+                let attempts: &[bool] = if want_444 { &[true, false] } else { &[false] };
+                for &c444 in attempts {
+                    match hardware_encoder(codec, (w, h), s.fps, kbps, c444, gpu) {
+                        Ok(e) => {
+                            inner = Some(e);
+                            break;
+                        }
+                        Err(e) => warn!(?codec, chroma_444 = c444, "hardware encoder unavailable: {e:#}"),
                     }
-                    Err(e) => warn!(?codec, "hardware encoder unavailable: {e:#}"),
+                }
+                if inner.is_some() {
+                    break;
                 }
             }
         }
@@ -299,6 +328,7 @@ impl Encoder {
             fps: s.fps,
             max_short: s.max_short,
             codec: s.codec,
+            chroma_444: s.chroma_444,
             source: frame.gpu.as_ref().map(GpuFrame::source),
             gpu,
         })
@@ -312,6 +342,7 @@ impl Encoder {
             && self.fps == s.fps
             && self.max_short == s.max_short
             && self.codec == s.codec
+            && self.chroma_444 == s.chroma_444
     }
 
     pub fn info(&self) -> &EncoderInfo {

@@ -91,6 +91,7 @@ export interface EncoderState {
   hardware: boolean;
   width: number;
   height: number;
+  chroma444?: boolean;
 }
 
 const BACKGROUND_FPS = 5;
@@ -167,6 +168,8 @@ export class RemoteSession {
   /** 同时看对方所有的显示器（用户开关，默认只看一个） */
   allDisplays = false;
   hostCodecs: Codec[] = ["h264"];
+  /** 被控端硬件编码器是否支持 HEVC 4:4:4 全色度模式 */
+  hostChroma444 = false;
   /** 对方报告的平台（hello 之前为 null，这时按 hostOs 猜） */
   hostPlatform: Platform | null = null;
   /** 对方支持的系统操作（手机的返回、主页……）；电脑为空 */
@@ -211,6 +214,11 @@ export class RemoteSession {
   /** 音画同步统计（约每秒更新） */
   syncStats: AvSyncStats = { skewMs: null, videoDelayMs: 0, extraMs: 0 };
   retries = 0;
+  /** 会话已进入 live 且首帧画面已渲染稳定（用于连接遮罩平滑淡出，掩盖初始建流/切分辨率闪烁） */
+  videoReady = false;
+  private revealTimer: number | undefined;
+  private renegotiating = false;
+  private lastSentSettings: QualitySettings | null = null;
   /** 这个标签里连上过：之后重连凭证作废了（对方断开过所有控制端）就不再自动重连，见 connect */
   private connectedOnce = false;
 
@@ -373,7 +381,9 @@ export class RemoteSession {
       cursor: (pkt) => this.onCursor(pkt),
       undecodable: (codec) => this.onUndecodable(codec),
       recovered: () => {
-        if (this.notice?.kind === "h264Undecodable") { this.notice = null; this.emit(); }
+        const hadNotice = this.notice?.kind === "h264Undecodable";
+        if (hadNotice) this.notice = null;
+        this.onVideoFrameReady(hadNotice);
       },
       stats: (decodeMs, sync) => {
         this.decodeMs = decodeMs;
@@ -469,6 +479,11 @@ export class RemoteSession {
       if (this.attempt.accepts(gen)) this.onEvent(ev);
     };
     this.hostPlatform = null;
+    this.hostChroma444 = false;
+    this.videoReady = false;
+    this.renegotiating = false;
+    clearTimeout(this.revealTimer);
+    this.revealTimer = undefined;
     // 光标的槽位是被控端为一个会话分配的：新的会话从头开始
     this.cursorSlots.clear();
     // 在连接之前清掉旧提示：被控端紧跟在 Hello 后面发的提示可能比 connect 的返回值先到
@@ -491,6 +506,7 @@ export class RemoteSession {
     // 开始时的画质、要不要声音、看哪几个显示器在端到端握手里就告诉对方：它一开始就按这个建编码器，
     // 不用先建一个默认的再重建（重连时知道对方有哪些显示器；第一次连时不知道，对方先看主显示器）
     const sent = this.effectiveSettings();
+    this.lastSentSettings = sent;
     const audio = this.audioEnabled && this.foreground;
     const view = this.wantedView();
     this.placeCanvases(view.map((v) => v.display));
@@ -591,6 +607,11 @@ export class RemoteSession {
   private scheduleRetry(reason: Problem | null) {
     if (this.disposed) return;
     this.sid = null;
+    this.videoReady = false;
+    this.renegotiating = false;
+    this.lastSentSettings = null;
+    clearTimeout(this.revealTimer);
+    this.revealTimer = undefined;
     this.privacyState = null;
     this.privacyDetail = null;
     this.autoPrivacyApplied = false;
@@ -680,6 +701,11 @@ export class RemoteSession {
     this.input.dispose();
     this.view.dispose();
     clearTimeout(this.viewTimer);
+    clearTimeout(this.revealTimer);
+    this.revealTimer = undefined;
+    this.videoReady = false;
+    this.renegotiating = false;
+    this.lastSentSettings = null;
     if (this.sid !== null) this.command({ cmd: "disconnect", sid: this.sid });
     this.sid = null;
     this.privacyState = null;
@@ -727,10 +753,14 @@ export class RemoteSession {
         this.maxStreams = Math.max(1, ev.maxStreams ?? 1);
         this.setShown(ev.displays, ev.current, ev.shown);
         this.hostCodecs = ev.codecs;
+        this.hostChroma444 = Boolean(ev.chroma444);
+        this.renegotiating = false;
         this.fitCodec();
+        if (this.settings.chroma444 && this.canChroma444) this.pushSettings();
         this.layout();
         this.updateView();
         this.syncLockOnDisconnect();
+        this.armRevealFallback();
         break;
       case "displays":
         this.setShown(ev.displays, ev.current, ev.shown);
@@ -756,7 +786,14 @@ export class RemoteSession {
       case "encoder":
         // 工具栏、画质面板显示的是第 0 路画面的编码器（各路的画质设置一样）
         if ((ev.stream ?? 0) !== 0) return;
-        this.encoder = { codec: ev.codec, name: ev.name, hardware: ev.hardware, width: ev.width, height: ev.height };
+        this.encoder = {
+          codec: ev.codec,
+          name: ev.name,
+          hardware: ev.hardware,
+          width: ev.width,
+          height: ev.height,
+          chroma444: Boolean(ev.chroma444),
+        };
         break;
       case "mic":
         this.micState = ev.state;
@@ -863,6 +900,13 @@ export class RemoteSession {
     if (codec === "h264") {
       this.notice = { kind: "h264Undecodable" };
       this.emit();
+      return;
+    }
+    // 开启真彩 4:4:4 时若本机实际解不动 HEVC 4:4:4，先安全回退到标准 HEVC 4:2:0 再考虑降级 H.264
+    if (codec === "h265" && this.settings.chroma444) {
+      console.warn("can't decode HEVC 4:4:4 here, falling back to 4:2:0");
+      store.setChroma444Decoder(false);
+      this.updateSettings({ ...this.settings, chroma444: false });
       return;
     }
     const decoders = store.get().decoders.filter((c) => c !== codec);
@@ -1064,7 +1108,7 @@ export class RemoteSession {
     if (!host) return false;
     const dpr = devicePixelRatio || 1;
     const r = host.getBoundingClientRect();
-    if (r.width > 0 && r.height > 0) this.viewport = { w: Math.floor(r.width * dpr), h: Math.floor(r.height * dpr) };
+    if (r.width > 0 && r.height > 0) this.viewport = { w: Math.round(r.width * dpr), h: Math.round(r.height * dpr) };
     // 画面的显示区域（设备像素；原始大小显示时不按窗口缩放）
     const area = this.nativeScale ? null : this.viewport;
     const enhance = this.enhanceLevel;
@@ -1307,7 +1351,15 @@ export class RemoteSession {
     const main = ds.map((_, k) => k).filter((k) => !this.homeOf(ds[k]));
     const infos = main.map((k) => this.displays[ds[k]]);
     if (vp && !this.nativeScale && infos.length === 1) {
-      limits[main[0]] = viewMaxShort(infos[0].width, infos[0].height, vp.w, vp.h);
+      const d = infos[0];
+      const ratio = d.width > 0 && d.height > 0 ? Math.min(vp.w / d.width, vp.h / d.height) : 1;
+      // 仅在显示区域已接近被控端原生分辨率时保持源分辨率（如 4K 全屏差 1~2px 造成 3838×2158，
+      // 或 4K 屏窗口模式留出标题栏/工具栏占比 >= 88%）；在 2.5K/1440p 屏幕上仍按实际视口匹配，
+      // 避免为超出屏幕的 4K 像素付出翻倍的硬件编码耗时与网络带宽
+      limits[main[0]] =
+        ratio >= 0.985 || (this.settings.maxShort === 0 && ratio >= 0.88)
+          ? 0
+          : viewMaxShort(d.width, d.height, vp.w, vp.h);
     } else if (vp && !this.nativeScale && infos.length > 1) {
       const tileMode: LayoutTileMode =
         this.interactive && this.allDisplays && this.allDisplaysFit === "panHeight" ? "fitHeight" : "fit";
@@ -1627,8 +1679,10 @@ export class RemoteSession {
   }
 
   updateSettings(s: QualitySettings) {
+    const prevMaxShort = this.settings.maxShort;
     this.settings = s;
     this.pushSettings();
+    if (prevMaxShort !== s.maxShort) this.updateView(true);
     this.emit();
     this.onSettingsChange?.(this);
   }
@@ -1643,6 +1697,12 @@ export class RemoteSession {
     this.updateSettings({ ...this.settings, codec: bestCodec(decoders, this.hostCodecs) });
   }
 
+  /** 双方是否都支持 HEVC 4:4:4 全色度真彩模式 */
+  get canChroma444(): boolean {
+    const st = store.get();
+    return this.hostChroma444 && Boolean(st.chroma444Decoder) && codecUsable("h265", st.decoders, this.hostCodecs);
+  }
+
   /**
    * 实际发给被控端的画质：不可见时降帧率（有弹出窗口时不算不可见：那里还看着）。分辨率不超过画面的显示区域另外按每一路说（view 命令，见 updateView），
    * 对方和这里的短边上限取较严的
@@ -1653,13 +1713,52 @@ export class RemoteSession {
     // 不算画质：保存的画质里就算带着也不用
     delete s.drawCursor;
     if (this.input.mode === "game") s.drawCursor = true;
+    // 仅在双方均支持 HEVC 4:4:4 且当前为 HEVC 时下发 chroma444，避免老版本或不支持设备误请求
+    if (s.chroma444 && (s.codec !== "h265" || !this.canChroma444)) {
+      delete s.chroma444;
+    }
     if (!this.visible && !this.popouts.size) s.fps = Math.min(s.fps, BACKGROUND_FPS);
     return s;
   }
 
+  /** 兜底揭示定时器：若远端无显示器或缺少录屏权限一直不出帧，1.6s 后仍撤下准备遮罩以展示提示横幅 */
+  private armRevealFallback() {
+    if (this.videoReady) return;
+    clearTimeout(this.revealTimer);
+    this.revealTimer = window.setTimeout(() => {
+      this.revealTimer = undefined;
+      if (this.disposed || this.state !== "live" || this.videoReady) return;
+      this.videoReady = true;
+      this.renegotiating = false;
+      this.emit();
+    }, 1600);
+  }
+
+  /** 首帧解码绘制完成：短暂停留吸收首次编码/分辨率切换（若有），随后平滑淡出连接遮罩 */
+  private onVideoFrameReady(forceEmit = false) {
+    if (this.videoReady) {
+      if (forceEmit) this.emit();
+      return;
+    }
+    const delay = this.renegotiating ? 220 : 60;
+    this.renegotiating = false;
+    clearTimeout(this.revealTimer);
+    this.revealTimer = window.setTimeout(() => {
+      this.revealTimer = undefined;
+      if (this.disposed || this.state !== "live" || this.videoReady) return;
+      this.videoReady = true;
+      this.emit();
+    }, delay);
+    if (forceEmit) this.emit();
+  }
+
   private pushSettings() {
     if (this.sid === null) return;
-    this.command({ cmd: "settings", sid: this.sid, settings: this.effectiveSettings() });
+    const eff = this.effectiveSettings();
+    if (this.lastSentSettings && sameQuality(eff, this.lastSentSettings)) return;
+    this.lastSentSettings = eff;
+    if (!this.videoReady) this.renegotiating = true;
+    this.command({ cmd: "settings", sid: this.sid, settings: eff });
   }
 
   /** 只看对方的第 index 个显示器（它在单独的窗口里的话先放回来） */
@@ -2074,7 +2173,8 @@ function sameTileRects(a: TileRect[], b: TileRect[]): boolean {
 function sameQuality(a: QualitySettings, b: QualitySettings): boolean {
   return a.fps === b.fps && a.bitrateKbps === b.bitrateKbps && a.maxShort === b.maxShort
     && a.adaptive === b.adaptive && a.codec === b.codec
-    && !!a.drawCursor === !!b.drawCursor;
+    && !!a.drawCursor === !!b.drawCursor
+    && !!a.chroma444 === !!b.chroma444;
 }
 
 const shortcutSessions = new Set<RemoteSession>();

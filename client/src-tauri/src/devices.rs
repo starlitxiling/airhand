@@ -228,6 +228,7 @@ fn quality_from(item: &Item) -> Option<QualitySettings> {
         codec,
         // 画不画光标跟着鼠标模式走（上面的 `mouse`），不算画质
         draw_cursor: false,
+        chroma_444: t.get("chroma_444").and_then(Item::as_bool).unwrap_or(false),
     })
 }
 
@@ -297,6 +298,9 @@ pub fn to_table(d: &Device) -> Option<Table> {
         it.insert("max_short", i64::from(q.max_short).into());
         it.insert("adaptive", q.adaptive.into());
         it.insert("codec", q.codec.or_h264().name().unwrap_or("h264").into());
+        if q.chroma_444 {
+            it.insert("chroma_444", true.into());
+        }
         t["quality"] = toml_edit::value(it);
     }
     if let Some(m) = d.mouse.as_deref().and_then(mouse_mode) {
@@ -412,6 +416,7 @@ mod tests {
                 adaptive: true,
                 codec: Codec::H265,
                 draw_cursor: false,
+                chroma_444: true,
             }),
             mouse: Some("game".into()),
             swap_ctrl_command: Some(true),

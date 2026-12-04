@@ -447,6 +447,10 @@ pub struct EncoderInfo {
     #[cbor(n(5), skip_if = "is_zero")]
     #[serde(default, skip_serializing_if = "is_zero")]
     pub stream: u8,
+    /// 是否正在使用 4:4:4 全色度编码（false 时省略，向后兼容旧版本）
+    #[cbor(n(6), skip_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub chroma_444: bool,
 }
 
 #[derive(Encode, Decode, Debug, Clone)]
@@ -485,6 +489,9 @@ pub struct HostHello {
     /// 被控端主物理网卡的 MAC 地址（如 `"AA:BB:CC:DD:EE:FF"`，优先有线以太网），供控制端自动保存用于 WOL 唤醒
     #[cbor(n(11), default)]
     pub mac: Option<String>,
+    /// 被控端硬件编码器是否支持 HEVC 4:4:4 全色度编码
+    #[cbor(n(12), skip_if = "is_false")]
+    pub chroma_444: bool,
 }
 
 impl HostHello {
@@ -855,6 +862,10 @@ pub struct QualitySettings {
     #[cbor(n(5), skip_if = "is_false")]
     #[serde(default)]
     pub draw_cursor: bool,
+    /// 是否请求 4:4:4 全色度（真彩）编码（仅 HEVC 硬件支持时生效，不支持自动回退 4:2:0）
+    #[cbor(n(6), skip_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub chroma_444: bool,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -870,6 +881,7 @@ impl Default for QualitySettings {
             adaptive: true,
             codec: Codec::H264,
             draw_cursor: false,
+            chroma_444: false,
         }
     }
 }
@@ -1139,6 +1151,7 @@ mod tests {
             shown: vec![0],
             streams: 9,
             mac: Some("AA:BB:CC:DD:EE:FF".into()),
+            chroma_444: true,
         };
         let back: HostHello = minicbor::decode(&minicbor::to_vec(&hello).unwrap()).unwrap();
         assert_eq!(back.codecs, hello.codecs);
@@ -1292,6 +1305,7 @@ mod tests {
             adaptive: true,
             codec: Codec::AV1,
             draw_cursor: true,
+            chroma_444: false,
         };
         assert_eq!(
             serde_json::to_value(q).unwrap(),

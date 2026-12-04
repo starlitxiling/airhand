@@ -32,9 +32,9 @@ use super::encoder::{Encoder, LtrControl};
 use super::pace::Pacer;
 
 /// 画面停下来之后，同一帧最多再编这么多次
-const REFINE_FRAMES: u8 = 8;
-/// 画面静止这么久之后才开始补：画面还在连续变化（打字、播放）时不和新画面抢编码器
-const REFINE_AFTER: Duration = Duration::from_millis(200);
+const REFINE_FRAMES: u8 = 6;
+/// 画面静止这么久之后才开始补：画面还在连续变化（滚屏、打字）时不和新画面抢编码器与带宽
+const REFINE_AFTER: Duration = Duration::from_millis(150);
 /// 补的这一帧不到这么大，说明已经没什么可补的了
 const REFINE_DONE_BYTES: usize = 512;
 
@@ -178,7 +178,13 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
     let mut ver = ctrl.settings_ver.load(Ordering::Acquire);
     // 控制端的游戏模式要光标画进画面：读带光标的那一路（见 capture 的"带光标的画面"）
     let mut draw = settings.draw_cursor;
-    let mut sub = capture::subscribe(screen, settings.fps, settings.max_short, draw);
+    let want_cap_444 = |s: &QualitySettings| {
+        s.chroma_444
+            && s.codec == airhand_proto::session::Codec::H265
+            && super::encoder::supports_chroma_444()
+    };
+    let mut cap_444 = want_cap_444(&settings);
+    let mut sub = capture::subscribe(screen, settings.fps, settings.max_short, draw, cap_444);
     let mut enc: Option<Encoder> = None;
     // 硬件编码器连续失败时改用软件编码；GPU 零拷贝连续失败时硬件编码器改用内存里的画面
     let mut hw_failures = 0u32;
@@ -207,21 +213,25 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
             ver = v;
             let prev_short = settings.max_short;
             settings = *ctrl.settings.lock().unwrap();
-            // 只有 macOS 在采集时缩放，其余平台改分辨率不用换采集
-            let resized = cfg!(target_os = "macos") && settings.max_short != prev_short;
+            // 只有 macOS 在采集时缩放或切换 4:4:4 BGRA / 420f，其余平台改分辨率/色度不用换采集
+            let next_cap_444 = want_cap_444(&settings);
+            let resized = cfg!(target_os = "macos")
+                && (settings.max_short != prev_short || next_cap_444 != cap_444);
             if resized || settings.draw_cursor != draw {
                 // 换一路采集：旧的画面不再用，等新的一路的第一帧（采集一开始就会给）；光标状态重新发。
                 // 只是要不要光标变了：画面只差一个光标，接着编增量帧，不用关键帧
                 info!(
                     max_short = settings.max_short,
                     draw = settings.draw_cursor,
+                    chroma_444 = next_cap_444,
                     "switching the capture"
                 );
                 if resized {
                     ctrl.force_key.store(true, Ordering::Release);
                 }
                 draw = settings.draw_cursor;
-                sub = capture::subscribe(screen, settings.fps, settings.max_short, draw);
+                cap_444 = next_cap_444;
+                sub = capture::subscribe(screen, settings.fps, settings.max_short, draw, cap_444);
                 (frame_seq, cursor_seq, shape_seq) = (0, 0, 0);
                 last_frame = None;
                 refine_left = 0;

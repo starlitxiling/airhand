@@ -2037,10 +2037,19 @@ kbd {
   inset: 0;
   display: grid;
   place-items: center;
-  background: rgba(5, 6, 10, 0.5);
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
+  background: rgba(5, 6, 10, 0.56);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
   z-index: 2;
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 220ms ease-out, visibility 0s linear 0s;
+}
+.stage-overlay.revealed {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 220ms ease-out, visibility 0s linear 220ms;
 }
 .overlay-card {
   min-width: 300px;

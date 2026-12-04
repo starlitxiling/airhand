@@ -22,10 +22,12 @@ use objc2_core_graphics::{
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
-    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
-    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane,
+    CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
+    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_screen_capture_kit::{SCFrameStatus, SCStreamConfiguration, SCStreamOutputType};
@@ -72,27 +74,51 @@ impl GpuFrame {
         )
     }
 
-    /// 转成 BGRA 读进内存（软件编码时用）
+    pub fn is_bgra(&self) -> bool {
+        CVPixelBufferGetPixelFormatType(&self.buffer) == kCVPixelFormatType_32BGRA
+    }
+
+    /// 转成 BGRA 读进内存（软件编码或 CPU 回退时用）
     pub(super) fn read_pixels(&self, out: &mut [u8]) -> Result<()> {
         let pb = &*self.buffer;
+        let fmt = CVPixelBufferGetPixelFormatType(pb);
         let ro = CVPixelBufferLockFlags::ReadOnly;
         if unsafe { CVPixelBufferLockBaseAddress(pb, ro) } != 0 {
             bail!("can't lock the frame");
         }
-        let plane = |i: usize| {
-            let p = CVPixelBufferGetBaseAddressOfPlane(pb, i) as *const u8;
-            let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, i);
-            let rows = CVPixelBufferGetHeightOfPlane(pb, i);
-            (!p.is_null()).then(|| {
-                (
-                    unsafe { std::slice::from_raw_parts(p, stride * rows) },
-                    stride,
-                )
-            })
-        };
-        let r = match (plane(0), plane(1)) {
-            (Some(y), Some(uv)) => super::nv12_to_bgra(self.size(), y, uv, &mut Vec::new(), out),
-            _ => Err(anyhow!("the frame has no pixel data")),
+        let r = if fmt == kCVPixelFormatType_32BGRA {
+            let (w, h) = self.size();
+            let stride = CVPixelBufferGetBytesPerRow(pb);
+            let p = CVPixelBufferGetBaseAddress(pb) as *const u8;
+            let row_bytes = w as usize * 4;
+            if p.is_null() || stride < row_bytes || out.len() < row_bytes * h as usize {
+                Err(anyhow!("unexpected BGRA pixel buffer layout"))
+            } else {
+                let src = unsafe { std::slice::from_raw_parts(p, stride * h as usize) };
+                for (dst_row, src_row) in out.chunks_exact_mut(row_bytes).zip(src.chunks(stride)) {
+                    dst_row.copy_from_slice(&src_row[..row_bytes]);
+                }
+                Ok(())
+            }
+        } else {
+            let plane = |i: usize| {
+                let p = CVPixelBufferGetBaseAddressOfPlane(pb, i) as *const u8;
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, i);
+                let rows = CVPixelBufferGetHeightOfPlane(pb, i);
+                (!p.is_null()).then(|| {
+                    (
+                        unsafe { std::slice::from_raw_parts(p, stride * rows) },
+                        stride,
+                    )
+                })
+            };
+            let full_range = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+            match (plane(0), plane(1)) {
+                (Some(y), Some(uv)) => {
+                    super::nv12_to_bgra(self.size(), y, uv, full_range, &mut Vec::new(), out)
+                }
+                _ => Err(anyhow!("the frame has no pixel data")),
+            }
         };
         unsafe { CVPixelBufferUnlockBaseAddress(pb, ro) };
         r
@@ -126,6 +152,8 @@ pub struct SckCapturer {
     layout_checked: Instant,
     /// 系统把光标画进了采集到的画面里（要带光标的画面的订阅者单独一路，见 `super` 的"带光标的画面"）
     shows_cursor: bool,
+    /// 期望的像素格式（`32BGRA` 用于 HEVC 4:4:4，`420f` 全范围用于 4:2:0）
+    pixel_format: u32,
 }
 
 fn frame_interval(fps: u8) -> CMTime {
@@ -134,16 +162,30 @@ fn frame_interval(fps: u8) -> CMTime {
 
 impl SckCapturer {
     /// `shows_cursor`：让系统把光标画进画面里（给要带光标的画面的订阅者）
-    pub fn open(index: u8, fps: u8, max_short: u16, shows_cursor: bool) -> Result<Self> {
+    /// `chroma_444`：为真时直接采集 32-bit BGRA，零拷贝送入 HEVC Main 4:4:4 硬件编码器；否则采集全范围 NV12（420f）
+    pub fn open(
+        index: u8,
+        fps: u8,
+        max_short: u16,
+        shows_cursor: bool,
+        chroma_444: bool,
+    ) -> Result<Self> {
         macos::check_screen_permission()?;
         let display = macos::display(index)?;
         let (w, h) = crate::host::encoder::target_size(display.width, display.height, max_short);
+        let pixel_format = if chroma_444 {
+            kCVPixelFormatType_32BGRA
+        } else {
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        };
         let config = unsafe {
             let c = SCStreamConfiguration::new();
             c.setWidth(w as usize);
             c.setHeight(h as usize);
-            c.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-            c.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
+            c.setPixelFormat(pixel_format);
+            if !chroma_444 {
+                c.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
+            }
             c.setQueueDepth(QUEUE_DEPTH);
             // 编码尺寸取整到偶数，宽高比和显示器差不到一个像素：铺满，不留黑边（macOS 14 起才能设置）
             if objc2::available!(macos = 14.0) {
@@ -201,13 +243,19 @@ impl SckCapturer {
             cursor: CursorReader::default(),
             layout_checked: Instant::now(),
             shows_cursor,
+            pixel_format,
         })
     }
 
     fn frame(&self, sb: &CMSampleBuffer) -> Result<Arc<Frame>> {
         let pb = unsafe { sb.image_buffer() }.ok_or_else(|| anyhow!("the frame has no image"))?;
-        if CVPixelBufferGetPixelFormatType(&pb) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
-            bail!("unexpected pixel format from ScreenCaptureKit");
+        let fmt = CVPixelBufferGetPixelFormatType(&pb);
+        if fmt != self.pixel_format
+            && fmt != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            && fmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            && fmt != kCVPixelFormatType_32BGRA
+        {
+            bail!("unexpected pixel format from ScreenCaptureKit: 0x{fmt:08x}");
         }
         let gpu = GpuFrame {
             source: self.source,
@@ -408,7 +456,7 @@ mod tests {
             return;
         }
         for max_short in [0, 720] {
-            let mut cap = SckCapturer::open(0, 30, max_short, false).expect("打开采集");
+            let mut cap = SckCapturer::open(0, 30, max_short, false, false).expect("打开采集");
             let mut pool = FramePool::default();
             let started = Instant::now();
             let frame = loop {

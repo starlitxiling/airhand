@@ -162,13 +162,15 @@ impl Frame {
     }
 }
 
-/// NV12（BT.709 有限范围）→ 紧密排列的 BGRA（`out`）。`y`、`uv` 是两个平面，每行分别 `y_stride`、`uv_stride` 字节；
+/// NV12（BT.709，`full_range` 区分 0-255 全范围与 16-235 有限范围）→ 紧密排列的 BGRA（`out`）。
+/// `y`、`uv` 是两个平面，每行分别 `y_stride`、`uv_stride` 字节；
 /// `scratch` 暂存每行有填充的 UV 平面（yuvutils 0.8 的 NV12 转换只接受紧密排列的 UV，见 `encoder/vt.rs`）。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn nv12_to_bgra(
     (w, h): (u32, u32),
     (y, y_stride): (&[u8], usize),
     (uv, uv_stride): (&[u8], usize),
+    full_range: bool,
     scratch: &mut Vec<u8>,
     out: &mut [u8],
 ) -> Result<()> {
@@ -204,7 +206,11 @@ pub(crate) fn nv12_to_bgra(
         &img,
         out,
         w * 4,
-        YuvRange::Limited,
+        if full_range {
+            YuvRange::Full
+        } else {
+            YuvRange::Limited
+        },
         YuvStandardMatrix::Bt709,
         YuvConversionMode::Balanced,
     )
@@ -449,7 +455,7 @@ trait Capturer {
 }
 
 /// 哪个显示器、采集时的短边上限、系统画不画光标。后两项只影响 macOS，其余平台同一显示器共用一路采集
-type Key = (u8, u16, bool);
+type Key = (u8, u16, bool, bool);
 
 /// 一个订阅者要什么
 #[derive(Clone, Copy)]
@@ -520,13 +526,20 @@ static HUB: LazyLock<Mutex<Hub>> = LazyLock::new(Default::default);
 static NEXT_SUB: AtomicU64 = AtomicU64::new(1);
 
 /// 订阅显示器画面。若该显示器已在按同样的方式采集则直接复用。
-/// `max_short`：macOS 让系统按这个短边上限直接交付 NV12；其余平台由编码器缩放。
+/// `max_short`：macOS 让系统按这个短边上限直接交付画面；其余平台由编码器缩放。
 /// `draw`：要带光标的画面（见模块说明，读的时候给 [`FrameSlot::wait_change`] 和 [`FrameSlot::try_newer`] 也带上它）
-pub fn subscribe(index: u8, fps: u8, max_short: u16, draw: bool) -> Subscription {
+/// `chroma_444`：macOS 开启 4:4:4 时直接按 BGRA 采集（零拷贝送入 HEVC Main 4:4:4）；否则按全范围 NV12（420f）采集
+pub fn subscribe(
+    index: u8,
+    fps: u8,
+    max_short: u16,
+    draw: bool,
+    chroma_444: bool,
+) -> Subscription {
     let key = if cfg!(target_os = "macos") {
-        (index, max_short, draw)
+        (index, max_short, draw, chroma_444)
     } else {
-        (index, 0, false)
+        (index, 0, false, false)
     };
     let want = Want { fps, draw };
     let mut hub = HUB.lock().unwrap();
@@ -556,8 +569,11 @@ pub fn subscribe(index: u8, fps: u8, max_short: u16, draw: bool) -> Subscription
 const REPORT_AFTER: u32 = 4;
 
 fn capture_loop(shared: Arc<CaptureShared>) {
-    let (index, max_short, system_cursor) = shared.key;
-    info!(screen = index, max_short, system_cursor, "capture started");
+    let (index, max_short, system_cursor, chroma_444) = shared.key;
+    info!(
+        screen = index,
+        max_short, system_cursor, chroma_444, "capture started"
+    );
     raise_priority();
     // 采集线程整体使用物理像素坐标
     #[cfg(windows)]
@@ -575,7 +591,7 @@ fn capture_loop(shared: Arc<CaptureShared>) {
     while !shared.stop.load(Ordering::Acquire) {
         let c = match cap.as_mut() {
             Some(c) => c,
-            None => match open(index, shared.max_fps(), max_short, system_cursor) {
+            None => match open(index, shared.max_fps(), max_short, system_cursor, chroma_444) {
                 Ok(c) => {
                     failures = 0;
                     fps = shared.max_fps();
@@ -670,24 +686,48 @@ pub(crate) fn wire_detail(e: &anyhow::Error) -> String {
 
 /// `cursor`：让系统把光标画进采集到的画面里（macOS，见模块说明）；别的平台总是 false
 #[cfg(windows)]
-fn open(index: u8, _fps: u8, _max_short: u16, _cursor: bool) -> anyhow::Result<Box<dyn Capturer>> {
+fn open(
+    index: u8,
+    _fps: u8,
+    _max_short: u16,
+    _cursor: bool,
+    _chroma_444: bool,
+) -> anyhow::Result<Box<dyn Capturer>> {
     Ok(Box::new(dxgi::DxgiCapturer::open(index)?))
 }
 
 #[cfg(target_os = "linux")]
-fn open(index: u8, _fps: u8, _max_short: u16, _cursor: bool) -> anyhow::Result<Box<dyn Capturer>> {
+fn open(
+    index: u8,
+    _fps: u8,
+    _max_short: u16,
+    _cursor: bool,
+    _chroma_444: bool,
+) -> anyhow::Result<Box<dyn Capturer>> {
     Ok(Box::new(x11::X11Capturer::open(index)?))
 }
 
 #[cfg(target_os = "macos")]
-fn open(index: u8, fps: u8, max_short: u16, cursor: bool) -> anyhow::Result<Box<dyn Capturer>> {
+fn open(
+    index: u8,
+    fps: u8,
+    max_short: u16,
+    cursor: bool,
+    chroma_444: bool,
+) -> anyhow::Result<Box<dyn Capturer>> {
     Ok(Box::new(sck::SckCapturer::open(
-        index, fps, max_short, cursor,
+        index, fps, max_short, cursor, chroma_444,
     )?))
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn open(_index: u8, _fps: u8, _max_short: u16, _cursor: bool) -> anyhow::Result<Box<dyn Capturer>> {
+fn open(
+    _index: u8,
+    _fps: u8,
+    _max_short: u16,
+    _cursor: bool,
+    _chroma_444: bool,
+) -> anyhow::Result<Box<dyn Capturer>> {
     anyhow::bail!("screen capture isn't supported on this platform yet")
 }
 
@@ -766,6 +806,7 @@ mod tests {
             (w, h),
             (&tight_y, 6),
             (&tight_uv, 6),
+            false,
             &mut scratch,
             &mut want,
         )
@@ -775,7 +816,7 @@ mod tests {
             pad(&y_row, 64, h as usize),
             pad(&uv_row, 64, h as usize / 2),
         );
-        super::nv12_to_bgra((w, h), (&py, 64), (&puv, 64), &mut scratch, &mut got).unwrap();
+        super::nv12_to_bgra((w, h), (&py, 64), (&puv, 64), false, &mut scratch, &mut got).unwrap();
         assert_eq!(got, want);
         let px = |x: usize| &want[x * 4..x * 4 + 4];
         let near = |p: &[u8], bgr: [u8; 3]| p[..3].iter().zip(bgr).all(|(a, b)| a.abs_diff(b) <= 3);
@@ -783,8 +824,15 @@ mod tests {
         assert!(near(px(5), [255, 0, 0]), "blue: {:?}", px(5));
         // 平面太小：报错，不越界
         assert!(
-            super::nv12_to_bgra((w, h), (&py[..100], 64), (&puv, 64), &mut scratch, &mut got)
-                .is_err()
+            super::nv12_to_bgra(
+                (w, h),
+                (&py[..100], 64),
+                (&puv, 64),
+                false,
+                &mut scratch,
+                &mut got
+            )
+            .is_err()
         );
     }
 
@@ -797,7 +845,7 @@ mod tests {
     fn drawn_channel() {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
-        let raw = super::subscribe(0, 30, 1080, false);
+        let raw = super::subscribe(0, 30, 1080, false, false);
         let drawn = super::subscribe(0, 30, 720, true);
         assert!(Arc::ptr_eq(&raw.shared, &drawn.shared), "one capture");
         let (seq, _) = drawn

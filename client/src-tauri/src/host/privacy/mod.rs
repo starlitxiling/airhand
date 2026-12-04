@@ -461,11 +461,20 @@ impl PrivacyLease {
         std::mem::replace(&mut self.active, active)
     }
 
-    /// 正常结束会话时显式异步释放，避免阻塞 tokio worker 线程
+    /// 正常结束会话时显式异步释放，避免阻塞 tokio worker 线程；限时等待，防止异常阻塞拖慢断开清理
     pub async fn release(&mut self) {
         if self.set_active(false) {
             let id = self.session_id;
-            let _ = tokio::task::spawn_blocking(move || set(id, false)).await;
+            let handle = tokio::task::spawn_blocking(move || set(id, false));
+            if tokio::time::timeout(std::time::Duration::from_secs(3), handle)
+                .await
+                .is_err()
+            {
+                warn!(
+                    session_id = id,
+                    "privacy screen release timed out; continuing disconnect cleanup in background"
+                );
+            }
         }
     }
 }

@@ -229,6 +229,10 @@ pub trait SessionUi: Send + Sync + 'static {
 pub struct UiClosed;
 
 /// 发往控制台的会话事件（JSON，camelCase，以 `type` 区分）。
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(
     tag = "type",
@@ -254,6 +258,9 @@ pub enum SessionEvent {
         /// 被控端主物理网卡的 MAC 地址（如 `"AA:BB:CC:DD:EE:FF"`），用于控制端自动保存 WOL 唤醒目标
         #[serde(skip_serializing_if = "Option::is_none")]
         mac: Option<String>,
+        /// 被控端硬件编码器是否支持 HEVC 4:4:4 真彩模式
+        #[serde(default, skip_serializing_if = "is_false")]
+        chroma_444: bool,
     },
     /// 第 `stream` 路画面的编码器（重新）建好了
     Encoder {
@@ -263,6 +270,8 @@ pub enum SessionEvent {
         hardware: bool,
         width: u32,
         height: u32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        chroma_444: bool,
     },
     /// 显示器列表、看着哪几个显示器变了。`current`：第 0 路画面是哪个显示器（只看一个显示器的界面只管它）；
     /// `shown`：第 `i` 项是第 `i` 路画面的显示器（见 `airhand_proto::session` 的"多屏"）
@@ -646,6 +655,7 @@ pub(super) async fn run(
                         touch: h.touch,
                         actions: h.actions.into_iter().filter(|a| a.is_known()).collect(),
                         mac: h.mac,
+                        chroma_444: h.chroma_444,
                     });
                 }
                 HostMsg::Displays {
@@ -732,6 +742,7 @@ pub(super) async fn run(
                         hardware: e.hardware,
                         width: e.width,
                         height: e.height,
+                        chroma_444: e.chroma_444,
                     });
                 }
                 // 直连的候选地址：交给直连任务
@@ -1111,6 +1122,7 @@ mod tests {
             touch: true,
             actions: vec![SystemAction::Back, SystemAction::QuickSettings],
             mac: None,
+            chroma_444: false,
         };
         let v = serde_json::to_value(&h).unwrap();
         assert_eq!(v["platform"], json!("android"));
@@ -1132,6 +1144,7 @@ mod tests {
             touch: false,
             actions: vec![],
             mac: Some("AA:BB:CC:DD:EE:FF".into()),
+            chroma_444: true,
         };
         assert_eq!(
             serde_json::to_value(&h_with_mac).unwrap()["mac"],
@@ -1153,6 +1166,7 @@ mod tests {
             hardware: true,
             width: 1920,
             height: 1080,
+            chroma_444: false,
         };
         assert_eq!(
             serde_json::to_value(&e).unwrap(),

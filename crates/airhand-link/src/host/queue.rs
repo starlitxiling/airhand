@@ -294,6 +294,7 @@ mod tests {
             shown: vec![0],
             streams: 1,
             mac: None,
+            chroma_444: false,
         })
     }
 

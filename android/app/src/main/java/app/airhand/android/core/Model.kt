@@ -41,8 +41,8 @@ enum class Preset(val id: String, val fps: Int, val kbps: Int, val maxShort: Int
     SAVER("saver", 24, 1200, 720),
     BALANCED("balanced", 30, 4000, 1080),
     SMOOTH("smooth", 60, 8000, 1080),
-    HD("hd", 60, 16000, 1440),
-    NATIVE("native", 60, 30000, 0);
+    HD("hd", 60, 20000, 1440),
+    NATIVE("native", 60, 60000, 0);
 
     fun quality(codec: Codec) =
         Quality(fps, kbps, maxShort, true, codec)

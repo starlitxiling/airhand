@@ -16,7 +16,7 @@ fn main() {
         (Codec::H264, true, 0),
         (Codec::AV1, true, 0),
     ] {
-        let sub = capture::subscribe(0, 60, max_short, false);
+        let sub = capture::subscribe(0, 60, max_short, false, false);
         sub.slot()
             .wait_change(0, u64::MAX, Duration::from_secs(3), false);
         let (mut seq, mut f) = sub.slot().try_newer(0, false).expect("capture");

@@ -22,6 +22,16 @@ unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
     fn CGPreflightPostEventAccess() -> bool;
+    fn CGSessionCopyCurrentDictionary() -> *const c_void;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(boolean: *const c_void) -> u8;
+    fn CFRelease(cf: *const c_void);
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -178,6 +188,26 @@ pub fn screen_allowed() -> bool {
 /// 能否注入键盘和鼠标事件
 pub fn input_allowed() -> bool {
     unsafe { AXIsProcessTrusted() != 0 || CGPreflightPostEventAccess() }
+}
+
+/// 当前登录会话是否处于锁屏状态（`loginwindow` 覆盖在桌面之上）。
+///
+/// 锁屏期间避免触发会弹在 `loginwindow` 背后的 TCC 授权框（如 CoreAudio Process Tap），
+/// 否则系统弹窗不可见且会长时间阻塞调用线程。
+pub fn is_screen_locked() -> bool {
+    unsafe {
+        let dict = CGSessionCopyCurrentDictionary();
+        if dict.is_null() {
+            return false;
+        }
+        let key = CFString::from_static_str("CGSSessionScreenIsLocked");
+        let val = CFDictionaryGetValue(dict, CFRetained::as_ptr(&key).as_ptr().cast());
+        let locked = !val.is_null()
+            && CFGetTypeID(val) == CFBooleanGetTypeID()
+            && CFBooleanGetValue(val) != 0;
+        CFRelease(dict);
+        locked
+    }
 }
 
 /// 请求还没有授予的权限（系统弹出对话框）。每次运行只请求一次：
@@ -437,5 +467,11 @@ mod tests {
         // 有物理/虚拟显示器时唤醒后应当能枚举到至少一个活跃显示器
         println!("displays after wake: {}", list.len());
         drop(guard);
+    }
+
+    #[test]
+    fn screen_lock_query_does_not_panic() {
+        let locked = is_screen_locked();
+        println!("macOS screen locked: {locked}");
     }
 }

@@ -52,12 +52,15 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
   const t = useT();
   useSession(s);
   const decoders = useStore((st) => st.decoders);
+  const chroma444Decoder = useStore((st) => st.chroma444Decoder);
   const enhance = useStore((st) => st.enhance);
   const [draftKbps, setDraftKbps] = useState(s.settings.bitrateKbps);
   const timer = useRef<number | undefined>(undefined);
   const adaptiveId = useId();
+  const chroma444Id = useId();
   const cur = s.settings;
   const preset = matchPreset(cur);
+  const can444 = s.canChroma444 && chroma444Decoder;
 
   useEffect(() => setDraftKbps(cur.bitrateKbps), [cur.bitrateKbps]);
 
@@ -65,10 +68,15 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
   const codecOk = (c: Codec) => codecUsable(c, decoders, s.hostCodecs);
   // 高亮对方实际在用的格式（与工具栏一致）：请求的格式对方建不起来时会回退到 H.264
   const activeCodec = s.encoder?.codec ?? cur.codec;
+  const encoderName = s.encoder
+    ? s.encoder.chroma444
+      ? `${s.encoder.name} 4:4:4`
+      : s.encoder.name
+    : "";
   const encoderLine =
     s.encoder &&
     t("quality.encoder", {
-      name: s.encoder.name,
+      name: encoderName,
       kind: s.encoder.hardware ? t("quality.hardware") : t("quality.software"),
       size: `${s.encoder.width}×${s.encoder.height}`,
     });
@@ -84,7 +92,7 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
               key={p.id}
               className={preset === p.id ? "active" : ""}
               title={presetDesc(p.id)}
-              onClick={() => s.updateSettings(presetSettings(p.id, cur.codec))}
+              onClick={() => s.updateSettings(presetSettings(p.id, cur.codec, cur.chroma444))}
             >
               {presetName(p.id)}
             </button>
@@ -151,7 +159,7 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
                   key={c}
                   className={activeCodec === c ? "active" : ""}
                   disabled={!ok}
-                  onClick={() => apply({ codec: c })}
+                  onClick={() => apply(c === "h265" ? { codec: c } : { codec: c, chroma444: false })}
                   title={ok ? codecHint(c) : why}
                 >
                   {CODEC_LABEL[c]}
@@ -159,6 +167,22 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
               );
             })}
           </div>
+
+          <Label
+            text={t("quality.chroma444")}
+            hint={can444 ? t("quality.chroma444Hint") : t("quality.chroma444Unsupported")}
+            htmlFor={chroma444Id}
+          />
+          <input
+            id={chroma444Id}
+            type="checkbox"
+            className="switch"
+            disabled={!can444}
+            checked={can444 && Boolean(cur.chroma444) && activeCodec === "h265"}
+            onChange={(e) =>
+              apply(e.target.checked ? { codec: "h265", chroma444: true } : { chroma444: false })
+            }
+          />
 
           {/* 本机显示的偏好，不发给对方；所有连接通用（见 store.ts） */}
           <div className="qp-section">{t("quality.local")}</div>

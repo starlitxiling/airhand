@@ -49,6 +49,9 @@ impl Snapshot {
 pub(super) enum MuteError {
     #[cfg_attr(not(windows), allow(dead_code))]
     NeedsVirtualAudio,
+    /// macOS 锁屏状态下尚未确认系统录音 Tap 权限时延后启用，避免 TCC 弹窗被锁屏遮挡导致阻塞
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ScreenLocked,
     Failed(String),
 }
 
@@ -107,6 +110,12 @@ impl Coordinator {
                 self.wanted.remove(&session_id);
                 self.active = false;
                 self.state = HostMuteState::NeedsVirtualAudio;
+                self.detail = None;
+            }
+            Err(MuteError::ScreenLocked) => {
+                self.wanted.remove(&session_id);
+                self.active = false;
+                self.state = HostMuteState::Off;
                 self.detail = None;
             }
             Err(MuteError::Failed(detail)) => {
@@ -306,7 +315,16 @@ impl HostMuteLease {
     pub async fn release(&mut self) {
         if std::mem::take(&mut self.active) {
             let id = self.session_id;
-            let _ = tokio::task::spawn_blocking(move || set(id, false)).await;
+            let handle = tokio::task::spawn_blocking(move || set(id, false));
+            if tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+                .await
+                .is_err()
+            {
+                warn!(
+                    session = id,
+                    "host mute release timed out; continuing disconnect cleanup in background"
+                );
+            }
         }
     }
 }
@@ -361,5 +379,13 @@ mod tests {
         // Disabling resets cleanly to Off
         assert!(!c.begin_disable(3));
         assert_eq!(c.snapshot().state, HostMuteState::Off);
+
+        // ScreenLocked on macOS defers cleanly to Off without error detail or leaked lease
+        assert!(c.begin_enable(4));
+        let s = c.finish_enable(4, Err(MuteError::ScreenLocked));
+        assert_eq!(s.state, HostMuteState::Off);
+        assert_eq!(s.detail, None);
+        assert!(!c.active);
+        assert!(c.wanted.is_empty());
     }
 }

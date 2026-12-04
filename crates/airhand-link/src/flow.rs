@@ -506,8 +506,9 @@ struct Rate {
     hold: Option<Instant>,
     /// 这一轮排队（超过 [`QUEUE_HIGH_MS`] 到降回 [`QUEUE_LOW_MS`] 以下）里降了几次、上次看时排了多久
     episode: Option<(u32, f64)>,
-    /// 上次拥塞时量到的带宽（kbps）：估计值接近它时慢慢加
+    /// 上次拥塞时量到的带宽（kbps）：估计值接近它时慢慢加，连续通畅超过 60 秒后清除
     capacity: Option<f64>,
+    capacity_at: Option<Instant>,
     /// 最近报告的丢包率和报告的时刻（见模块说明的"丢包"）
     loss: Option<(f64, Instant)>,
     /// 上次因为丢包降码率的时刻
@@ -524,6 +525,7 @@ impl Rate {
             hold: None,
             episode: None,
             capacity: None,
+            capacity_at: None,
             loss: None,
             loss_cut: None,
         }
@@ -583,6 +585,7 @@ impl Rate {
             self.estimate = next.max(self.floor());
             if s.busy.is_some() {
                 self.capacity = s.busy;
+                self.capacity_at = Some(now);
             }
             let times = self.episode.map_or(0, |(t, _)| t);
             self.episode = Some((times + 1, s.standing));
@@ -597,14 +600,23 @@ impl Rate {
                 now.saturating_duration_since(t).as_secs_f64().min(0.2)
             });
             self.raised = Some(now);
-            if s.used.is_some_and(|u| u >= self.estimate * 0.5) && !self.lossy(now) {
+            // 连续 60 秒无拥塞：旧的瓶颈带宽记录作废，既避免一次偶发抖动永久卡死，也不在恒定带宽链路上反复冲撞拥塞
+            if self
+                .capacity_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(60))
+            {
+                self.capacity = None;
+                self.capacity_at = None;
+            }
+            if s.used.is_some_and(|u| u >= self.estimate * 0.35) && !self.lossy(now) {
                 let near = self.capacity.is_some_and(|c| self.estimate >= c * 0.9);
-                let per_sec = if near { 0.04 } else { 0.15 };
+                let per_sec = if near { 0.05 } else { 0.18 };
                 self.estimate =
-                    (self.estimate * (1.0 + per_sec * dt) + 100.0 * dt).min(self.target as f64);
+                    (self.estimate * (1.0 + per_sec * dt) + 120.0 * dt).min(self.target as f64);
                 // 超过上次拥塞时的带宽不少了：网络变好了
                 if self.capacity.is_some_and(|c| self.estimate > c * 1.2) {
                     self.capacity = None;
+                    self.capacity_at = None;
                 }
             }
         } else {

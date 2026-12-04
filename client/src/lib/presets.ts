@@ -13,8 +13,8 @@ export const PRESETS: Preset[] = [
   { id: "saver", settings: { fps: 24, bitrateKbps: 1200, maxShort: 720, adaptive: true } },
   { id: "balanced", settings: { fps: 30, bitrateKbps: 4000, maxShort: 1080, adaptive: true } },
   { id: "smooth", settings: { fps: 60, bitrateKbps: 8000, maxShort: 1080, adaptive: true } },
-  { id: "hd", settings: { fps: 60, bitrateKbps: 16000, maxShort: 1440, adaptive: true } },
-  { id: "native", settings: { fps: 60, bitrateKbps: 30000, maxShort: 0, adaptive: true } },
+  { id: "hd", settings: { fps: 60, bitrateKbps: 20000, maxShort: 1440, adaptive: true } },
+  { id: "native", settings: { fps: 60, bitrateKbps: 60000, maxShort: 0, adaptive: true } },
 ];
 
 export const DEFAULT_PRESET: PresetId = "balanced";
@@ -23,9 +23,9 @@ export const presetName = (id: PresetId) => t(`preset.${id}`);
 export const presetDesc = (id: PresetId) => t(`preset.${id}.desc`);
 export const codecHint = (c: Codec) => t(`codec.hint.${c}`);
 
-export function presetSettings(id: PresetId, codec: Codec): QualitySettings {
+export function presetSettings(id: PresetId, codec: Codec, chroma444?: boolean): QualitySettings {
   const p = PRESETS.find((p) => p.id === id) ?? PRESETS[1];
-  return { ...p.settings, codec };
+  return { ...p.settings, codec, ...(chroma444 ? { chroma444: true } : {}) };
 }
 
 /** 判断当前设置是否与某个预设一致 */

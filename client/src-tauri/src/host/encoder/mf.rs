@@ -102,6 +102,32 @@ pub fn has_hardware(codec: Codec) -> bool {
     !enum_hardware(codec).is_empty()
 }
 
+/// Windows 硬件 HEVC 编码器是否声明支持 AYUV（4:4:4 8-bit）输入
+pub fn has_hardware_444() -> bool {
+    for activate in enum_hardware(Codec::H265) {
+        let supported = unsafe {
+            let ok = (|| -> Result<bool> {
+                let transform: IMFTransform = activate.ActivateObject()?;
+                let mut i = 0u32;
+                while let Ok(mt) = transform.GetInputAvailableType(0, i) {
+                    i += 1;
+                    if mt.GetGUID(&MF_MT_SUBTYPE).is_ok_and(|g| g == MFVideoFormat_AYUV) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })()
+            .unwrap_or(false);
+            let _ = activate.ShutdownObject();
+            ok
+        };
+        if supported {
+            return true;
+        }
+    }
+    false
+}
+
 fn friendly_name(a: &IMFActivate) -> String {
     unsafe {
         let mut p = PWSTR::null();
@@ -159,11 +185,17 @@ pub(crate) struct GpuInput {
 
 impl GpuInput {
     /// 处理 `g` 这样的画面（同一路采集、同样的尺寸和旋转方向），输出 `w`×`h`。
+    /// `ayuv` 为真时输出 4:4:4 AYUV（用于 HEVC Main 4:4:4），否则输出全范围 NV12。
     /// 显卡的视频处理器不支持需要的格式、旋转时出错
-    pub(crate) fn new(g: &GpuFrame, w: u32, h: u32, fps: u8) -> Result<Self> {
+    pub(crate) fn new(g: &GpuFrame, w: u32, h: u32, fps: u8, ayuv: bool) -> Result<Self> {
         let d3d: &D3dSource = g.d3d();
         let (in_w, in_h) = g.texture_size();
         let degrees = g.rotation_degrees();
+        let out_fmt = if ayuv {
+            DXGI_FORMAT_AYUV
+        } else {
+            DXGI_FORMAT_NV12
+        };
         unsafe {
             let video_device: ID3D11VideoDevice = d3d.device().cast()?;
             let video_ctx: ID3D11VideoContext = d3d.context().cast()?;
@@ -189,9 +221,9 @@ impl GpuInput {
             if input & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 == 0 {
                 bail!("the video processor can't read BGRA");
             }
-            let output = proc_enum.CheckVideoProcessorFormat(DXGI_FORMAT_NV12)?;
+            let output = proc_enum.CheckVideoProcessorFormat(out_fmt)?;
             if output & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32 == 0 {
-                bail!("the video processor can't write NV12");
+                bail!("the video processor can't write {out_fmt:?}");
             }
             if degrees != 0 {
                 let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
@@ -252,7 +284,7 @@ impl GpuInput {
                 };
                 video_ctx.VideoProcessorSetStreamRotation(vp, 0, true, r);
             }
-            // 桌面是全范围的 sRGB；输出 BT.709 有限范围（和内存那条路、控制端的解码器一致）
+            // 桌面是全范围的 sRGB；输出 BT.709 全范围（0-255，避免 16-235 灰阶压缩导致细字发灰）
             match video_ctx.cast::<ID3D11VideoContext1>() {
                 Ok(c1) => {
                     c1.VideoProcessorSetStreamColorSpace1(
@@ -262,23 +294,23 @@ impl GpuInput {
                     );
                     c1.VideoProcessorSetOutputColorSpace1(
                         vp,
-                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                        DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
                     );
                 }
                 Err(_) => {
                     // 位域：Usage(1) RGB_Range(1) YCbCr_Matrix(1) YCbCr_xvYCC(1) Nominal_Range(2)
                     let rgb_full = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
-                    let bt709_limited = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                        _bitfield: (1 << 2) | (1 << 4),
+                    let bt709_full = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                        _bitfield: (1 << 2) | (2 << 4),
                     };
                     video_ctx.VideoProcessorSetStreamColorSpace(vp, 0, &rgb_full);
-                    video_ctx.VideoProcessorSetOutputColorSpace(vp, &bt709_limited);
+                    video_ctx.VideoProcessorSetOutputColorSpace(vp, &bt709_full);
                 }
             }
 
             let mut targets = Vec::with_capacity(GPU_TARGETS);
             for _ in 0..GPU_TARGETS {
-                let tex = nv12_texture(d3d.device(), w, h)?;
+                let tex = video_texture(d3d.device(), w, h, out_fmt)?;
                 let desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                     ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                     Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
@@ -360,14 +392,19 @@ impl GpuInput {
     }
 }
 
-/// 视频处理器的输出、编码器的输入
-fn nv12_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+/// 视频处理器的输出、编码器的输入（NV12 或 4:4:4 AYUV）
+fn video_texture(
+    device: &ID3D11Device,
+    w: u32,
+    h: u32,
+    format: DXGI_FORMAT,
+) -> Result<ID3D11Texture2D> {
     let mut desc = D3D11_TEXTURE2D_DESC {
         Width: w,
         Height: h,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_NV12,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -384,10 +421,10 @@ fn nv12_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D
             desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
             device
                 .CreateTexture2D(&desc, None, Some(&mut tex))
-                .context("CreateTexture2D(NV12)")?;
+                .with_context(|| format!("CreateTexture2D({format:?})"))?;
         }
     }
-    tex.ok_or_else(|| anyhow!("the NV12 texture is null"))
+    tex.ok_or_else(|| anyhow!("the {format:?} texture is null"))
 }
 
 // ───────────────────────────── 编码器 ─────────────────────────────
@@ -426,21 +463,24 @@ impl MfEncoder {
         h: u32,
         fps: u8,
         kbps: u32,
+        chroma_444: bool,
         gpu: Option<&GpuFrame>,
     ) -> Result<Self> {
         ensure_init()?;
+        let use_444 = chroma_444 && codec == Codec::H265;
         if let Some(g) = gpu {
-            match Self::open_any(codec, w, h, fps, kbps, Some(g)) {
+            match Self::open_any(codec, w, h, fps, kbps, use_444, Some(g)) {
                 Ok(e) => return Ok(e),
                 Err(e) => {
                     tracing::warn!(
                         ?codec,
+                        chroma_444 = use_444,
                         "GPU zero-copy unavailable, encoding frames from memory: {e:#}"
                     )
                 }
             }
         }
-        Self::open_any(codec, w, h, fps, kbps, None)
+        Self::open_any(codec, w, h, fps, kbps, use_444, None)
     }
 
     fn open_any(
@@ -449,6 +489,7 @@ impl MfEncoder {
         h: u32,
         fps: u8,
         kbps: u32,
+        chroma_444: bool,
         gpu: Option<&GpuFrame>,
     ) -> Result<Self> {
         let mut last_err = anyhow!("no hardware encoder available");
@@ -462,13 +503,28 @@ impl MfEncoder {
                 last_err = anyhow!("{name} is on another GPU");
                 continue;
             }
-            let input = match gpu.map(|g| GpuInput::new(g, w, h, fps)).transpose() {
+            let input = match gpu
+                .map(|g| GpuInput::new(g, w, h, fps, chroma_444))
+                .transpose()
+            {
                 Ok(i) => i,
                 // 视频处理器不行，换哪个编码器都一样
                 Err(e) => return Err(e.context("the GPU can't scale and convert the frames")),
             };
-            match unsafe { Self::open(activate.clone(), &name, codec, w, h, fps, kbps, input, gpu) }
-            {
+            match unsafe {
+                Self::open(
+                    activate.clone(),
+                    &name,
+                    codec,
+                    w,
+                    h,
+                    fps,
+                    kbps,
+                    chroma_444,
+                    input,
+                    gpu,
+                )
+            } {
                 Ok(e) => return Ok(e),
                 Err(e) => {
                     unsafe {
@@ -490,6 +546,7 @@ impl MfEncoder {
         h: u32,
         fps: u8,
         kbps: u32,
+        chroma_444: bool,
         gpu: Option<GpuInput>,
         first: Option<&GpuFrame>,
     ) -> Result<Self> {
@@ -531,13 +588,13 @@ impl MfEncoder {
                 set(&CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(bps));
                 set(
                     &CODECAPI_AVEncCommonMaxBitRate,
-                    VARIANT::from(bps.saturating_mul(3) / 2),
+                    VARIANT::from(bps.saturating_mul(2)),
                 );
                 set(&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32));
                 // 超长 GOP：画面静止时不编码，关键帧只在控制端请求或分辨率变化时产生
                 set(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(fps as u32 * 600));
-                // 偏向速度（0=速度 100=质量）
-                set(&CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(60u32));
+                // 偏向画质（0=速度 100=质量），桌面细字更锐利
+                set(&CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(75u32));
                 // 长期参考帧（丢了帧时从控制端确认收到的那一帧接着编，不用编关键帧，见 airhand_link::refs）：
                 // 静态属性，要在设置媒体类型之前。低 16 位是槽位数，高 16 位是信任模式（1：一直可用，直到用
                 // CODECAPI_AVEncVideoUseLTRFrame 说明只用哪些）。编码器真的支持与否看输出（见下面的冒烟测试）。
@@ -567,12 +624,19 @@ impl MfEncoder {
             out.SetUINT64(&MF_MT_FRAME_RATE, pack(fps as u32, 1))?;
             out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            let _ = out.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32);
+            let _ = out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
             match codec {
                 Codec::H264 => {
                     out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?
                 }
                 Codec::H265 => {
-                    out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32)?
+                    let prof = if chroma_444 {
+                        eAVEncH265VProfile_Main_444_8.0 as u32
+                    } else {
+                        eAVEncH265VProfile_Main_420_8.0 as u32
+                    };
+                    out.SetUINT32(&MF_MT_MPEG2_PROFILE, prof)?
                 }
                 Codec::AV1 | Codec::Unknown(_) => {}
             }
@@ -582,15 +646,30 @@ impl MfEncoder {
 
             let inp = MFCreateMediaType()?;
             inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            inp.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            inp.SetGUID(
+                &MF_MT_SUBTYPE,
+                if chroma_444 {
+                    &MFVideoFormat_AYUV
+                } else {
+                    &MFVideoFormat_NV12
+                },
+            )?;
             inp.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
             inp.SetUINT64(&MF_MT_FRAME_RATE, pack(fps as u32, 1))?;
             inp.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             inp.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            inp.SetUINT32(&MF_MT_DEFAULT_STRIDE, w)?;
+            let _ = inp.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32);
+            let _ = inp.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            inp.SetUINT32(&MF_MT_DEFAULT_STRIDE, if chroma_444 { w * 4 } else { w })?;
             transform
                 .SetInputType(0, &inp, 0)
-                .context("SetInputType(NV12)")?;
+                .with_context(|| {
+                    if chroma_444 {
+                        "SetInputType(AYUV)"
+                    } else {
+                        "SetInputType(NV12)"
+                    }
+                })?;
 
             let seq_header = Self::sequence_header(&transform);
             let osi = transform.GetOutputStreamInfo(0)?;
@@ -621,6 +700,7 @@ impl MfEncoder {
                     height: h,
                     // 第几路画面由编码管线填（见 pipeline）
                     stream: 0,
+                    chroma_444,
                 },
                 seq_header,
                 need_input: 0,
@@ -763,6 +843,19 @@ impl MfEncoder {
 
     fn make_input(&self, bgra: &[u8]) -> Result<IMFSample> {
         let (w, h) = (self.info.width, self.info.height);
+        if self.info.chroma_444 {
+            let len = (w * h * 4) as usize;
+            unsafe {
+                let buf = MFCreateMemoryBuffer(len as u32)?;
+                let mut ptr = std::ptr::null_mut();
+                buf.Lock(&mut ptr, None, None)?;
+                let dst = std::slice::from_raw_parts_mut(ptr, len);
+                bgra_to_ayuv_bt709_full(bgra, dst);
+                buf.Unlock()?;
+                buf.SetCurrentLength(len as u32)?;
+                return self.sample(&buf);
+            }
+        }
         let y_len = (w * h) as usize;
         let len = y_len + y_len / 2;
         unsafe {
@@ -783,7 +876,7 @@ impl MfEncoder {
                 &mut img,
                 bgra,
                 w * 4,
-                YuvRange::Limited,
+                YuvRange::Full,
                 YuvStandardMatrix::Bt709,
                 YuvConversionMode::Balanced,
             );
@@ -955,7 +1048,7 @@ impl VideoEncoder for MfEncoder {
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bps));
                 let _ = api.SetValue(
                     &CODECAPI_AVEncCommonMaxBitRate,
-                    &VARIANT::from(bps.saturating_mul(3) / 2),
+                    &VARIANT::from(bps.saturating_mul(2)),
                 );
             }
         }
@@ -981,6 +1074,26 @@ impl VideoEncoder for MfEncoder {
         let tex = input.convert(frame)?;
         let sample = self.texture_input(&tex)?;
         self.submit(sample, force_key)
+    }
+}
+
+/// BT.709 全范围（0-255）BGRA → 紧打包 AYUV（DXGI/MF 内存布局为 `[V, U, Y, A]`）
+fn bgra_to_ayuv_bt709_full(bgra: &[u8], ayuv: &mut [u8]) {
+    for (src, dst) in bgra.chunks_exact(4).zip(ayuv.chunks_exact_mut(4)) {
+        let (b, g, r) = (src[0] as f32, src[1] as f32, src[2] as f32);
+        let y = (0.2126 * r + 0.7152 * g + 0.0722 * b)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let u = (128.0 - 0.114572 * r - 0.385428 * g + 0.5 * b)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let v = (128.0 + 0.5 * r - 0.454153 * g - 0.045847 * b)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        dst[0] = v;
+        dst[1] = u;
+        dst[2] = y;
+        dst[3] = 255;
     }
 }
 
@@ -1103,13 +1216,13 @@ mod tests {
         }
     }
 
-    /// 视频处理器缩放、旋转、转换颜色：BT.709 有限范围（和内存那条路的 yuvutils 一样），
+    /// 视频处理器缩放、旋转、转换颜色：BT.709 全范围（0-255，和内存那条路的 yuvutils 一样），
     /// 旋转方向和读回内存时转的（`capture/dxgi.rs` 的 copy_rotated）一致
     #[test]
     fn video_processor_scales_rotates_and_converts() {
-        // BT.709 有限范围：红 Y=63 U=102 V=240；蓝 Y=32 U=240 V=118
-        const RED: [u8; 3] = [63, 102, 240];
-        const BLUE: [u8; 3] = [32, 240, 118];
+        // BT.709 全范围：红 Y=54 U=99 V=255；蓝 Y=18 U=255 V=116
+        const RED: [u8; 3] = [54, 99, 255];
+        const BLUE: [u8; 3] = [18, 255, 116];
         for (name, src) in sources() {
             for (rotation, (w, h)) in [
                 (Rotation::None, (128u32, 64u32)),
@@ -1119,7 +1232,7 @@ mod tests {
             ] {
                 // 256×128 的画面缩小一半
                 let g = two_colors(&src, 256, 128, rotation);
-                let mut input = match GpuInput::new(&g, w, h, 30) {
+                let mut input = match GpuInput::new(&g, w, h, 30, false) {
                     Ok(i) => i,
                     Err(e) if rotation != Rotation::None => {
                         println!("{name} {rotation:?}: {e:#}");
@@ -1174,7 +1287,18 @@ mod tests {
             for activate in enum_hardware(codec) {
                 let name = friendly_name(&activate);
                 let mut e = match unsafe {
-                    MfEncoder::open(activate.clone(), &name, codec, w, h, 30, 2000, None, None)
+                    MfEncoder::open(
+                        activate.clone(),
+                        &name,
+                        codec,
+                        w,
+                        h,
+                        30,
+                        2000,
+                        false,
+                        None,
+                        None,
+                    )
                 } {
                     Ok(e) => e,
                     Err(err) => {
@@ -1287,7 +1411,18 @@ mod tests {
         for (codec, activate) in encoders {
             let name = format!("{} ({codec:?})", friendly_name(&activate));
             let Ok(mut e) = (unsafe {
-                MfEncoder::open(activate.clone(), &name, codec, w, h, 30, 3000, None, None)
+                MfEncoder::open(
+                    activate.clone(),
+                    &name,
+                    codec,
+                    w,
+                    h,
+                    30,
+                    3000,
+                    false,
+                    None,
+                    None,
+                )
             }) else {
                 continue;
             };

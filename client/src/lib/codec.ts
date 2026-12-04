@@ -15,7 +15,20 @@ function findNal(data: Uint8Array, want: (header: number) => boolean): Uint8Arra
 
 const hex2 = (v: number) => v.toString(16).padStart(2, "0");
 
-/** 从关键帧推导 codec 字符串（H.264 读取 SPS 的 profile/level，其余使用足够高的 level） */
+/** 从 HEVC SPS NAL 读取 general_profile_idc（去掉 00 00 03 防竞争字节）；4 = Range Extensions / Main 4:4:4 */
+function hevcProfileIdc(keyframe: Uint8Array): number | null {
+  const sps = findNal(keyframe, (h) => ((h >> 1) & 0x3f) === 33);
+  if (!sps || sps.length < 4) return null;
+  // 去掉防竞争字节 00 00 03，取前 4 字节（2 字节 NAL 头 + 1 字节 vps/sublayers + 1 字节 profile_idc）
+  const rbsp: number[] = [];
+  for (let i = 0; i < sps.length && rbsp.length < 4; i++) {
+    if (i >= 2 && sps[i] === 3 && sps[i - 1] === 0 && sps[i - 2] === 0) continue;
+    rbsp.push(sps[i]);
+  }
+  return rbsp.length >= 4 ? rbsp[3] & 0x1f : null;
+}
+
+/** 从关键帧推导 codec 字符串（H.264 / HEVC 读取 SPS 的 profile，支持 HEVC Main 4:4:4） */
 export function codecString(codec: Codec, keyframe: Uint8Array): string {
   switch (codec) {
     case "h264": {
@@ -24,7 +37,7 @@ export function codecString(codec: Codec, keyframe: Uint8Array): string {
       return "avc1.640033"; // High@5.1
     }
     case "h265":
-      return "hvc1.1.6.L153.B0"; // Main@5.1
+      return hevcProfileIdc(keyframe) === 4 ? "hvc1.4.10.L153.B0" : "hvc1.1.6.L153.B0";
     case "av1":
       return "av01.0.13M.08"; // Main@5.1, 8bit
   }
@@ -35,6 +48,8 @@ const PROBE: Record<Codec, string> = {
   h265: "hvc1.1.6.L153.B0",
   av1: "av01.0.13M.08",
 };
+
+export const HEVC_444_CODEC = "hvc1.4.10.L153.B0";
 
 // ───────────────────── Annex-B → AVC（长度前缀）─────────────────────
 //
@@ -132,6 +147,7 @@ export function bestCodec(decoders: Codec[], hostCodecs?: Codec[]): Codec {
 }
 
 let probeCache: Promise<Codec[]> | null = null;
+let probe444Cache: Promise<boolean> | null = null;
 
 /** 探测本机可以（最好是硬件）解码的格式，H.264 必定可用 */
 export function supportedDecoders(): Promise<Codec[]> {
@@ -155,4 +171,22 @@ export function supportedDecoders(): Promise<Codec[]> {
     return out;
   })();
   return probeCache;
+}
+
+/** 探测本机 WebCodecs 解码器是否支持 HEVC Main 4:4:4（Range Extensions） */
+export function supportedChroma444(): Promise<boolean> {
+  probe444Cache ??= (async () => {
+    try {
+      const r = await VideoDecoder.isConfigSupported({
+        codec: HEVC_444_CODEC,
+        codedWidth: 1920,
+        codedHeight: 1080,
+        optimizeForLatency: true,
+      });
+      return !!r.supported;
+    } catch {
+      return false;
+    }
+  })();
+  return probe444Cache;
 }

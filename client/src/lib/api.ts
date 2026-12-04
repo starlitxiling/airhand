@@ -32,6 +32,8 @@ export interface QualitySettings {
    * （session.ts 的 effectiveSettings），保存的画质里没有它
    */
   drawCursor?: boolean;
+  /** 请求 4:4:4 全色度（真彩）编码；仅 HEVC 硬件编解码双方均支持时生效，不支持自动回退 4:2:0 */
+  chroma444?: boolean;
 }
 
 /**
@@ -291,6 +293,8 @@ export type SessionEvent =
       actions: SystemAction[];
       /** 被控端主物理网卡 MAC 地址（如 AA:BB:CC:DD:EE:FF），供控制端自动保存用于 WOL 唤醒 */
       mac?: string;
+      /** 被控端硬件编码器是否支持 HEVC 4:4:4 全色度编码 */
+      chroma444?: boolean;
     }
   | { type: "displays"; displays: DisplayInfo[]; current: number; shown: number[] }
   | {
@@ -305,7 +309,7 @@ export type SessionEvent =
       direct: boolean;
     }
   /** 第 stream 路画面的编码器 */
-  | { type: "encoder"; stream: number; codec: Codec; name: string; hardware: boolean; width: number; height: number }
+  | { type: "encoder"; stream: number; codec: Codec; name: string; hardware: boolean; width: number; height: number; chroma444?: boolean }
   | { type: "notice"; notice: RemoteNotice }
   /** 被控端复制的文本（只有网页版会收到，由 backend/web.ts 处理） */
   | { type: "clipboard"; text: string }

@@ -195,11 +195,78 @@ struct Desktop {
     lock_on_disconnect: bool,
 }
 
+/// 把需要 `spawn_blocking` 的开关请求（隐私屏 / 被控端外放静音）放到会话独立的串行后台任务里执行：
+/// * `set()` 只写入最新意图并立刻返回，绝不阻塞 `Desktop::request()`（键鼠输入零卡顿）；
+/// * 若后台仍在执行前一次系统调用，期间连续切换多次只会合并为最新一次目标状态；
+/// * 每次执行完把 `(enabled, Snapshot)` 送回 `Desktop::next_event()` 更新租约并通知控制端。
+struct AsyncToggle<S> {
+    desired: watch::Sender<Option<bool>>,
+    done: mpsc::UnboundedReceiver<(bool, S)>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl<S: Send + 'static> AsyncToggle<S> {
+    fn spawn(session_id: u64, apply: fn(u64, bool) -> S, fallback: fn() -> S) -> Self {
+        let (desired, mut rx) = watch::channel::<Option<bool>>(None);
+        let (done_tx, done) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            loop {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+                let Some(enabled) = *rx.borrow_and_update() else {
+                    continue;
+                };
+                let snap = tokio::task::spawn_blocking(move || apply(session_id, enabled))
+                    .await
+                    .unwrap_or_else(|_| fallback());
+                if done_tx.send((enabled, snap)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            desired,
+            done,
+            task,
+        }
+    }
+
+    fn set(&self, enabled: bool) {
+        self.desired.send_replace(Some(enabled));
+    }
+
+    fn latest(&self) -> Option<bool> {
+        *self.desired.borrow()
+    }
+
+    fn cancel(&self) {
+        self.task.abort();
+    }
+
+    async fn next_done(&mut self) -> (bool, S) {
+        match self.done.recv().await {
+            Some(v) => v,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+impl<S> Drop for AsyncToggle<S> {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// 被控端外放静音（见 [`super::audio::mute`]）
 struct HostMute {
     lease: HostMuteLease,
     watch: watch::Receiver<host_mute::Snapshot>,
     sent: Option<host_mute::Status>,
+    worker: AsyncToggle<host_mute::Snapshot>,
+    /// macOS 锁屏时延后开启外放静音：检测到解锁后自动补开，避免弹出被锁屏遮挡的 TCC 框
+    #[cfg(target_os = "macos")]
+    retry_on_unlock: bool,
 }
 
 /// 被控端隐私屏（见 [`super::privacy`]）
@@ -208,6 +275,7 @@ struct Privacy {
     watch: watch::Receiver<privacy::Snapshot>,
     sent: Option<privacy::Status>,
     local_exit_seq: u64,
+    worker: AsyncToggle<privacy::Snapshot>,
 }
 
 /// 控制端的麦克风（见 [`super::mic`]）
@@ -261,8 +329,12 @@ enum Tick {
     MicCheck,
     /// 全局隐私屏状态变化（其他会话切换、本机紧急退出等）
     Privacy(privacy::Snapshot),
+    /// 本会话提交的隐私屏异步切换完成
+    PrivacyDone(bool, privacy::Snapshot),
     /// 全局被控端外放静音状态变化
     HostMute(host_mute::Snapshot),
+    /// 本会话提交的被控端外放静音异步切换完成
+    HostMuteDone(bool, host_mute::Snapshot),
 }
 
 impl Desktop {
@@ -307,12 +379,16 @@ impl Desktop {
                     watch,
                     sent: None,
                     local_exit_seq,
+                    worker: AsyncToggle::spawn(session_id, privacy::set, privacy::snapshot),
                 }
             },
             host_mute: HostMute {
                 lease: HostMuteLease::new(session_id),
                 watch: host_mute::subscribe(),
                 sent: None,
+                worker: AsyncToggle::spawn(session_id, host_mute::set, host_mute::snapshot),
+                #[cfg(target_os = "macos")]
+                retry_on_unlock: false,
             },
             lock_on_disconnect: false,
         }
@@ -504,19 +580,21 @@ impl Platform for Desktop {
 
     async fn start(&mut self, start: Start) -> Result<()> {
         #[cfg(target_os = "macos")]
-        let (wake_guard, displays, codecs, env_notice, mac) = tokio::task::spawn_blocking(|| {
-            let mut guard = super::macos::DisplayWakeGuard::acquire();
-            let displays = super::macos::wait_for_displays(&mut guard);
-            (
-                Some(guard),
-                displays,
-                super::encoder::available_codecs(),
-                capture::environment_notice(),
-                crate::wol::detect_primary_mac(),
-            )
-        })
-        .await
-        .unwrap_or_default();
+        let (wake_guard, displays, codecs, chroma_444, env_notice, mac) =
+            tokio::task::spawn_blocking(|| {
+                let mut guard = super::macos::DisplayWakeGuard::acquire();
+                let displays = super::macos::wait_for_displays(&mut guard);
+                (
+                    Some(guard),
+                    displays,
+                    super::encoder::available_codecs(),
+                    super::encoder::supports_chroma_444(),
+                    capture::environment_notice(),
+                    crate::wol::detect_primary_mac(),
+                )
+            })
+            .await
+            .unwrap_or_default();
         #[cfg(target_os = "macos")]
         {
             self.wake_guard = wake_guard;
@@ -530,10 +608,11 @@ impl Platform for Desktop {
             self.wake_guard = wake_guard;
         }
         #[cfg(not(target_os = "macos"))]
-        let (displays, codecs, env_notice, mac) = tokio::task::spawn_blocking(|| {
+        let (displays, codecs, chroma_444, env_notice, mac) = tokio::task::spawn_blocking(|| {
             (
                 capture::displays(),
                 super::encoder::available_codecs(),
+                super::encoder::supports_chroma_444(),
                 capture::environment_notice(),
                 crate::wol::detect_primary_mac(),
             )
@@ -564,6 +643,7 @@ impl Platform for Desktop {
             // 每个显示器一路：采集、编码各是各的（硬件编码器同时开不了那么多时自己退回软件编码）
             streams: MAX_STREAMS,
             mac,
+            chroma_444,
         }))?;
         if self.displays.is_empty() {
             self.out.send(&notice(Notice::NoDisplays))?;
@@ -654,18 +734,12 @@ impl Platform for Desktop {
                 }
             }
             Request::Privacy(enabled) => {
-                let id = self.session_id;
-                let snap = tokio::task::spawn_blocking(move || privacy::set(id, enabled))
-                    .await
-                    .unwrap_or_else(|_| privacy::snapshot());
-                self.privacy
-                    .lease
-                    .set_active(enabled && snap.state == PrivacyState::On);
-                if enabled && snap.state == PrivacyState::Failed {
-                    // 允许控制端重试失败时再次收到提示
-                    self.privacy.sent = None;
+                // 不在会话串行请求循环里等系统黑屏/SCK 过滤器操作，确保键鼠输入零阻塞；
+                // 请求开启时先记租约，避免切换未完成时断开漏清理
+                if enabled {
+                    self.privacy.lease.set_active(true);
                 }
-                self.send_privacy(snap)?;
+                self.privacy.worker.set(enabled);
             }
             Request::Power(action) => {
                 if let Err(e) = std::thread::Builder::new()
@@ -687,23 +761,16 @@ impl Platform for Desktop {
                 self.lock_on_disconnect = enabled;
             }
             Request::HostMute(enabled) => {
-                let id = self.session_id;
-                let snap = tokio::task::spawn_blocking(move || host_mute::set(id, enabled))
-                    .await
-                    .unwrap_or_else(|_| host_mute::snapshot());
-                self.host_mute
-                    .lease
-                    .set_active(enabled && snap.state == HostMuteState::On);
-                if enabled
-                    && matches!(
-                        snap.state,
-                        HostMuteState::Failed | HostMuteState::NeedsVirtualAudio
-                    )
-                {
-                    // 允许控制端再次重试时重新收到最新状态
-                    self.host_mute.sent = None;
+                // 不阻塞请求循环：即便 CoreAudio / 虚拟声卡驱动耗时或弹系统授权框，键鼠输入仍可正常操作
+                if enabled {
+                    self.host_mute.lease.set_active(true);
+                } else {
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.host_mute.retry_on_unlock = false;
+                    }
                 }
-                self.send_host_mute(snap)?;
+                self.host_mute.worker.set(enabled);
             }
         }
         Ok(())
@@ -721,7 +788,9 @@ impl Platform for Desktop {
             _ = self.mic.owner.changed(), if self.mic.waiting() => Tick::MicCheck,
             _ = self.mic.tick.tick(), if self.mic.missing() => Tick::MicCheck,
             snap = privacy_changed(&mut self.privacy.watch) => Tick::Privacy(snap),
+            (enabled, snap) = self.privacy.worker.next_done() => Tick::PrivacyDone(enabled, snap),
             snap = host_mute_changed(&mut self.host_mute.watch) => Tick::HostMute(snap),
+            (enabled, snap) = self.host_mute.worker.next_done() => Tick::HostMuteDone(enabled, snap),
         }
     }
 
@@ -767,6 +836,15 @@ impl Platform for Desktop {
                     self.missing = now;
                     self.out.send(&notice(permission_notice(now)))?;
                 }
+                #[cfg(target_os = "macos")]
+                if self.host_mute.retry_on_unlock
+                    && self.host_mute.worker.latest() == Some(true)
+                    && !super::macos::is_screen_locked()
+                {
+                    self.host_mute.retry_on_unlock = false;
+                    self.host_mute.lease.set_active(true);
+                    self.host_mute.worker.set(true);
+                }
             }
             // 显示器变了：鼠标坐标是按这里的列表换算的，旧列表会让点击落到别的位置
             // （例如把显示器转成竖屏后宽高对调）。更新列表并告诉控制端；采集线程自己会重新打开。
@@ -810,7 +888,43 @@ impl Platform for Desktop {
                 }
             }
             Tick::Privacy(snap) => self.send_privacy(snap)?,
+            Tick::PrivacyDone(enabled, snap) => {
+                if self.privacy.worker.latest() == Some(enabled) {
+                    self.privacy
+                        .lease
+                        .set_active(enabled && snap.state == PrivacyState::On);
+                }
+                if enabled && snap.state == PrivacyState::Failed {
+                    // 允许控制端重试失败时再次收到提示
+                    self.privacy.sent = None;
+                }
+                self.send_privacy(snap)?;
+            }
             Tick::HostMute(snap) => self.send_host_mute(snap)?,
+            Tick::HostMuteDone(enabled, snap) => {
+                if self.host_mute.worker.latest() == Some(enabled) {
+                    self.host_mute
+                        .lease
+                        .set_active(enabled && snap.state == HostMuteState::On);
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    self.host_mute.retry_on_unlock = enabled
+                        && snap.state == HostMuteState::Off
+                        && self.host_mute.worker.latest() == Some(true)
+                        && super::macos::is_screen_locked();
+                }
+                if enabled
+                    && matches!(
+                        snap.state,
+                        HostMuteState::Failed | HostMuteState::NeedsVirtualAudio
+                    )
+                {
+                    // 允许控制端再次重试时重新收到最新状态
+                    self.host_mute.sent = None;
+                }
+                self.send_host_mute(snap)?;
+            }
         }
         Ok(())
     }
@@ -830,6 +944,8 @@ impl Platform for Desktop {
 
     async fn stop(mut self) {
         self.injector.cancel();
+        self.privacy.worker.cancel();
+        self.host_mute.worker.cancel();
         // 先停掉还拿着画面 / 声音发送端的东西，写任务才能把排着队的（例如 Bye）发完
         for p in self.pipelines.iter_mut().filter_map(Option::take) {
             p.stop().await;

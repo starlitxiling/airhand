@@ -295,12 +295,18 @@ export function SessionView({ s }: { s: RemoteSession }) {
 
   const st = s.stats;
   const live = s.state === "live";
+  const stageReady = live && s.videoReady;
   const MouseIcon = MOUSE_ICONS[s.mouseMode];
   // 同时看着好几个显示器（多屏）
   const showingAll = s.allDisplays && s.shown.length > 1;
   const panHeight = live && s.panHeightActive;
   const rtt = st.rttMs != null ? Math.round(st.rttMs) : null;
   const rttClass = rtt == null ? "" : rtt < 60 ? "good" : rtt < 150 ? "ok" : "bad";
+
+  // 画面首帧就绪并淡出连接遮罩后，立即将键盘焦点交还给远程画面（如锁屏输密码无需先点一下）
+  useEffect(() => {
+    if (stageReady && menu === null) s.focus();
+  }, [stageReady, menu, s]);
 
   // 快捷键切屏 / 开关全部显示器时的轻提示
   useEffect(() => {
@@ -1122,82 +1128,84 @@ export function SessionView({ s }: { s: RemoteSession }) {
         {edgeHint && <div className={`edge-switch-hint ${edgeHint}`} />}
         {dropping && <div className="drop-hint">{t("session.dropFiles")}</div>}
 
-        {s.state !== "live" && (
-          <div className="stage-overlay">
-            {s.state === "closed" ? (
-              <div className="overlay-card">
-                <IconWarn size={28} />
-                <div className="overlay-title">{s.retries > 0 ? t("session.reconnectFailed") : t("session.lost")}</div>
-                <div className="muted">{s.closedReason ? problemText(s.closedReason) : t("session.ended")}</div>
-                {needsPairing && (
-                  <input
-                    className="pairing-input"
-                    value={pairing}
-                    inputMode="numeric"
-                    autoComplete="off"
-                    placeholder="000 000"
-                    aria-label={t("connect.pairing")}
-                    autoFocus
-                    onChange={(e) => setPairing(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && pairing.length === 6) s.pairWith(pairing);
-                    }}
-                  />
-                )}
-                <div className="overlay-actions">
-                  {needsPairing ? (
-                    <button className="primary-btn small" disabled={pairing.length !== 6} onClick={() => s.pairWith(pairing)}>
+        <div className={`stage-overlay ${stageReady ? "revealed" : ""}`} aria-hidden={stageReady}>
+          {s.state === "closed" ? (
+            <div className="overlay-card">
+              <IconWarn size={28} />
+              <div className="overlay-title">{s.retries > 0 ? t("session.reconnectFailed") : t("session.lost")}</div>
+              <div className="muted">{s.closedReason ? problemText(s.closedReason) : t("session.ended")}</div>
+              {needsPairing && (
+                <input
+                  className="pairing-input"
+                  value={pairing}
+                  inputMode="numeric"
+                  autoComplete="off"
+                  placeholder="000 000"
+                  aria-label={t("connect.pairing")}
+                  autoFocus
+                  onChange={(e) => setPairing(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && pairing.length === 6) s.pairWith(pairing);
+                  }}
+                />
+              )}
+              <div className="overlay-actions">
+                {needsPairing ? (
+                  <button className="primary-btn small" disabled={pairing.length !== 6} onClick={() => s.pairWith(pairing)}>
+                    <IconRefresh size={16} />
+                    {t("session.pairAndReconnect")}
+                  </button>
+                ) : (
+                  <>
+                    <button className="primary-btn small" onClick={() => s.reconnect()}>
                       <IconRefresh size={16} />
-                      {t("session.pairAndReconnect")}
+                      {t("session.reconnect")}
                     </button>
-                  ) : (
-                    <>
-                      <button className="primary-btn small" onClick={() => s.reconnect()}>
-                        <IconRefresh size={16} />
-                        {t("session.reconnect")}
+                    {api.sendWol && deviceMac && (
+                      <button className="ghost-btn" disabled={waking} onClick={() => void wakeRemote()}>
+                        <IconBolt size={15} />
+                        {t("wol.wake")}
                       </button>
-                      {api.sendWol && deviceMac && (
-                        <button className="ghost-btn" disabled={waking} onClick={() => void wakeRemote()}>
-                          <IconBolt size={15} />
-                          {t("wol.wake")}
-                        </button>
-                      )}
-                    </>
-                  )}
-                  <button className="ghost-btn" onClick={() => closeTab(s.id)}>
-                    {t("session.close")}
+                    )}
+                  </>
+                )}
+                <button className="ghost-btn" onClick={() => closeTab(s.id)}>
+                  {t("session.close")}
+                </button>
+              </div>
+            </div>
+          ) : s.state === "waiting" ? (
+            <div className="overlay-card">
+              <span className="spinner large" />
+              <div className="overlay-title">{t("session.waiting")}</div>
+              <div className="muted small">{t("session.waitingHint")}</div>
+              <div className="overlay-actions">
+                {api.sendWol && deviceMac && (
+                  <button className="primary-btn small" disabled={waking} onClick={() => void wakeRemote()}>
+                    <IconBolt size={15} />
+                    {t("wol.wake")}
                   </button>
-                </div>
+                )}
+                <button className="ghost-btn" onClick={() => closeTab(s.id)}>
+                  {t("session.close")}
+                </button>
               </div>
-            ) : s.state === "waiting" ? (
-              <div className="overlay-card">
-                <span className="spinner large" />
-                <div className="overlay-title">{t("session.waiting")}</div>
-                <div className="muted small">{t("session.waitingHint")}</div>
-                <div className="overlay-actions">
-                  {api.sendWol && deviceMac && (
-                    <button className="primary-btn small" disabled={waking} onClick={() => void wakeRemote()}>
-                      <IconBolt size={15} />
-                      {t("wol.wake")}
-                    </button>
-                  )}
-                  <button className="ghost-btn" onClick={() => closeTab(s.id)}>
-                    {t("session.close")}
-                  </button>
-                </div>
+            </div>
+          ) : (
+            <div className="overlay-card">
+              <span className="spinner large" />
+              <div className="overlay-title">
+                {s.state === "reconnecting"
+                  ? t("session.reconnecting")
+                  : live
+                    ? t("session.preparing")
+                    : t("session.connecting")}
               </div>
-            ) : (
-              <div className="overlay-card">
-                <span className="spinner large" />
-                <div className="overlay-title">
-                  {s.state === "reconnecting" ? t("session.reconnecting") : t("session.connecting")}
-                </div>
-                {s.closedReason && <div className="muted small">{problemText(s.closedReason)}</div>}
-                {s.retries > 0 && <div className="muted small">{t("session.attempt", { n: s.retries })}</div>}
-              </div>
-            )}
-          </div>
-        )}
+              {s.closedReason && <div className="muted small">{problemText(s.closedReason)}</div>}
+              {s.retries > 0 && <div className="muted small">{t("session.attempt", { n: s.retries })}</div>}
+            </div>
+          )}
+        </div>
 
         {s.notice && (
           <div className="notice" onClick={() => s.dismissNotice()}>

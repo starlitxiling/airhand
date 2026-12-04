@@ -21,13 +21,14 @@ use objc2_core_media::{
     kCMVideoCodecType_H264, kCMVideoCodecType_HEVC,
 };
 use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
-    CVPixelBufferGetHeightOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferPool, CVPixelBufferUnlockBaseAddress, kCVImageBufferColorPrimaries_ITU_R_709_2,
+    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane,
+    CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeightOfPlane,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
+    CVPixelBufferUnlockBaseAddress, kCVImageBufferColorPrimaries_ITU_R_709_2,
     kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
     kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
-    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 };
 use objc2_video_toolbox::{
     VTCompressionSession, VTCopySupportedPropertyDictionaryForEncoder, VTEncodeInfoFlags,
@@ -103,6 +104,56 @@ pub fn has_hardware(codec: Codec) -> bool {
     status == 0
 }
 
+/// Apple 芯片硬件编码器是否支持 HEVC Main 4:4:4（通过实际创建最小会话探测，避免假阳性）
+pub fn has_hardware_444() -> bool {
+    if !has_hardware(Codec::H265) {
+        return false;
+    }
+    let spec = hardware_spec(false);
+    let bgra = CFNumber::new_i32(kCVPixelFormatType_32BGRA as i32);
+    let (w, h) = (CFNumber::new_i32(256), CFNumber::new_i32(144));
+    let iosurface = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
+    let source = opaque(CFDictionary::<CFString, CFType>::from_slices(
+        &[
+            unsafe { kCVPixelBufferPixelFormatTypeKey },
+            unsafe { kCVPixelBufferWidthKey },
+            unsafe { kCVPixelBufferHeightKey },
+            unsafe { kCVPixelBufferIOSurfacePropertiesKey },
+        ],
+        &[&bgra, &w, &h, &iosurface],
+    ));
+    let mut ptr: *mut VTCompressionSession = std::ptr::null_mut();
+    let status = unsafe {
+        VTCompressionSession::create(
+            None,
+            256,
+            144,
+            kCMVideoCodecType_HEVC,
+            Some(&spec),
+            Some(&source),
+            None,
+            None,
+            std::ptr::null_mut(),
+            NonNull::from(&mut ptr),
+        )
+    };
+    let (0, Some(p)) = (status, NonNull::new(ptr)) else {
+        return false;
+    };
+    let session = unsafe { CFRetained::from_raw(p) };
+    let profile = CFString::from_static_str("HEVC_Main444_AutoLevel");
+    let ok = unsafe {
+        VTSessionSetProperty(
+            &session,
+            kVTCompressionPropertyKey_ProfileLevel,
+            Some(profile.as_ref()),
+        ) == 0
+            && session.prepare_to_encode_frames() == 0
+    };
+    unsafe { session.invalidate() };
+    ok
+}
+
 type Output = Option<Result<Option<EncodedFrame>, String>>;
 
 /// 编码完成的回调（在 VideoToolbox 的线程上调用）。`refcon` 指向编码器里的 `Mutex<Output>`。
@@ -141,21 +192,28 @@ pub struct VtEncoder {
 }
 
 impl VtEncoder {
-    /// `gpu`：采集给的是系统缩放好的画面（[`GpuFrame`]），尺寸和编码尺寸一样时直接编码它们
+    /// `gpu`：采集给的是系统缩放好的画面（[`GpuFrame`]），尺寸和像素格式一致时零拷贝直喂编码器
     pub fn new(
         codec: Codec,
         w: u32,
         h: u32,
         fps: u8,
         kbps: u32,
+        chroma_444: bool,
         gpu: Option<&GpuFrame>,
     ) -> Result<Self> {
         if codec == Codec::AV1 {
             bail!("VideoToolbox can't encode AV1");
         }
+        let use_444 = chroma_444 && codec == Codec::H265;
         let out = Box::new((Mutex::new(None), codec));
         let source = {
-            let nv12 = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i32);
+            let pix_fmt = if use_444 {
+                kCVPixelFormatType_32BGRA
+            } else {
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            };
+            let fmt_num = CFNumber::new_i32(pix_fmt as i32);
             let (width, height) = (CFNumber::new_i32(w as i32), CFNumber::new_i32(h as i32));
             let iosurface = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
             opaque(CFDictionary::<CFString, CFType>::from_slices(
@@ -165,7 +223,7 @@ impl VtEncoder {
                     unsafe { kCVPixelBufferHeightKey },
                     unsafe { kCVPixelBufferIOSurfacePropertiesKey },
                 ],
-                &[&nv12, &width, &height, &iosurface],
+                &[&fmt_num, &width, &height, &iosurface],
             ))
         };
         // 低延迟码率控制（为视频会议设计：没有缓冲、码率更平稳）。不支持的格式退回普通的实时模式
@@ -223,18 +281,24 @@ impl VtEncoder {
                 height: h,
                 // 第几路画面由编码管线填（见 pipeline）
                 stream: 0,
+                chroma_444: use_444,
             },
             kbps: 0,
             epoch: Instant::now(),
             last_pts: -1,
             uv_scratch: Vec::new(),
-            gpu: gpu.is_some_and(|g| g.size() == (w, h)),
+            gpu: gpu.is_some_and(|g| g.size() == (w, h) && g.is_bgra() == use_444),
         };
         let yes: &CFType = CFBoolean::new(true);
         let no: &CFType = CFBoolean::new(false);
-        let profile: &CFType = match codec {
-            Codec::H265 => unsafe { kVTProfileLevel_HEVC_Main_AutoLevel },
-            _ => unsafe { kVTProfileLevel_H264_High_AutoLevel },
+        let profile_444 = CFString::from_static_str("HEVC_Main444_AutoLevel");
+        let profile: &CFType = if use_444 {
+            profile_444.as_ref()
+        } else {
+            match codec {
+                Codec::H265 => unsafe { kVTProfileLevel_HEVC_Main_AutoLevel },
+                _ => unsafe { kVTProfileLevel_H264_High_AutoLevel },
+            }
         };
         let fps_num = CFNumber::new_i32(fps.max(1) as i32);
         // 不主动插入关键帧（控制端需要时会请求）
@@ -305,7 +369,21 @@ impl VtEncoder {
             bail!("can't lock the pixel buffer");
         }
         let scratch = &mut self.uv_scratch;
+        let is_bgra = self.info.chroma_444;
         let r = (|| {
+            if is_bgra {
+                let stride = CVPixelBufferGetBytesPerRow(&pb);
+                let ptr = CVPixelBufferGetBaseAddress(&pb) as *mut u8;
+                let row_bytes = w as usize * 4;
+                if ptr.is_null() || stride < row_bytes || bgra.len() < row_bytes * h as usize {
+                    bail!("unexpected BGRA pixel buffer layout");
+                }
+                let dst = unsafe { std::slice::from_raw_parts_mut(ptr, stride * h as usize) };
+                for (dst_row, src_row) in dst.chunks_mut(stride).zip(bgra.chunks_exact(row_bytes)) {
+                    dst_row[..row_bytes].copy_from_slice(src_row);
+                }
+                return Ok(());
+            }
             let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&pb, 0);
             let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&pb, 1);
             let y_rows = CVPixelBufferGetHeightOfPlane(&pb, 0);
@@ -346,7 +424,7 @@ impl VtEncoder {
                 &mut img,
                 bgra,
                 w * 4,
-                YuvRange::Limited,
+                YuvRange::Full,
                 YuvStandardMatrix::Bt709,
                 YuvConversionMode::Balanced,
             )
@@ -374,7 +452,7 @@ impl VideoEncoder for VtEncoder {
         }
         self.kbps = kbps;
         let bps = kbps.saturating_mul(1000).min(i32::MAX as u32) as i32;
-        // 平均码率 + 上限：每秒最多比平均高 50%，场景切换时也不会一下子塞满网络
+        // 平均码率 + 上限：每秒最多比平均高 50%，兼顾切窗清晰度与低排队延迟（避免突发撑爆无线/P2P 队列）
         let bytes = CFNumber::new_i64(bps as i64 * 3 / 2 / 8);
         let secs = CFNumber::new_f64(1.0);
         let limits =
@@ -572,7 +650,7 @@ mod tests {
         }
         // 纯红色：BT.709 有限范围 Y=63、U=102、V=240
         for (w, h) in [(1590u32, 994u32), (1662, 1080), (1728, 1080), (722, 406)] {
-            let mut enc = VtEncoder::new(Codec::H264, w, h, 30, 4000, None).unwrap();
+            let mut enc = VtEncoder::new(Codec::H264, w, h, 30, 4000, false, None).unwrap();
             let red = [0u8, 0, 255, 255].repeat((w * h) as usize);
             let pb = enc.pixel_buffer(&red).unwrap();
             let ro = CVPixelBufferLockFlags::ReadOnly;
@@ -592,14 +670,15 @@ mod tests {
             let (uv_stride, uv) = plane(1, h as usize / 2, w as usize);
             unsafe { CVPixelBufferUnlockBaseAddress(&pb, ro) };
             println!("{w}x{h}: Y 每行 {y_stride} 字节，UV 每行 {uv_stride} 字节");
+            // BT.709 Full Range 纯红：Y ≈ 54, U ≈ 99, V ≈ 255
             assert!(
-                y.iter().flatten().all(|&v| v.abs_diff(63) <= 1),
+                y.iter().flatten().all(|&v| v.abs_diff(54) <= 2),
                 "{w}x{h} Y"
             );
             for row in &uv {
                 for p in row.as_chunks::<2>().0 {
                     assert!(
-                        p[0].abs_diff(102) <= 1 && p[1].abs_diff(240) <= 1,
+                        p[0].abs_diff(99) <= 2 && p[1].abs_diff(255) <= 2,
                         "{w}x{h} UV {p:?}"
                     );
                 }
@@ -630,7 +709,7 @@ mod tests {
                 continue;
             }
             let (w, h) = (1280u32, 720u32);
-            let mut enc = VtEncoder::new(codec, w, h, 30, 4000, None).unwrap();
+            let mut enc = VtEncoder::new(codec, w, h, 30, 4000, false, None).unwrap();
             let mut frame = vec![0u8; (w * h * 4) as usize];
             let hevc = codec == Codec::H265;
             let mut kinds = Vec::new();
@@ -674,5 +753,29 @@ mod tests {
             enc.set_bitrate(1000);
             assert!(enc.encode(&frame, false).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn encodes_hevc_444_when_supported() {
+        if !has_hardware_444() {
+            println!("HEVC 4:4:4 not supported on this Mac, skipping");
+            return;
+        }
+        let (w, h) = (640u32, 360u32);
+        let mut enc = VtEncoder::new(Codec::H265, w, h, 60, 16_000, true, None).unwrap();
+        assert!(enc.info().chroma_444);
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        for (p, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = p as u32 % w;
+            *px = if x % 2 == 0 {
+                [0, 0, 255, 255]
+            } else {
+                [255, 255, 0, 255]
+            };
+        }
+        let f = enc.encode(&frame, true).unwrap().expect("no keyframe");
+        assert!(f.key);
+        let types: Vec<u8> = annexb_nal_types(&f.data, true).collect();
+        assert!(types.contains(&32) && types.contains(&33) && types.contains(&34));
     }
 }

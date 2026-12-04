@@ -52,12 +52,16 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
   let resolve: (value: any) => void = () => {};
   const calls: any[] = [];
   const timers: (() => void)[] = [];
-  const storeState: any = { enhance: "off", decoders: ["h264"] };
+  const storeState: any = { enhance: "off", decoders: ["h264"], chroma444Decoder: false };
   const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, AbortController, ConnectionAttempt,
     isUnicastMac, normalizeMac,
     downloadFiles, fitSize, stricter, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, OS: localOs, devicePixelRatio: 1,
     codecUsable: () => true, bestCodec: () => "h264",
-    store: { get: () => storeState },
+    store: {
+      get: () => storeState,
+      setDecoders: (d: any) => { storeState.decoders = d; },
+      setChroma444Decoder: (ok: boolean) => { storeState.chroma444Decoder = ok; },
+    },
     toProblem: (e: any) => e,
     api: {
       connect: (c: any, o: any, _view: any, onEvent: any) => {
@@ -81,6 +85,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
   const session = Object.create(sandbox.RemoteSession.prototype);
   Object.assign(session, {
     attempt: new ConnectionAttempt(), disposed: false, sid: null, state: "connecting", settings: {}, visible: true,
+    videoReady: false, renegotiating: false, lastSentSettings: null,
     sentView: null, viewAt: -Infinity, viewport: null, displays: [], currentDisplay: 0,
     shown: [0], maxStreams: 1, allDisplays: false, wantName: null, sentLayouts: [],
     // 第 0 路的 canvas（构造函数里建的）；之后要的假的 canvas 由 newCanvas 建（记着它在哪个窗口里）
@@ -1237,4 +1242,92 @@ test("被控端外放静音：独立开关按设备记住，开启隐私屏默�
   await s.start();
   s.onEvent({ type: "hostMute", state: "off", detail: null });
   assert.deepEqual(cmds(), [true, false, true, false, true, true]);
+});
+
+test("4K 原画与近似 1:1 全屏：禁止 3838×2158 非整数降采样，2.5K 屏幕仍按视口匹配保流畅", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  const views = () => h.calls.filter((c) => c[0] === "view").map((c) => c[2]);
+  Object.assign(s, {
+    sid: 9,
+    scaleMode: "fit",
+    interactive: true,
+    settings: { fps: 60, bitrateKbps: 60000, maxShort: 0, adaptive: true, codec: "h265" },
+    displays: [{ index: 0, name: "4K", width: 3840, height: 2160 }],
+    // 全屏因边框或小数 DPR 少 1px（旧版会请求 maxShort=2159 → 3838×2158）
+    viewport: { w: 3840, h: 2159 },
+  });
+  s.updateView(true);
+  assert.deepEqual(views().at(-1), [{ display: 0, maxShort: 0 }]);
+
+  // 4K 屏窗口模式（留出标题栏/工具栏，占比 ~93% >= 88%）在原画模式下仍保持 0（完整 3840×2160）
+  s.viewport = { w: 3600, h: 2010 };
+  s.updateView(true);
+  assert.deepEqual(views().at(-1), [{ display: 0, maxShort: 0 }]);
+
+  // 2.5K MacBook 屏幕（2560×1440，占比 67% < 88%）按视口匹配 1440p，避免强推 4K 拖垮编码帧率与带宽
+  s.viewport = { w: 2560, h: 1440 };
+  s.updateView(true);
+  assert.deepEqual(views().at(-1), [{ display: 0, maxShort: 1440 }]);
+});
+
+test("真彩 4:4:4 协商与解码失败自动回退：解不动 4:4:4 时先退回 HEVC 4:2:0，不直接丢弃 HEVC", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  const storeState = h.store;
+  storeState.decoders = ["h264", "h265"];
+  storeState.chroma444Decoder = true;
+  Object.assign(s, {
+    sid: 5,
+    hostCodecs: ["h264", "h265"],
+    hostChroma444: true,
+    settings: { fps: 60, bitrateKbps: 60000, maxShort: 0, adaptive: true, codec: "h265", chroma444: true },
+  });
+  assert.equal(s.canChroma444, true);
+  s.pushSettings();
+  assert.equal(h.calls.filter((c) => c[0] === "settings").at(-1)[2].chroma444, true);
+
+  // 模拟本机实际解不动 HEVC 4:4:4：先关闭 chroma444 并保留 h265
+  s.onUndecodable("h265");
+  assert.equal(s.settings.codec, "h265");
+  assert.equal(s.settings.chroma444, false);
+  assert.equal(storeState.chroma444Decoder, false);
+  assert.equal(s.canChroma444, false);
+});
+
+test("首帧平滑揭示与重复 settings 去重：hello 后先准备画面，首帧稳定后淡出，相同画质不重复下发", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  h.store.decoders = ["h264", "h265"];
+  h.store.chroma444Decoder = true;
+  Object.assign(s, {
+    sid: 11,
+    settings: { fps: 60, bitrateKbps: 60000, maxShort: 0, adaptive: true, codec: "h265", chroma444: true },
+  });
+  // hello 后进入 live，但尚未收到首帧前 videoReady 为 false（保持准备遮罩）
+  s.onEvent({
+    type: "hello",
+    hostname: "mac",
+    os: "macOS",
+    platform: "mac",
+    actions: [],
+    version: "0.3.4",
+    displays: [{ index: 0, name: "Main", width: 3840, height: 2160, x: 0, y: 0, primary: true }],
+    current: 0,
+    shown: [0],
+    codecs: ["h264", "h265"],
+    chroma444: true,
+  });
+  assert.equal(s.state, "live");
+  assert.equal(s.videoReady, false);
+  // 再次 pushSettings 相同画质应被去重，不重复打断编码器
+  const before = h.calls.filter((c) => c[0] === "settings").length;
+  s.pushSettings();
+  assert.equal(h.calls.filter((c) => c[0] === "settings").length, before);
+
+  // 首帧到达后触发短暂稳定定时器，定时器到期后平滑揭示画面
+  s.onVideoFrameReady();
+  assert.equal(s.videoReady, false);
+  h.timers.at(-1)!();
+  assert.equal(s.videoReady, true);
 });

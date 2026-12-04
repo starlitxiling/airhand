@@ -7,6 +7,7 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::NonNull;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use airhand_proto::media::AUDIO_SAMPLE_RATE;
@@ -46,6 +47,8 @@ struct ActiveTap {
 unsafe impl Send for ActiveTap {}
 
 static ACTIVE_TAP: Mutex<Option<ActiveTap>> = Mutex::new(None);
+/// 本进程是否已成功打开过一次 Process Tap（说明系统已授予音频采集权限，后续锁屏期间不会再弹不可见 TCC 框）
+static EVER_OPENED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn supported() -> bool {
     objc2::available!(macos = 14.2)
@@ -106,6 +109,12 @@ pub(super) fn set_enabled(on: bool) -> Result<(), MuteError> {
     if guard.is_some() {
         return Ok(());
     }
+    if !EVER_OPENED.load(Ordering::Acquire) && crate::host::macos::is_screen_locked() {
+        tracing::info!(
+            "deferring macOS host audio mute while screen is locked to avoid hidden TCC prompt"
+        );
+        return Err(MuteError::ScreenLocked);
+    }
     let (uid, uuid) = identifiers();
     let name = if cfg!(test) {
         c"Airhand Test Host Mute Tap"
@@ -136,6 +145,7 @@ pub(super) fn set_enabled(on: bool) -> Result<(), MuteError> {
         handle,
         sample_rate: rate.max(8_000),
     });
+    EVER_OPENED.store(true, Ordering::Release);
     tracing::info!(sample_rate = rate, "macOS host audio mute tap active");
     Ok(())
 }

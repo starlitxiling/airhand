@@ -52,6 +52,7 @@ interface State {
   serverProblem: Problem | null;
   app: AppInfo | null;
   decoders: Codec[];
+  chroma444Decoder: boolean;
   immersive: boolean;
   /** 画面增强（所有会话通用，见 enhance.ts） */
   enhance: EnhanceLevel;
@@ -114,6 +115,7 @@ let state: State = {
   serverProblem: null,
   app: null,
   decoders: ["h264"],
+  chroma444Decoder: false,
   immersive: false,
   enhance: loadEnhance(),
   localCursor: loadLocalCursor(),
@@ -170,6 +172,7 @@ export const store = {
   },
   setApp: (app: AppInfo) => set({ app }),
   setDecoders: (decoders: Codec[]) => set({ decoders }),
+  setChroma444Decoder: (chroma444Decoder: boolean) => set({ chroma444Decoder }),
   setView: (view: View) => {
     if (view === "new" && !state.draft) return store.newTab();
     set({ view, immersive: view === "new" || view === "grid" ? false : state.immersive });

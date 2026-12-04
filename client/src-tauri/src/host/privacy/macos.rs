@@ -23,10 +23,10 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::{
@@ -315,9 +315,19 @@ static EXCLUDED_IDS: LazyLock<Mutex<Vec<u32>>> = LazyLock::new(Default::default)
 static ESCAPE_TAP: Mutex<Option<EscapeTap>> = Mutex::new(None);
 /// 合并高频屏幕参数变更通知，防止通知风暴时派生过多同步线程
 static SCREEN_SYNC: SyncCoalescer = SyncCoalescer::new();
-/// 隐私屏激活期间缓存的已解码壁纸原图（关闭隐私屏时清空释放内存）
+/// 跨会话复用的已解码壁纸缓存（按路径 + 修改时间 + 文件大小校验，避免每次连接重复解码数 MB 图片）
+struct CachedWallpaper {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+    image: Arc<WallpaperImage>,
+}
+
+/// 隐私屏激活期间当前使用的壁纸原图
 static LOADED_WALLPAPER: LazyLock<Mutex<Option<Arc<WallpaperImage>>>> =
     LazyLock::new(Default::default);
+/// 已解码壁纸持久化缓存（仅在壁纸路径变更或清空时更新）
+static WALLPAPER_CACHE: LazyLock<Mutex<Option<CachedWallpaper>>> = LazyLock::new(Default::default);
 /// 避免同时打开多个壁纸选择面板
 static PICKING_WALLPAPER: AtomicBool = AtomicBool::new(false);
 
@@ -573,10 +583,25 @@ fn decode_via_appkit(path: &Path) -> Option<WallpaperImage> {
     })
 }
 
-/// 在后台线程加载当前配置的隐私屏壁纸；未设置或加载失败时返回 `None`（安全回退纯黑屏）。
+/// 在后台线程加载当前配置的隐私屏壁纸（命中缓存时零解码开销）；未设置或加载失败时返回 `None`（安全回退纯黑屏）。
 fn load_configured_wallpaper() -> Option<Arc<WallpaperImage>> {
-    let path = super::current_wallpaper()?;
-    match wallpaper::load(&path) {
+    let Some(path) = super::current_wallpaper() else {
+        *WALLPAPER_CACHE.lock().unwrap() = None;
+        return None;
+    };
+    let meta = std::fs::metadata(&path).ok();
+    let (modified, len) = meta
+        .as_ref()
+        .map(|m| (m.modified().ok(), m.len()))
+        .unwrap_or((None, 0));
+    if let Some(cached) = WALLPAPER_CACHE.lock().unwrap().as_ref()
+        && cached.path == path
+        && cached.modified == modified
+        && cached.len == len
+    {
+        return Some(cached.image.clone());
+    }
+    let loaded = match wallpaper::load(&path) {
         Ok(img) => Some(Arc::new(img)),
         Err(e) => {
             if let Some(img) = decode_via_appkit(&path) {
@@ -595,7 +620,16 @@ fn load_configured_wallpaper() -> Option<Arc<WallpaperImage>> {
                 None
             }
         }
+    };
+    if let Some(ref image) = loaded {
+        *WALLPAPER_CACHE.lock().unwrap() = Some(CachedWallpaper {
+            path,
+            modified,
+            len,
+            image: image.clone(),
+        });
     }
+    loaded
 }
 
 /// 将紧密自顶向下的全不透明 BGRA 像素缓冲封装为独立 `CGImage`。
@@ -1223,6 +1257,9 @@ pub(super) fn set_enabled(on: bool, on_local_exit: fn()) -> Result<(), String> {
 
 /// 隐私屏激活期间切换或清除壁纸：在后台解码后就地更新全部显示器视图（零闪烁、不触碰 SCK 过滤器）
 pub(super) fn reload_wallpaper() {
+    if super::current_wallpaper().is_none() {
+        *WALLPAPER_CACHE.lock().unwrap() = None;
+    }
     if EXCLUDED_IDS.lock().unwrap().is_empty() {
         return;
     }

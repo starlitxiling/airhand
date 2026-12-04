@@ -223,7 +223,7 @@ export class Popout {
     if (!this.ready || this.closed) return this.lastViewport;
     const r = this.host.getBoundingClientRect();
     const dpr = this.dpr;
-    if (r.width > 0 && r.height > 0) this.lastViewport = { w: Math.floor(r.width * dpr), h: Math.floor(r.height * dpr) };
+    if (r.width > 0 && r.height > 0) this.lastViewport = { w: Math.round(r.width * dpr), h: Math.round(r.height * dpr) };
     return this.lastViewport;
   }
 

@@ -1,7 +1,7 @@
 // H.264 Annex-B → AVC 转换（WebKitGTK 只能解码 AVC 格式）：`npm test`
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { annexBToAvc, avcC, bestCodec, codecUsable, splitAnnexB } from "../src/lib/codec.ts";
+import { annexBToAvc, avcC, bestCodec, codecString, codecUsable, splitAnnexB } from "../src/lib/codec.ts";
 
 const SPS = [0x67, 0x42, 0xc0, 0x28, 0xda, 0x01];
 const PPS = [0x68, 0xce, 0x3c, 0x80];
@@ -50,4 +50,13 @@ test("编码格式优先级：AV1 > HEVC > H.264，取双方都支持的里最�
   assert.ok(codecUsable("h264", [], []));
   assert.ok(!codecUsable("av1", ["h264", "av1"], ["h264", "h265"]));
   assert.ok(codecUsable("h265", ["h264", "h265"], ["h264", "h265"]));
+});
+
+test("HEVC codecString：自动识别 Main (4:2:0) 与 Main 4:4:4 (Range Extensions profile_idc=4)", () => {
+  // Apple VideoToolbox 实测生成的 HEVC Main SPS (profile_idc = 1)
+  const sps420 = new Uint8Array([0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0]);
+  assert.equal(codecString("h265", sps420), "hvc1.1.6.L153.B0");
+  // Apple VideoToolbox 实测生成的 HEVC Main 4:4:4 SPS (profile_idc = 4)
+  const sps444 = new Uint8Array([0, 0, 0, 1, 0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0xbe]);
+  assert.equal(codecString("h265", sps444), "hvc1.4.10.L153.B0");
 });
