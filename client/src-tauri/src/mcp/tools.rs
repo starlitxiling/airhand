@@ -219,7 +219,7 @@ async fn tool_connect(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     let lock_on_disconnect = args
         .get("lock_on_disconnect")
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| dev.lock_on_disconnect.unwrap_or(false));
+        .unwrap_or(false);
     let auto_unlock = args
         .get("auto_unlock")
         .and_then(Value::as_bool)
