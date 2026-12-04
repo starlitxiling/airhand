@@ -161,6 +161,18 @@ pub enum Request {
     LockOnDisconnect(bool),
     /// 开启 / 关闭被控端外放静音（声音仅传给控制端，被控端扬声器不出声）
     HostMute(bool),
+    /// 启停连续视频编码管线（MCP 控制端按需抓图模式）
+    SetVideoEnabled(bool),
+    /// 按需静态抓图请求
+    CaptureScreenshot(airhand_proto::session::ScreenshotRequest),
+    /// 查询被控端系统锁屏/桌面/托盘状态
+    QuerySystemStatus(u32),
+    /// 枚举被控端顶层窗口
+    ListWindows(u32),
+    /// 恢复并置顶激活指定窗口
+    FocusWindow { req_id: u32, hwnd: u64 },
+    /// 按需立即读取被控端文本剪贴板
+    ReadClipboard(u32),
 }
 
 /// 控制端要看的显示器（[`Request::View`]）落到这台被控端上（`displays` 个显示器，最多同时发 `max` 路）：

@@ -210,8 +210,16 @@ impl Platform for Phone {
             Request::Mic(_) => {}
             // 手机不支持隐私屏，不发 HostMsg::Privacy
             Request::Privacy(_) => {}
-            // 手机不支持桌面电源操作、断开自动锁屏与被控端外放静音
-            Request::Power(_) | Request::LockOnDisconnect(_) | Request::HostMute(_) => {}
+            // 手机不支持桌面电源操作、断开自动锁屏、被控端外放静音与桌面 MCP 扩展
+            Request::Power(_)
+            | Request::LockOnDisconnect(_)
+            | Request::HostMute(_)
+            | Request::SetVideoEnabled(_)
+            | Request::CaptureScreenshot(_)
+            | Request::QuerySystemStatus(_)
+            | Request::ListWindows(_)
+            | Request::FocusWindow { .. }
+            | Request::ReadClipboard(_) => {}
         }
         Ok(())
     }

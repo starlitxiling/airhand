@@ -161,6 +161,10 @@ pub fn pick_auto_receive_dir(_app: &AppHandle) {
 }
 
 pub(super) fn apply(offer: RemoteOffer) {
+    if offer.stage_for_paste() {
+        super::staged::apply_macos(offer);
+        return;
+    }
     let mut state = inbox().lock().unwrap();
     if !state.stopped && offer.is_current() {
         state.offer = Some(offer.clone());

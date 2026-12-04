@@ -29,6 +29,7 @@ mod keygrab;
 mod keygrab_win;
 #[cfg(target_os = "macos")]
 mod login_item;
+pub mod mcp;
 mod popout;
 mod single_instance;
 pub mod status;
@@ -726,6 +727,10 @@ pub fn run() {
     // Windows：安装包和服务管理器用的命令行（--install、--service、--agent……）
     #[cfg(windows)]
     if let Some(code) = winsvc::cli() {
+        std::process::exit(code);
+    }
+    // MCP 服务端与本地解锁凭据管理子命令（`airhand mcp ...`）：在单实例锁和临时目录清扫之前独立运行
+    if let Some(code) = mcp::cli() {
         std::process::exit(code);
     }
     init_logging();

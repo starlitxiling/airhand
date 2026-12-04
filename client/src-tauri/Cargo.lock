@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "airhand"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "airhand-link",
  "airhand-proto",
@@ -93,6 +93,7 @@ dependencies = [
  "rand 0.9.5",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tempfile",
@@ -111,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "airhand-link"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "airhand-proto",
  "anyhow",
@@ -138,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "airhand-proto"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "minicbor",
  "serde",

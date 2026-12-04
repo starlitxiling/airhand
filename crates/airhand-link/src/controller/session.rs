@@ -222,6 +222,10 @@ pub trait SessionUi: Send + Sync + 'static {
     fn packet(&self, packet: Vec<u8>) -> Result<(), UiClosed>;
     /// 会话事件（控制台那边是 JSON）
     fn event(&self, event: SessionEvent) -> Result<(), UiClosed>;
+    /// 被控端发来的 MCP 扩展消息（默认忽略，WebView / 浏览器 / Android 无需实现）
+    fn host_reply(&self, _msg: HostMsg) -> Result<(), UiClosed> {
+        Ok(())
+    }
 }
 
 /// 控制台已经关闭
@@ -774,6 +778,14 @@ pub(super) async fn run(
                         HostMuteState::Unsupported
                     };
                     let _ = out.event(SessionEvent::HostMute { state, detail });
+                }
+                HostMsg::McpReady { .. }
+                | HostMsg::Screenshot(_)
+                | HostMsg::SystemStatus(_)
+                | HostMsg::WindowsList { .. }
+                | HostMsg::FocusWindowResult { .. }
+                | HostMsg::ClipboardContent { .. } => {
+                    out.host_reply(msg).map_err(|_| ui_closed())?;
                 }
             }
         }

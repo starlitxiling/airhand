@@ -271,6 +271,17 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         }
         ControllerMsg::LockOnDisconnect { enabled } => Request::LockOnDisconnect(enabled),
         ControllerMsg::HostMute { enabled } => Request::HostMute(enabled),
+        ControllerMsg::SetVideoEnabled { enabled } => Request::SetVideoEnabled(enabled),
+        ControllerMsg::CaptureScreenshot(mut req) => {
+            req.max_long = req.max_long.clamp(256, 3840);
+            req.quality = req.quality.clamp(10, 100);
+            req.format = req.format.or_jpeg();
+            Request::CaptureScreenshot(req)
+        }
+        ControllerMsg::QuerySystemStatus { req_id } => Request::QuerySystemStatus(req_id),
+        ControllerMsg::ListWindows { req_id } => Request::ListWindows(req_id),
+        ControllerMsg::FocusWindow { req_id, hwnd } => Request::FocusWindow { req_id, hwnd },
+        ControllerMsg::ReadClipboard { req_id } => Request::ReadClipboard(req_id),
         // 直连的回答交给直连任务，剪贴板里的文件交给 Files（都在读任务里）
         ControllerMsg::Direct(_) | ControllerMsg::Files(_) => return None,
     })

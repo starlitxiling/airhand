@@ -1,6 +1,7 @@
 //! 被控端服务：保持与服务器的连接（自动重连、取回原控制码），并为每个控制端请求启动会话。
 
 pub(crate) mod audio;
+pub(crate) mod automation;
 pub mod capture;
 pub(crate) mod clock;
 mod cursor;

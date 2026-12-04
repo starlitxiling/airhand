@@ -52,6 +52,8 @@ enum Msg {
     Place {
         key: u64,
         items: Vec<FileEntry>,
+        #[serde(default)]
+        stage_for_paste: bool,
     },
     /// 剪贴板里还是它的话拿掉
     Withdraw {
@@ -296,9 +298,15 @@ fn tray() -> Option<Arc<Conn>> {
     agent().conn.lock().unwrap().clone()
 }
 
+/// 当前交互用户会话的托盘剪贴板代理是否已连接就绪
+pub fn has_tray() -> bool {
+    tray().is_some()
+}
+
 /// 控制端复制的文件：交给托盘放进剪贴板（见模块说明）。没有托盘时不放（告诉控制端放好了，别让它等）
 pub fn place(offer: RemoteOffer) {
     let key = offer.key();
+    let stage_for_paste = offer.stage_for_paste();
     let Some(conn) = tray() else {
         debug!("no tray to put the controller's files on the clipboard");
         return offer.ready();
@@ -312,7 +320,14 @@ pub fn place(offer: RemoteOffer) {
             offers.remove(0);
         }
     }
-    if !conn.send(Msg::Place { key, items }, Vec::new()) {
+    if !conn.send(
+        Msg::Place {
+            key,
+            items,
+            stage_for_paste,
+        },
+        Vec::new(),
+    ) {
         offer.ready();
     }
 }
@@ -648,11 +663,22 @@ pub fn start_tray() -> tauri::async_runtime::JoinHandle<()> {
 /// 被控端发来的（回答之外的）
 fn from_agent(conn: &Arc<Conn>, side: &Arc<TraySide>, f: Frame) {
     match f.msg {
-        Msg::Place { key, items } => clipfiles::apply_source(Arc::new(ProxySource {
-            conn: conn.clone(),
+        Msg::Place {
             key,
             items,
-        })),
+            stage_for_paste,
+        } => {
+            let src = Arc::new(ProxySource {
+                conn: conn.clone(),
+                key,
+                items,
+            });
+            if stage_for_paste {
+                clipfiles::apply_staged_source(src);
+            } else {
+                clipfiles::apply_source(src);
+            }
+        }
         Msg::Withdraw { key } => clipfiles::withdraw_key(key),
         Msg::Local { req, id, paths } => {
             let (conn, side) = (conn.clone(), side.clone());

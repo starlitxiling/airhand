@@ -165,6 +165,10 @@ impl FileEntry {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// 剪贴板里的文件（见模块说明）。变体的编号是线上的类型，不能改、不能复用
 #[derive(Encode, Decode, Debug, Clone, PartialEq, Eq)]
 pub enum FileMsg {
@@ -175,6 +179,10 @@ pub enum FileMsg {
         clip: u32,
         #[n(1)]
         items: Vec<FileEntry>,
+        /// 请求接收方把文件预暂存为本地真实文件并以系统文件路径格式（`CF_HDROP` / `NSURL`）放进剪贴板，
+        /// 兼容微信等不认识虚拟流剪贴板的程序粘贴；暂存完成后再回 `Ready`。默认 false（不写进线上数组）
+        #[cbor(n(2), default, skip_if = "is_false")]
+        stage_for_paste: bool,
     },
     /// 取的一方：公告放进本机剪贴板了（放不了也回答，别让对方一直等）
     #[n(1)]
@@ -366,6 +374,12 @@ mod tests {
             FileMsg::Offer {
                 clip: 3,
                 items: vec![entry.clone()],
+                stage_for_paste: false,
+            },
+            FileMsg::Offer {
+                clip: 4,
+                items: vec![entry.clone()],
+                stage_for_paste: true,
             },
             FileMsg::Ready { clip: 3 },
             FileMsg::List {

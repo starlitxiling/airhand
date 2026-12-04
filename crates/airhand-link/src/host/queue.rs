@@ -77,6 +77,12 @@ impl Place {
             | HostMsg::Mic { .. }
             | HostMsg::Privacy { .. }
             | HostMsg::HostMute { .. }
+            | HostMsg::McpReady { .. }
+            | HostMsg::Screenshot(_)
+            | HostMsg::SystemStatus(_)
+            | HostMsg::WindowsList { .. }
+            | HostMsg::FocusWindowResult { .. }
+            | HostMsg::ClipboardContent { .. }
             | HostMsg::Files(_) => queued(None),
         }
     }

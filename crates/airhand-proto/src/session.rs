@@ -225,6 +225,49 @@ pub enum HostMsg {
         #[n(1)]
         detail: Option<String>,
     },
+    /// 桌面被控端支持 MCP 扩展（按需无损/高清抓图、系统锁屏状态、窗口枚举与激活、按需读剪贴板、粘贴预暂存）。
+    /// Hello 之后紧接着发一次；旧版控制端不认识此消息编号会自动跳过，不影响任何既有客户端。
+    #[n(16)]
+    McpReady {
+        #[n(0)]
+        version: u16,
+    },
+    /// 按需静态抓图结果（回应 [`ControllerMsg::CaptureScreenshot`]）。走大块通道
+    #[n(17)]
+    Screenshot(#[n(0)] ScreenshotReply),
+    /// 被控端系统桌面/锁屏状态（回应 [`ControllerMsg::QuerySystemStatus`]）
+    #[n(18)]
+    SystemStatus(#[n(0)] SystemStatusReply),
+    /// 顶层窗口列表（回应 [`ControllerMsg::ListWindows`]）。走大块通道
+    #[n(19)]
+    WindowsList {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        windows: Vec<WindowEntry>,
+        #[n(2)]
+        error: Option<String>,
+    },
+    /// 激活/置顶窗口结果（回应 [`ControllerMsg::FocusWindow`]）
+    #[n(20)]
+    FocusWindowResult {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        ok: bool,
+        #[n(2)]
+        detail: Option<String>,
+    },
+    /// 按需立即读取被控端文本剪贴板的结果（回应 [`ControllerMsg::ReadClipboard`]）。走大块通道
+    #[n(21)]
+    ClipboardContent {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        text: Option<String>,
+        #[n(2)]
+        error: Option<String>,
+    },
 }
 
 open_enum! {
@@ -301,7 +344,11 @@ impl HostMsg {
     pub fn lane(&self) -> SessionLane {
         match self {
             HostMsg::Files(Some(m)) => m.lane(),
-            HostMsg::CursorImage { .. } | HostMsg::Clipboard { .. } => SessionLane::Bulk,
+            HostMsg::CursorImage { .. }
+            | HostMsg::Clipboard { .. }
+            | HostMsg::Screenshot(_)
+            | HostMsg::WindowsList { .. }
+            | HostMsg::ClipboardContent { .. } => SessionLane::Bulk,
             HostMsg::Files(None) => SessionLane::Control,
             HostMsg::Hello(_)
             | HostMsg::Displays { .. }
@@ -312,7 +359,10 @@ impl HostMsg {
             | HostMsg::Direct(_)
             | HostMsg::Mic { .. }
             | HostMsg::Privacy { .. }
-            | HostMsg::HostMute { .. } => SessionLane::Control,
+            | HostMsg::HostMute { .. }
+            | HostMsg::McpReady { .. }
+            | HostMsg::SystemStatus(_)
+            | HostMsg::FocusWindowResult { .. } => SessionLane::Control,
         }
     }
 }
@@ -490,7 +540,7 @@ pub struct HostHello {
     #[cbor(n(11), default)]
     pub mac: Option<String>,
     /// 被控端硬件编码器是否支持 HEVC 4:4:4 全色度编码
-    #[cbor(n(12), skip_if = "is_false")]
+    #[cbor(n(12), default, skip_if = "is_false")]
     pub chroma_444: bool,
 }
 
@@ -711,6 +761,41 @@ pub enum ControllerMsg {
         #[n(0)]
         enabled: bool,
     },
+    /// 启停连续视频编码管线（MCP 会话收到 `McpReady` 后可关闭连续视频编码，仅保留防息屏和按需抓图）
+    #[n(17)]
+    SetVideoEnabled {
+        #[n(0)]
+        enabled: bool,
+    },
+    /// 请求被控端按需截取当前或指定显示器的静态画面（原画裁剪/缩放编码）
+    #[n(18)]
+    CaptureScreenshot(#[n(0)] ScreenshotRequest),
+    /// 查询被控端当前桌面/锁屏/UAC/CapsLock/托盘就绪状态
+    #[n(19)]
+    QuerySystemStatus {
+        #[n(0)]
+        req_id: u32,
+    },
+    /// 枚举被控端当前交互桌面的顶层窗口列表
+    #[n(20)]
+    ListWindows {
+        #[n(0)]
+        req_id: u32,
+    },
+    /// 将指定句柄的窗口恢复并激活到前台
+    #[n(21)]
+    FocusWindow {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        hwnd: u64,
+    },
+    /// 按需立即读取被控端当前的文本剪贴板内容
+    #[n(22)]
+    ReadClipboard {
+        #[n(0)]
+        req_id: u32,
+    },
 }
 
 impl ControllerMsg {
@@ -730,7 +815,13 @@ impl ControllerMsg {
             | Self::Privacy { .. }
             | Self::Power { .. }
             | Self::LockOnDisconnect { .. }
-            | Self::HostMute { .. } => SessionLane::Control,
+            | Self::HostMute { .. }
+            | Self::SetVideoEnabled { .. }
+            | Self::CaptureScreenshot(_)
+            | Self::QuerySystemStatus { .. }
+            | Self::ListWindows { .. }
+            | Self::FocusWindow { .. }
+            | Self::ReadClipboard { .. } => SessionLane::Control,
         }
     }
 }
@@ -830,6 +921,135 @@ pub enum HostDatagram {
     },
 }
 
+/// 单张按需抓图编码数据的最大字节数（留足 CBOR 头与 AEAD 标签余量，严格小于 `MAX_BULK_MSG = 2 MiB`）
+pub const MAX_SCREENSHOT_BYTES: usize = 1_500_000;
+
+open_enum! {
+    /// 按需静态抓图的编码格式（开放枚举：未来新增格式在旧端安全解码为 `Unknown` 并回退为 JPEG）
+    #[derive(Default)]
+    pub enum ImageFormat {
+        #[default]
+        Jpeg = 0 => "jpeg",
+        Png = 1 => "png",
+    }
+}
+
+impl ImageFormat {
+    pub fn or_jpeg(self) -> Self {
+        if self.is_known() {
+            self
+        } else {
+            ImageFormat::Jpeg
+        }
+    }
+}
+
+/// 物理显示器像素坐标系下的矩形区域
+#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CropRect {
+    #[n(0)]
+    pub x: u32,
+    #[n(1)]
+    pub y: u32,
+    #[n(2)]
+    pub width: u32,
+    #[n(3)]
+    pub height: u32,
+}
+
+#[derive(Encode, Decode, Debug, Clone, PartialEq, Eq)]
+pub struct ScreenshotRequest {
+    #[n(0)]
+    pub req_id: u32,
+    #[n(1)]
+    pub display: Option<u8>,
+    #[n(2)]
+    pub crop: Option<CropRect>,
+    #[n(3)]
+    pub max_long: u16,
+    #[n(4)]
+    pub format: ImageFormat,
+    #[n(5)]
+    pub quality: u8,
+    #[n(6)]
+    pub draw_cursor: bool,
+}
+
+#[derive(Encode, Decode, Debug, Clone, PartialEq, Eq)]
+pub struct ScreenshotReply {
+    #[n(0)]
+    pub req_id: u32,
+    #[n(1)]
+    pub display: u8,
+    #[n(2)]
+    pub display_width: u32,
+    #[n(3)]
+    pub display_height: u32,
+    #[n(4)]
+    pub crop: CropRect,
+    #[n(5)]
+    pub image_width: u32,
+    #[n(6)]
+    pub image_height: u32,
+    #[n(7)]
+    pub mime: String,
+    #[cbor(n(8), with = "minicbor::bytes")]
+    pub data: Vec<u8>,
+    #[n(9)]
+    pub error: Option<String>,
+}
+
+#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemStatusReply {
+    #[n(0)]
+    pub req_id: u32,
+    #[n(1)]
+    pub locked: bool,
+    #[n(2)]
+    pub uac_prompt: bool,
+    #[n(3)]
+    pub user_logged_in: bool,
+    #[n(4)]
+    pub desktop_name: String,
+    #[n(5)]
+    pub caps_lock: bool,
+    #[n(6)]
+    pub sas_required: bool,
+    #[n(7)]
+    pub tray_ready: bool,
+}
+
+#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowEntry {
+    #[n(0)]
+    pub hwnd: u64,
+    #[n(1)]
+    pub pid: u32,
+    #[n(2)]
+    pub process_name: String,
+    #[n(3)]
+    pub class_name: String,
+    #[n(4)]
+    pub title: String,
+    #[n(5)]
+    pub visible: bool,
+    #[n(6)]
+    pub minimized: bool,
+    #[n(7)]
+    pub focused: bool,
+    #[n(8)]
+    pub x: i32,
+    #[n(9)]
+    pub y: i32,
+    #[n(10)]
+    pub width: i32,
+    #[n(11)]
+    pub height: i32,
+}
+
 /// 剪贴板同步的文本上限
 pub const MAX_CLIPBOARD_TEXT: usize = 1 << 20;
 
@@ -859,11 +1079,11 @@ pub struct QualitySettings {
     /// 把被控端的光标画进画面里（控制端的游戏模式，见模块说明的"鼠标"）：光标显示着、在这一路的显示器上时画上去，
     /// 光标单独移动（画面没变）也出新的一帧。隐藏了就不画；已经是画面里的软件光标（[`CursorVisibility::InFrame`]）
     /// 也不再画一遍。不画（默认）不写进线上的数组
-    #[cbor(n(5), skip_if = "is_false")]
+    #[cbor(n(5), default, skip_if = "is_false")]
     #[serde(default)]
     pub draw_cursor: bool,
     /// 是否请求 4:4:4 全色度（真彩）编码（仅 HEVC 硬件支持时生效，不支持自动回退 4:2:0）
-    #[cbor(n(6), skip_if = "is_false")]
+    #[cbor(n(6), default, skip_if = "is_false")]
     #[serde(default, skip_serializing_if = "is_false")]
     pub chroma_444: bool,
 }
@@ -1389,5 +1609,60 @@ mod tests {
             serde_json::from_value::<StreamView>(json!({ "display": 2 })).unwrap(),
             StreamView::display(2)
         );
+    }
+
+    #[test]
+    fn mcp_messages_roundtrip_and_pack_screenshot_bytes_compactly() {
+        let payload = vec![0xffu8; MAX_SCREENSHOT_BYTES];
+        let reply = HostMsg::Screenshot(ScreenshotReply {
+            req_id: 42,
+            display: 0,
+            display_width: 3840,
+            display_height: 2160,
+            crop: CropRect {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+            },
+            image_width: 1568,
+            image_height: 882,
+            mime: "image/jpeg".into(),
+            data: payload,
+            error: None,
+        });
+        assert_eq!(reply.lane(), SessionLane::Bulk);
+        let encoded = crate::framing::encode(&reply);
+        assert!(
+            encoded.len() < crate::MAX_BULK_MSG - crate::handshake::SEAL_OVERHEAD,
+            "encoded screenshot ({}) must fit inside MAX_BULK_MSG",
+            encoded.len()
+        );
+        let crate::framing::Decoded::Msg(HostMsg::Screenshot(got)) =
+            crate::framing::decode(&encoded[crate::framing::PREFIX..]).unwrap()
+        else {
+            panic!("failed to decode ScreenshotReply");
+        };
+        assert_eq!(got.req_id, 42);
+        assert_eq!(got.data.len(), MAX_SCREENSHOT_BYTES);
+
+        let req = ControllerMsg::CaptureScreenshot(ScreenshotRequest {
+            req_id: 7,
+            display: Some(1),
+            crop: None,
+            max_long: 1568,
+            format: ImageFormat::Unknown(99),
+            quality: 85,
+            draw_cursor: false,
+        });
+        assert_eq!(req.lane(), SessionLane::Control);
+        let encoded_req = crate::framing::encode(&req);
+        let crate::framing::Decoded::Msg(ControllerMsg::CaptureScreenshot(got_req)) =
+            crate::framing::decode(&encoded_req[crate::framing::PREFIX..]).unwrap()
+        else {
+            panic!("failed to decode ScreenshotRequest");
+        };
+        assert_eq!(got_req.format, ImageFormat::Unknown(99));
+        assert_eq!(got_req.format.or_jpeg(), ImageFormat::Jpeg);
     }
 }

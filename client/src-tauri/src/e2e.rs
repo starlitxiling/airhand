@@ -432,7 +432,14 @@ async fn e2e_roundtrip() {
                 println!("麦克风: {state:?} {detail:?}");
                 rep.mic = Some(state);
             }
-            HostMsg::Privacy { .. } | HostMsg::HostMute { .. } => {}
+            HostMsg::Privacy { .. }
+            | HostMsg::HostMute { .. }
+            | HostMsg::McpReady { .. }
+            | HostMsg::Screenshot(_)
+            | HostMsg::SystemStatus(_)
+            | HostMsg::WindowsList { .. }
+            | HostMsg::FocusWindowResult { .. }
+            | HostMsg::ClipboardContent { .. } => {}
             HostMsg::Notice(notice) => {
                 println!("提示: {notice:?}");
                 match notice.expect("同一个版本的提示都认识") {

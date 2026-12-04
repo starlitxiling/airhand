@@ -81,6 +81,7 @@ pub struct RemoteOffer {
     inner: Arc<Inner>,
     clip: u32,
     items: Arc<Vec<FileEntry>>,
+    stage_for_paste: bool,
 }
 
 impl std::fmt::Debug for RemoteOffer {
@@ -88,6 +89,7 @@ impl std::fmt::Debug for RemoteOffer {
         f.debug_struct("RemoteOffer")
             .field("clip", &self.clip)
             .field("items", &self.items.len())
+            .field("stage_for_paste", &self.stage_for_paste)
             .finish()
     }
 }
@@ -99,7 +101,12 @@ impl PartialEq for RemoteOffer {
     }
 }
 
-pub(super) fn offered(inner: &Arc<Inner>, clip: u32, items: Vec<FileEntry>) -> RemoteOffer {
+pub(super) fn offered(
+    inner: &Arc<Inner>,
+    clip: u32,
+    items: Vec<FileEntry>,
+    stage_for_paste: bool,
+) -> RemoteOffer {
     // 名称不合规矩的、重名的不要（给的一方不该发这样的）
     let mut seen = std::collections::HashSet::new();
     let items: Vec<_> = items
@@ -120,12 +127,14 @@ pub(super) fn offered(inner: &Arc<Inner>, clip: u32, items: Vec<FileEntry>) -> R
     debug!(
         clip,
         items = items.len(),
+        stage_for_paste,
         "the peer offered clipboard files"
     );
     RemoteOffer {
         inner: inner.clone(),
         clip,
         items: Arc::new(items),
+        stage_for_paste,
     }
 }
 
@@ -168,6 +177,11 @@ impl RemoteOffer {
     /// 公告的编号
     pub fn clip(&self) -> u32 {
         self.clip
+    }
+
+    /// 是否请求预暂存为本地真实文件并以文件路径（`CF_HDROP` / `NSURL`）放进剪贴板
+    pub fn stage_for_paste(&self) -> bool {
+        self.stage_for_paste
     }
 
     /// 这个进程里不重复的编号（会话和公告的编号）：平台认出剪贴板里放的是不是它

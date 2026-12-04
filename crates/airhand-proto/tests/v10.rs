@@ -353,6 +353,7 @@ fn file_formats_keep_their_wire_encoding() {
             mtime: None,
             target: None,
         }],
+        stage_for_paste: false,
     }));
     assert_eq!(
         hex(&framing::to_vec(&offer)),

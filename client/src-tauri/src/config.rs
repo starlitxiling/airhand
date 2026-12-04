@@ -279,6 +279,45 @@ pub fn link() -> Arc<LinkConfig> {
     LINK.clone()
 }
 
+/// 只读模式的中转连接配置（MCP 辅助进程用：读取已保存的 `[server_trust]`，新指纹只记在内存里，不与后台主程序争抢写 `config.toml`）
+pub fn link_readonly() -> Arc<LinkConfig> {
+    let s = read_text()
+        .and_then(|t| parse(&t).ok())
+        .unwrap_or_else(|| settings().clone());
+    let (name, os) = crate::sysinfo::host_identity();
+    Arc::new(
+        LinkConfig::new(s.server.clone(), &s.server_fp, name.clone(), os.clone())
+            .map(|l| l.with_store(Arc::new(ReadOnlyFileTrust::default())))
+            .unwrap_or_else(|e| {
+                error!("config.toml: invalid server_fp ({e:#}), refusing to connect");
+                LinkConfig {
+                    server: s.server.clone(),
+                    trust: Trust::Pinned([0; 32]),
+                    name,
+                    os,
+                }
+            }),
+    )
+}
+
+#[derive(Default)]
+struct ReadOnlyFileTrust(MemoryTrust);
+
+impl TrustStore for ReadOnlyFileTrust {
+    fn load(&self, server: &str) -> Option<[u8; 32]> {
+        let fp = read_text()
+            .as_deref()
+            .and_then(|t| saved_trust(t, server))
+            .or_else(|| self.0.load(server))?;
+        self.0.save(server, fp);
+        Some(fp)
+    }
+
+    fn save(&self, server: &str, fp: [u8; 32]) {
+        self.0.save(server, fp);
+    }
+}
+
 /// 是否配置了固定的服务器证书指纹（否则第一次连接时记下，控制台据此说明）
 pub fn pinned() -> bool {
     link().pinned()

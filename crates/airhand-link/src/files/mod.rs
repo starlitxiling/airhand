@@ -130,7 +130,12 @@ impl Files {
     /// 本机剪贴板里有了这些文件：公告给对方（之前的公告作废，正在取的照样给完）。返回公告的编号；
     /// 一项都没有时不公告（`None`）
     pub fn offer(&self, provider: Arc<dyn Provider>) -> Option<u32> {
-        serve::offer(&self.0, provider)
+        serve::offer(&self.0, provider, false)
+    }
+
+    /// 公告文件并请求对方预暂存为真实本地文件（`CF_HDROP` / `NSURL`）后再回 `Ready`
+    pub fn offer_staged(&self, provider: Arc<dyn Provider>) -> Option<u32> {
+        serve::offer(&self.0, provider, true)
     }
 
     /// 本机剪贴板换成了别的（文字、清空了）：之前的公告不再是最新的（正在取的照样给完）
@@ -162,7 +167,11 @@ impl Files {
             return None;
         }
         match msg {
-            FileMsg::Offer { clip, items } => return Some(fetch::offered(&self.0, clip, items)),
+            FileMsg::Offer {
+                clip,
+                items,
+                stage_for_paste,
+            } => return Some(fetch::offered(&self.0, clip, items, stage_for_paste)),
             FileMsg::Ready { clip } => {
                 self.0.pending.send_if_modified(|p| {
                     let done = *p == Some(clip);

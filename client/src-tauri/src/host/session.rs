@@ -193,6 +193,10 @@ struct Desktop {
     host_mute: HostMute,
     /// 控制端断开会话时自动锁屏（默认关闭，控制端开启后同步过来）
     lock_on_disconnect: bool,
+    /// 是否启用连续视频流编码（MCP 控制端可关闭连续视频编码，仅使用按需抓图）
+    video_enabled: bool,
+    /// 按需高清静态抓图工作线程（懒启动）
+    shots: Option<super::automation::ScreenshotWorker>,
 }
 
 /// 把需要 `spawn_blocking` 的开关请求（隐私屏 / 被控端外放静音）放到会话独立的串行后台任务里执行：
@@ -391,6 +395,8 @@ impl Desktop {
                 retry_on_unlock: false,
             },
             lock_on_disconnect: false,
+            video_enabled: true,
+            shots: None,
         }
     }
 
@@ -490,6 +496,20 @@ impl Desktop {
             self.injector.release_all();
         }
         self.cursor.lock().unwrap().set_streams(self.view.len());
+        if !self.video_enabled {
+            for stream in 0..self.pipelines.len() {
+                if let Some(p) = self.pipelines[stream].take() {
+                    p.stop().await;
+                    if let Some(f) = self.flows.get(stream as u8) {
+                        f.stopped();
+                    }
+                }
+            }
+            if moved {
+                info!(session_id = self.session_id, view = ?self.view, "showing displays (video paused)");
+            }
+            return moved;
+        }
         for stream in 0..self.pipelines.len() {
             let (was, now) = (old.get(stream).copied(), self.view.get(stream).copied());
             let running = self.pipelines[stream].is_some();
@@ -645,6 +665,7 @@ impl Platform for Desktop {
             mac,
             chroma_444,
         }))?;
+        self.out.send(&HostMsg::McpReady { version: 1 })?;
         if self.displays.is_empty() {
             self.out.send(&notice(Notice::NoDisplays))?;
         }
@@ -771,6 +792,82 @@ impl Platform for Desktop {
                     }
                 }
                 self.host_mute.worker.set(enabled);
+            }
+            Request::SetVideoEnabled(enabled) => {
+                if self.video_enabled != enabled {
+                    self.video_enabled = enabled;
+                    let current_view = self.view.clone();
+                    self.apply_view(current_view).await;
+                }
+            }
+            Request::CaptureScreenshot(req) => {
+                let current = self.current();
+                let displays = self.displays.clone();
+                let worker = self.shots.get_or_insert_with(|| {
+                    super::automation::ScreenshotWorker::spawn(self.session_id, self.out.clone())
+                });
+                worker.request(req, displays, current);
+            }
+            Request::QuerySystemStatus(req_id) => {
+                let out = self.out.clone();
+                tokio::task::spawn_blocking(move || {
+                    let status = super::automation::desktop_state::query(req_id);
+                    let stop = std::sync::atomic::AtomicBool::new(false);
+                    let _ = super::automation::send_reply(&out, &stop, &HostMsg::SystemStatus(status));
+                });
+            }
+            Request::ListWindows(req_id) => {
+                let out = self.out.clone();
+                tokio::task::spawn_blocking(move || {
+                    let (windows, error) = super::automation::windows_ui::list();
+                    let stop = std::sync::atomic::AtomicBool::new(false);
+                    let _ = super::automation::send_reply(
+                        &out,
+                        &stop,
+                        &HostMsg::WindowsList {
+                            req_id,
+                            windows,
+                            error,
+                        },
+                    );
+                });
+            }
+            Request::FocusWindow { req_id, hwnd } => {
+                let out = self.out.clone();
+                tokio::task::spawn_blocking(move || {
+                    let (ok, detail) = super::automation::windows_ui::focus(hwnd);
+                    let stop = std::sync::atomic::AtomicBool::new(false);
+                    let _ = super::automation::send_reply(
+                        &out,
+                        &stop,
+                        &HostMsg::FocusWindowResult { req_id, ok, detail },
+                    );
+                });
+            }
+            Request::ReadClipboard(req_id) => {
+                let out = self.out.clone();
+                tokio::task::spawn_blocking(move || {
+                    let status = super::automation::desktop_state::query(0);
+                    let (text, error) = if status.locked {
+                        (None, Some("desktop is locked".into()))
+                    } else {
+                        match clipboard::get_text() {
+                            Ok(t) => (Some(t), None),
+                            Err(arboard::Error::ContentNotAvailable) => (Some(String::new()), None),
+                            Err(e) => (None, Some(e.to_string())),
+                        }
+                    };
+                    let stop = std::sync::atomic::AtomicBool::new(false);
+                    let _ = super::automation::send_reply(
+                        &out,
+                        &stop,
+                        &HostMsg::ClipboardContent {
+                            req_id,
+                            text,
+                            error,
+                        },
+                    );
+                });
             }
         }
         Ok(())
@@ -949,6 +1046,9 @@ impl Platform for Desktop {
         // 先停掉还拿着画面 / 声音发送端的东西，写任务才能把排着队的（例如 Bye）发完
         for p in self.pipelines.iter_mut().filter_map(Option::take) {
             p.stop().await;
+        }
+        if let Some(shots) = self.shots.take() {
+            shots.stop().await;
         }
         self.sound = None;
         self.mic.lease = None;

@@ -13,6 +13,7 @@
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod staged;
 #[cfg(windows)]
 pub mod windows;
 
@@ -21,6 +22,8 @@ use airhand_proto::files::{FileEntry, FileKind};
 
 #[cfg(any(windows, target_os = "linux"))]
 pub use blocking::{Source, SourceFile, apply_source};
+#[cfg(windows)]
+pub use blocking::apply_staged_source;
 
 // Windows and FUSE supply files through blocking callbacks. The Mac menu owns an async RemoteOffer.
 #[cfg(any(windows, target_os = "linux"))]
@@ -109,6 +112,11 @@ mod blocking {
         #[cfg(target_os = "linux")]
         linux::apply(source);
     }
+
+    #[cfg(windows)]
+    pub fn apply_staged_source(source: Arc<dyn Source>) {
+        staged::apply_windows(source);
+    }
 }
 
 /// 一个公告的编号（同一个进程里不重复）
@@ -124,6 +132,10 @@ pub fn apply(offer: RemoteOffer) {
     #[cfg(windows)]
     if crate::winsvc::is_agent() {
         return crate::winsvc::clip::place(offer);
+    }
+    #[cfg(windows)]
+    if offer.stage_for_paste() {
+        return apply_staged_source(std::sync::Arc::new(blocking::Offer(offer)));
     }
     #[cfg(any(windows, target_os = "linux"))]
     apply_source(std::sync::Arc::new(blocking::Offer(offer)));
@@ -154,11 +166,13 @@ pub fn withdraw_key(key: u64) {
 
 /// 剪贴板里的这个路径是不是自己放的（Linux：在本程序挂的文件系统里）：不当成本机复制的文件
 pub fn is_our_path(p: &std::path::Path) -> bool {
+    if staged::is_staged_path(p) {
+        return true;
+    }
     #[cfg(target_os = "linux")]
     return linux::is_our_path(p);
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = p;
         false
     }
 }
@@ -175,7 +189,7 @@ pub fn is_ours() -> bool {
 }
 
 /// 放进本机剪贴板的一项：对方那里的路径，本机的名字（几段，按本机的规矩改过）
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Local {
     pub remote: Vec<String>,
@@ -221,7 +235,7 @@ pub fn local_name(name: &str) -> String {
 /// 公告里的一项（和它下面的整棵树，`tree` 是对方列出来的，路径相对这一项）在本机的样子：先目录后里面的东西，
 /// 名字按本机的规矩改过，同一个目录里只差大小写的改名（`a (2).txt`）。链接、路径太长（`max_path` 个字符以上）的跳过，
 /// 返回跳过了几项
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub fn local_names(
     item: &FileEntry,
     tree: &[FileEntry],

@@ -730,6 +730,25 @@ impl ControllerService {
         Ok(())
     }
 
+    /// 公告文件并请求被控端预暂存为本地真实文件（`CF_HDROP` / `NSURL`）；返回会话的 [`Files`] 句柄供调用方等待 `Ready`
+    pub fn offer_staged_files(
+        &self,
+        sid: u32,
+        provider: Arc<dyn Provider>,
+    ) -> Result<(Option<u32>, Files), Problem> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        let clip = s.files.offer_staged(provider);
+        Ok((clip, s.files.clone()))
+    }
+
+    /// 直接在会话控制通道发送一条协议消息（MCP 扩展请求：按需抓图、系统状态、窗口操作、读剪贴板等）
+    pub fn send_control(&self, sid: u32, msg: ControllerMsg) -> Result<(), Problem> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        s.tx.send(msg)
+    }
+
     /// 被控端剪贴板里最新的文件（网页版、Android：界面收到 [`SessionEvent::ClipboardFiles`] 之后从这里取）。
     /// 编号不是 `clip` 的（已经被新的取代了）不给
     pub fn remote_files(&self, sid: u32, clip: u32) -> Result<RemoteOffer, Problem> {
