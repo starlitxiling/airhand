@@ -229,7 +229,6 @@ fn focus_window_win32(raw_hwnd: u64) -> (bool, Option<String>) {
         SC_RESTORE, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, SwitchToThisWindow,
         WM_SYSCOMMAND,
     };
-    use windows::core::BOOL;
 
     let hwnd = HWND(raw_hwnd as usize as *mut core::ffi::c_void);
     unsafe {
@@ -261,7 +260,7 @@ fn focus_window_win32(raw_hwnd: u64) -> (bool, Option<String>) {
             std::thread::sleep(Duration::from_millis(60));
         }
 
-        SwitchToThisWindow(hwnd, BOOL(1));
+        SwitchToThisWindow(hwnd, true);
         let _ = SetForegroundWindow(hwnd);
         std::thread::sleep(Duration::from_millis(40));
         let ok = GetForegroundWindow() == hwnd || IsWindowVisible(hwnd).as_bool();

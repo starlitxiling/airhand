@@ -62,7 +62,8 @@ pub fn sweep_expired() {
 
 #[cfg(windows)]
 pub fn apply_windows(source: std::sync::Arc<dyn super::Source>) {
-    std::thread::Builder::new()
+    let fallback = source.clone();
+    if let Err(e) = std::thread::Builder::new()
         .name("airhand-stage-paste".into())
         .spawn(move || {
             sweep_expired();
@@ -71,16 +72,10 @@ pub fn apply_windows(source: std::sync::Arc<dyn super::Source>) {
             }
             source.ready();
         })
-        .unwrap_or_else(|e| {
-            tracing::warn!("can't spawn stage-paste thread: {e}");
-            source.ready();
-            unreachable_handle()
-        });
-}
-
-#[cfg(windows)]
-fn unreachable_handle() -> std::thread::JoinHandle<()> {
-    std::thread::spawn(|| {})
+    {
+        tracing::warn!("can't spawn stage-paste thread: {e}");
+        fallback.ready();
+    }
 }
 
 #[cfg(windows)]
