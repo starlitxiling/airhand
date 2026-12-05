@@ -62,19 +62,40 @@ fn opt_u32(args: &Value, key: &str) -> Result<Option<u32>> {
     Ok(Some(u32::try_from(n).context("integer out of u32 range")?))
 }
 
+const UNATTENDED_IDLE_THRESHOLD_MS: u64 = 120_000;
+const HUMAN_YIELD_THRESHOLD_MS: u64 = 1_500;
+
+fn ensure_writable(sess: &Arc<ActiveSession>, tool_name: &str) -> Result<()> {
+    let st = sess.state.lock().unwrap();
+    if st.read_only {
+        bail!(
+            "`{tool_name}` is blocked because session {} ({}) is in `read_only: true` observation mode; call `airhand_power_and_privacy` with `{{\"read_only\": false}}` or reconnect with `read_only: false` to allow control actions",
+            st.sid,
+            st.code
+        );
+    }
+    Ok(())
+}
+
 async fn tool_list_devices(mgr: &Arc<McpManager>) -> Result<Value> {
     let devices = crate::devices::load();
     let active = mgr.list_active_sessions();
+    let local_code = crate::config::settings().code().map(|r| r.code);
     let items: Vec<Value> = devices
         .into_iter()
         .map(|d| {
-            let sid = active.iter().find(|s| s.code == d.code).map(|s| s.sid());
+            let matched = active.iter().find(|s| s.code == d.code);
+            let sid = matched.map(|s| s.sid());
+            let read_only = matched.map(|s| s.state.lock().unwrap().read_only);
+            let is_local_self =
+                local_code.is_some_and(|own| airhand_proto::parse_code(&d.code) == Some(own));
             let has_unlock = store::has_unlock_secret(&d.code);
             json!({
                 "code": d.code,
                 "name": d.name,
                 "alias": d.alias,
                 "os": d.os,
+                "is_local_self": is_local_self,
                 "has_resume": d.resume.is_some(),
                 "has_host_key": d.host_key.is_some(),
                 "has_mac": d.mac.is_some(),
@@ -84,6 +105,7 @@ async fn tool_list_devices(mgr: &Arc<McpManager>) -> Result<Value> {
                 "mute_host_audio": d.mute_host_audio,
                 "lock_on_disconnect": d.lock_on_disconnect,
                 "connected_session_id": sid,
+                "read_only": read_only,
             })
         })
         .collect();
@@ -200,6 +222,17 @@ async fn tool_connect(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("`device` is required"))?;
     let (dev, _) = McpManager::find_saved_device(target)?;
+    if let (Some(target_code), Some(own_code)) = (
+        airhand_proto::parse_code(&dev.code),
+        crate::config::settings().code().map(|r| r.code),
+    ) && target_code == own_code
+    {
+        bail!(
+            "refusing to connect Airhand MCP to this computer itself ({} / {}); use local tools directly instead of remote-controlling localhost",
+            dev.name,
+            dev.code
+        );
+    }
     if dev.resume.is_none() || dev.host_key.is_none() {
         bail!(
             "device {} ({}) does not have both a saved ResumeToken and E2EE host_key; pair it once in the Airhand console first",
@@ -208,44 +241,89 @@ async fn tool_connect(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
         );
     }
 
-    let privacy = args
-        .get("privacy")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| dev.auto_privacy.unwrap_or(true));
-    let mute_host = args
-        .get("mute_host")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| dev.mute_host_audio.unwrap_or(privacy));
-    let lock_on_disconnect = args
-        .get("lock_on_disconnect")
+    let read_only = args
+        .get("read_only")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let explicit_privacy = args.get("privacy").and_then(Value::as_bool);
+    let explicit_mute = args.get("mute_host").and_then(Value::as_bool);
+    let explicit_lod = args.get("lock_on_disconnect").and_then(Value::as_bool);
     let auto_unlock = args
         .get("auto_unlock")
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    if read_only
+        && (explicit_privacy == Some(true)
+            || explicit_mute == Some(true)
+            || explicit_lod == Some(true)
+            || auto_unlock)
+    {
+        bail!(
+            "cannot enable `privacy`, `mute_host`, `lock_on_disconnect`, or `auto_unlock` when `read_only: true`"
+        );
+    }
+
     let (svc, _, _) = mgr.ensure_service().await?;
     let sess = mgr.connect_device(&dev).await?;
     let sid = sess.sid();
 
-    let _ = svc.command(Command::LockOnDisconnect {
-        sid,
-        enabled: lock_on_disconnect,
-    });
-    let _ = svc.command(Command::Privacy {
-        sid,
-        enabled: privacy,
-    });
-    let _ = svc.command(Command::HostMute {
-        sid,
-        enabled: mute_host,
-    });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // 1. Register MCP session identity & read_only flag BEFORE querying SystemStatus
+    mgr.set_session_read_only(&sess, read_only).await?;
 
+    // 2. Query SystemStatus first so we never flash a black screen onto an active human's monitor
     let mut status = mgr.query_system_status(&sess).await?;
+    let mcp_version = sess.state.lock().unwrap().mcp_version;
+    let human_present = mcp_version >= 2
+        && !status.locked
+        && (status.human_controllers > 0 || status.local_idle_ms < UNATTENDED_IDLE_THRESHOLD_MS);
+
+    let (privacy, mute_host, lock_on_disconnect, presence_mode) = if read_only {
+        (false, false, false, "read_only_observation")
+    } else {
+        let default_priv = if human_present {
+            false
+        } else {
+            dev.auto_privacy.unwrap_or(true)
+        };
+        let priv_val = explicit_privacy.unwrap_or(default_priv);
+        let default_mute = if human_present {
+            false
+        } else {
+            dev.mute_host_audio.unwrap_or(priv_val)
+        };
+        let mute_val = explicit_mute.unwrap_or(default_mute);
+        let lod_val = explicit_lod.unwrap_or(false);
+        let mode = if mcp_version < 2 {
+            "legacy_host"
+        } else if human_present {
+            "co_control_human_active"
+        } else {
+            "unattended"
+        };
+        (priv_val, mute_val, lod_val, mode)
+    };
+
+    if !read_only {
+        let _ = svc.command(Command::LockOnDisconnect {
+            sid,
+            enabled: lock_on_disconnect,
+        });
+        let _ = svc.command(Command::Privacy {
+            sid,
+            enabled: privacy,
+        });
+        let _ = svc.command(Command::HostMute {
+            sid,
+            enabled: mute_host,
+        });
+        if privacy || mute_host {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+
     let mut unlock_result: Option<Value> = None;
-    if auto_unlock && status.locked {
+    if !read_only && auto_unlock && status.locked {
         match perform_unlock(mgr, &svc, &sess).await {
             Ok(v) => {
                 status = mgr.query_system_status(&sess).await.unwrap_or(status);
@@ -263,6 +341,8 @@ async fn tool_connect(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     let snap = session_snapshot(&sess, Some(status));
     Ok(text_content(json!({
         "session": snap,
+        "read_only": read_only,
+        "presence_mode": presence_mode,
         "privacy_requested": privacy,
         "mute_host_requested": mute_host,
         "lock_on_disconnect": lock_on_disconnect,
@@ -284,17 +364,24 @@ async fn tool_disconnect(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
         return Ok(text_content(json!({ "disconnected": [] })));
     }
 
+    if lock {
+        for sess in &targets {
+            ensure_writable(sess, "airhand_disconnect(lock=true)")?;
+        }
+    }
+
     let (svc, _, _) = mgr.ensure_service().await?;
     let mut closed_ids = Vec::new();
     for sess in targets {
         let sid = sess.sid();
+        let is_ro = sess.state.lock().unwrap().read_only;
         if lock {
             let _ = svc.command(Command::Power {
                 sid,
                 action: PowerAction::Lock,
             });
             tokio::time::sleep(Duration::from_millis(150)).await;
-        } else {
+        } else if !is_ro {
             let _ = svc.command(Command::Privacy {
                 sid,
                 enabled: false,
@@ -345,6 +432,8 @@ fn session_snapshot(
         "version": st.version,
         "platform": format!("{:?}", st.platform),
         "mcp_capable": st.mcp_capable,
+        "mcp_version": st.mcp_version,
+        "read_only": st.read_only,
         "shown_display": st.shown_display_0,
         "displays": st.displays,
         "privacy_state": st.privacy_state,
@@ -359,6 +448,7 @@ fn session_snapshot(
 async fn tool_unlock(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     let sid_arg = opt_u32(&args, "session_id")?;
     let sess = mgr.get_session(sid_arg)?;
+    ensure_writable(&sess, "airhand_unlock")?;
     let (svc, _, _) = mgr.ensure_service().await?;
     let res = perform_unlock(mgr, &svc, &sess).await?;
     Ok(text_content(res))
@@ -460,7 +550,7 @@ async fn perform_unlock(
 
     // 4. Inject hardware scancodes character-by-character with natural hold & inter-key flight
     if secret.is_ascii() {
-        human::type_text(svc, sess, &secret, Some("scancode")).await?;
+        human::type_text(svc, mgr, sess, &secret, Some("scancode")).await?;
     } else {
         for ch in secret.chars() {
             let evs = keys::char_to_key_events(ch);
@@ -651,12 +741,44 @@ fn resolve_step_coords(
     Ok((obs.display, nx, ny))
 }
 
+async fn await_human_idle_window(
+    mgr: &Arc<McpManager>,
+    sess: &Arc<ActiveSession>,
+) -> Result<Option<airhand_proto::session::SystemStatusReply>> {
+    if sess.state.lock().unwrap().mcp_version < 2 {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + Duration::from_millis(3_200);
+    loop {
+        let st = mgr.query_system_status(sess).await?;
+        let human_busy = !st.locked
+            && (st.local_idle_ms < HUMAN_YIELD_THRESHOLD_MS
+                || st.remote_human_idle_ms < HUMAN_YIELD_THRESHOLD_MS);
+        if !human_busy {
+            return Ok(None);
+        }
+        if Instant::now() >= deadline {
+            return Ok(Some(st));
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
 async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     let sid_arg = opt_u32(&args, "session_id")?;
     let sess = mgr.get_session(sid_arg)?;
+    ensure_writable(&sess, "airhand_action")?;
     let sid = sess.sid();
     let default_obs_id = args.get("observation_id").and_then(Value::as_str);
     let top_typing_mode = args.get("typing_mode").and_then(Value::as_str);
+    let yield_to_human = args
+        .get("yield_to_human")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let observe_after = args
+        .get("observe_after")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
     let steps: Vec<Value> = if let Some(seq) = args.get("sequence").filter(|v| !v.is_null()) {
         let arr = seq
@@ -676,12 +798,64 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     let mut touched_display: Option<u8> = None;
     let mut executed = 0usize;
     let mut prev_was_text = false;
+    let mut last_yield_check: Option<Instant> = None;
 
     for step in &steps {
         let action = step
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("step is missing `action`"))?;
+        if yield_to_human
+            && action != "wait_ms"
+            && last_yield_check.is_none_or(|t| t.elapsed() >= Duration::from_millis(600))
+        {
+            if let Some(busy) = await_human_idle_window(mgr, &sess).await? {
+                let mut payload = json!({
+                    "status": "yielded_to_human",
+                    "steps_executed": executed,
+                    "local_idle_ms": busy.local_idle_ms,
+                    "remote_human_idle_ms": busy.remote_human_idle_ms,
+                    "human_controllers": busy.human_controllers,
+                    "message": "Human operator is actively moving mouse or typing (< 1.5s idle); yielded without injecting input so cursor/focus was not hijacked. Wait briefly before retrying, or set yield_to_human=false only if simultaneous input is explicitly desired.",
+                });
+                if observe_after {
+                    let max_long = opt_u32(&args, "screenshot_max_long")?
+                        .unwrap_or(1568)
+                        .clamp(256, 3840) as u16;
+                    if let Ok((img_block, mut meta)) = capture_screenshot_blocks(
+                        mgr,
+                        &sess,
+                        touched_display,
+                        None,
+                        max_long,
+                        ImageFormat::Jpeg,
+                        84,
+                        false,
+                    )
+                    .await
+                    {
+                        if let (Some(dst), Some(src)) =
+                            (meta.as_object_mut(), payload.as_object_mut())
+                        {
+                            for (k, v) in src.iter() {
+                                dst.insert(k.clone(), v.clone());
+                            }
+                        }
+                        return Ok(json!({
+                            "content": [
+                                img_block,
+                                {
+                                    "type": "text",
+                                    "text": serde_json::to_string_pretty(&meta)?
+                                }
+                            ]
+                        }));
+                    }
+                }
+                return Ok(text_content(payload));
+            }
+            last_yield_check = Some(Instant::now());
+        }
         match action {
             "move" => {
                 let (disp, nx, ny) = resolve_step_coords(&sess, step, default_obs_id, "x", "y")?;
@@ -757,7 +931,7 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
                     .get("typing_mode")
                     .and_then(Value::as_str)
                     .or(top_typing_mode);
-                human::type_text(&svc, &sess, text, mode).await?;
+                human::type_text(&svc, mgr, &sess, text, mode).await?;
                 prev_was_text = true;
             }
             "key_press" => {
@@ -805,10 +979,6 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
         executed += 1;
     }
 
-    let observe_after = args
-        .get("observe_after")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
     if observe_after {
         let settle_ms = args
             .get("screenshot_after_ms")
@@ -906,6 +1076,7 @@ async fn tool_windows(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
             Ok(text_content(json!({ "windows": windows })))
         }
         "focus" => {
+            ensure_writable(&sess, "airhand_windows(action=\"focus\")")?;
             let explicit_hwnd = args.get("hwnd").and_then(Value::as_u64);
             let wechat_fallback = args
                 .get("wechat_hotkey_fallback")
@@ -1008,6 +1179,7 @@ async fn tool_clipboard_get(mgr: &Arc<McpManager>, args: Value) -> Result<Value>
 async fn tool_clipboard_set(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     let sid_arg = opt_u32(&args, "session_id")?;
     let sess = mgr.get_session(sid_arg)?;
+    ensure_writable(&sess, "airhand_clipboard_set")?;
     let sid = sess.sid();
     let has_text = args.get("text").is_some_and(|v| !v.is_null());
     let has_files = args.get("files").is_some_and(|v| !v.is_null());
@@ -1129,6 +1301,20 @@ async fn tool_power_and_privacy(mgr: &Arc<McpManager>, args: Value) -> Result<Va
     let (svc, _, _) = mgr.ensure_service().await?;
 
     let mut changed = false;
+    if let Some(ro) = args.get("read_only").and_then(Value::as_bool) {
+        mgr.set_session_read_only(&sess, ro).await?;
+        changed = true;
+    }
+
+    let has_mutations = args.get("privacy").is_some_and(|v| !v.is_null())
+        || args.get("mute_host").is_some_and(|v| !v.is_null())
+        || args.get("lock_on_disconnect").is_some_and(|v| !v.is_null())
+        || args.get("select_display").is_some_and(|v| !v.is_null())
+        || args.get("power").is_some_and(|v| !v.is_null());
+    if has_mutations {
+        ensure_writable(&sess, "airhand_power_and_privacy")?;
+    }
+
     if let Some(enabled) = args.get("privacy").and_then(Value::as_bool) {
         svc.command(Command::Privacy { sid, enabled })
             .map_err(|e| anyhow!("{e}"))?;

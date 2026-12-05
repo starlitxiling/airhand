@@ -219,7 +219,9 @@ impl Platform for Phone {
             | Request::QuerySystemStatus(_)
             | Request::ListWindows(_)
             | Request::FocusWindow { .. }
-            | Request::ReadClipboard(_) => {}
+            | Request::ReadClipboard(_)
+            | Request::SetMcpSession { .. }
+            | Request::TransientClipboard(_) => {}
         }
         Ok(())
     }

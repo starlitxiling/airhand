@@ -119,6 +119,8 @@ pub struct Setup {
     /// 桌面版：本服务同步这台电脑的剪贴板，每个会话一个（[`Frontend::Desktop`]）。
     /// `None`：控制台自己同步（浏览器，[`Frontend::Browser`]）
     pub clipboard: Option<fn() -> Box<dyn ClipboardSync>>,
+    /// 本机作为被控端时的当前控制码（用于拦截控制台自己连本机导致的镜像死循环与误开隐私黑屏）
+    pub local_code: Option<Arc<dyn Fn() -> Option<u32> + Send + Sync>>,
 }
 
 /// 控制台发来的二进制画面确认 `1u8 | sid u32 LE | seq u32 LE | 第几路 u8` → `(sid, 第几路, seq)`。
@@ -361,6 +363,7 @@ where
         out,
         info: setup.info,
         clipboard: setup.clipboard,
+        local_code: setup.local_code,
         tasks: JoinSet::new(),
     };
 
@@ -487,6 +490,7 @@ struct Console {
     out: Outbox,
     info: Value,
     clipboard: Option<fn() -> Box<dyn ClipboardSync>>,
+    local_code: Option<Arc<dyn Fn() -> Option<u32> + Send + Sync>>,
     /// 进行中的 `connect`；控制台关闭时一起中止
     tasks: JoinSet<()>,
 }
@@ -641,6 +645,17 @@ impl Console {
                 clipboard,
                 opts,
             } => {
+                if let (Some(target), Some(own)) = (
+                    airhand_proto::parse_code(&code),
+                    self.local_code.as_ref().and_then(|f| f()),
+                ) && target == own
+                {
+                    self.out.reply(
+                        req.id,
+                        Err(Problem::failed("can't connect to this computer itself")),
+                    );
+                    return;
+                }
                 // 顺便回收已经结束的
                 while self.tasks.try_join_next().is_some() {}
                 if self.tasks.len() >= MAX_CONNECTING {
@@ -1155,6 +1170,7 @@ mod tests {
             info: json!({ "version": "1" }),
             report: None,
             clipboard: None,
+            local_code: None,
         };
         let served = tokio::spawn(serve(pipe, setup));
         let mut next = async || match from_service.recv().await.unwrap() {

@@ -200,6 +200,7 @@ impl MacInjector {
     }
 
     fn post(&self, ev: &CGEvent, flags: u64) {
+        let _synth = crate::host::automation::idle::begin_synthetic();
         CGEvent::set_integer_value_field(
             Some(ev),
             CGEventField::EventSourceUserData,

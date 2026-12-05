@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use airhand_link::controller::{Command, ControllerService};
-use airhand_proto::session::{InputEvent, MAX_CLIPBOARD_TEXT, MouseButton, Platform};
+use airhand_proto::session::{ClipboardKind, InputEvent, MAX_CLIPBOARD_TEXT, MouseButton, Platform};
 use anyhow::{Result, anyhow, bail};
 use rand::Rng;
 
 use super::keys;
-use super::session::ActiveSession;
+use super::session::{ActiveSession, McpManager};
 
 #[inline]
 fn rand_ms(min_ms: u64, max_ms: u64) -> Duration {
@@ -382,6 +382,7 @@ pub async fn hotkey(svc: &ControllerService, sid: u32, codes: &[String]) -> Resu
 ///   适合禁止粘贴的输入框。
 pub async fn type_text(
     svc: &ControllerService,
+    mgr: &Arc<McpManager>,
     sess: &Arc<ActiveSession>,
     text: &str,
     mode: Option<&str>,
@@ -400,7 +401,8 @@ pub async fn type_text(
 
     let sid = sess.sid();
     let platform = sess.state.lock().unwrap().platform;
-    let use_scancode = match mode.unwrap_or("auto") {
+    let raw_mode = mode.unwrap_or("auto");
+    let use_scancode = match raw_mode {
         "scancode" => {
             if !text.is_ascii() {
                 bail!("`typing_mode: \"scancode\"` only supports ASCII text; use `\"auto\"` or `\"paste\"` for Unicode/CJK text");
@@ -411,10 +413,9 @@ pub async fn type_text(
         other => bail!("unsupported `typing_mode` {other:?}; expected \"auto\", \"paste\", or \"scancode\""),
     };
 
-    if use_scancode {
+    let type_ascii_scancodes = async || -> Result<()> {
         for ch in text.chars() {
             let evs = keys::char_to_key_events(ch);
-            // Split down and up events so every key has real physical hold duration
             let split = evs.len() / 2;
             for ev in &evs[..split] {
                 send_one(svc, sid, ev.clone())?;
@@ -431,15 +432,39 @@ pub async fn type_text(
             }
             tokio::time::sleep(rand_ms(62, 138)).await;
         }
+        Ok(())
+    };
+
+    if use_scancode {
+        return type_ascii_scancodes().await;
+    }
+
+    // Snapshot remote clipboard before paste so we never clobber copied text, screenshots, or staged files
+    let prev_clip = mgr.read_clipboard_full(sess).await.ok();
+    if raw_mode == "auto"
+        && let Some((ClipboardKind::Files | ClipboardKind::Other, _)) = &prev_clip
+    {
+        // Protect user's copied files / screenshot on clipboard: avoid overwriting clipboard altogether!
+        if text.is_ascii() {
+            return type_ascii_scancodes().await;
+        }
+        for ch in text.chars() {
+            send_one(
+                svc,
+                sid,
+                InputEvent::Text {
+                    text: ch.to_string(),
+                },
+            )?;
+            tokio::time::sleep(rand_ms(42, 84)).await;
+        }
+        tokio::time::sleep(rand_ms(140, 240)).await;
         return Ok(());
     }
 
-    // Clipboard + humanized physical Ctrl+V / Cmd+V paste (zero VK_PACKET, zero IME interference)
-    svc.command(Command::Clipboard {
-        sid,
-        text: text.to_string(),
-    })
-    .map_err(|e| anyhow!("{e}"))?;
+    // Non-destructive clipboard + humanized physical Ctrl+V / Cmd+V paste (zero VK_PACKET, zero IME interference)
+    mgr.write_transient_clipboard(sess, Some(text.to_string()))
+        .await?;
     tokio::time::sleep(rand_ms(95, 155)).await;
 
     let mod_key = if platform == Platform::Mac {
@@ -448,8 +473,24 @@ pub async fn type_text(
         "ControlLeft"
     };
     hotkey(svc, sid, &[mod_key.to_string(), "KeyV".to_string()]).await?;
-    // Human reading/confirmation pause after pasting text (crucial before hitting Enter in IM apps)
-    tokio::time::sleep(rand_ms(180, 310)).await;
+    // Allow target app to finish reading WM_PASTE / NSPasteboard before restoring previous clipboard
+    tokio::time::sleep(rand_ms(125, 175)).await;
+
+    match prev_clip {
+        Some((ClipboardKind::Text, prev)) => {
+            let _ = mgr.write_transient_clipboard(sess, Some(prev)).await;
+        }
+        Some((ClipboardKind::Empty, _)) => {
+            let _ = mgr.write_transient_clipboard(sess, None).await;
+        }
+        Some((ClipboardKind::Legacy, prev)) if !prev.is_empty() => {
+            let _ = mgr.write_transient_clipboard(sess, Some(prev)).await;
+        }
+        _ => {}
+    }
+
+    // Remaining human reading/confirmation settle pause after pasting text
+    tokio::time::sleep(rand_ms(85, 155)).await;
     Ok(())
 }
 

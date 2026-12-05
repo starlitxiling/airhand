@@ -10,7 +10,7 @@ const MAX_WINDOWS: usize = 128;
 const MAX_TITLE_CHARS: usize = 200;
 
 pub fn list() -> (Vec<WindowEntry>, Option<String>) {
-    let status = desktop_state::query(0);
+    let status = desktop_state::query(0, 0, u64::MAX);
     if status.locked {
         return (Vec::new(), Some("desktop is locked".into()));
     }
@@ -29,7 +29,7 @@ pub fn list() -> (Vec<WindowEntry>, Option<String>) {
 }
 
 pub fn focus(hwnd: u64) -> (bool, Option<String>) {
-    let status = desktop_state::query(0);
+    let status = desktop_state::query(0, 0, u64::MAX);
     if status.locked {
         return (false, Some("desktop is locked".into()));
     }

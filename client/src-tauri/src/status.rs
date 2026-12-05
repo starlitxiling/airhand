@@ -46,9 +46,9 @@ impl Default for AppStatus {
 }
 
 impl AppStatus {
-    /// 托盘要不要显示被控端的状态：被控端在服务里运行时一直显示，在本进程里运行时只在被控端模式显示
+    /// 托盘始终显示被控端状态（Windows 运行于系统服务，macOS / Linux 运行于进程内常驻后台服务，打开控制台也不下线）
     pub fn shows_host(&self) -> bool {
-        self.service.is_some() || self.mode == Mode::Host
+        true
     }
 }
 

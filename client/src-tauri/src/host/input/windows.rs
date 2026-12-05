@@ -330,6 +330,7 @@ static INJECTOR: LazyLock<mpsc::Sender<InjectOp>> = LazyLock::new(|| {
                 match op {
                     InjectOp::Batch(batch) => {
                         crate::host::desktop::follow();
+                        let _synth = crate::host::automation::idle::begin_synthetic();
                         crate::host::dpi_aware(|| unsafe {
                             SendInput(&batch, std::mem::size_of::<INPUT>() as i32);
                         });

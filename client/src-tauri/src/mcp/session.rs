@@ -13,9 +13,9 @@ use airhand_link::controller::{
 use airhand_link::{Problem, ServerState};
 use airhand_proto::media::{self, VideoHeader};
 use airhand_proto::session::{
-    Codec, ControllerMsg, CropRect, DisplayInfo, HostMsg, HostMuteState, ImageFormat, Platform,
-    PrivacyState, QualitySettings, ScreenshotReply, ScreenshotRequest, SystemStatusReply,
-    WindowEntry,
+    ClipboardKind, Codec, ControllerMsg, CropRect, DisplayInfo, HostMsg, HostMuteState,
+    ImageFormat, Platform, PrivacyState, QualitySettings, ScreenshotReply, ScreenshotRequest,
+    SystemStatusReply, WindowEntry,
 };
 use anyhow::{Result, anyhow, bail};
 use image::codecs::jpeg::JpegEncoder;
@@ -33,7 +33,7 @@ struct PendingReplies {
     system_status: HashMap<u32, oneshot::Sender<SystemStatusReply>>,
     windows_list: HashMap<u32, oneshot::Sender<(Vec<WindowEntry>, Option<String>)>>,
     focus_window: HashMap<u32, oneshot::Sender<(bool, Option<String>)>>,
-    clipboard: HashMap<u32, oneshot::Sender<(Option<String>, Option<String>)>>,
+    clipboard: HashMap<u32, oneshot::Sender<(ClipboardKind, Option<String>, Option<String>)>>,
 }
 
 pub struct LegacyFrame {
@@ -52,6 +52,8 @@ pub struct SessionState {
     pub displays: Vec<DisplayInfo>,
     pub shown_display_0: u8,
     pub mcp_capable: bool,
+    pub mcp_version: u16,
+    pub read_only: bool,
     pub hello_received: bool,
     pub privacy_state: PrivacyState,
     pub privacy_detail: Option<String>,
@@ -246,8 +248,12 @@ impl SessionUi for McpUi {
 
     fn host_reply(&self, msg: HostMsg) -> Result<(), UiClosed> {
         match msg {
-            HostMsg::McpReady { .. } => {
-                self.session.state.lock().unwrap().mcp_capable = true;
+            HostMsg::McpReady { version } => {
+                {
+                    let mut st = self.session.state.lock().unwrap();
+                    st.mcp_version = version;
+                    st.mcp_capable = version >= 1;
+                }
                 self.session.hello_notify.notify_waiters();
                 if let Some(holder) = self.svc.upgrade()
                     && let Some(svc) = holder.lock().unwrap().clone()
@@ -314,6 +320,7 @@ impl SessionUi for McpUi {
                 req_id,
                 text,
                 error,
+                kind,
             } => {
                 if let Some(tx) = self
                     .session
@@ -323,7 +330,7 @@ impl SessionUi for McpUi {
                     .clipboard
                     .remove(&req_id)
                 {
-                    let _ = tx.send((text, error));
+                    let _ = tx.send((kind, text, error));
                 }
             }
             _ => {}
@@ -546,6 +553,8 @@ impl McpManager {
                 displays: Vec::new(),
                 shown_display_0: 0,
                 mcp_capable: false,
+                mcp_version: 0,
+                read_only: false,
                 hello_received: false,
                 privacy_state: PrivacyState::Off,
                 privacy_detail: None,
@@ -633,19 +642,33 @@ impl McpManager {
             let mut st = active.state.lock().unwrap();
             st.sid = info.sid;
         }
-        // Wait briefly for Hello + McpReady burst on `active`
+        // Wait for Hello + McpReady (event-driven via hello_notify so high-latency relays never race McpReady)
         let deadline = Instant::now() + Duration::from_secs(3);
+        let mut hello_seen_at: Option<Instant> = None;
         while Instant::now() < deadline {
-            if active.state.lock().unwrap().mcp_capable {
+            let (mcp_ver, hello_done, host_ver, closed) = {
+                let st = active.state.lock().unwrap();
+                (
+                    st.mcp_version,
+                    st.hello_received,
+                    st.version.clone(),
+                    st.closed_reason.is_some(),
+                )
+            };
+            if closed || mcp_ver > 0 {
                 break;
             }
-            if active.state.lock().unwrap().hello_received {
-                // Give McpReady (queued right behind Hello) 80ms to land
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                break;
+            if hello_done {
+                if host_ver == "0.3.6" {
+                    break;
+                }
+                let since_hello = *hello_seen_at.get_or_insert_with(Instant::now);
+                if since_hello.elapsed() >= Duration::from_millis(900) {
+                    break;
+                }
             }
             let _ = tokio::time::timeout(
-                Duration::from_millis(100),
+                Duration::from_millis(120),
                 active.hello_notify.notified(),
             )
             .await;
@@ -658,6 +681,38 @@ impl McpManager {
         }
         self.sessions.lock().unwrap().insert(info.sid, active.clone());
         Ok(active)
+    }
+
+    /// 同步更新会话只读观测锁状态，并在切换为 `read_only: true` 时立即通知被控端释放已持有的黑屏/静音/按键租约。
+    pub async fn set_session_read_only(
+        &self,
+        sess: &Arc<ActiveSession>,
+        read_only: bool,
+    ) -> Result<()> {
+        let (sid, mcp_ver) = {
+            let mut st = sess.state.lock().unwrap();
+            st.read_only = read_only;
+            (st.sid, st.mcp_version)
+        };
+        let (svc, _, _) = self.ensure_service().await?;
+        if mcp_ver >= 2 {
+            svc.send_control(sid, ControllerMsg::SetMcpSession { read_only })
+                .map_err(|e| anyhow!("{e}"))?;
+        } else if read_only {
+            let _ = svc.command(Command::LockOnDisconnect {
+                sid,
+                enabled: false,
+            });
+            let _ = svc.command(Command::Privacy {
+                sid,
+                enabled: false,
+            });
+            let _ = svc.command(Command::HostMute {
+                sid,
+                enabled: false,
+            });
+        }
+        Ok(())
     }
 
     pub async fn query_system_status(
@@ -676,6 +731,9 @@ impl McpManager {
                 caps_lock: false,
                 sas_required: false,
                 tray_ready: true,
+                local_idle_ms: 0,
+                human_controllers: 0,
+                remote_human_idle_ms: u64::MAX,
             });
         }
         let (svc, _, _) = self.ensure_service().await?;
@@ -858,13 +916,22 @@ impl McpManager {
             .map_err(Into::into)
     }
 
-    pub async fn read_clipboard(&self, sess: &Arc<ActiveSession>) -> Result<String> {
+    pub async fn read_clipboard_full(
+        &self,
+        sess: &Arc<ActiveSession>,
+    ) -> Result<(ClipboardKind, String)> {
         let (sid, mcp_capable, cached) = {
             let st = sess.state.lock().unwrap();
             (st.sid, st.mcp_capable, st.last_clipboard_text.clone())
         };
         if !mcp_capable {
-            return Ok(cached.unwrap_or_default());
+            let t = cached.unwrap_or_default();
+            let k = if t.is_empty() {
+                ClipboardKind::Legacy
+            } else {
+                ClipboardKind::Text
+            };
+            return Ok((k, t));
         }
         let (svc, _, _) = self.ensure_service().await?;
         let req_id = sess.next_req();
@@ -872,12 +939,38 @@ impl McpManager {
         sess.pending.lock().unwrap().clipboard.insert(req_id, tx);
         svc.send_control(sid, ControllerMsg::ReadClipboard { req_id })
             .map_err(|e| anyhow!("{e}"))?;
-        let (text, err) = tokio::time::timeout(Duration::from_secs(5), rx)
+        let (kind, text, err) = tokio::time::timeout(Duration::from_secs(5), rx)
             .await
             .map_err(|_| anyhow!("timed out waiting for ClipboardContent"))??;
         if let Some(e) = err {
             bail!("{e}");
         }
-        Ok(text.unwrap_or_default())
+        Ok((kind, text.unwrap_or_default()))
+    }
+
+    pub async fn read_clipboard(&self, sess: &Arc<ActiveSession>) -> Result<String> {
+        let (_, text) = self.read_clipboard_full(sess).await?;
+        Ok(text)
+    }
+
+    /// 执行瞬态剪贴板写/清操作（`mcp_version >= 2` 走无回声 `TransientClipboard`，旧版回退常规 `Command::Clipboard`）。
+    pub async fn write_transient_clipboard(
+        &self,
+        sess: &Arc<ActiveSession>,
+        text: Option<String>,
+    ) -> Result<()> {
+        let (sid, mcp_ver) = {
+            let st = sess.state.lock().unwrap();
+            (st.sid, st.mcp_version)
+        };
+        let (svc, _, _) = self.ensure_service().await?;
+        if mcp_ver >= 2 {
+            svc.send_control(sid, ControllerMsg::TransientClipboard { text })
+                .map_err(|e| anyhow!("{e}"))?;
+        } else if let Some(t) = text {
+            svc.command(Command::Clipboard { sid, text: t })
+                .map_err(|e| anyhow!("{e}"))?;
+        }
+        Ok(())
     }
 }

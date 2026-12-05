@@ -403,3 +403,99 @@ fn stream_reports_and_quality_keep_their_wire_encoding() {
         "82038186181e190fa0190438f500f5"
     );
 }
+
+#[test]
+fn mcp_v2_co_control_messages_roundtrip_and_preserve_038_compat() {
+    use airhand_proto::session::{ClipboardKind, SystemStatusReply};
+
+    // Simulate a 0.3.8 8-element SystemStatusReply array on the wire
+    #[derive(minicbor::Encode, minicbor::Decode, Debug, PartialEq, Eq)]
+    struct LegacyStatus038 {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        locked: bool,
+        #[n(2)]
+        uac_prompt: bool,
+        #[n(3)]
+        user_logged_in: bool,
+        #[n(4)]
+        desktop_name: String,
+        #[n(5)]
+        caps_lock: bool,
+        #[n(6)]
+        sas_required: bool,
+        #[n(7)]
+        tray_ready: bool,
+    }
+
+    let legacy = LegacyStatus038 {
+        req_id: 7,
+        locked: false,
+        uac_prompt: false,
+        user_logged_in: true,
+        desktop_name: "Default".into(),
+        caps_lock: false,
+        sas_required: false,
+        tray_ready: true,
+    };
+    let legacy_bytes = minicbor::to_vec(&legacy).unwrap();
+    let decoded_new: SystemStatusReply = minicbor::decode(&legacy_bytes).unwrap();
+    assert_eq!(decoded_new.req_id, 7);
+    assert_eq!(decoded_new.local_idle_ms, 0);
+    assert_eq!(decoded_new.human_controllers, 0);
+    assert_eq!(decoded_new.remote_human_idle_ms, 0);
+
+    // 0.3.9 -> 0.3.8 forward compatibility (trailing elements ignored by 0.3.8)
+    let full = SystemStatusReply {
+        req_id: 9,
+        locked: true,
+        uac_prompt: false,
+        user_logged_in: true,
+        desktop_name: "Winlogon".into(),
+        caps_lock: true,
+        sas_required: false,
+        tray_ready: true,
+        local_idle_ms: 360_000,
+        human_controllers: 1,
+        remote_human_idle_ms: 4_200,
+    };
+    let full_bytes = minicbor::to_vec(&full).unwrap();
+    let decoded_old: LegacyStatus038 = minicbor::decode(&full_bytes).unwrap();
+    assert_eq!(decoded_old.req_id, 9);
+    assert!(decoded_old.locked);
+    assert!(decoded_old.caps_lock);
+
+    let full_roundtrip: SystemStatusReply = minicbor::decode(&full_bytes).unwrap();
+    assert_eq!(full_roundtrip, full);
+
+    // ClipboardContent backward/forward compatibility and new ControllerMsg variants
+    let clip_msg = HostMsg::ClipboardContent {
+        req_id: 3,
+        text: Some("hello".into()),
+        error: None,
+        kind: ClipboardKind::Text,
+    };
+    let clip_wire = framing::to_vec(&clip_msg);
+    match framing::decode_known::<HostMsg>(&clip_wire).unwrap() {
+        HostMsg::ClipboardContent {
+            req_id,
+            text,
+            error,
+            kind,
+        } => {
+            assert_eq!(req_id, 3);
+            assert_eq!(text.as_deref(), Some("hello"));
+            assert_eq!(error, None);
+            assert_eq!(kind, ClipboardKind::Text);
+        }
+        other => panic!("unexpected decode: {other:?}"),
+    }
+
+    let set_mcp = ControllerMsg::SetMcpSession { read_only: true };
+    assert_eq!(set_mcp.lane(), SessionLane::Control);
+    let trans_clip = ControllerMsg::TransientClipboard {
+        text: Some("paste".into()),
+    };
+    assert_eq!(trans_clip.lane(), SessionLane::Bulk);
+}

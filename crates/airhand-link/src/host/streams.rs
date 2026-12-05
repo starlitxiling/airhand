@@ -282,6 +282,14 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::ListWindows { req_id } => Request::ListWindows(req_id),
         ControllerMsg::FocusWindow { req_id, hwnd } => Request::FocusWindow { req_id, hwnd },
         ControllerMsg::ReadClipboard { req_id } => Request::ReadClipboard(req_id),
+        ControllerMsg::SetMcpSession { read_only } => Request::SetMcpSession { read_only },
+        ControllerMsg::TransientClipboard {
+            text: Some(ref t),
+        } if t.len() > MAX_CLIPBOARD_TEXT => {
+            warn!(len = t.len(), "ignoring an oversized transient clipboard text");
+            return None;
+        }
+        ControllerMsg::TransientClipboard { text } => Request::TransientClipboard(text),
         // 直连的回答交给直连任务，剪贴板里的文件交给 Files（都在读任务里）
         ControllerMsg::Direct(_) | ControllerMsg::Files(_) => return None,
     })

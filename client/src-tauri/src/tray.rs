@@ -145,33 +145,15 @@ fn build_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Menu<Wry>> {
     match st.service {
         Some(svc) => service_items(app, &menu, st, svc)?,
         None => {
-            let mode = match st.mode {
-                Mode::Host => tr!("当前模式：被控端", "Mode: Host"),
-                Mode::Controller => tr!("当前模式：控制端", "Mode: Controller"),
-            };
-            menu.append(&label(app, mode)?)?;
-            if st.mode == Mode::Host {
-                host_items(app, &menu, st)?;
-            } else {
-                menu.append(&label(app, server_line(&st.controller))?)?;
-            }
+            host_items(app, &menu, st)?;
             menu.append(&PredefinedMenuItem::separator(app)?)?;
-            match st.mode {
-                Mode::Host => {
-                    menu.append(&item(
-                        app,
-                        "to_controller",
-                        tr!("切换为控制端", "Switch to controller"),
-                    )?)?;
-                }
-                Mode::Controller => {
-                    menu.append(&item(app, "console", tr!("打开控制台", "Open console"))?)?;
-                    menu.append(&item(
-                        app,
-                        "to_host",
-                        tr!("切换为被控端", "Switch to host"),
-                    )?)?;
-                }
+            menu.append(&item(app, "console", tr!("打开控制台", "Open console"))?)?;
+            if st.mode == Mode::Controller {
+                menu.append(&item(
+                    app,
+                    "to_host",
+                    tr!("关闭控制台", "Close console"),
+                )?)?;
             }
             #[cfg(target_os = "macos")]
             if let Some(s) = st.login_item {
@@ -186,22 +168,20 @@ fn build_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Menu<Wry>> {
         }
         let (id, title, enabled) = crate::clipfiles::macos::menu_item();
         menu.append(&MenuItem::with_id(app, id, title, enabled, None::<&str>)?)?;
-        if st.mode == Mode::Host {
-            let auto_title = match st.host.auto_receive_dir.as_deref() {
-                Some(dir) => {
-                    let name = crate::clipfiles::macos::folder_display_name(dir);
-                    tr!("自动接收目录：{name}…", "Auto-Receive Folder: {name}…")
-                }
-                None => tr!("设置自动接收目录…", "Set Auto-Receive Folder…"),
-            };
-            menu.append(&item(app, "set_auto_receive_dir", auto_title)?)?;
-            if st.host.auto_receive_dir.is_some() {
-                menu.append(&item(
-                    app,
-                    "clear_auto_receive_dir",
-                    tr!("关闭自动接收文件", "Disable Auto-Receive"),
-                )?)?;
+        let auto_title = match st.host.auto_receive_dir.as_deref() {
+            Some(dir) => {
+                let name = crate::clipfiles::macos::folder_display_name(dir);
+                tr!("自动接收目录：{name}…", "Auto-Receive Folder: {name}…")
             }
+            None => tr!("设置自动接收目录…", "Set Auto-Receive Folder…"),
+        };
+        menu.append(&item(app, "set_auto_receive_dir", auto_title)?)?;
+        if st.host.auto_receive_dir.is_some() {
+            menu.append(&item(
+                app,
+                "clear_auto_receive_dir",
+                tr!("关闭自动接收文件", "Disable Auto-Receive"),
+            )?)?;
         }
     }
     menu.append(&language_menu(app)?)?;
@@ -259,6 +239,13 @@ fn service_items(
     }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(&item(app, "console", tr!("打开控制台", "Open console"))?)?;
+    if st.mode == Mode::Controller {
+        menu.append(&item(
+            app,
+            "to_host",
+            tr!("关闭控制台", "Close console"),
+        )?)?;
+    }
     menu.append(&CheckMenuItem::with_id(
         app,
         "autostart",

@@ -56,7 +56,7 @@ use tracing::{info, warn};
 
 use host::{HostCmd, HostService};
 use i18n::Lang;
-use status::{HostStatus, Mode, StatusHub};
+use status::{Mode, StatusHub};
 
 const CONSOLE: &str = "main";
 
@@ -68,7 +68,8 @@ pub struct AppState {
     services: Mutex<Services>,
     console_opening: AtomicBool,
     webview_dirs: Mutex<Vec<PathBuf>>,
-    /// Windows 安装版：被控端在系统服务里运行（托盘只负责显示和操作），切换模式不影响它
+    /// Windows 安装版：被控端在系统服务里运行（托盘只负责显示和操作）
+    #[cfg_attr(not(windows), allow(dead_code))]
     service_mode: bool,
     /// 控制台连过来的 WebSocket 地址（第一次要的时候开始监听，见 [`console`]）
     console: tokio::sync::OnceCell<String>,
@@ -159,42 +160,27 @@ impl Hosting {
 
 // ───────────────────────────── 模式切换 ─────────────────────────────
 
-/// 切换后台服务（不涉及窗口）。被控端在系统服务里运行时（Windows 安装版）只启停控制端。
+/// 切换控制台服务状态（不涉及窗口）。Windows、macOS 与 Linux 上的被控端均全程在后台保持在线，
+/// 打开控制台时不再停掉本机被控端，保证本机操控其他设备的同时仍可被远端或 AI MCP 连接。
 fn switch_services(app: &AppHandle, mode: Mode) {
     let state = app.state::<AppState>();
     let current = state.hub.borrow().mode;
     if current != mode {
         info!(?mode, "switching mode");
-        let in_process = !state.service_mode;
         let mut sv = state.services.lock().unwrap();
-        // 先停止旧服务（Drop 即中止并断开连接），再启动新服务
         sv.controller = None;
-        if in_process {
-            sv.host = None;
-        }
         state.hub.send_modify(|s| {
             s.mode = mode;
             s.controller = ServerState::Connecting;
-            if in_process {
-                s.host = HostStatus::default();
-            }
         });
-        match mode {
-            Mode::Host if in_process => {
-                sv.host = Some(Hosting::InProcess(HostService::start(state.hub.clone())));
-                #[cfg(target_os = "macos")]
-                host::macos::request_permissions();
+        if mode == Mode::Controller {
+            // 控制台的身份（端到端加密）：第一次用时生成，记进 config.toml。
+            // 控制端服务在控制台连上来时启动（见 console）
+            let (identity, new_key) = config::controller_identity();
+            if let Some(key) = new_key {
+                save_controller_key(&sv, key);
             }
-            Mode::Host => {}
-            Mode::Controller => {
-                // 控制台的身份（端到端加密）：第一次用时生成，记进 config.toml。
-                // 控制端服务在控制台连上来时启动（见 console）
-                let (identity, new_key) = config::controller_identity();
-                if let Some(key) = new_key {
-                    save_controller_key(&sv, key);
-                }
-                sv.controller = Some(identity);
-            }
+            sv.controller = Some(identity);
         }
     }
 }
@@ -831,10 +817,7 @@ pub fn run() {
             }
             #[cfg(target_os = "macos")]
             {
-                // 直接进入控制端时用不到被控端的权限，切回被控端时再请求
-                if !dev_controller {
-                    host::macos::request_permissions();
-                }
+                host::macos::request_permissions();
                 watch_permissions(hub.clone());
                 login_item_startup(hub.clone());
             }

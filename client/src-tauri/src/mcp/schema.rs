@@ -37,7 +37,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "airhand_connect",
-            "description": "Connect passwordlessly to a paired remote computer using its saved ResumeToken and E2EE host_key. Defaults to enabling privacy curtain (black screen locally) and muting host speakers during unattended automation.",
+            "description": "Connect passwordlessly to a paired remote computer using its saved ResumeToken and E2EE host_key. Presence-aware by default on 0.3.9+ hosts: auto-enables privacy curtain and speaker mute ONLY when the remote computer is locked or unattended (>=120s idle with 0 human controllers), and stays non-intrusive (privacy=false, mute_host=false) when a human is actively using it or when read_only=true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -45,13 +45,18 @@ pub fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Device alias, hostname, or 6-digit control code."
                     },
+                    "read_only": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Pure observation mode: permits screenshots, window listing, status, and clipboard reads, while blocking all mouse/keyboard actions, window focus, clipboard writes, unlock, and privacy/power mutations."
+                    },
                     "privacy": {
                         "type": "boolean",
-                        "description": "Enable remote privacy black curtain (defaults to true or device's saved auto_privacy)."
+                        "description": "Override remote privacy black curtain (when omitted, auto-enables only on unattended/locked hosts and stays false when a human is active or read_only=true)."
                     },
                     "mute_host": {
                         "type": "boolean",
-                        "description": "Mute physical speakers on the remote host (defaults to true when privacy is enabled)."
+                        "description": "Override physical speaker mute on the remote host (when omitted, follows presence-aware privacy behavior)."
                     },
                     "auto_unlock": {
                         "type": "boolean",
@@ -250,6 +255,11 @@ pub fn tool_definitions() -> Value {
                         "minimum": 256,
                         "maximum": 3840,
                         "default": 1568
+                    },
+                    "yield_to_human": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Human-priority input yield: when true (default), checks whether a local or remote human used mouse/keyboard within the last 1.5s, waits briefly (~3.2s) for a pause, and yields without moving the cursor if the human is continuously operating."
                     }
                 },
                 "additionalProperties": false
@@ -317,11 +327,15 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "airhand_power_and_privacy",
-            "description": "Toggle remote privacy curtain, host speaker mute, lock-on-disconnect, active display selection, or trigger a remote power action (lock, sleep, reboot, shutdown).",
+            "description": "Toggle read-only observation lock, remote privacy curtain, host speaker mute, lock-on-disconnect, active display selection, or trigger a remote power action (lock, sleep, reboot, shutdown).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "integer" },
+                    "read_only": {
+                        "type": "boolean",
+                        "description": "Toggle read-only observation lock on this active MCP session without reconnecting."
+                    },
                     "privacy": { "type": "boolean" },
                     "mute_host": { "type": "boolean" },
                     "lock_on_disconnect": { "type": "boolean" },

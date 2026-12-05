@@ -203,6 +203,7 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
             let injected =
                 kb.flags.contains(LLKHF_INJECTED) || kb.flags.contains(LLKHF_LOWER_IL_INJECTED);
             if !injected {
+                crate::host::automation::idle::record_physical_input();
                 if update_win_state(kb.vkCode, down, &WIN_HELD) {
                     return unsafe { CallNextHookEx(None, code, wparam, lparam) };
                 }
@@ -292,6 +293,7 @@ fn start_menu_mask_input() -> INPUT {
 /// 在 `Win` 仍按住期间由转发线程（低级键盘钩子回调之外）发送一次 `VK 0xFF` 抬起事件即可抑制菜单弹出。
 /// `SendInput` 会自动附带 `LLKHF_INJECTED`，本钩子会直接放行；`0xFF` 为未分配键码，对前台应用无副作用。
 fn mask_start_menu() {
+    let _synth = crate::host::automation::idle::begin_synthetic();
     let input = start_menu_mask_input();
     let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
     if sent == 0 {

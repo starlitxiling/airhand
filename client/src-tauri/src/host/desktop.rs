@@ -145,6 +145,7 @@ fn set_keep_awake(keep_awake: bool) {
 /// 在 SYSTEM 服务模式下切到当前输入桌面（含锁屏/Winlogon）同样有效。
 fn nudge_display() {
     follow();
+    let _synth = crate::host::automation::idle::begin_synthetic();
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {

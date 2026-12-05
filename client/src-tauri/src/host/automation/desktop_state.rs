@@ -2,14 +2,15 @@
 
 use airhand_proto::session::SystemStatusReply;
 
-pub fn query(req_id: u32) -> SystemStatusReply {
+pub fn query(req_id: u32, human_controllers: u16, remote_human_idle_ms: u64) -> SystemStatusReply {
+    let local_idle_ms = super::idle::local_idle_ms();
     #[cfg(windows)]
     {
-        query_windows(req_id)
+        query_windows(req_id, local_idle_ms, human_controllers, remote_human_idle_ms)
     }
     #[cfg(target_os = "macos")]
     {
-        query_macos(req_id)
+        query_macos(req_id, local_idle_ms, human_controllers, remote_human_idle_ms)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -22,12 +23,20 @@ pub fn query(req_id: u32) -> SystemStatusReply {
             caps_lock: false,
             sas_required: false,
             tray_ready: true,
+            local_idle_ms,
+            human_controllers,
+            remote_human_idle_ms,
         }
     }
 }
 
 #[cfg(windows)]
-fn query_windows(req_id: u32) -> SystemStatusReply {
+fn query_windows(
+    req_id: u32,
+    local_idle_ms: u64,
+    human_controllers: u16,
+    remote_human_idle_ms: u64,
+) -> SystemStatusReply {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
@@ -83,11 +92,19 @@ fn query_windows(req_id: u32) -> SystemStatusReply {
         caps_lock,
         sas_required: false,
         tray_ready,
+        local_idle_ms,
+        human_controllers,
+        remote_human_idle_ms,
     }
 }
 
 #[cfg(target_os = "macos")]
-fn query_macos(req_id: u32) -> SystemStatusReply {
+fn query_macos(
+    req_id: u32,
+    local_idle_ms: u64,
+    human_controllers: u16,
+    remote_human_idle_ms: u64,
+) -> SystemStatusReply {
     use std::ffi::c_void;
     use objc2_core_foundation::{CFRetained, CFString};
     use objc2_core_graphics::{CGEventFlags, CGEventSource, CGEventSourceStateID};
@@ -142,5 +159,8 @@ fn query_macos(req_id: u32) -> SystemStatusReply {
         caps_lock,
         sas_required: false,
         tray_ready: true,
+        local_idle_ms,
+        human_controllers,
+        remote_human_idle_ms,
     }
 }

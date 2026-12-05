@@ -267,7 +267,22 @@ pub enum HostMsg {
         text: Option<String>,
         #[n(2)]
         error: Option<String>,
+        #[cbor(n(3), default)]
+        kind: ClipboardKind,
     },
+}
+
+open_enum! {
+    /// 被控端剪贴板当前承载的内容种类（0 为 `< 0.3.9` 旧版被控端省略该字段时的默认回退值）
+    #[derive(Default)]
+    pub enum ClipboardKind {
+        #[default]
+        Legacy = 0 => "legacy",
+        Empty = 1 => "empty",
+        Text = 2 => "text",
+        Files = 3 => "files",
+        Other = 4 => "other",
+    }
 }
 
 open_enum! {
@@ -796,6 +811,18 @@ pub enum ControllerMsg {
         #[n(0)]
         req_id: u32,
     },
+    /// 声明当前会话为 MCP 自动化会话并同步只读观测锁状态（仅在收到 `McpReady.version >= 2` 后发送）
+    #[n(23)]
+    SetMcpSession {
+        #[n(0)]
+        read_only: bool,
+    },
+    /// MCP 拟人化粘贴专用的瞬态剪贴板写/清操作（`Some(text)` 写入，`None` 清空；抑制对其他远控会话的剪贴板回声广播）
+    #[n(24)]
+    TransientClipboard {
+        #[n(0)]
+        text: Option<String>,
+    },
 }
 
 impl ControllerMsg {
@@ -803,7 +830,7 @@ impl ControllerMsg {
         match self {
             Self::Files(Some(m)) => m.lane(),
             Self::Files(None) => SessionLane::Control,
-            Self::Clipboard { .. } => SessionLane::Bulk,
+            Self::Clipboard { .. } | Self::TransientClipboard { .. } => SessionLane::Bulk,
             Self::Input { .. }
             | Self::Settings(_)
             | Self::RequestKeyframe { .. }
@@ -821,7 +848,8 @@ impl ControllerMsg {
             | Self::QuerySystemStatus { .. }
             | Self::ListWindows { .. }
             | Self::FocusWindow { .. }
-            | Self::ReadClipboard { .. } => SessionLane::Control,
+            | Self::ReadClipboard { .. }
+            | Self::SetMcpSession { .. } => SessionLane::Control,
         }
     }
 }
@@ -1019,6 +1047,18 @@ pub struct SystemStatusReply {
     pub sas_required: bool,
     #[n(7)]
     pub tray_ready: bool,
+    /// 本机物理键鼠空闲毫秒数（排除远端注入与唤醒脉冲；`< 0.3.9` 旧版被控端省略该字段时解码为 0，需结合 `McpReady.version >= 2` 判读）
+    #[cbor(n(8), default)]
+    #[serde(default)]
+    pub local_idle_ms: u64,
+    /// 当前连在本机上的非 MCP 人类远控会话数
+    #[cbor(n(9), default)]
+    #[serde(default)]
+    pub human_controllers: u16,
+    /// 非 MCP 人类远控会话距离最近一次键鼠输入的毫秒数（无人类远控输入时为 `u64::MAX`）
+    #[cbor(n(10), default)]
+    #[serde(default)]
+    pub remote_human_idle_ms: u64,
 }
 
 #[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

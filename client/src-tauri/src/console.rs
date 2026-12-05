@@ -115,12 +115,20 @@ async fn connection(tcp: TcpStream, gate: Arc<Gate>, app: AppHandle) {
         return;
     };
     let mut mode = state.hub.subscribe();
+    let hub_for_code = state.hub.clone();
     let setup = Setup {
         link: config::link(),
         identity,
         info: serde_json::to_value(crate::app_info()).unwrap_or_default(),
         report: Some(status::controller_reporter(&state.hub)),
         clipboard: Some(|| Box::new(clipboard::ClipSync::new())),
+        local_code: Some(std::sync::Arc::new(move || {
+            hub_for_code
+                .borrow()
+                .host
+                .code
+                .or_else(|| config::settings().code().map(|r| r.code))
+        })),
     };
     let socket = ws
         .with(|m| future::ready(Ok::<_, tungstenite::Error>(to_tungstenite(m))))

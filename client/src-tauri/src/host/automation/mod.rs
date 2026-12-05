@@ -1,6 +1,7 @@
 //! 被控端 MCP 辅助能力：按需高清静态抓图、会话桌面状态查询、顶层窗口列表与激活、即时剪贴板读取。
 
 pub mod desktop_state;
+pub mod idle;
 pub mod windows_ui;
 
 use std::io::Cursor;

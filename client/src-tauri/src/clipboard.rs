@@ -8,11 +8,30 @@
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use airhand_link::controller::Clip;
 use airhand_link::files::RemoteOffer;
-use airhand_proto::session::MAX_CLIPBOARD_TEXT;
+use airhand_proto::session::{ClipboardKind, MAX_CLIPBOARD_TEXT};
+
+static MONO_START: OnceLock<Instant> = OnceLock::new();
+static TRANSIENT_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_mono_ms() -> u64 {
+    MONO_START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+fn suppress_transient_for(ms: u64) {
+    let until = now_mono_ms().saturating_add(ms);
+    TRANSIENT_SUPPRESS_UNTIL_MS.fetch_max(until, Ordering::AcqRel);
+}
+
+fn is_transient_suppressed() -> bool {
+    now_mono_ms() < TRANSIENT_SUPPRESS_UNTIL_MS.load(Ordering::Acquire)
+}
 
 /// 轮询间隔（被控端与控制端相同）
 pub const POLL: Duration = airhand_link::controller::CLIPBOARD_POLL;
@@ -64,6 +83,62 @@ pub fn get_text() -> Result<String, arboard::Error> {
 
 pub fn set_text(text: &str) -> Result<(), arboard::Error> {
     with_clipboard(|c| c.set_text(text))
+}
+
+pub fn clear() -> Result<(), arboard::Error> {
+    with_clipboard(|c| c.clear())
+}
+
+fn has_any_native_format() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        windows::Win32::System::DataExchange::CountClipboardFormats() > 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        objc2::rc::autoreleasepool(|_| {
+            objc2_app_kit::NSPasteboard::generalPasteboard()
+                .types()
+                .is_some_and(|t| !t.is_empty())
+        })
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// 供被控端 `ReadClipboard` 精确识别当前剪贴板内容种类，防止 MCP 拟人粘贴误覆盖用户的截图或文件。
+pub fn inspect_for_mcp() -> (ClipboardKind, Option<String>, Option<String>) {
+    if crate::clipfiles::is_ours() {
+        return (ClipboardKind::Files, None, None);
+    }
+    for attempt in 0..3 {
+        match get_files() {
+            Ok(Some(_)) => return (ClipboardKind::Files, None, None),
+            Ok(None) => {}
+            Err(e) if attempt < 2 => {
+                let _ = e;
+                std::thread::sleep(Duration::from_millis(35));
+                continue;
+            }
+            Err(e) => return (ClipboardKind::Empty, None, Some(e.to_string())),
+        }
+        match get_text() {
+            Ok(t) => return (ClipboardKind::Text, Some(t), None),
+            Err(arboard::Error::ContentNotAvailable) => {
+                if has_any_native_format() {
+                    return (ClipboardKind::Other, None, None);
+                }
+                return (ClipboardKind::Empty, Some(String::new()), None);
+            }
+            Err(_) if attempt < 2 => {
+                std::thread::sleep(Duration::from_millis(35));
+            }
+            Err(e) => return (ClipboardKind::Empty, None, Some(e.to_string())),
+        }
+    }
+    (ClipboardKind::Empty, Some(String::new()), None)
 }
 
 fn hash(s: &str) -> u64 {
@@ -135,6 +210,21 @@ fn write_text(t: &str) -> bool {
     false
 }
 
+fn clear_clipboard() -> bool {
+    for _ in 0..3 {
+        if clear().is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    false
+}
+
+enum WriteOp {
+    Text(String),
+    Clear,
+}
+
 /// 整个进程只有一个写入任务。正在写一项时，其余更新只保留最新的一项；
 /// 不让不同会话或连续更新创建无界的阻塞任务，也不让旧写入晚于新写入完成。
 #[derive(Default)]
@@ -147,8 +237,9 @@ struct Writes {
 }
 
 struct Update {
-    text: String,
-    synced: Weak<AtomicU64>,
+    op: WriteOp,
+    synced: Option<Weak<AtomicU64>>,
+    transient: bool,
 }
 
 impl ClipboardWriter {
@@ -157,11 +248,12 @@ impl ClipboardWriter {
     }
 
     /// true 表示调用方需要启动唯一的写任务。
-    fn push(&self, text: String, synced: &Arc<AtomicU64>) -> bool {
+    fn push(&self, op: WriteOp, synced: Option<&Arc<AtomicU64>>, transient: bool) -> bool {
         let mut state = self.0.lock().unwrap();
         state.pending = Some(Update {
-            text,
-            synced: Arc::downgrade(synced),
+            op,
+            synced: synced.map(Arc::downgrade),
+            transient,
         });
         !std::mem::replace(&mut state.running, true)
     }
@@ -178,14 +270,37 @@ impl ClipboardWriter {
                     }
                 }
             };
-            // 会话已经结束的、尚未开始的写入不再执行。
-            let Some(synced) = update.synced.upgrade() else {
+            if let Some(weak) = &update.synced {
+                // 会话已经结束的、尚未开始的常规写入不再执行。
+                let Some(synced) = weak.upgrade() else {
+                    continue;
+                };
+                if let WriteOp::Text(text) = &update.op {
+                    if write(text) {
+                        synced.store(hash(text), Ordering::Release);
+                    } else {
+                        tracing::debug!("writing the clipboard failed");
+                    }
+                }
                 continue;
-            };
-            if write(&update.text) {
-                synced.store(hash(&update.text), Ordering::Release);
-            } else {
-                tracing::debug!("writing the clipboard failed");
+            }
+            if update.transient {
+                suppress_transient_for(300);
+            }
+            match &update.op {
+                WriteOp::Text(text) => {
+                    if !write(text) {
+                        tracing::debug!("writing transient clipboard text failed");
+                    }
+                }
+                WriteOp::Clear => {
+                    if !clear_clipboard() {
+                        tracing::debug!("clearing transient clipboard failed");
+                    }
+                }
+            }
+            if update.transient {
+                suppress_transient_for(220);
             }
         }
     }
@@ -279,8 +394,8 @@ impl ClipSync {
 
     /// 本机剪贴板有新内容（文本、复制的文件，且不是对端刚写入的）时返回它。
     pub fn poll(&mut self) -> Option<Clip> {
-        // 写入过程中不读取中间状态，否则 A、B 连续更新时会把短暂的 A 当成本机变化回传。
-        if writer().busy() {
+        // 写入过程中或 MCP 瞬态粘贴恢复窗口内不读取中间状态，避免将临时粘贴串回声同步给其他控制端会话。
+        if writer().busy() || is_transient_suppressed() {
             return None;
         }
         let seq = sequence();
@@ -321,10 +436,29 @@ impl ClipSync {
         if !writer.busy() && self.synced.load(Ordering::Acquire) == hash(&text) {
             return;
         }
-        if writer.push(text, &self.synced) {
+        if writer.push(WriteOp::Text(text), Some(&self.synced), false) {
             let writer = writer.clone();
             tokio::task::spawn_blocking(move || writer.drain(write_text));
         }
+    }
+}
+
+/// MCP 拟人化粘贴专用的瞬态写/清入口（与常规 `ClipSync::apply` 共用单写队列保证严格保序，并抑制其他会话回声）。
+pub fn apply_transient_mcp(text: Option<String>) {
+    if let Some(ref t) = text
+        && t.len() > MAX_CLIPBOARD_TEXT
+    {
+        return;
+    }
+    suppress_transient_for(650);
+    let op = match text {
+        Some(t) => WriteOp::Text(t),
+        None => WriteOp::Clear,
+    };
+    let writer = writer();
+    if writer.push(op, None, true) {
+        let writer = writer.clone();
+        tokio::task::spawn_blocking(move || writer.drain(write_text));
     }
 }
 
@@ -407,7 +541,7 @@ mod tests {
     fn clipboard_writes_are_serial_and_keep_only_the_latest_pending_value() {
         let writer = Arc::new(ClipboardWriter::default());
         let synced = Arc::new(AtomicU64::new(0));
-        assert!(writer.push("A".into(), &synced));
+        assert!(writer.push(WriteOp::Text("A".into()), Some(&synced), false));
         let (started, ready) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let w = writer.clone();
@@ -425,16 +559,16 @@ mod tests {
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(writer.busy());
-        assert!(!writer.push("B".into(), &synced));
-        assert!(!writer.push("C".into(), &synced));
+        assert!(!writer.push(WriteOp::Text("B".into()), Some(&synced), false));
+        assert!(!writer.push(WriteOp::Text("C".into()), Some(&synced), false));
         release.send(()).unwrap();
         assert_eq!(task.join().unwrap(), ["A", "C"]);
         assert_eq!(synced.load(Ordering::Acquire), hash("C"));
         assert!(!writer.busy());
-        assert!(writer.push("failed".into(), &synced));
+        assert!(writer.push(WriteOp::Text("failed".into()), Some(&synced), false));
         writer.drain(|_| false);
         assert_eq!(synced.load(Ordering::Acquire), hash("C"));
-        assert!(writer.push("cancelled".into(), &synced));
+        assert!(writer.push(WriteOp::Text("cancelled".into()), Some(&synced), false));
         drop(synced);
         writer.drain(|_| panic!("a closed session must not write queued text"));
     }

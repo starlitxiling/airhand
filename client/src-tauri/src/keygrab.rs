@@ -76,6 +76,7 @@ const CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 
 const CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
 const CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+const CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 
 const FLAG_SHIFT: u64 = 0x0002_0000;
 const FLAG_CONTROL: u64 = 0x0004_0000;
@@ -224,6 +225,13 @@ unsafe extern "C" fn tap_callback(
     if event_type != CG_EVENT_KEY_DOWN && event_type != CG_EVENT_KEY_UP {
         return event;
     }
+    let user_data = unsafe { CGEventGetIntegerValueField(event, CG_EVENT_SOURCE_USER_DATA) };
+    if user_data == crate::host::privacy::macos::AIRHAND_INJECTED_TAG {
+        // 远端控制本机注入的快捷键（Cmd+W/Q/H/M、Ctrl+方向键）属于本机作为被控端收到的操作，
+        // 绝不能被本机正聚焦的控制台窗口吞掉或转发给第三台机器
+        return event;
+    }
+    crate::host::automation::idle::record_physical_input();
     let keycode = unsafe { CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_KEYCODE) } as u16;
     let repeat = unsafe { CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_AUTOREPEAT) } != 0;
     let flags = unsafe { CGEventGetFlags(event) };

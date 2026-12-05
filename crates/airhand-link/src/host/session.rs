@@ -173,6 +173,10 @@ pub enum Request {
     FocusWindow { req_id: u32, hwnd: u64 },
     /// 按需立即读取被控端文本剪贴板
     ReadClipboard(u32),
+    /// 声明当前会话为 MCP 会话并同步只读观测锁状态
+    SetMcpSession { read_only: bool },
+    /// MCP 拟人化粘贴专用的瞬态剪贴板写/清操作
+    TransientClipboard(Option<String>),
 }
 
 /// 控制端要看的显示器（[`Request::View`]）落到这台被控端上（`displays` 个显示器，最多同时发 `max` 路）：

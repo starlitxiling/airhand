@@ -279,12 +279,28 @@ pub fn link() -> Arc<LinkConfig> {
     LINK.clone()
 }
 
+/// 为 MCP 控制端生成带 ` (MCP)` 后缀的展示名称（预截断主机名至 58 字符，确保总长严格不超过协议 64 字符上限）。
+pub(crate) fn mcp_display_name(raw_name: &str) -> String {
+    const SUFFIX: &str = " (MCP)";
+    const MAX_BASE_CHARS: usize = 64 - 6;
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return "MCP".to_string();
+    }
+    if trimmed.ends_with(SUFFIX) {
+        return trimmed.chars().take(64).collect();
+    }
+    let base: String = trimmed.chars().take(MAX_BASE_CHARS).collect();
+    format!("{base}{SUFFIX}")
+}
+
 /// 只读模式的中转连接配置（MCP 辅助进程用：读取已保存的 `[server_trust]`，新指纹只记在内存里，不与后台主程序争抢写 `config.toml`）
 pub fn link_readonly() -> Arc<LinkConfig> {
     let s = read_text()
         .and_then(|t| parse(&t).ok())
         .unwrap_or_else(|| settings().clone());
-    let (name, os) = crate::sysinfo::host_identity();
+    let (raw_name, os) = crate::sysinfo::host_identity();
+    let name = mcp_display_name(&raw_name);
     Arc::new(
         LinkConfig::new(s.server.clone(), &s.server_fp, name.clone(), os.clone())
             .map(|l| l.with_store(Arc::new(ReadOnlyFileTrust::default())))
@@ -1415,6 +1431,13 @@ mod tests {
         // 别的账户 / 别的电脑加密的密钥打不开：当作没有控制码
         let foreign = "[code]\ncode = 123456\nsecret = \"AAAA\"\n";
         assert_eq!(parse(foreign).unwrap().code(), None);
+
+        assert_eq!(super::mcp_display_name(""), "MCP");
+        assert_eq!(super::mcp_display_name("mac-wujie"), "mac-wujie (MCP)");
+        let long_host = "张".repeat(70);
+        let tagged = super::mcp_display_name(&long_host);
+        assert_eq!(tagged.chars().count(), 64);
+        assert!(tagged.ends_with(" (MCP)"));
     }
 
     fn device(code: &str) -> crate::devices::Device {

@@ -5,7 +5,9 @@
 //!   [`airhand_link::host::pairing`]；这里只管保存到哪里、托盘里显示什么；
 //! * 更换控制码时配对码也换一个、配对过的控制端全部忘掉（见 [`DesktopGate::reset`]）。
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use airhand_link::host::{Admitted, Gate, Pairing, PairingState, PairingStore};
 use airhand_link::secure::{Identity, PairingAttempt, hex};
@@ -15,10 +17,18 @@ use tracing::{info, warn};
 use crate::config;
 use crate::status::StatusHub;
 
+#[derive(Debug, Clone)]
+struct SessionMeta {
+    is_mcp: bool,
+    read_only: bool,
+    last_input_at: Option<Instant>,
+}
+
 pub struct DesktopGate {
     identity: Identity,
     pairing: Pairing,
     hub: StatusHub,
+    sessions: Mutex<HashMap<u64, SessionMeta>>,
 }
 
 /// 配对状态写进 config.toml，托盘里显示配对码、暂停了没有、配对过几个
@@ -71,6 +81,7 @@ impl DesktopGate {
             identity,
             pairing,
             hub,
+            sessions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -89,8 +100,38 @@ impl DesktopGate {
         self.pairing.reset();
     }
 
+    pub(crate) fn is_mcp_name(name: &str) -> bool {
+        name == "MCP" || name.ends_with(" (MCP)")
+    }
+
+    /// 握手刚通过时预登记会话元信息，消除 `confirmed()` 与首条 `QuerySystemStatus` 之间的竞态。
+    pub fn register_early(&self, session_id: u64, name: &str) {
+        let is_mcp = Self::is_mcp_name(name);
+        self.sessions
+            .lock()
+            .unwrap()
+            .entry(session_id)
+            .or_insert(SessionMeta {
+                is_mcp,
+                read_only: false,
+                last_input_at: None,
+            });
+    }
+
     /// 会话已经通过认证并开始：只显示加密握手中确认过的名称。服务器的 Incoming 不发布到列表。
     pub fn admitted(&self, session_id: u64, ip: std::net::IpAddr, a: &Admitted) {
+        let is_mcp = Self::is_mcp_name(&a.name);
+        {
+            let mut map = self.sessions.lock().unwrap();
+            let entry = map.entry(session_id).or_insert(SessionMeta {
+                is_mcp,
+                read_only: false,
+                last_input_at: None,
+            });
+            if is_mcp {
+                entry.is_mcp = true;
+            }
+        }
         self.hub.send_modify(|s| {
             s.host.controllers.push(crate::status::Controller {
                 session_id,
@@ -101,6 +142,56 @@ impl DesktopGate {
                 safety: Some(a.safety.clone()),
             });
         });
+    }
+
+    /// 更新某会话的 MCP 身份与只读锁标记。
+    pub fn set_mcp_session(&self, session_id: u64, read_only: bool) {
+        let mut map = self.sessions.lock().unwrap();
+        let entry = map.entry(session_id).or_insert(SessionMeta {
+            is_mcp: true,
+            read_only,
+            last_input_at: None,
+        });
+        entry.is_mcp = true;
+        entry.read_only = read_only;
+    }
+
+    /// 记录非 MCP 人类远控会话的一次真实键鼠输入时刻。
+    pub fn record_remote_input(&self, session_id: u64) {
+        if let Some(entry) = self.sessions.lock().unwrap().get_mut(&session_id)
+            && !entry.is_mcp
+        {
+            entry.last_input_at = Some(Instant::now());
+        }
+    }
+
+    /// 会话结束时移除活跃元信息。
+    pub fn session_ended(&self, session_id: u64) {
+        self.sessions.lock().unwrap().remove(&session_id);
+    }
+
+    /// 清空全部会话元信息（中转掉线时同步清理）。
+    pub fn clear_sessions(&self) {
+        self.sessions.lock().unwrap().clear();
+    }
+
+    /// 统计除 `exclude_session_id` 以外的非 MCP 人类远控会话数，以及最近一次远端人类输入距今毫秒数。
+    pub fn co_control_snapshot(&self, exclude_session_id: u64) -> (u16, u64) {
+        let now = Instant::now();
+        let map = self.sessions.lock().unwrap();
+        let mut human_count = 0usize;
+        let mut min_idle_ms = u64::MAX;
+        for (&sid, meta) in map.iter() {
+            if sid == exclude_session_id || meta.is_mcp {
+                continue;
+            }
+            human_count += 1;
+            if let Some(t) = meta.last_input_at {
+                let idle = now.saturating_duration_since(t).as_millis() as u64;
+                min_idle_ms = min_idle_ms.min(idle);
+            }
+        }
+        (human_count.min(u16::MAX as usize) as u16, min_idle_ms)
     }
 }
 
@@ -189,5 +280,37 @@ mod tests {
         gate.reset();
         assert!(!gate.is_known(&key));
         assert_eq!(hub.borrow().host.paired, 0);
+    }
+
+    #[test]
+    fn co_control_snapshot_separates_mcp_and_human_controllers() {
+        let hub = crate::status::new_hub();
+        let gate = DesktopGate::load(hub);
+
+        // Session 10: MCP session (auto-tagged via "(MCP)" suffix)
+        gate.register_early(10, "mac-wujie (MCP)");
+        assert_eq!(gate.co_control_snapshot(10), (0, u64::MAX));
+        assert_eq!(gate.co_control_snapshot(99), (0, u64::MAX));
+
+        // Session 20: Human GUI console session
+        gate.register_early(20, "mac-xiling");
+        assert_eq!(gate.co_control_snapshot(10), (1, u64::MAX));
+        // Human GUI session sees 0 *other* human controllers
+        assert_eq!(gate.co_control_snapshot(20), (0, u64::MAX));
+
+        // Record human input on session 20, and ensure MCP input on 10 never pollutes idle
+        gate.record_remote_input(10);
+        assert_eq!(gate.co_control_snapshot(20), (0, u64::MAX));
+        gate.record_remote_input(20);
+        let (humans, idle_ms) = gate.co_control_snapshot(10);
+        assert_eq!(humans, 1);
+        assert!(idle_ms < 500);
+
+        // Switching session 20 to MCP via SetMcpSession removes it from human_controllers
+        gate.set_mcp_session(20, true);
+        assert_eq!(gate.co_control_snapshot(10), (0, u64::MAX));
+
+        gate.session_ended(10);
+        gate.session_ended(20);
     }
 }

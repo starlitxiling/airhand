@@ -139,8 +139,10 @@ pub async fn run(inc: Incoming, gate: Arc<DesktopGate>) -> Result<()> {
         VIDEO_QUEUE,
         audio::QUEUE,
         |admitted, senders| {
-            let mut desktop = Desktop::new(session_id, senders);
-            desktop.identity = Some((gate.clone(), ip, admitted.clone()));
+            let is_mcp = DesktopGate::is_mcp_name(&admitted.name);
+            gate.register_early(session_id, &admitted.name);
+            let mut desktop = Desktop::new(session_id, gate.clone(), is_mcp, senders);
+            desktop.identity = Some((ip, admitted.clone()));
             desktop
         },
     )
@@ -150,12 +152,11 @@ pub async fn run(inc: Incoming, gate: Arc<DesktopGate>) -> Result<()> {
 /// 桌面版一个会话里的东西
 struct Desktop {
     session_id: u64,
+    gate: Arc<DesktopGate>,
     /// 认证完成后暂存，控制端确认了握手（[`Platform::confirmed`]）才发布为活动控制端。
-    identity: Option<(
-        Arc<DesktopGate>,
-        std::net::IpAddr,
-        airhand_link::host::Admitted,
-    )>,
+    identity: Option<(std::net::IpAddr, airhand_link::host::Admitted)>,
+    is_mcp: bool,
+    mcp_read_only: bool,
     out: Outbox,
     /// 每一路画面的发送队列（第 `i` 项是第 `i` 路）
     video: Vec<mpsc::Sender<Bytes>>,
@@ -342,10 +343,13 @@ enum Tick {
 }
 
 impl Desktop {
-    fn new(session_id: u64, senders: Senders) -> Self {
+    fn new(session_id: u64, gate: Arc<DesktopGate>, is_mcp: bool, senders: Senders) -> Self {
         Self {
             session_id,
+            gate,
             identity: None,
+            is_mcp,
+            mcp_read_only: false,
             out: senders.out,
             video: senders.video,
             audio: senders.audio,
@@ -665,7 +669,7 @@ impl Platform for Desktop {
             mac,
             chroma_444,
         }))?;
-        self.out.send(&HostMsg::McpReady { version: 1 })?;
+        self.out.send(&HostMsg::McpReady { version: 2 })?;
         if self.displays.is_empty() {
             self.out.send(&notice(Notice::NoDisplays))?;
         }
@@ -695,8 +699,8 @@ impl Platform for Desktop {
 
     /// 控制端确认了握手：是真的在连（重放的握手消息走不到这里），这时才在托盘里显示它
     fn confirmed(&mut self) {
-        if let Some((gate, ip, admitted)) = self.identity.take() {
-            gate.admitted(self.session_id, ip, &admitted);
+        if let Some((ip, admitted)) = self.identity.take() {
+            self.gate.admitted(self.session_id, ip, &admitted);
         }
     }
 
@@ -705,6 +709,16 @@ impl Platform for Desktop {
             // 晚到太久的输入已经换成了"释放所有按键"。交给注入线程就返回：在这里等它注入完的话，
             // 这期间 Pong、画面的确认、本机用户的断开都处理不了（见 input::thread）
             Request::Input(events) => {
+                if self.mcp_read_only {
+                    return Ok(());
+                }
+                if !self.is_mcp
+                    && events
+                        .iter()
+                        .any(|e| !matches!(e, airhand_proto::session::InputEvent::ReleaseAll))
+                {
+                    self.gate.record_remote_input(self.session_id);
+                }
                 let displays = self.stream_displays();
                 self.injector.handle(events, &displays);
             }
@@ -733,9 +747,19 @@ impl Platform for Desktop {
                     self.out.send(&self.displays_msg())?;
                 }
             }
-            Request::Clipboard(text) => self.clip.apply(text),
+            Request::Clipboard(text) => {
+                if !self.mcp_read_only {
+                    self.clip.apply(text);
+                }
+            }
             // 控制端复制了文件：放进本机剪贴板，粘贴时才取（见 crate::clipfiles）
-            Request::ClipboardFiles(offer) => self.clip.apply_files(offer),
+            Request::ClipboardFiles(offer) => {
+                if self.mcp_read_only {
+                    offer.ready();
+                } else {
+                    self.clip.apply_files(offer);
+                }
+            }
             Request::Audio(enabled) => {
                 if !enabled {
                     self.sound = None;
@@ -744,6 +768,9 @@ impl Platform for Desktop {
                 }
             }
             Request::Mic(enabled) => {
+                if enabled && self.mcp_read_only {
+                    return Ok(());
+                }
                 self.mic.wanted = enabled;
                 if enabled && self.mic.lease.is_none() {
                     self.open_mic()?;
@@ -755,6 +782,9 @@ impl Platform for Desktop {
                 }
             }
             Request::Privacy(enabled) => {
+                if enabled && self.mcp_read_only {
+                    return Ok(());
+                }
                 // 不在会话串行请求循环里等系统黑屏/SCK 过滤器操作，确保键鼠输入零阻塞；
                 // 请求开启时先记租约，避免切换未完成时断开漏清理
                 if enabled {
@@ -763,6 +793,9 @@ impl Platform for Desktop {
                 self.privacy.worker.set(enabled);
             }
             Request::Power(action) => {
+                if self.mcp_read_only {
+                    return Ok(());
+                }
                 if let Err(e) = std::thread::Builder::new()
                     .name("airhand-host-power".into())
                     .spawn(move || super::power::execute(action))
@@ -775,6 +808,9 @@ impl Platform for Desktop {
                 }
             }
             Request::LockOnDisconnect(enabled) => {
+                if enabled && self.mcp_read_only {
+                    return Ok(());
+                }
                 info!(
                     session_id = self.session_id,
                     enabled, "lock on disconnect updated"
@@ -782,6 +818,9 @@ impl Platform for Desktop {
                 self.lock_on_disconnect = enabled;
             }
             Request::HostMute(enabled) => {
+                if enabled && self.mcp_read_only {
+                    return Ok(());
+                }
                 // 不阻塞请求循环：即便 CoreAudio / 虚拟声卡驱动耗时或弹系统授权框，键鼠输入仍可正常操作
                 if enabled {
                     self.host_mute.lease.set_active(true);
@@ -809,9 +848,15 @@ impl Platform for Desktop {
                 worker.request(req, displays, current);
             }
             Request::QuerySystemStatus(req_id) => {
+                let (human_controllers, remote_human_idle_ms) =
+                    self.gate.co_control_snapshot(self.session_id);
                 let out = self.out.clone();
                 tokio::task::spawn_blocking(move || {
-                    let status = super::automation::desktop_state::query(req_id);
+                    let status = super::automation::desktop_state::query(
+                        req_id,
+                        human_controllers,
+                        remote_human_idle_ms,
+                    );
                     let stop = std::sync::atomic::AtomicBool::new(false);
                     let _ = super::automation::send_reply(&out, &stop, &HostMsg::SystemStatus(status));
                 });
@@ -833,6 +878,14 @@ impl Platform for Desktop {
                 });
             }
             Request::FocusWindow { req_id, hwnd } => {
+                if self.mcp_read_only {
+                    let _ = self.out.send(&HostMsg::FocusWindowResult {
+                        req_id,
+                        ok: false,
+                        detail: Some("session is in read_only observation mode".into()),
+                    });
+                    return Ok(());
+                }
                 let out = self.out.clone();
                 tokio::task::spawn_blocking(move || {
                     let (ok, detail) = super::automation::windows_ui::focus(hwnd);
@@ -845,17 +898,23 @@ impl Platform for Desktop {
                 });
             }
             Request::ReadClipboard(req_id) => {
+                let (human_controllers, remote_human_idle_ms) =
+                    self.gate.co_control_snapshot(self.session_id);
                 let out = self.out.clone();
                 tokio::task::spawn_blocking(move || {
-                    let status = super::automation::desktop_state::query(0);
-                    let (text, error) = if status.locked {
-                        (None, Some("desktop is locked".into()))
+                    let status = super::automation::desktop_state::query(
+                        0,
+                        human_controllers,
+                        remote_human_idle_ms,
+                    );
+                    let (kind, text, error) = if status.locked {
+                        (
+                            airhand_proto::session::ClipboardKind::Empty,
+                            None,
+                            Some("desktop is locked".into()),
+                        )
                     } else {
-                        match clipboard::get_text() {
-                            Ok(t) => (Some(t), None),
-                            Err(arboard::Error::ContentNotAvailable) => (Some(String::new()), None),
-                            Err(e) => (None, Some(e.to_string())),
-                        }
+                        clipboard::inspect_for_mcp()
                     };
                     let stop = std::sync::atomic::AtomicBool::new(false);
                     let _ = super::automation::send_reply(
@@ -865,9 +924,38 @@ impl Platform for Desktop {
                             req_id,
                             text,
                             error,
+                            kind,
                         },
                     );
                 });
+            }
+            Request::SetMcpSession { read_only } => {
+                self.is_mcp = true;
+                self.mcp_read_only = read_only;
+                self.gate.set_mcp_session(self.session_id, read_only);
+                if read_only {
+                    self.injector.release_all();
+                    self.lock_on_disconnect = false;
+                    self.privacy.lease.set_active(false);
+                    self.privacy.worker.set(false);
+                    self.host_mute.lease.set_active(false);
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.host_mute.retry_on_unlock = false;
+                    }
+                    self.host_mute.worker.set(false);
+                    if self.mic.wanted || self.mic.lease.is_some() {
+                        self.mic.wanted = false;
+                        self.mic.lease = None;
+                        let status = mic::probe(self.session_id).await;
+                        self.send_mic(status)?;
+                    }
+                }
+            }
+            Request::TransientClipboard(text) => {
+                if !self.mcp_read_only {
+                    clipboard::apply_transient_mcp(text);
+                }
             }
         }
         Ok(())
@@ -904,15 +992,15 @@ impl Platform for Desktop {
                         warn!(session_id, "dropped a clipboard update: {e:#}");
                     }
                 }
-                // 本机复制了文件：只发清单，控制端粘贴时才来取。
-                Some(Clip::Files(paths)) => {
+                // 本机复制了文件：只发清单，控制端粘贴时才来取。MCP 会话不主动订阅本机文件广播。
+                Some(Clip::Files(paths)) if !self.is_mcp => {
                     if let Some(f) = self.files.clone()
                         && let Some(provider) = super::clip_provider(paths).await
                     {
                         f.offer(provider);
                     }
                 }
-                None => {}
+                Some(Clip::Files(_)) | None => {}
             },
             Tick::Audio(failure) => {
                 self.out.send(&notice(match failure {
@@ -1074,6 +1162,7 @@ impl Platform for Desktop {
 
 impl Drop for Desktop {
     fn drop(&mut self) {
+        self.gate.session_ended(self.session_id);
         if std::mem::take(&mut self.lock_on_disconnect) {
             let release_privacy = self.privacy.lease.set_active(false);
             let session_id = self.session_id;

@@ -98,6 +98,7 @@ impl DisplayWakeGuard {
 
     /// 触发一次用户活动声明以点亮息屏中的显示器（复用同一个 assertion_id 避免泄漏）。
     pub fn pulse(&mut self) {
+        let _synth = crate::host::automation::idle::begin_synthetic();
         let reason = CFString::from_static_str("Airhand remote session wake");
         let kr = unsafe {
             IOPMAssertionDeclareUserActivity(

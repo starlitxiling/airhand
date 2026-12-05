@@ -203,11 +203,13 @@ impl HostEvents for TrayStatus {
     }
 
     fn ended(&self, session_id: u64) {
+        self.1.session_ended(session_id);
         self.0
             .send_modify(|s| s.host.controllers.retain(|c| c.session_id != session_id));
     }
 
     fn offline(&self) {
+        self.1.clear_sessions();
         self.0.send_modify(|s| {
             s.host.code = None;
             s.host.controllers.clear();
