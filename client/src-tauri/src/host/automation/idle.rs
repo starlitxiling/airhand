@@ -183,7 +183,7 @@ pub fn begin_synthetic() -> SynthGuard {
 
 impl Drop for SynthGuard {
     fn drop(&mut self) {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(target_os = "macos")]
         let now = Instant::now();
         let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(st) = g.as_mut() {
