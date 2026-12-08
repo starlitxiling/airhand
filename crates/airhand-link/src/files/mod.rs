@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use airhand_proto::files::{FileEntry, FileError, FileMsg};
+use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
@@ -138,6 +139,11 @@ impl Files {
         serve::offer(&self.0, provider, true)
     }
 
+    /// 本机剪贴板里有了内存图片（PNG 字节）：经文件通道公告给对方，直连优先、分块流控，不阻塞控制端输入
+    pub fn offer_image(&self, png: Bytes, width: u32, height: u32) -> Option<u32> {
+        serve::offer_image(&self.0, png, width, height)
+    }
+
     /// 本机剪贴板换成了别的（文字、清空了）：之前的公告不再是最新的（正在取的照样给完）
     pub fn withdraw(&self) {
         serve::withdraw(&self.0);
@@ -172,6 +178,12 @@ impl Files {
                 items,
                 stage_for_paste,
             } => return Some(fetch::offered(&self.0, clip, items, stage_for_paste)),
+            FileMsg::ImageOffer {
+                clip,
+                entry,
+                width,
+                height,
+            } => return fetch::offered_image(&self.0, clip, entry, width, height),
             FileMsg::Ready { clip } => {
                 self.0.pending.send_if_modified(|p| {
                     let done = *p == Some(clip);
@@ -243,6 +255,11 @@ impl Inner {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let Some(inner) = inner.upgrade() else { return };
                 if *inner.closed.borrow() {
+                    return;
+                }
+                if let FileMsg::Offer { clip, .. } | FileMsg::ImageOffer { clip, .. } = &msg
+                    && !serve::is_latest_offer(&inner, *clip)
+                {
                     return;
                 }
                 if inner.peer.send(msg.clone()) {

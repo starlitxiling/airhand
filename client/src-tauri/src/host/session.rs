@@ -669,7 +669,7 @@ impl Platform for Desktop {
             mac,
             chroma_444,
         }))?;
-        self.out.send(&HostMsg::McpReady { version: 2 })?;
+        self.out.send(&HostMsg::McpReady { version: 3 })?;
         if self.displays.is_empty() {
             self.out.send(&notice(Notice::NoDisplays))?;
         }
@@ -758,6 +758,11 @@ impl Platform for Desktop {
                     offer.ready();
                 } else {
                     self.clip.apply_files(offer);
+                }
+            }
+            Request::ClipboardImage(offer) => {
+                if !self.mcp_read_only {
+                    self.clip.apply_image(offer);
                 }
             }
             Request::Audio(enabled) => {
@@ -907,11 +912,12 @@ impl Platform for Desktop {
                         human_controllers,
                         remote_human_idle_ms,
                     );
-                    let (kind, text, error) = if status.locked {
+                    let (kind, text, error, image_dims) = if status.locked {
                         (
                             airhand_proto::session::ClipboardKind::Empty,
                             None,
                             Some("desktop is locked".into()),
+                            None,
                         )
                     } else {
                         clipboard::inspect_for_mcp()
@@ -925,6 +931,7 @@ impl Platform for Desktop {
                             text,
                             error,
                             kind,
+                            image_dims,
                         },
                     );
                 });
@@ -992,7 +999,7 @@ impl Platform for Desktop {
                         warn!(session_id, "dropped a clipboard update: {e:#}");
                     }
                 }
-                // 本机复制了文件：只发清单，控制端粘贴时才来取。MCP 会话不主动订阅本机文件广播。
+                // 本机复制了文件：只发清单，控制端粘贴时才来取。MCP 会话不主动订阅本机文件或图片广播。
                 Some(Clip::Files(paths)) if !self.is_mcp => {
                     if let Some(f) = self.files.clone()
                         && let Some(provider) = super::clip_provider(paths).await
@@ -1000,7 +1007,14 @@ impl Platform for Desktop {
                         f.offer(provider);
                     }
                 }
-                Some(Clip::Files(_)) | None => {}
+                Some(Clip::Image {
+                    png, width, height, ..
+                }) if !self.is_mcp => {
+                    if let Some(f) = &self.files {
+                        f.offer_image(png, width, height);
+                    }
+                }
+                Some(Clip::Files(_)) | Some(Clip::Image { .. }) | None => {}
             },
             Tick::Audio(failure) => {
                 self.out.send(&notice(match failure {

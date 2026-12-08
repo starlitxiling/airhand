@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use airhand_proto::SessionLane;
-use airhand_proto::files::{FileEntry, FileError, FileMsg, MAX_FETCHES, WINDOW, reset};
+use airhand_proto::files::{
+    FileEntry, FileError, FileKind, FileMsg, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_IMAGE_PIXELS,
+    MAX_FETCHES, WINDOW, reset,
+};
 use bytes::Bytes;
 use quinn::{ReadError, RecvStream, VarInt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -82,6 +85,7 @@ pub struct RemoteOffer {
     clip: u32,
     items: Arc<Vec<FileEntry>>,
     stage_for_paste: bool,
+    image_dims: Option<(u32, u32)>,
 }
 
 impl std::fmt::Debug for RemoteOffer {
@@ -90,6 +94,7 @@ impl std::fmt::Debug for RemoteOffer {
             .field("clip", &self.clip)
             .field("items", &self.items.len())
             .field("stage_for_paste", &self.stage_for_paste)
+            .field("image_dims", &self.image_dims)
             .finish()
     }
 }
@@ -135,7 +140,57 @@ pub(super) fn offered(
         clip,
         items: Arc::new(items),
         stage_for_paste,
+        image_dims: None,
     }
+}
+
+pub(super) fn offered_image(
+    inner: &Arc<Inner>,
+    clip: u32,
+    entry: FileEntry,
+    width: u32,
+    height: u32,
+) -> Option<RemoteOffer> {
+    if entry.path.len() != 1
+        || !airhand_proto::files::valid_name(&entry.path[0])
+        || entry.kind != FileKind::File
+        || entry.size == 0
+        || entry.size > MAX_CLIPBOARD_IMAGE_BYTES as u64
+        || entry.target.is_some()
+        || width == 0
+        || height == 0
+        || u64::from(width) * u64::from(height) > MAX_CLIPBOARD_IMAGE_PIXELS
+    {
+        debug!(
+            clip,
+            size = entry.size,
+            width,
+            height,
+            "ignoring an invalid clipboard image offer"
+        );
+        return None;
+    }
+    let mut r = inner.remote.lock().unwrap();
+    r.offers.push_back(clip);
+    while r.offers.len() > KEEP_OFFERS {
+        r.offers.pop_front();
+    }
+    r.cleared = false;
+    drop(r);
+    debug!(
+        clip,
+        size = entry.size,
+        width,
+        height,
+        "the peer offered a clipboard image"
+    );
+    Some(RemoteOffer {
+        inner: inner.clone(),
+        clip,
+        items: Arc::new(vec![entry]),
+        stage_for_paste: false,
+        image_dims: Some((width, height)),
+    })
 }
 
 pub(super) fn cleared(inner: &Inner) {
@@ -182,6 +237,42 @@ impl RemoteOffer {
     /// 是否请求预暂存为本地真实文件并以文件路径（`CF_HDROP` / `NSURL`）放进剪贴板
     pub fn stage_for_paste(&self) -> bool {
         self.stage_for_paste
+    }
+
+    /// 是否为内存剪贴板图片公告
+    pub fn is_image(&self) -> bool {
+        self.image_dims.is_some()
+    }
+
+    /// 内存剪贴板图片的像素尺寸 `(width, height)`
+    pub fn image_dims(&self) -> Option<(u32, u32)> {
+        self.image_dims
+    }
+
+    /// 异步拉取内存剪贴板图片的完整 PNG 字节；若途中被新剪贴板内容取代则立即中止并返回 [`FileError::Expired`]
+    pub async fn read_image_bytes(&self) -> Result<Bytes, FileError> {
+        let Some(item) = self.items.first() else {
+            return Err(FileError::NotFound);
+        };
+        if !self.is_image() || item.size == 0 || item.size > MAX_CLIPBOARD_IMAGE_BYTES as u64 {
+            return Err(FileError::Invalid);
+        }
+        let total = item.size as usize;
+        let mut file = self.open(item.path.clone(), item.size, item.mtime);
+        let mut out = Vec::with_capacity(total.min(256 * 1024));
+        let mut chunk = vec![0u8; 64 * 1024];
+        while out.len() < total {
+            if !self.is_current() {
+                return Err(FileError::Expired);
+            }
+            let want = (total - out.len()).min(chunk.len());
+            let n = file.read(&mut chunk[..want]).await?;
+            if n == 0 {
+                return Err(FileError::Closed);
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        Ok(Bytes::from(out))
     }
 
     /// 这个进程里不重复的编号（会话和公告的编号）：平台认出剪贴板里放的是不是它
@@ -277,6 +368,7 @@ impl RemoteOffer {
             pos: 0,
             active: None,
             retries: 0,
+            is_image: self.is_image(),
         }
     }
 }
@@ -293,6 +385,7 @@ pub struct RemoteFile {
     pos: u64,
     active: Option<Active>,
     retries: u8,
+    is_image: bool,
 }
 
 /// 正在取的一次
@@ -383,7 +476,9 @@ impl RemoteFile {
                     ?error,
                     "reading a clipboard file failed"
                 );
-                self.inner.notice(self.name(), error);
+                if !self.is_image {
+                    self.inner.notice(self.name(), error);
+                }
                 return Err(error);
             }
             self.retries += 1;

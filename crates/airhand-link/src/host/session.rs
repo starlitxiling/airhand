@@ -149,6 +149,8 @@ pub enum Request {
     /// 控制端复制了文件（见 [`crate::files`]）：放进本机剪贴板，本机有程序粘贴时才去取内容。
     /// 放好了（放不了也要）调用 [`crate::files::RemoteOffer::ready`]
     ClipboardFiles(crate::files::RemoteOffer),
+    /// 控制端复制了内存位图/截图：经文件通道拉取 PNG 并写入本机原生图片剪贴板
+    ClipboardImage(crate::files::RemoteOffer),
     /// 打开 / 关闭声音
     Audio(bool),
     /// 打开 / 关闭控制端的麦克风（见 [`MicSink`]）

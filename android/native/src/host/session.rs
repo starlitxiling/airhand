@@ -221,7 +221,8 @@ impl Platform for Phone {
             | Request::FocusWindow { .. }
             | Request::ReadClipboard(_)
             | Request::SetMcpSession { .. }
-            | Request::TransientClipboard(_) => {}
+            | Request::TransientClipboard(_)
+            | Request::ClipboardImage(_) => {}
         }
         Ok(())
     }

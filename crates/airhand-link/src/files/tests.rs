@@ -386,3 +386,28 @@ async fn blocking_reads_from_a_platform_thread() {
         .unwrap();
     assert!(got == data);
 }
+
+#[tokio::test]
+async fn clipboard_image_offer_streams_over_quic_without_blocking_ready_and_evicts_on_withdraw() {
+    let png = Bytes::from(content(WINDOW as usize + 12345, 77));
+    let mut pair = pair(None).await;
+
+    let clip1 = pair.giver.offer_image(png.clone(), 2560, 1440);
+    assert!(clip1.is_some());
+    // Image offers must never block controller input waiting for Ready
+    assert!(!pair.giver.awaiting_ready());
+
+    let offer = next_offer(&mut pair).await;
+    assert!(offer.is_image());
+    assert_eq!(offer.image_dims(), Some((2560, 1440)));
+
+    let received = offer.read_image_bytes().await.unwrap();
+    assert_eq!(received, png);
+
+    // Withdraw immediately evicts idle image buffers on sender
+    pair.giver.withdraw();
+    assert_eq!(
+        offer.read_image_bytes().await,
+        Err(FileError::Expired)
+    );
+}

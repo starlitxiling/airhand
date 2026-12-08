@@ -475,6 +475,7 @@ fn mcp_v2_co_control_messages_roundtrip_and_preserve_038_compat() {
         text: Some("hello".into()),
         error: None,
         kind: ClipboardKind::Text,
+        image_dims: None,
     };
     let clip_wire = framing::to_vec(&clip_msg);
     match framing::decode_known::<HostMsg>(&clip_wire).unwrap() {
@@ -483,11 +484,13 @@ fn mcp_v2_co_control_messages_roundtrip_and_preserve_038_compat() {
             text,
             error,
             kind,
+            image_dims,
         } => {
             assert_eq!(req_id, 3);
             assert_eq!(text.as_deref(), Some("hello"));
             assert_eq!(error, None);
             assert_eq!(kind, ClipboardKind::Text);
+            assert_eq!(image_dims, None);
         }
         other => panic!("unexpected decode: {other:?}"),
     }
@@ -498,4 +501,105 @@ fn mcp_v2_co_control_messages_roundtrip_and_preserve_038_compat() {
         text: Some("paste".into()),
     };
     assert_eq!(trans_clip.lane(), SessionLane::Bulk);
+}
+
+#[test]
+fn clipboard_image_offer_and_kind_preserve_039_wire_compat() {
+    use airhand_proto::files::{FileEntry, FileKind, FileMsg};
+    use airhand_proto::session::ClipboardKind;
+    use minicbor::{Decode, Encode};
+
+    // Simulated 0.3.9 FileMsg enum without #[n(8)] ImageOffer
+    #[derive(Encode, Decode, Debug, PartialEq)]
+    enum FileMsgV039 {
+        #[n(0)]
+        Offer {
+            #[n(0)]
+            clip: u32,
+            #[n(1)]
+            items: Vec<FileEntry>,
+        },
+        #[n(1)]
+        Ready {
+            #[n(0)]
+            clip: u32,
+        },
+    }
+
+    #[derive(Encode, Decode, Debug)]
+    enum HostMsgV039 {
+        #[n(13)]
+        Files(#[cbor(n(0), with = "airhand_proto::cbor::opt", has_nil)] Option<FileMsgV039>),
+        #[n(21)]
+        ClipboardContent {
+            #[n(0)]
+            req_id: u32,
+            #[n(1)]
+            text: Option<String>,
+            #[n(2)]
+            error: Option<String>,
+            #[cbor(n(3), default)]
+            kind: ClipboardKind,
+        },
+    }
+
+    let entry = FileEntry {
+        path: vec!["clipboard.png".into()],
+        kind: FileKind::File,
+        size: 123_456,
+        mtime: None,
+        target: None,
+    };
+    let img_offer = FileMsg::ImageOffer {
+        clip: 7,
+        entry: entry.clone(),
+        width: 2560,
+        height: 1440,
+    };
+    assert_eq!(img_offer.lane(), SessionLane::Bulk);
+
+    let wire = framing::to_vec(&HostMsg::Files(Some(img_offer.clone())));
+    // 0.3.10 decodes full ImageOffer
+    match framing::decode_known::<HostMsg>(&wire).unwrap() {
+        HostMsg::Files(Some(decoded)) => assert_eq!(decoded, img_offer),
+        other => panic!("expected ImageOffer, got {other:?}"),
+    }
+    // <= 0.3.9 decodes unknown FileMsg variant 8 cleanly as Files(None) via cbor::opt
+    match framing::decode_known::<HostMsgV039>(&wire).unwrap() {
+        HostMsgV039::Files(None) => {}
+        other => panic!("expected 0.3.9 Files(None), got {other:?}"),
+    }
+
+    // ClipboardKind::Image + image_dims roundtrip and 0.3.9 forward/backward compat
+    let img_clip = HostMsg::ClipboardContent {
+        req_id: 11,
+        text: None,
+        error: None,
+        kind: ClipboardKind::Image,
+        image_dims: Some((1920, 1080)),
+    };
+    let img_clip_wire = framing::to_vec(&img_clip);
+    match framing::decode_known::<HostMsg>(&img_clip_wire).unwrap() {
+        HostMsg::ClipboardContent {
+            req_id,
+            text,
+            error,
+            kind,
+            image_dims,
+        } => {
+            assert_eq!(req_id, 11);
+            assert_eq!(text, None);
+            assert_eq!(error, None);
+            assert_eq!(kind, ClipboardKind::Image);
+            assert_eq!(image_dims, Some((1920, 1080)));
+        }
+        other => panic!("unexpected decode: {other:?}"),
+    }
+    match framing::decode_known::<HostMsgV039>(&img_clip_wire).unwrap() {
+        HostMsgV039::ClipboardContent { req_id, kind, .. } => {
+            assert_eq!(req_id, 11);
+            assert_eq!(kind, ClipboardKind::Image);
+        }
+        other => panic!("unexpected 0.3.9 decode: {other:?}"),
+    }
 }

@@ -33,7 +33,15 @@ struct PendingReplies {
     system_status: HashMap<u32, oneshot::Sender<SystemStatusReply>>,
     windows_list: HashMap<u32, oneshot::Sender<(Vec<WindowEntry>, Option<String>)>>,
     focus_window: HashMap<u32, oneshot::Sender<(bool, Option<String>)>>,
-    clipboard: HashMap<u32, oneshot::Sender<(ClipboardKind, Option<String>, Option<String>)>>,
+    clipboard: HashMap<
+        u32,
+        oneshot::Sender<(
+            ClipboardKind,
+            Option<String>,
+            Option<String>,
+            Option<(u32, u32)>,
+        )>,
+    >,
 }
 
 pub struct LegacyFrame {
@@ -321,6 +329,7 @@ impl SessionUi for McpUi {
                 text,
                 error,
                 kind,
+                image_dims,
             } => {
                 if let Some(tx) = self
                     .session
@@ -330,7 +339,7 @@ impl SessionUi for McpUi {
                     .clipboard
                     .remove(&req_id)
                 {
-                    let _ = tx.send((kind, text, error));
+                    let _ = tx.send((kind, text, error, image_dims));
                 }
             }
             _ => {}
@@ -916,10 +925,10 @@ impl McpManager {
             .map_err(Into::into)
     }
 
-    pub async fn read_clipboard_full(
+    pub async fn read_clipboard_info(
         &self,
         sess: &Arc<ActiveSession>,
-    ) -> Result<(ClipboardKind, String)> {
+    ) -> Result<(ClipboardKind, String, Option<(u32, u32)>)> {
         let (sid, mcp_capable, cached) = {
             let st = sess.state.lock().unwrap();
             (st.sid, st.mcp_capable, st.last_clipboard_text.clone())
@@ -931,7 +940,7 @@ impl McpManager {
             } else {
                 ClipboardKind::Text
             };
-            return Ok((k, t));
+            return Ok((k, t, None));
         }
         let (svc, _, _) = self.ensure_service().await?;
         let req_id = sess.next_req();
@@ -939,13 +948,21 @@ impl McpManager {
         sess.pending.lock().unwrap().clipboard.insert(req_id, tx);
         svc.send_control(sid, ControllerMsg::ReadClipboard { req_id })
             .map_err(|e| anyhow!("{e}"))?;
-        let (kind, text, err) = tokio::time::timeout(Duration::from_secs(5), rx)
+        let (kind, text, err, dims) = tokio::time::timeout(Duration::from_secs(5), rx)
             .await
             .map_err(|_| anyhow!("timed out waiting for ClipboardContent"))??;
         if let Some(e) = err {
             bail!("{e}");
         }
-        Ok((kind, text.unwrap_or_default()))
+        Ok((kind, text.unwrap_or_default(), dims))
+    }
+
+    pub async fn read_clipboard_full(
+        &self,
+        sess: &Arc<ActiveSession>,
+    ) -> Result<(ClipboardKind, String)> {
+        let (kind, text, _) = self.read_clipboard_info(sess).await?;
+        Ok((kind, text))
     }
 
     pub async fn read_clipboard(&self, sess: &Arc<ActiveSession>) -> Result<String> {

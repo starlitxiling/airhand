@@ -1172,8 +1172,16 @@ async fn tool_windows(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
 async fn tool_clipboard_get(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     let sid_arg = opt_u32(&args, "session_id")?;
     let sess = mgr.get_session(sid_arg)?;
-    let text = mgr.read_clipboard(&sess).await?;
-    Ok(text_content(json!({ "text": text })))
+    let (kind, text, image_dims) = mgr.read_clipboard_info(&sess).await?;
+    let mut out = json!({
+        "kind": kind,
+        "text": text,
+    });
+    if let Some((w, h)) = image_dims {
+        out["image_width"] = json!(w);
+        out["image_height"] = json!(h);
+    }
+    Ok(text_content(out))
 }
 
 async fn tool_clipboard_set(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {

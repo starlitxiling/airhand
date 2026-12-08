@@ -85,7 +85,7 @@ codesign --verify --deep --strict "$APP_BUNDLE"
 echo "Signed bundle: $(codesign -dr - "$APP_BUNDLE" 2>&1 | tail -n 1)"
 
 if [[ "$DEPLOY_LOCAL" -eq 1 ]]; then
-  pkill -x airhand || true
+  pkill -f '/Airhand\.app/Contents/MacOS/airhand$' || true
   sleep 1
   rm -rf /Applications/Airhand.app
   ditto "$APP_BUNDLE" /Applications/Airhand.app
@@ -101,7 +101,7 @@ if [[ -n "$DEPLOY_SSH" ]]; then
     trap "rm -rf \"$TMP_DIR\"" EXIT
     tar -C "$TMP_DIR" -xzf -
     codesign --verify --deep --strict "$TMP_DIR/Airhand.app"
-    pkill -x airhand || true
+    pkill -f '/Airhand\.app/Contents/MacOS/airhand$' || true
     sleep 1
     rm -rf /Applications/Airhand.app
     ditto "$TMP_DIR/Airhand.app" /Applications/Airhand.app

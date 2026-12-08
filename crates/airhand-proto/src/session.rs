@@ -258,7 +258,7 @@ pub enum HostMsg {
         #[n(2)]
         detail: Option<String>,
     },
-    /// 按需立即读取被控端文本剪贴板的结果（回应 [`ControllerMsg::ReadClipboard`]）。走大块通道
+    /// 按需立即读取被控端剪贴板的结果（回应 [`ControllerMsg::ReadClipboard`]）。走大块通道
     #[n(21)]
     ClipboardContent {
         #[n(0)]
@@ -269,6 +269,9 @@ pub enum HostMsg {
         error: Option<String>,
         #[cbor(n(3), default)]
         kind: ClipboardKind,
+        /// 当 `kind == ClipboardKind::Image` 时附带被控端剪贴板图片的像素尺寸 `(width, height)`
+        #[cbor(n(4), default, skip_if = "Option::is_none")]
+        image_dims: Option<(u32, u32)>,
     },
 }
 
@@ -282,6 +285,7 @@ open_enum! {
         Text = 2 => "text",
         Files = 3 => "files",
         Other = 4 => "other",
+        Image = 5 => "image",
     }
 }
 

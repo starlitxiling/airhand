@@ -79,6 +79,12 @@ pub const MAX_DEPTH: usize = 64;
 /// 路径的一段最多这么多字节（UTF-8）
 pub const MAX_NAME: usize = 1024;
 
+/// 剪贴板内存图片（PNG）单张字节上限（32 MiB）
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// 剪贴板内存图片最大像素总数（64 MP，防止解压炸弹在解码前耗尽内存）
+pub const MAX_CLIPBOARD_IMAGE_PIXELS: u64 = 64_000_000;
+
 /// QUIC 的应用错误码：文件流为什么被 reset / 叫停。服务器 reset 时用 `RELAY_*`，两端都看得到
 pub mod reset {
     /// 取的一方不要了
@@ -258,13 +264,28 @@ pub enum FileMsg {
         #[n(1)]
         error: FileError,
     },
+    /// 给的一方：剪贴板里有了内存位图/截图（PNG 字节走文件通道，直连优先、分块流控，不卡画面和输入）。
+    /// 旧版（`<= 0.3.9`）不认识此变体编号时由外层 `cbor::opt` 解码为 `Files(None)` 静默跳过。
+    #[n(8)]
+    ImageOffer {
+        #[n(0)]
+        clip: u32,
+        #[n(1)]
+        entry: FileEntry,
+        #[n(2)]
+        width: u32,
+        #[n(3)]
+        height: u32,
+    },
 }
 
 impl FileMsg {
     /// 走哪条通道：公告、列表可能很大，走大块通道；别的都很小
     pub fn lane(&self) -> SessionLane {
         match self {
-            FileMsg::Offer { .. } | FileMsg::Listing { .. } => SessionLane::Bulk,
+            FileMsg::Offer { .. } | FileMsg::ImageOffer { .. } | FileMsg::Listing { .. } => {
+                SessionLane::Bulk
+            }
             FileMsg::Ready { .. }
             | FileMsg::List { .. }
             | FileMsg::Fetch { .. }

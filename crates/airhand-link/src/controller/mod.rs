@@ -136,6 +136,13 @@ pub enum Clip {
     Text(String),
     /// 复制了文件（用户选中的那几个路径，见 [`crate::files`]）
     Files(Vec<std::path::PathBuf>),
+    /// 复制了内存位图/截图（无损 PNG 字节、像素宽高及归一化像素哈希）
+    Image {
+        png: Bytes,
+        width: u32,
+        height: u32,
+        hash: u64,
+    },
 }
 
 /// 本机剪贴板的双向同步（桌面版；实现见客户端的 `clipboard.rs`）。
@@ -148,6 +155,10 @@ pub trait ClipboardSync: Send + 'static {
     /// [`RemoteOffer::ready`]。默认：这个平台放不了
     fn apply_files(&self, offer: RemoteOffer) {
         offer.ready();
+    }
+    /// 被控端复制了内存位图/截图：经文件通道拉取 PNG 并写入本机原生图片剪贴板
+    fn apply_image(&self, offer: RemoteOffer) {
+        let _ = offer;
     }
 }
 

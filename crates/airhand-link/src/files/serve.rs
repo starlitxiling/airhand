@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use airhand_proto::SessionLane;
 use airhand_proto::files::{
-    CHUNK, FileEntry, FileError, FileKind, FileMsg, MAX_OFFER, MAX_SERVING, MAX_TREE, PAGE, reset,
-    valid_path,
+    CHUNK, FileEntry, FileError, FileKind, FileMsg, MAX_CLIPBOARD_IMAGE_BYTES,
+    MAX_CLIPBOARD_IMAGE_PIXELS, MAX_OFFER, MAX_SERVING, MAX_TREE, PAGE, reset, valid_path,
 };
 use airhand_proto::framing::PREFIX;
 use airhand_proto::handshake::SEAL_OVERHEAD;
@@ -53,6 +53,36 @@ pub(super) struct Offer {
     relay_ok: OnceLock<bool>,
     /// 列过的树（分页时接着用）
     trees: Mutex<VecDeque<Tree>>,
+    /// 是否为内存剪贴板图片（图片被新内容取代或超中转上限时不弹文件粘贴错误提示，且新公告立即驱逐旧图片内存）
+    is_image: bool,
+}
+
+struct MemoryImageProvider {
+    entry: FileEntry,
+    png: Bytes,
+}
+
+impl Provider for MemoryImageProvider {
+    fn items(&self) -> Vec<FileEntry> {
+        vec![self.entry.clone()]
+    }
+
+    fn read_dir(&self, _path: &[String]) -> Result<Vec<FileEntry>, FileError> {
+        Err(FileError::NotFound)
+    }
+
+    fn open(
+        &self,
+        path: &[String],
+        offset: u64,
+    ) -> Result<(Box<dyn Read + Send>, FileEntry), FileError> {
+        if path != self.entry.path {
+            return Err(FileError::NotFound);
+        }
+        let start = offset.min(self.png.len() as u64) as usize;
+        let slice = self.png.slice(start..);
+        Ok((Box::new(std::io::Cursor::new(slice)), self.entry.clone()))
+    }
 }
 
 /// 列过的一棵树：路径、是不是整棵树、列表
@@ -93,6 +123,7 @@ pub(super) fn offer(
     }
     let clip = {
         let mut l = inner.local.lock().unwrap();
+        l.offers.retain(|o| !o.is_image);
         l.next_clip = l.next_clip.wrapping_add(1).max(1);
         let clip = l.next_clip;
         l.offers.push_back(Arc::new(Offer {
@@ -101,6 +132,7 @@ pub(super) fn offer(
             items: items.clone(),
             relay_ok: OnceLock::new(),
             trees: Mutex::default(),
+            is_image: false,
         }));
         while l.offers.len() > KEEP_OFFERS {
             l.offers.pop_front();
@@ -129,8 +161,81 @@ fn encoded_len(items: &[FileEntry]) -> usize {
         .sum()
 }
 
+pub(super) fn offer_image(
+    inner: &Arc<Inner>,
+    png: Bytes,
+    width: u32,
+    height: u32,
+) -> Option<u32> {
+    if png.is_empty()
+        || png.len() > MAX_CLIPBOARD_IMAGE_BYTES
+        || width == 0
+        || height == 0
+        || u64::from(width) * u64::from(height) > MAX_CLIPBOARD_IMAGE_PIXELS
+    {
+        return None;
+    }
+    let entry = FileEntry {
+        path: vec!["clipboard.png".to_string()],
+        kind: FileKind::File,
+        size: png.len() as u64,
+        mtime: None,
+        target: None,
+    };
+    let provider: Arc<dyn Provider> = Arc::new(MemoryImageProvider {
+        entry: entry.clone(),
+        png,
+    });
+    let clip = {
+        let mut l = inner.local.lock().unwrap();
+        // 立即驱逐旧的闲置剪贴板图片缓冲，避免 KEEP_OFFERS 累加多张大图占内存
+        l.offers.retain(|o| !o.is_image);
+        l.next_clip = l.next_clip.wrapping_add(1).max(1);
+        let clip = l.next_clip;
+        l.offers.push_back(Arc::new(Offer {
+            clip,
+            provider,
+            items: vec![entry.clone()],
+            relay_ok: OnceLock::new(),
+            trees: Mutex::default(),
+            is_image: true,
+        }));
+        while l.offers.len() > KEEP_OFFERS {
+            l.offers.pop_front();
+        }
+        clip
+    };
+    debug!(
+        clip,
+        bytes = entry.size,
+        width,
+        height,
+        "offering clipboard image"
+    );
+    // 图片公告不挂起控制端输入（兼容 <= 0.3.9 旧被控端且避免中转拉取期间冻结鼠标移动）
+    inner.pending.send_replace(None);
+    inner.send(FileMsg::ImageOffer {
+        clip,
+        entry,
+        width,
+        height,
+    });
+    Some(clip)
+}
+
 pub(super) fn withdraw(inner: &Arc<Inner>) {
     inner.pending.send_replace(None);
+    inner.local.lock().unwrap().offers.retain(|o| !o.is_image);
+}
+
+pub(super) fn is_latest_offer(inner: &Inner, clip: u32) -> bool {
+    inner
+        .local
+        .lock()
+        .unwrap()
+        .offers
+        .back()
+        .is_some_and(|o| o.clip == clip)
 }
 
 /// 公告 `clip` 里的东西（最新的和之前的）；路径不合规矩、第一段不是公告里的一项的不行
@@ -421,7 +526,9 @@ async fn serve_one(
             if let Some(s) = &mut stream {
                 let _ = s.reset(code(reset::SOURCE));
             }
-            inner.notice(&name, error);
+            if !offer.is_image {
+                inner.notice(&name, error);
+            }
         }
         // 中转说太大了（给的一方算过整个公告，一般到不了这里）
         Err(Stop::Stopped(c)) if c == code(reset::RELAY_LIMIT) => {
@@ -429,7 +536,9 @@ async fn serve_one(
                 fetch,
                 error: FileError::TooLarge,
             });
-            inner.notice(&name, FileError::TooLarge);
+            if !offer.is_image {
+                inner.notice(&name, FileError::TooLarge);
+            }
         }
         Err(Stop::Stopped(_) | Stop::Broken) => {
             if let Some(s) = &mut stream {

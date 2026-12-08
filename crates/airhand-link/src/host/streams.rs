@@ -635,7 +635,13 @@ async fn read_all(r: Readers) -> Result<()> {
                     .as_ref()
                     .zip(f.clone())
                     .and_then(|(files, f)| files.handle(f))
-                    .map(Request::ClipboardFiles),
+                    .map(|offer| {
+                        if offer.is_image() {
+                            Request::ClipboardImage(offer)
+                        } else {
+                            Request::ClipboardFiles(offer)
+                        }
+                    }),
             ),
             ControllerMsg::Clipboard { .. } => {
                 if let Some(f) = &files {

@@ -14,6 +14,7 @@
 #[macro_use]
 mod i18n;
 mod clipboard;
+mod clipboard_img;
 mod clipfiles;
 mod config;
 mod console;

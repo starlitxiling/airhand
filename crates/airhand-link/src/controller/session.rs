@@ -695,22 +695,30 @@ pub(super) async fn run(
                 }
                 HostMsg::Files(Some(m)) => {
                     if let Some(offer) = files_in.handle(m) {
-                        *remote.lock().unwrap() = Some(offer.clone());
-                        match &clip_in {
-                            Some((clip, enabled)) => {
-                                if enabled.load(Ordering::Relaxed) {
-                                    clip.lock().unwrap().apply_files(offer);
-                                } else {
-                                    // 不同步剪贴板：不放进本机剪贴板，但别让被控端一直等
+                        if offer.is_image() {
+                            if let Some((clip, enabled)) = &clip_in
+                                && enabled.load(Ordering::Relaxed)
+                            {
+                                clip.lock().unwrap().apply_image(offer);
+                            }
+                        } else {
+                            *remote.lock().unwrap() = Some(offer.clone());
+                            match &clip_in {
+                                Some((clip, enabled)) => {
+                                    if enabled.load(Ordering::Relaxed) {
+                                        clip.lock().unwrap().apply_files(offer);
+                                    } else {
+                                        // 不同步剪贴板：不放进本机剪贴板，但别让被控端一直等
+                                        offer.ready();
+                                    }
+                                }
+                                None => {
+                                    let _ = out.event(SessionEvent::ClipboardFiles {
+                                        clip: offer.clip(),
+                                        items: offer.items().to_vec(),
+                                    });
                                     offer.ready();
                                 }
-                            }
-                            None => {
-                                let _ = out.event(SessionEvent::ClipboardFiles {
-                                    clip: offer.clip(),
-                                    items: offer.items().to_vec(),
-                                });
-                                offer.ready();
                             }
                         }
                     }
@@ -874,6 +882,11 @@ pub(super) async fn run(
                     {
                         files_out.offer(Arc::new(local));
                     }
+                }
+                Clip::Image {
+                    png, width, height, ..
+                } => {
+                    files_out.offer_image(png, width, height);
                 }
             }
         }

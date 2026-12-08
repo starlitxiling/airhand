@@ -296,7 +296,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "airhand_clipboard_get",
-            "description": "Read the current Unicode text content of the remote computer's clipboard.",
+            "description": "Read the current content kind (`empty`, `text`, `files`, `image`, `other`), Unicode text, and image pixel dimensions (when an image/screenshot is present) of the remote computer's clipboard.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -1,21 +1,32 @@
-//! 剪贴板双向同步（被控端与控制端共用）：文本，和复制的文件（只发清单，粘贴时才传，见 `airhand_link::files`）。
+//! 剪贴板双向同步（被控端与控制端共用）：文本、内存位图/截图，和复制的文件（只发清单，粘贴时才传，见 `airhand_link::files`）。
 //!
 //! * 检测到变化后才读取内容：Windows 用 `GetClipboardSequenceNumber`，Linux 用 XFIXES 的
 //!   选择所有者变化通知，macOS 用 `NSPasteboard.changeCount`（都不需要读取内容，几乎零开销）；
-//! * 记录"双方已一致"的内容哈希，抑制回声（A 写入 B → B 检测到变化 → 又发回 A）；
+//! * 记录"双方已一致"的内容哈希与最近一次本进程写入序号，抑制回声（A 写入 B → B 检测到变化 → 又发回 A），
+//!   同时保留多会话转发（Session 1 → Host → Session 2）；
 //! * 对方复制的文件由 [`crate::clipfiles`] 放进本机剪贴板；本机剪贴板里是自己放的那些时不算本机复制了文件。
 
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use airhand_link::controller::Clip;
 use airhand_link::files::RemoteOffer;
 use airhand_proto::session::{ClipboardKind, MAX_CLIPBOARD_TEXT};
+use bytes::Bytes;
+
+use crate::clipboard_img;
 
 static MONO_START: OnceLock<Instant> = OnceLock::new();
 static TRANSIENT_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_WRITTEN_SEQ: AtomicU32 = AtomicU32::new(0);
+static LAST_WRITTEN_HASH: AtomicU64 = AtomicU64::new(0);
+
+fn record_written(seq: u32, h: u64) {
+    LAST_WRITTEN_HASH.store(h, Ordering::Release);
+    LAST_WRITTEN_SEQ.store(seq, Ordering::Release);
+}
 
 fn now_mono_ms() -> u64 {
     MONO_START
@@ -59,7 +70,7 @@ pub fn sequence() -> u32 {
 ///
 /// X11 的剪贴板内容由"所有者"进程提供，arboard 的最后一个实例释放后内容就没了，
 /// 所以 Linux 上整个进程共用一个一直存活的实例；Windows 上每次新建即可。
-fn with_clipboard<T>(
+pub(crate) fn with_clipboard<T>(
     f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
 ) -> Result<T, arboard::Error> {
     #[cfg(target_os = "linux")]
@@ -108,37 +119,68 @@ fn has_any_native_format() -> bool {
     }
 }
 
-/// 供被控端 `ReadClipboard` 精确识别当前剪贴板内容种类，防止 MCP 拟人粘贴误覆盖用户的截图或文件。
-pub fn inspect_for_mcp() -> (ClipboardKind, Option<String>, Option<String>) {
+/// 判断剪贴板文本是否为有效文本：
+/// * 空串 `""` 不算有效文本（允许继续向下探测图片）；
+/// * 当剪贴板同时含有原生图片格式时，微信/飞书/Apple Notes/Mail/RTFD 复制单张内联图片常在纯文本槽位塞入
+///   `U+FFFC`（`OBJECT REPLACEMENT CHARACTER`）及空白符，此类占位符应视为非文本并回退读取图片；
+/// * 富文本段落或 Excel/Numbers 表格（含真实字符 + 渲染位图）仍优先作为文本同步。
+fn is_meaningful_text(text: &str, has_image: bool) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    if !has_image {
+        return true;
+    }
+    !text
+        .trim_matches(|c: char| c.is_whitespace() || c == '\u{FFFC}')
+        .is_empty()
+}
+
+/// 供被控端 `ReadClipboard` 精确识别当前剪贴板内容种类（含图片尺寸），防止 MCP 拟人粘贴误覆盖用户的截图或文件。
+pub fn inspect_for_mcp() -> (
+    ClipboardKind,
+    Option<String>,
+    Option<String>,
+    Option<(u32, u32)>,
+) {
     if crate::clipfiles::is_ours() {
-        return (ClipboardKind::Files, None, None);
+        return (ClipboardKind::Files, None, None, None);
     }
     for attempt in 0..3 {
         match get_files() {
-            Ok(Some(_)) => return (ClipboardKind::Files, None, None),
-            Ok(None) => {}
+            Ok(FilesCheck::User(_) | FilesCheck::Ours) => {
+                return (ClipboardKind::Files, None, None, None);
+            }
+            Ok(FilesCheck::None) => {}
             Err(e) if attempt < 2 => {
                 let _ = e;
                 std::thread::sleep(Duration::from_millis(35));
                 continue;
             }
-            Err(e) => return (ClipboardKind::Empty, None, Some(e.to_string())),
+            Err(e) => return (ClipboardKind::Empty, None, Some(e.to_string()), None),
         }
+        let has_img = clipboard_img::has_native_image();
         match get_text() {
-            Ok(t) => return (ClipboardKind::Text, Some(t), None),
-            Err(arboard::Error::ContentNotAvailable) => {
-                if has_any_native_format() {
-                    return (ClipboardKind::Other, None, None);
+            Ok(t) if is_meaningful_text(&t, has_img) => {
+                return (ClipboardKind::Text, Some(t), None, None);
+            }
+            Ok(_) | Err(arboard::Error::ContentNotAvailable) => {
+                if has_img {
+                    let dims = clipboard_img::inspect_image_dims();
+                    return (ClipboardKind::Image, None, None, dims);
                 }
-                return (ClipboardKind::Empty, Some(String::new()), None);
+                if has_any_native_format() {
+                    return (ClipboardKind::Other, None, None, None);
+                }
+                return (ClipboardKind::Empty, Some(String::new()), None, None);
             }
             Err(_) if attempt < 2 => {
                 std::thread::sleep(Duration::from_millis(35));
             }
-            Err(e) => return (ClipboardKind::Empty, None, Some(e.to_string())),
+            Err(e) => return (ClipboardKind::Empty, None, Some(e.to_string()), None),
         }
     }
-    (ClipboardKind::Empty, Some(String::new()), None)
+    (ClipboardKind::Empty, Some(String::new()), None, None)
 }
 
 fn hash(s: &str) -> u64 {
@@ -157,38 +199,66 @@ fn hash_clip(c: &Clip) -> u64 {
             paths.hash(&mut h);
             h.finish() | 1
         }
+        Clip::Image { hash, .. } => *hash,
     }
 }
 
-/// 剪贴板里复制的文件（没有时为 `None`）
-fn get_files() -> Result<Option<Vec<std::path::PathBuf>>, arboard::Error> {
+enum FilesCheck {
+    User(Vec<std::path::PathBuf>),
+    /// 本进程预暂存或虚拟挂载的对端文件：必须立即短路，禁止继续向下回退读取 Finder 文件图标位图
+    Ours,
+    None,
+}
+
+/// 剪贴板里复制的文件
+fn get_files() -> Result<FilesCheck, arboard::Error> {
     match with_clipboard(|c| c.get().file_list()) {
-        // 自己放进去的对方的文件（Linux：本程序挂的文件系统里的）不算本机复制的
-        Ok(files)
-            if !files.is_empty() && !files.iter().all(|f| crate::clipfiles::is_our_path(f)) =>
-        {
-            Ok(Some(files))
+        Ok(files) if !files.is_empty() => {
+            if files.iter().all(|f| crate::clipfiles::is_our_path(f)) {
+                Ok(FilesCheck::Ours)
+            } else {
+                Ok(FilesCheck::User(files))
+            }
         }
-        Ok(_) | Err(arboard::Error::ContentNotAvailable) => Ok(None),
-        // 有的平台上剪贴板里不是文件时报的是别的错误：当作没有文件，接着读文本
-        Err(arboard::Error::ConversionFailure) => Ok(None),
+        Ok(_) | Err(arboard::Error::ContentNotAvailable) => Ok(FilesCheck::None),
+        // 有的平台上剪贴板里不是文件时报的是别的错误：当作没有文件，接着读文本或图片
+        Err(arboard::Error::ConversionFailure) => Ok(FilesCheck::None),
         Err(e) => Err(e),
     }
 }
 
-/// 剪贴板里是什么：复制的文件优先，不然是文本。自己放进去的对方的文件不算（见模块说明）
+/// 剪贴板里是什么：复制的文件 > 有效文本 > 原生内存图片。自己放进去的对方的文件不算（见模块说明）
 fn read_clip() -> Result<Option<Clip>, arboard::Error> {
     if crate::clipfiles::is_ours() {
         return Ok(None);
     }
     for attempt in 0..3 {
         let read = get_files().and_then(|files| match files {
-            Some(files) => Ok(Some(Clip::Files(files))),
-            None => match get_text() {
-                Ok(t) => Ok(Some(Clip::Text(t))),
-                Err(arboard::Error::ContentNotAvailable) => Ok(None),
-                Err(e) => Err(e),
-            },
+            FilesCheck::Ours => Ok(None),
+            FilesCheck::User(files) => Ok(Some(Clip::Files(files))),
+            FilesCheck::None => {
+                let has_img = clipboard_img::has_native_image();
+                match get_text() {
+                    Ok(t) if is_meaningful_text(&t, has_img) => Ok(Some(Clip::Text(t))),
+                    Ok(_) | Err(arboard::Error::ContentNotAvailable) => {
+                        if !has_img && cfg!(any(windows, target_os = "macos")) {
+                            Ok(None)
+                        } else {
+                            match clipboard_img::read_image() {
+                                Ok(Some(img)) => Ok(Some(Clip::Image {
+                                    png: img.png,
+                                    width: img.width,
+                                    height: img.height,
+                                    hash: img.hash,
+                                })),
+                                Ok(None) => Ok(None),
+                                Err(e) => Err(arboard::Error::Unknown { description: e }),
+                            }
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            }
         });
         match read {
             Ok(c) => return Ok(c),
@@ -200,14 +270,24 @@ fn read_clip() -> Result<Option<Clip>, arboard::Error> {
     unreachable!()
 }
 
-fn write_text(t: &str) -> bool {
+fn write_text(t: &str) -> Option<u32> {
     for _ in 0..3 {
         if set_text(t).is_ok() {
-            return true;
+            return Some(sequence());
         }
         std::thread::sleep(Duration::from_millis(40));
     }
-    false
+    None
+}
+
+fn write_image(png: &[u8]) -> Option<u32> {
+    for _ in 0..3 {
+        if let Some(seq) = clipboard_img::write_image_png(png) {
+            return Some(seq);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    None
 }
 
 fn clear_clipboard() -> bool {
@@ -222,17 +302,19 @@ fn clear_clipboard() -> bool {
 
 enum WriteOp {
     Text(String),
+    Image { png: Bytes, hash: u64 },
     Clear,
 }
 
 /// 整个进程只有一个写入任务。正在写一项时，其余更新只保留最新的一项；
-/// 不让不同会话或连续更新创建无界的阻塞任务，也不让旧写入晚于新写入完成。
+/// 通过单调递增的 `latest_gen` 保证异步拉取完成的旧图片绝不会晚于新文本/新文件覆盖剪贴板。
 #[derive(Default)]
 struct ClipboardWriter(Mutex<Writes>);
 
 #[derive(Default)]
 struct Writes {
     running: bool,
+    latest_gen: u64,
     pending: Option<Update>,
 }
 
@@ -247,9 +329,20 @@ impl ClipboardWriter {
         self.0.lock().unwrap().running
     }
 
+    /// 预留新的剪贴板写入代际（`apply_image`、`apply_files`、`Drop` 调用），使早先在途的异步图片拉取失效。
+    fn reserve_gen(&self) -> u64 {
+        let mut state = self.0.lock().unwrap();
+        state.latest_gen = state.latest_gen.wrapping_add(1);
+        if state.pending.as_ref().is_some_and(|u| !u.transient) {
+            state.pending = None;
+        }
+        state.latest_gen
+    }
+
     /// true 表示调用方需要启动唯一的写任务。
     fn push(&self, op: WriteOp, synced: Option<&Arc<AtomicU64>>, transient: bool) -> bool {
         let mut state = self.0.lock().unwrap();
+        state.latest_gen = state.latest_gen.wrapping_add(1);
         state.pending = Some(Update {
             op,
             synced: synced.map(Arc::downgrade),
@@ -258,7 +351,30 @@ impl ClipboardWriter {
         !std::mem::replace(&mut state.running, true)
     }
 
-    fn drain(&self, mut write: impl FnMut(&str) -> bool) {
+    /// 仅当代际仍等于 `expected_gen` 时入队（`None` 表示已被更新的剪贴板操作取代，直接丢弃旧图片）。
+    fn push_if_gen(
+        &self,
+        expected_gen: u64,
+        op: WriteOp,
+        synced: Option<&Arc<AtomicU64>>,
+    ) -> Option<bool> {
+        let mut state = self.0.lock().unwrap();
+        if state.latest_gen != expected_gen {
+            return None;
+        }
+        state.pending = Some(Update {
+            op,
+            synced: synced.map(Arc::downgrade),
+            transient: false,
+        });
+        Some(!std::mem::replace(&mut state.running, true))
+    }
+
+    fn drain(
+        &self,
+        mut write_txt: impl FnMut(&str) -> Option<u32>,
+        mut write_img: impl FnMut(&[u8]) -> Option<u32>,
+    ) {
         loop {
             let update = {
                 let mut state = self.0.lock().unwrap();
@@ -275,12 +391,25 @@ impl ClipboardWriter {
                 let Some(synced) = weak.upgrade() else {
                     continue;
                 };
-                if let WriteOp::Text(text) = &update.op {
-                    if write(text) {
-                        synced.store(hash(text), Ordering::Release);
-                    } else {
-                        tracing::debug!("writing the clipboard failed");
+                match &update.op {
+                    WriteOp::Text(text) => {
+                        if let Some(seq) = write_txt(text) {
+                            let h = hash(text);
+                            synced.store(h, Ordering::Release);
+                            record_written(seq, h);
+                        } else {
+                            tracing::debug!("writing the clipboard failed");
+                        }
                     }
+                    WriteOp::Image { png, hash: img_h } => {
+                        if let Some(seq) = write_img(png) {
+                            synced.store(*img_h, Ordering::Release);
+                            record_written(seq, *img_h);
+                        } else {
+                            tracing::debug!("writing clipboard image failed");
+                        }
+                    }
+                    WriteOp::Clear => {}
                 }
                 continue;
             }
@@ -289,8 +418,13 @@ impl ClipboardWriter {
             }
             match &update.op {
                 WriteOp::Text(text) => {
-                    if !write(text) {
+                    if write_txt(text).is_none() {
                         tracing::debug!("writing transient clipboard text failed");
+                    }
+                }
+                WriteOp::Image { png, .. } => {
+                    if write_img(png).is_none() {
+                        tracing::debug!("writing transient clipboard image failed");
                     }
                 }
                 WriteOp::Clear => {
@@ -358,6 +492,7 @@ impl ClipboardReader {
                         clip.filter(|c| match c {
                             Clip::Text(t) => !t.is_empty() && t.len() <= MAX_CLIPBOARD_TEXT,
                             Clip::Files(f) => !f.is_empty(),
+                            Clip::Image { png, .. } => !png.is_empty(),
                         })
                         .map(Arc::new)
                     })
@@ -366,6 +501,14 @@ impl ClipboardReader {
             });
         }
         None
+    }
+    fn clear_cached_image(&self) {
+        let mut state = self.0.lock().unwrap();
+        if let Some((_, Some(clip))) = &state.latest
+            && matches!(clip.as_ref(), Clip::Image { .. })
+        {
+            state.latest = None;
+        }
     }
 }
 
@@ -380,6 +523,8 @@ pub struct ClipSync {
     synced: Arc<AtomicU64>,
     /// 最近放进本机剪贴板的对方的文件：会话结束时还在剪贴板里的话拿掉
     applied: Mutex<Option<RemoteOffer>>,
+    /// 正在后台经文件流拉取的对端图片任务（被新内容取代或会话断开时立即中止）
+    image_fetch: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl ClipSync {
@@ -389,10 +534,17 @@ impl ClipSync {
             last_seq: sequence(),
             synced: Arc::new(AtomicU64::new(0)),
             applied: Mutex::new(None),
+            image_fetch: Mutex::new(None),
         }
     }
 
-    /// 本机剪贴板有新内容（文本、复制的文件，且不是对端刚写入的）时返回它。
+    fn cancel_image_fetch(&self) {
+        if let Some(handle) = self.image_fetch.lock().unwrap().take() {
+            handle.abort();
+        }
+    }
+
+    /// 本机剪贴板有新内容（文本、图片、复制的文件，且不是对端刚写入的）时返回它。
     pub fn poll(&mut self) -> Option<Clip> {
         // 写入过程中或 MCP 瞬态粘贴恢复窗口内不读取中间状态，避免将临时粘贴串回声同步给其他控制端会话。
         if writer().busy() || is_transient_suppressed() {
@@ -400,6 +552,18 @@ impl ClipSync {
         }
         let seq = sequence();
         if seq == self.last_seq {
+            return None;
+        }
+        // 本进程刚写完且当前会话已对齐该哈希时直接跳过，省去数 MB 图片的重复读取与解码；
+        // 其他并发会话（synced != last_hash）照常往下读取并转发。
+        let last_seq = LAST_WRITTEN_SEQ.load(Ordering::Acquire);
+        let last_hash = LAST_WRITTEN_HASH.load(Ordering::Acquire);
+        if seq != 0
+            && seq == last_seq
+            && last_hash != 0
+            && self.synced.load(Ordering::Acquire) == last_hash
+        {
+            self.last_seq = seq;
             return None;
         }
         let clip = reader().poll(seq, read_clip)?;
@@ -417,10 +581,59 @@ impl ClipSync {
 
     /// 对方复制了文件：放进本机剪贴板（粘贴时才传，见 [`crate::clipfiles`]）
     pub fn apply_files(&self, offer: RemoteOffer) {
+        self.cancel_image_fetch();
+        let _ = writer().reserve_gen();
         // 之后本机再复制同样的东西也要同步过去
         self.synced.store(0, Ordering::Release);
         *self.applied.lock().unwrap() = Some(offer.clone());
         crate::clipfiles::apply(offer);
+    }
+
+    /// 对方复制了内存图片：后台经文件通道拉取 PNG，校验像素哈希与写入代际后串行写入本机原生图片剪贴板。
+    pub fn apply_image(&self, offer: RemoteOffer) {
+        self.cancel_image_fetch();
+        #[cfg(target_os = "macos")]
+        if let Some(prev) = self.applied.lock().unwrap().take() {
+            crate::clipfiles::withdraw(&prev);
+        }
+        let write_gen = writer().reserve_gen();
+        let synced = self.synced.clone();
+        let rt = offer.runtime().clone();
+        let task = rt.spawn(async move {
+            let Ok(png) = offer.read_image_bytes().await else {
+                return;
+            };
+            if !offer.is_current() {
+                return;
+            }
+            let png_for_decode = png.clone();
+            let Ok(Ok((w, h, rgba))) = tokio::task::spawn_blocking(move || {
+                clipboard_img::decode_png_checked(&png_for_decode)
+            })
+            .await
+            else {
+                tracing::debug!("ignoring malformed remote clipboard PNG");
+                return;
+            };
+            let img_hash = clipboard_img::hash_rgba_canonical(w, h, &rgba);
+            drop(rgba);
+            if !offer.is_current() {
+                return;
+            }
+            let writer = writer();
+            if !writer.busy() && synced.load(Ordering::Acquire) == img_hash {
+                return;
+            }
+            if let Some(true) = writer.push_if_gen(
+                write_gen,
+                WriteOp::Image { png, hash: img_hash },
+                Some(&synced),
+            ) {
+                let writer = writer.clone();
+                tokio::task::spawn_blocking(move || writer.drain(write_text, write_image));
+            }
+        });
+        *self.image_fetch.lock().unwrap() = Some(task.abort_handle());
     }
 
     /// 串行写入对端的最新文本。只有写入成功才更新同步哈希；写入期间 poll 不回传中间状态。
@@ -428,6 +641,7 @@ impl ClipSync {
         if text.len() > MAX_CLIPBOARD_TEXT {
             return;
         }
+        self.cancel_image_fetch();
         #[cfg(target_os = "macos")]
         if let Some(offer) = self.applied.lock().unwrap().take() {
             crate::clipfiles::withdraw(&offer);
@@ -438,7 +652,7 @@ impl ClipSync {
         }
         if writer.push(WriteOp::Text(text), Some(&self.synced), false) {
             let writer = writer.clone();
-            tokio::task::spawn_blocking(move || writer.drain(write_text));
+            tokio::task::spawn_blocking(move || writer.drain(write_text, write_image));
         }
     }
 }
@@ -458,7 +672,7 @@ pub fn apply_transient_mcp(text: Option<String>) {
     let writer = writer();
     if writer.push(op, None, true) {
         let writer = writer.clone();
-        tokio::task::spawn_blocking(move || writer.drain(write_text));
+        tokio::task::spawn_blocking(move || writer.drain(write_text, write_image));
     }
 }
 
@@ -475,14 +689,21 @@ impl airhand_link::controller::ClipboardSync for ClipSync {
     fn apply_files(&self, offer: RemoteOffer) {
         ClipSync::apply_files(self, offer)
     }
+
+    fn apply_image(&self, offer: RemoteOffer) {
+        ClipSync::apply_image(self, offer)
+    }
 }
 
 impl Drop for ClipSync {
-    /// 会话结束了：本机剪贴板里还是它的文件的话拿掉（之后粘贴也取不到了）
+    /// 会话结束了：本机剪贴板里还是它的文件的话拿掉，并释放空闲图片缓存
     fn drop(&mut self) {
+        self.cancel_image_fetch();
+        let _ = writer().reserve_gen();
         if let Some(offer) = self.applied.lock().unwrap().take() {
             crate::clipfiles::withdraw(&offer);
         }
+        reader().clear_cached_image();
     }
 }
 
@@ -547,14 +768,17 @@ mod tests {
         let w = writer.clone();
         let task = std::thread::spawn(move || {
             let mut written = Vec::new();
-            w.drain(|text| {
-                if text == "A" {
-                    started.send(()).unwrap();
-                    wait.recv().unwrap();
-                }
-                written.push(text.to_string());
-                true
-            });
+            w.drain(
+                |text| {
+                    if text == "A" {
+                        started.send(()).unwrap();
+                        wait.recv().unwrap();
+                    }
+                    written.push(text.to_string());
+                    Some(10)
+                },
+                |_| Some(11),
+            );
             written
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -566,11 +790,59 @@ mod tests {
         assert_eq!(synced.load(Ordering::Acquire), hash("C"));
         assert!(!writer.busy());
         assert!(writer.push(WriteOp::Text("failed".into()), Some(&synced), false));
-        writer.drain(|_| false);
+        writer.drain(|_| None, |_| None);
         assert_eq!(synced.load(Ordering::Acquire), hash("C"));
         assert!(writer.push(WriteOp::Text("cancelled".into()), Some(&synced), false));
         drop(synced);
-        writer.drain(|_| panic!("a closed session must not write queued text"));
+        writer.drain(
+            |_| panic!("a closed session must not write queued text"),
+            |_| panic!("a closed session must not write queued image"),
+        );
+    }
+
+    #[test]
+    fn stale_async_image_completion_is_discarded_when_newer_text_arrives() {
+        let writer = ClipboardWriter::default();
+        let synced = Arc::new(AtomicU64::new(0));
+        let img_gen = writer.reserve_gen();
+        // Newer text arrives while image download was still finishing
+        assert!(writer.push(WriteOp::Text("newer".into()), Some(&synced), false));
+        // Late async image completion must be rejected atomically
+        assert_eq!(
+            writer.push_if_gen(
+                img_gen,
+                WriteOp::Image {
+                    png: Bytes::from_static(b"png"),
+                    hash: 0x1235,
+                },
+                Some(&synced),
+            ),
+            None
+        );
+        let mut texts = Vec::new();
+        writer.drain(
+            |t| {
+                texts.push(t.to_string());
+                Some(22)
+            },
+            |_| panic!("stale image must never execute"),
+        );
+        assert_eq!(texts, ["newer"]);
+        assert_eq!(synced.load(Ordering::Acquire), hash("newer"));
+    }
+
+    #[test]
+    fn meaningful_text_filter_handles_empty_and_ufffc_inline_image_placeholders() {
+        assert!(!is_meaningful_text("", false));
+        assert!(!is_meaningful_text("", true));
+        // Pure whitespace without image is still valid copied text
+        assert!(is_meaningful_text("   ", false));
+        // U+FFFC / whitespace alongside an image is an inline-attachment placeholder, not real text
+        assert!(!is_meaningful_text("\u{FFFC}", true));
+        assert!(!is_meaningful_text(" \u{FFFC}\n\t ", true));
+        // Real rich text or table cells alongside rendered bitmap remain text
+        assert!(is_meaningful_text("Hello \u{FFFC} world", true));
+        assert!(is_meaningful_text("12\t34\n56\t78", true));
     }
 }
 

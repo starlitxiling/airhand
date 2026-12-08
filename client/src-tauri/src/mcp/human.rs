@@ -442,7 +442,13 @@ pub async fn type_text(
     // Snapshot remote clipboard before paste so we never clobber copied text, screenshots, or staged files
     let prev_clip = mgr.read_clipboard_full(sess).await.ok();
     if raw_mode == "auto"
-        && let Some((ClipboardKind::Files | ClipboardKind::Other, _)) = &prev_clip
+        && let Some((
+            ClipboardKind::Files
+            | ClipboardKind::Image
+            | ClipboardKind::Other
+            | ClipboardKind::Unknown(_),
+            _,
+        )) = &prev_clip
     {
         // Protect user's copied files / screenshot on clipboard: avoid overwriting clipboard altogether!
         if text.is_ascii() {

@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "airhand"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "aes-gcm",
  "airhand-link",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "airhand-link"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "airhand-proto",
  "anyhow",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "airhand-proto"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "minicbor",
  "serde",
@@ -185,9 +185,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aeb9553e62312c8756a5979254fc6d7da8bbeb5986a1e17037fab932f7037917"
 dependencies = [
  "clipboard-win",
+ "image",
  "log",
  "objc2",
  "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-foundation",
  "parking_lot",
  "percent-encoding",
