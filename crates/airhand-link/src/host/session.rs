@@ -189,6 +189,8 @@ pub enum Request {
     Tunnel(airhand_proto::tools::TunnelCtrlMsg),
     /// 独立双栏远程文件管理器操作
     Fs(airhand_proto::tools::FsCtrlMsg),
+    /// 跨屏键鼠直控：请求被控端切换到笔记本自带内置屏（或恢复原外接屏拓扑）
+    HostInternalDisplay(bool),
 }
 
 /// 控制端要看的显示器（[`Request::View`]）落到这台被控端上（`displays` 个显示器，最多同时发 `max` 路）：

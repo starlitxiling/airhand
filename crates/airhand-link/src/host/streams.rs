@@ -309,6 +309,7 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::TransientClipboard { text } => Request::TransientClipboard(text),
         ControllerMsg::SetViewOnly { view_only } => Request::SetViewOnly(view_only),
         ControllerMsg::VirtualDisplay(req) => Request::VirtualDisplay(req),
+        ControllerMsg::HostInternalDisplay { enabled } => Request::HostInternalDisplay(enabled),
         ControllerMsg::Term(Some(m)) => Request::Term(m),
         ControllerMsg::Tunnel(Some(m)) => Request::Tunnel(m),
         ControllerMsg::Fs(Some(m)) => Request::Fs(m),

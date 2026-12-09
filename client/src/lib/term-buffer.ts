@@ -18,6 +18,28 @@ export interface TermCell {
   fg: string | null;
   bg: string | null;
   flags: number; // 1=bold, 2=dim, 4=italic, 8=underline, 16=inverse
+  /** 双宽字符（中日韩汉字/全角符号）占用的右侧占位格 */
+  cont?: boolean;
+}
+
+/** 判断 Unicode 码点在等宽终端中是否占 2 列宽度（中日韩表意文字、全角标点等；Nerd Font PUA 图标保持 1 列） */
+function isWideCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3040 && cp <= 0x33bf) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0xa4cf) ||
+    (cp >= 0xa960 && cp <= 0xa97c) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe6f) ||
+    (cp >= 0xff01 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
 }
 
 export interface TermSpan {
@@ -129,9 +151,8 @@ export class TermBuffer {
   }
 
   feedText(text: string) {
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
-      const code = ch.charCodeAt(0);
+    for (const ch of text) {
+      const code = ch.codePointAt(0) ?? 0;
 
       if (this.state === "osc") {
         if (code === 0x07) {
@@ -196,17 +217,43 @@ export class TermBuffer {
       } else if (ch === "\t") {
         this.cx = Math.min(this.cols - 1, (Math.floor(this.cx / 8) + 1) * 8);
       } else if (code >= 0x20) {
-        if (this.cx >= this.cols) {
+        const wide = isWideCodePoint(code);
+        if (this.cx >= this.cols || (wide && this.cx + 1 >= this.cols)) {
+          if (this.cx < this.cols) {
+            this.grid[this.cy][this.cx] = emptyCell(this.fg, this.bg, this.flags);
+          }
           this.cx = 0;
           this.lineFeed();
         }
-        this.grid[this.cy][this.cx] = {
+        const row = this.grid[this.cy];
+        // 若覆盖到了前一个双宽字符的右半格，先把左半格清空为空格
+        if (row[this.cx]?.cont && this.cx > 0) {
+          row[this.cx - 1] = emptyCell(row[this.cx - 1].fg, row[this.cx - 1].bg, row[this.cx - 1].flags);
+        }
+        if (!wide && this.cx + 1 < this.cols && row[this.cx + 1]?.cont) {
+          row[this.cx + 1] = emptyCell(row[this.cx + 1].fg, row[this.cx + 1].bg, row[this.cx + 1].flags);
+        }
+        row[this.cx] = {
           ch,
           fg: this.fg,
           bg: this.bg,
           flags: this.flags,
         };
-        this.cx++;
+        if (wide && this.cx + 1 < this.cols) {
+          if (this.cx + 2 < this.cols && row[this.cx + 2]?.cont) {
+            row[this.cx + 2] = emptyCell(row[this.cx + 2].fg, row[this.cx + 2].bg, row[this.cx + 2].flags);
+          }
+          row[this.cx + 1] = {
+            ch: "",
+            fg: this.fg,
+            bg: this.bg,
+            flags: this.flags,
+            cont: true,
+          };
+          this.cx += 2;
+        } else {
+          this.cx++;
+        }
       }
     }
   }
@@ -474,14 +521,21 @@ export class TermBuffer {
           : this.grid[idx - this.scrollback.length];
       let end = row.length;
       const hasCursor = showCursor && this.cursorVisible && idx === activeRow;
-      while (end > 0 && row[end - 1].ch === " " && !row[end - 1].bg && !(row[end - 1].flags & F_INV)) {
+      while (
+        end > 0 &&
+        !row[end - 1].cont &&
+        row[end - 1].ch === " " &&
+        !row[end - 1].bg &&
+        !(row[end - 1].flags & F_INV)
+      ) {
         if (hasCursor && end - 1 <= activeCol) break;
         end--;
       }
       const spans: TermSpan[] = [];
       for (let c = 0; c < end; c++) {
         const cell = row[c];
-        const isCur = hasCursor && c === activeCol;
+        if (cell.cont) continue;
+        const isCur = hasCursor && (c === activeCol || (c + 1 < end && row[c + 1]?.cont && c + 1 === activeCol));
         const inv = Boolean(cell.flags & F_INV);
         const fg = inv ? (cell.bg ?? "#07080e") : cell.fg;
         const bg = inv ? (cell.fg ?? "#eef0f8") : cell.bg;
@@ -502,7 +556,13 @@ export class TermBuffer {
   toPlainText(): string {
     const all = [...this.scrollback, ...this.grid];
     return all
-      .map((row) => row.map((c) => c.ch).join("").replace(/\s+$/, ""))
+      .map((row) =>
+        row
+          .filter((c) => !c.cont)
+          .map((c) => c.ch)
+          .join("")
+          .replace(/\s+$/, ""),
+      )
       .join("\n")
       .replace(/\n+$/, "");
   }

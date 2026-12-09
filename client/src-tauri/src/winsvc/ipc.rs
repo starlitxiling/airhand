@@ -110,10 +110,6 @@ pub enum ToAgent {
     SetLanguage {
         lang: crate::i18n::Lang,
     },
-    /// 主窗口的设置里选的外观（见 `crate::theme`）：写进 config.toml，窗口由托盘自己换
-    SetTheme {
-        theme: crate::theme::Theme,
-    },
     /// 本地用户在托盘菜单里关闭隐私屏
     DisablePrivacyScreen,
     /// 本地用户在托盘菜单里设置或清除隐私屏壁纸（写进 config.toml 并通知活动隐私屏热重载）
@@ -302,14 +298,6 @@ async fn handle(msg: ToAgent, agent: &Agent) {
                 Err(e) => warn!("can't save the UI language: {e}"),
             }
         }
-        ToAgent::SetTheme { theme } => {
-            let r = tokio::task::spawn_blocking(move || crate::config::save_theme(theme)).await;
-            match r {
-                Ok(Ok(())) => info!(theme = theme.code(), "theme saved"),
-                Ok(Err(e)) => warn!("can't save the theme: {e:#}"),
-                Err(e) => warn!("can't save the theme: {e}"),
-            }
-        }
         ToAgent::SetAutostart { on } => {
             let r = tokio::task::spawn_blocking(move || {
                 super::apply_autostart(on)?;
@@ -396,14 +384,12 @@ async fn run(
 ) {
     let name = pipe_name(my_session());
     let mut seen_running = false;
-    // 断开期间选的界面语言、外观：连上之后先发，不然就没记进配置文件
+    // 断开期间选的界面语言：连上之后先发它，不然就没记进配置文件
     let mut lang = None;
-    let mut theme = None;
     loop {
         match open(&name) {
             Ok(pipe) => {
-                let first = [lang.take(), theme.take()];
-                if let Err(e) = talk(pipe, &hub, &mut rx, &mut seen_running, first).await {
+                if let Err(e) = talk(pipe, &hub, &mut rx, &mut seen_running, lang.take()).await {
                     debug!("lost the connection to the host: {e:#}");
                 }
                 hub.send_modify(|s| {
@@ -419,12 +405,10 @@ async fn run(
             }
             Err(_) => {}
         }
-        // 断开期间的命令作废，选的界面语言、外观除外（只留最后一次）
+        // 断开期间的命令作废，选的界面语言除外（只留最后一次）
         while let Ok(msg) = rx.try_recv() {
-            match msg {
-                ToAgent::SetLanguage { .. } => lang = Some(msg),
-                ToAgent::SetTheme { .. } => theme = Some(msg),
-                _ => {}
+            if matches!(msg, ToAgent::SetLanguage { .. }) {
+                lang = Some(msg);
             }
         }
         let (state, console) = tokio::task::spawn_blocking(|| {
@@ -511,11 +495,11 @@ async fn talk(
     hub: &StatusHub,
     rx: &mut mpsc::UnboundedReceiver<ToAgent>,
     seen_running: &mut bool,
-    first: [Option<ToAgent>; 2],
+    first: Option<ToAgent>,
 ) -> Result<()> {
     let (r, mut w) = tokio::io::split(pipe);
     let mut lines = BufReader::new(r).lines();
-    for msg in first.into_iter().flatten() {
+    if let Some(msg) = first {
         send_line(&mut w, &msg).await?;
     }
     loop {

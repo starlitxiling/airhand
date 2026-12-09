@@ -305,9 +305,14 @@ impl ActiveTerm {
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
+        let lang = std::env::var("LANG")
+            .ok()
+            .filter(|v| v.to_ascii_lowercase().contains("utf"))
+            .unwrap_or_else(|| "en_US.UTF-8".into());
         cmd.env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
-            .env("LANG", std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".into()));
+            .env("LANG", &lang)
+            .env("LC_CTYPE", &lang);
 
         unsafe {
             cmd.stdin(Stdio::from_raw_fd(slave_fd))
@@ -540,7 +545,7 @@ impl ActiveTerm {
             "-NoLogo",
             "-NoExit",
             "-Command",
-            "[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); prompt | Out-Null",
+            "chcp.com 65001 >$null; $OutputEncoding=[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); prompt | Out-Null",
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())

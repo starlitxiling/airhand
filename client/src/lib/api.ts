@@ -16,7 +16,6 @@ import { webBackend } from "./backend/web";
 import type { MediaView, ViewOutput } from "./console";
 import type { LocalFiles } from "./files";
 import type { Lang } from "./i18n";
-import type { ThemePref } from "./theme";
 
 export type Codec = "h264" | "h265" | "av1";
 
@@ -350,6 +349,24 @@ export interface KvmEdgePoll {
   focused: boolean;
 }
 
+export interface IpadEndpoint {
+  label: string;
+  ip: string;
+  httpsUrl: string;
+  shortHttp: string;
+}
+
+export interface IpadDisplayStatus {
+  active: boolean;
+  port: number;
+  targetCode: string;
+  targetName: string;
+  isLocalHost: boolean;
+  supportsVirtualDisplay: boolean;
+  extendDisplay: boolean;
+  endpoints: IpadEndpoint[];
+}
+
 /** 系统操作（手机的导航键等），与 airhand_proto::session::SystemAction 对应 */
 export type GamepadSupport = "unsupported" | "noDriver" | "noPermission" | "ready" | "failed";
 
@@ -507,6 +524,8 @@ export type Command =
   | { cmd: "termClose"; sid: number; termId: number }
   /** 启停连续视频流编码（跨屏键鼠直控 KVM 模式下暂停视频编码） */
   | { cmd: "videoEnabled"; sid: number; enabled: boolean }
+  /** 跨屏键鼠直控：请求 Windows 笔记本被控端临时点亮并切到自带内置屏（关闭或断开时恢复原外接屏设置） */
+  | { cmd: "hostInternalDisplay"; sid: number; enabled: boolean }
   | { cmd: "disconnect"; sid: number };
 
 /** 桌面版的弹出窗口（Tauri 窗口，按 label 找到它，见 src-tauri/src/popout.rs） */
@@ -525,75 +544,6 @@ export interface NativeKeyEvent {
   code: string;
   down: boolean;
   modifier: NativeKeyModifier | null;
-}
-
-/** 正在控制本机的一个控制端（Rust 的 status::ControllerView） */
-export interface HostController {
-  id: number;
-  /** 对方自己报的设备名，空的是不知道 */
-  name: string;
-  /** 服务器看到的 IP */
-  ip: string;
-  /** 安全码（端到端握手之后才有）：对方显示的是同一个 */
-  safety: string | null;
-}
-
-/**
- * 主窗口里"本机"显示的（桌面版，与 Rust 的 status::HostView 对应）：本机的控制码、配对码、谁在控制本机，
- * 还有设置里本机的选项。某一项是 null 表示这里没有这一项（那个系统没有、还不知道），不显示
- */
-export interface HostState {
-  /** 本机有被控端（调试构建只当控制端时没有） */
-  available: boolean;
-  /** Windows 安装版：系统服务里的被控端没在运行 / 正在启动 / 在屏幕前的另一个用户那里运行 */
-  runtime: "running" | "stopped" | "starting" | "elsewhere";
-  server: ServerState;
-  /** 控制码（6 位数字，连上服务器时才有） */
-  code: string | null;
-  pairing: string | null;
-  /** 有人多次输错配对码，配对暂停了：换一个配对码才恢复 */
-  pairingLocked: boolean;
-  /** 配对过的控制端有几个 */
-  paired: number;
-  controllers: HostController[];
-  /** 开机 / 登录时自动启动。note（macOS）：notInstalled = 先拖进"应用程序"文件夹，needsApproval = 要在系统设置里允许 */
-  autostart: { on: boolean; enabled: boolean; note: "notInstalled" | "needsApproval" | null } | null;
-  /** macOS：还没授予的权限（都授予了时为 null） */
-  permissions: { screen: boolean; input: boolean } | null;
-  /** macOS：可以在设置里卸载 */
-  canUninstall: boolean;
-  /** 当前是否开启了防窥隐私屏 */
-  privacyScreen: boolean;
-  /** 当前配置的防窥隐私屏自定义壁纸路径 */
-  privacyWallpaper: string | null;
-  /** macOS：被控端自动接收远程文件的保存目录 */
-  autoReceiveDir: string | null;
-}
-
-/** 主窗口里对本机和 Airhand 本身的操作（与 Rust 的 Action 对应，以 cmd 区分） */
-export type HostAction =
-  | { cmd: "kickAll" }
-  | { cmd: "newCode" }
-  | { cmd: "newPairing" }
-  | { cmd: "forgetPaired" }
-  | { cmd: "setAutostart"; on: boolean }
-  | { cmd: "startService" }
-  | { cmd: "openPermission"; pane: "screen" | "input" }
-  | { cmd: "disablePrivacy" }
-  | { cmd: "setPrivacyWallpaper" }
-  | { cmd: "clearPrivacyWallpaper" }
-  | { cmd: "setAutoReceiveDir" }
-  | { cmd: "clearAutoReceiveDir" }
-  | { cmd: "checkUpdate" }
-  | { cmd: "uninstall" }
-  | { cmd: "quit" };
-
-/** 桌面版：本机的被控端（见 src-tauri/src/status.rs 的 HostView） */
-export interface LocalHost {
-  state(): Promise<HostState>;
-  /** 变了（包括在托盘菜单里操作的）。返回取消订阅的函数 */
-  onChanged(cb: (s: HostState) => void): () => void;
-  run(action: HostAction): Promise<void>;
 }
 
 /** 跨网代发 WOL 时用于向服务器证明控制权的可信在线节点（控制码 + 该节点颁发的重连凭证） */
@@ -629,14 +579,12 @@ export interface Backend {
   command(c: Command): Promise<void>;
   /** 读取本机剪贴板文本（用于"作为按键输入"） */
   localClipboardText(): Promise<string>;
+  /** 切换到被控端（只有桌面版） */
+  switchToHost(): Promise<void>;
   /** 切换界面语言（桌面版同时作用于托盘菜单） */
   setLanguage(lang: Lang): Promise<void>;
-  /** 记下选的外观（桌面版：config.toml，窗口本身也跟着换；网页版：localStorage）。界面由 theme.ts 切换 */
-  setTheme(theme: ThemePref): Promise<void>;
   /** 语言被切换（包括在托盘菜单里切换） */
   onLangChanged(cb: (lang: Lang) => void): () => void;
-  /** 本机的被控端（只有桌面版；网页版的控制端不能被控制） */
-  readonly host?: LocalHost;
   /** 让窗口全屏（桌面版；网页版只有网页全屏，什么也不做） */
   setWindowFullscreen(on: boolean): Promise<void>;
   /** 窗口退出了全屏（例如按了系统快捷键） */
@@ -700,6 +648,14 @@ export interface Backend {
   placePopoutOnSecondary?(label: string, fullscreen: boolean): Promise<boolean>;
   kvmPollCursor?(edge: KvmEdge, captured: boolean): Promise<KvmEdgePoll | null>;
   kvmReleaseCursor?(edge: KvmEdge): Promise<boolean>;
+  /** 桌面版内嵌局域网 iPad / 平板 Safari 无线扩展副屏服务 */
+  ipadDisplayStatus?(): Promise<IpadDisplayStatus>;
+  ipadDisplayStart?(opts: {
+    targetCode?: string | null;
+    remotePlatform?: Platform | null;
+    extendDisplay: boolean;
+  }): Promise<IpadDisplayStatus>;
+  ipadDisplayStop?(): Promise<IpadDisplayStatus>;
   /** 桌面版的无边框窗口（标题栏和窗口按钮由界面自己画）；网页版在浏览器里，为 null */
   readonly frame: WindowFrame | null;
 }

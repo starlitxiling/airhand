@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "airhand"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "aes-gcm",
  "airhand-dock",
@@ -96,6 +96,8 @@ dependencies = [
  "pkg-config",
  "quinn",
  "rand 0.9.5",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -103,6 +105,7 @@ dependencies = [
  "tauri-build",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "toml_edit 0.25.17+spec-1.1.0",
  "tracing",
@@ -127,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "airhand-link"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "airhand-proto",
  "anyhow",
@@ -154,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "airhand-proto"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "minicbor",
  "serde",
@@ -3306,6 +3309,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
+name = "pem"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
+dependencies = [
+ "base64 0.23.1",
+ "serde_core",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3706,6 +3719,7 @@ version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
 dependencies = [
+ "pem",
  "ring",
  "rustls-pki-types",
  "time",
@@ -4900,6 +4914,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
 ]
 
 [[package]]

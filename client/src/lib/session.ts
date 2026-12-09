@@ -235,7 +235,7 @@ export class RemoteSession implements GamepadTarget {
   borrowCreatedVirtual = false;
   borrowWokeSecondary = false;
   /** 键鼠跨屏直控（Edge KVM：对方亮着自己的物理小屏，共用本机键鼠与剪贴板） */
-  kvmMode: { edge: KvmEdge; captured: boolean; pauseVideo: boolean } | null = null;
+  kvmMode: { edge: KvmEdge; captured: boolean; pauseVideo: boolean; wakeHostInternal: boolean } | null = null;
   private termListeners = new Set<(ev: TermSessionEvent) => void>();
   /** 对方复制的文件（网页版：等用户点下载，见 files.ts）；没有时为 null */
   remoteFiles: { clip: number; items: FileEntry[] } | null = null;
@@ -769,6 +769,9 @@ export class RemoteSession implements GamepadTarget {
     this.renegotiating = false;
     this.lastSentSettings = null;
     if (this.kvmMode) {
+      if (this.kvmMode.wakeHostInternal && this.sid !== null) {
+        this.command({ cmd: "hostInternalDisplay", sid: this.sid, enabled: false });
+      }
       void api.kvmReleaseCursor?.(this.kvmMode.edge);
       this.kvmMode = null;
     }
@@ -2492,13 +2495,16 @@ export class RemoteSession implements GamepadTarget {
     }
   }
 
-  /** 开启键鼠跨屏直控（对方使用自身物理屏幕，可选暂停连续视频流以实现零画面带宽开销） */
-  startEdgeKvm(edge: KvmEdge, pauseVideo = true) {
+  /** 开启键鼠跨屏直控（对方使用自身物理屏幕，可选自动点亮对方 Windows 笔记本内置屏并暂停连续视频流） */
+  startEdgeKvm(edge: KvmEdge, pauseVideo = true, wakeHostInternal = false) {
     if (this.viewOnly || this.state !== "live") return;
     if (this.isBorrowingSecondary) this.stopBorrowSecondary();
     this.releaseAll();
-    this.kvmMode = { edge, captured: false, pauseVideo };
+    this.kvmMode = { edge, captured: false, pauseVideo, wakeHostInternal };
     if (this.sid !== null) {
+      if (wakeHostInternal) {
+        this.command({ cmd: "hostInternalDisplay", sid: this.sid, enabled: true });
+      }
       this.command({ cmd: "videoEnabled", sid: this.sid, enabled: !pauseVideo });
     }
     this.emit();
@@ -2517,9 +2523,14 @@ export class RemoteSession implements GamepadTarget {
     this.kvmMode = null;
     this.releaseAll();
     void api.kvmReleaseCursor?.(prev.edge);
-    if (prev.pauseVideo && this.sid !== null) {
-      this.command({ cmd: "videoEnabled", sid: this.sid, enabled: true });
-      this.view.requestKeyframe();
+    if (this.sid !== null) {
+      if (prev.wakeHostInternal) {
+        this.command({ cmd: "hostInternalDisplay", sid: this.sid, enabled: false });
+      }
+      if (prev.pauseVideo) {
+        this.command({ cmd: "videoEnabled", sid: this.sid, enabled: true });
+        this.view.requestKeyframe();
+      }
     }
     this.emit();
   }

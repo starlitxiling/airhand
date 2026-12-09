@@ -70,7 +70,50 @@ fn list_monitors(app: &AppHandle) -> (Vec<Monitor>, Option<Monitor>) {
     (monitors, console_mon)
 }
 
+fn is_origin_primary(m: &Monitor) -> bool {
+    m.position().x == 0 && m.position().y == 0
+}
+
+fn borrow_locked_to_origin_primary() -> bool {
+    #[cfg(windows)]
+    {
+        win_topo::has_saved_borrow()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn ensure_console_on_origin_primary(app: &AppHandle, monitors: &[Monitor]) {
+    let Some(console) = app.get_webview_window(crate::CONSOLE) else {
+        return;
+    };
+    let Some(primary) = monitors.iter().find(|m| is_origin_primary(m)) else {
+        return;
+    };
+    if let Ok(Some(cur)) = console.current_monitor()
+        && same_monitor(&cur, primary)
+    {
+        return;
+    }
+    let area = primary.work_area();
+    let sz = console.outer_size().unwrap_or(PhysicalSize::new(1280, 820));
+    let w = sz.width.min(area.size.width);
+    let h = sz.height.min(area.size.height);
+    let x = area.position.x + ((area.size.width.saturating_sub(w)) / 2) as i32;
+    let y = area.position.y + ((area.size.height.saturating_sub(h)) / 2) as i32;
+    let _ = console.set_position(PhysicalPosition::new(x, y));
+}
+
 fn pick_secondary(monitors: &[Monitor], console_mon: Option<&Monitor>) -> (Option<Monitor>, bool) {
+    // Windows 自动唤醒副屏期间，原先的外接大屏已被锁死在 (0,0) 主屏坐标，严格选择非 (0,0) 的新点亮副屏，
+    // 防止系统热插拔瞬间窗口漂移导致把远控全屏铺到用户正在使用的外接大屏上
+    if borrow_locked_to_origin_primary()
+        && let Some(sec) = monitors.iter().find(|m| !is_origin_primary(m))
+    {
+        return (Some(sec.clone()), monitors.len() >= 2);
+    }
     if let Some(sec) = monitors
         .iter()
         .find(|m| console_mon.is_none_or(|c| !same_monitor(m, c)))
@@ -106,6 +149,8 @@ pub async fn prepare_secondary_display(app: AppHandle) -> Result<SecondaryDispla
                     break;
                 }
             }
+            ensure_console_on_origin_primary(&app, &monitors);
+            console_mon = monitors.iter().find(|m| is_origin_primary(m)).cloned().or(console_mon);
         }
     }
 
@@ -151,6 +196,20 @@ pub fn restore_on_exit() {
     #[cfg(windows)]
     {
         let _ = win_topo::restore_saved();
+        let _ = win_topo::set_host_internal_only(false);
+    }
+}
+
+/// 被控端（Windows 笔记本）在跨屏键鼠直控期间自动点亮自带内置屏并将桌面切回内置屏，退出或断开时恢复原外接屏拓扑
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn set_host_internal_only(enable: bool) -> bool {
+    #[cfg(windows)]
+    {
+        win_topo::set_host_internal_only(enable)
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -163,7 +222,11 @@ pub fn place_popout_on_secondary(
     let Some(window) = crate::popout::window(&app, &label) else {
         return Ok(false);
     };
-    let (monitors, console_mon) = list_monitors(&app);
+    let (monitors, mut console_mon) = list_monitors(&app);
+    if borrow_locked_to_origin_primary() {
+        ensure_console_on_origin_primary(&app, &monitors);
+        console_mon = monitors.iter().find(|m| is_origin_primary(m)).cloned().or(console_mon);
+    }
     let (target, has_secondary) = pick_secondary(&monitors, console_mon.as_ref());
     if let Some(target) = target {
         let area = target.work_area();
@@ -381,12 +444,12 @@ mod win_topo {
 
     use tracing::{info, warn};
     use windows::Win32::Devices::Display::{
-        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, GetDisplayConfigBufferSizes,
-        QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY,
-        SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
-        SetDisplayConfig,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
+        GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+        SDC_ALLOW_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL,
+        SDC_TOPOLOGY_INTERNAL, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
     };
-    use windows::Win32::Foundation::WIN32_ERROR;
+    use windows::Win32::Foundation::{POINTL, WIN32_ERROR};
 
     struct SavedTopology {
         paths: Vec<DISPLAYCONFIG_PATH_INFO>,
@@ -394,6 +457,11 @@ mod win_topo {
     }
 
     static SAVED: Mutex<Option<SavedTopology>> = Mutex::new(None);
+    static SAVED_HOST_INTERNAL: Mutex<Option<SavedTopology>> = Mutex::new(None);
+
+    pub fn has_saved_borrow() -> bool {
+        SAVED.lock().unwrap().is_some()
+    }
 
     fn count_available_targets() -> usize {
         unsafe {
@@ -463,24 +531,150 @@ mod win_topo {
         }
     }
 
+    fn find_primary_target_key(topo: &SavedTopology) -> Option<(i32, u32, u32)> {
+        for p in &topo.paths {
+            let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+            if let Some(m) = topo.modes.get(idx)
+                && m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            {
+                let pos = unsafe { m.Anonymous.sourceMode.position };
+                if pos.x == 0 && pos.y == 0 {
+                    return Some((
+                        p.targetInfo.adapterId.HighPart,
+                        p.targetInfo.adapterId.LowPart,
+                        p.targetInfo.id,
+                    ));
+                }
+            }
+        }
+        topo.paths.first().map(|p| {
+            (
+                p.targetInfo.adapterId.HighPart,
+                p.targetInfo.adapterId.LowPart,
+                p.targetInfo.id,
+            )
+        })
+    }
+
+    /// 当 `SDC_TOPOLOGY_EXTEND` 默认把刚点亮的笔记本内屏抢成 `(0,0)` 主屏时，立即把用户原先正在使用的外接屏恢复为 `(0,0)` 主屏，
+    /// 并将新点亮的笔记本屏排列到外接大屏右侧，保证外接大屏上的任务栏、桌面图标与窗口纹丝不动。
+    fn lock_original_target_as_primary(orig_key: (i32, u32, u32)) {
+        let Some(mut ext) = snapshot_active() else {
+            return;
+        };
+        let Some(orig_path) = ext.paths.iter().find(|p| {
+            (
+                p.targetInfo.adapterId.HighPart,
+                p.targetInfo.adapterId.LowPart,
+                p.targetInfo.id,
+            ) == orig_key
+        }) else {
+            return;
+        };
+        let orig_src_idx = unsafe { orig_path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        let Some(orig_mode) = ext.modes.get(orig_src_idx) else {
+            return;
+        };
+        if orig_mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+            return;
+        }
+        let orig_pos = unsafe { orig_mode.Anonymous.sourceMode.position };
+        let orig_w = (unsafe { orig_mode.Anonymous.sourceMode.width } as i32).max(640);
+        if orig_pos.x == 0 && orig_pos.y == 0 {
+            return;
+        }
+        unsafe {
+            ext.modes[orig_src_idx].Anonymous.sourceMode.position = POINTL { x: 0, y: 0 };
+        }
+        let mut next_x = orig_w;
+        for (idx, mode) in ext.modes.iter_mut().enumerate() {
+            if idx != orig_src_idx && mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                let w = (unsafe { mode.Anonymous.sourceMode.width } as i32).max(640);
+                unsafe {
+                    mode.Anonymous.sourceMode.position = POINTL { x: next_x, y: 0 };
+                }
+                next_x += w;
+            }
+        }
+        let fix_rc = unsafe {
+            SetDisplayConfig(
+                Some(&ext.paths),
+                Some(&ext.modes),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+            )
+        };
+        if fix_rc == 0 {
+            info!("preserved original external display as (0,0) primary and placed woken laptop screen on the right");
+        } else {
+            warn!(fix_rc, "failed to re-pin original external display as (0,0) primary");
+        }
+    }
+
     pub fn wake_secondary_extend() -> bool {
         if count_available_targets() < 2 {
             return false;
         }
+        let orig_snap = snapshot_active();
+        let orig_primary_key = orig_snap.as_ref().and_then(find_primary_target_key);
         {
             let mut guard = SAVED.lock().unwrap();
             if guard.is_none() {
-                *guard = snapshot_active();
+                *guard = orig_snap;
             }
         }
         let rc = unsafe { SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY) };
         if rc == 0 {
+            if let Some(key) = orig_primary_key {
+                lock_original_target_as_primary(key);
+            }
             info!("woke inactive Windows secondary display via SDC_TOPOLOGY_EXTEND");
             true
         } else {
             warn!(rc, "SetDisplayConfig(SDC_TOPOLOGY_EXTEND) failed");
             SAVED.lock().unwrap().take();
             false
+        }
+    }
+
+    pub fn set_host_internal_only(enable: bool) -> bool {
+        if enable {
+            if count_available_targets() < 2 {
+                return false;
+            }
+            {
+                let mut guard = SAVED_HOST_INTERNAL.lock().unwrap();
+                if guard.is_none() {
+                    *guard = snapshot_active();
+                }
+            }
+            let rc = unsafe { SetDisplayConfig(None, None, SDC_TOPOLOGY_INTERNAL | SDC_APPLY) };
+            if rc == 0 {
+                info!("switched Windows host to built-in internal display for cross-screen KVM");
+                true
+            } else {
+                warn!(rc, "SetDisplayConfig(SDC_TOPOLOGY_INTERNAL) failed");
+                SAVED_HOST_INTERNAL.lock().unwrap().take();
+                false
+            }
+        } else {
+            let Some(saved) = SAVED_HOST_INTERNAL.lock().unwrap().take() else {
+                return false;
+            };
+            let rc = unsafe {
+                SetDisplayConfig(
+                    Some(&saved.paths),
+                    Some(&saved.modes),
+                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                )
+            };
+            if rc == 0 {
+                info!("restored Windows host display topology after cross-screen KVM");
+                return true;
+            }
+            warn!(rc, "host display topology restore fell back to SDC_TOPOLOGY_EXTERNAL");
+            let fallback =
+                unsafe { SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTERNAL | SDC_APPLY) };
+            fallback == 0
         }
     }
 

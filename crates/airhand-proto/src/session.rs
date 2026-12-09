@@ -951,6 +951,12 @@ pub enum ControllerMsg {
     /// 独立双栏远程文件管理器请求
     #[n(29)]
     Fs(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<FsCtrlMsg>),
+    /// 跨屏键鼠直控辅助：请求 Windows 笔记本被控端临时切到自带内置屏显示（退出或断开时自动恢复原外接屏拓扑）
+    #[n(30)]
+    HostInternalDisplay {
+        #[n(0)]
+        enabled: bool,
+    },
 }
 
 impl ControllerMsg {
@@ -984,7 +990,8 @@ impl ControllerMsg {
             | Self::ReadClipboard { .. }
             | Self::SetMcpSession { .. }
             | Self::SetViewOnly { .. }
-            | Self::VirtualDisplay(_) => SessionLane::Control,
+            | Self::VirtualDisplay(_)
+            | Self::HostInternalDisplay { .. } => SessionLane::Control,
         }
     }
 }

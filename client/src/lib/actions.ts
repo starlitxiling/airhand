@@ -1,16 +1,14 @@
-// 跨组件的操作：连接、我的设备、重新打开关闭的会话、关闭窗口（先确认）、对本机的操作、全屏。
-import { api, toProblem, type HostAction, type QualitySettings, type SavedDevice, type WolRelayPeer } from "./api";
-import { bestCodec } from "./codec";
+// 跨组件的操作：连接、我的设备、重新打开关闭的会话、关闭控制台 / 切换为被控端（先确认）、全屏。
+import { api, toProblem, type QualitySettings, type ResumeToken, type SavedDevice, type WolRelayPeer } from "./api";
 import * as devices from "./devices";
 import { OS } from "./platform";
-import { presetSettings } from "./presets";
 import { RemoteSession } from "./session";
-import { emptyDraft, isDesktop, store, type Session } from "./store";
+import { emptyDraft, store } from "./store";
 
 export { fmtCode } from "./devices";
 
-/** 主页上正在连的会话（点"取消"就放弃） */
-let pending: Session | null = null;
+/** 新建连接标签里正在连的会话（关掉这个标签就放弃） */
+let pending: RemoteSession | null = null;
 
 /**
  * 怎么连：配对码（对方要求配对时；对方的身份变了、用户确认是重装之后也是重新配对，
@@ -18,16 +16,20 @@ let pending: Session | null = null;
  */
 export interface OpenOptions {
   pairing?: string | null;
+  hostKey?: string | null;
+  resume?: ResumeToken | null;
+  name?: string | null;
 }
 
 /**
- * 连接控制码为 `code` 的电脑，在主页上显示进度和错误，连上后打开一个会话标签。
- * 已经有这台电脑的桌面标签：切过去（断开了就重新连接）。
+ * 连接控制码为 `code` 的电脑，在新建连接标签里显示进度和错误，连上后这个标签变成会话标签。
+ * 已经有这台电脑的标签：切过去（断开了就重新连接）。
  */
 export async function openSession(code: string, settings: QualitySettings, opts: OpenOptions = {}): Promise<void> {
   const st = store.get();
-  const dup = st.sessions.filter(isDesktop).find((s) => s.code === code);
+  const dup = st.sessions.find((s) => s.code === code);
   if (dup) {
+    if (st.view === "new") store.closeDraft();
     store.setView(dup.id);
     if (dup.state === "closed") {
       if (opts.pairing) dup.pairWith(opts.pairing);
@@ -35,19 +37,39 @@ export async function openSession(code: string, settings: QualitySettings, opts:
     }
     return;
   }
-  if (st.draft.busy) return;
-  if (st.view !== "home") store.setView("home");
-  store.patchDraft({ digits: code.split(""), busy: true, error: null, terminal: false });
-  const saved = st.devices.find((d) => d.code === code);
-  const s = new RemoteSession(code, settings, saved, opts.pairing, "desktop");
+  if (!st.draft) store.newTab();
+  if (store.get().draft?.busy) return;
+  store.patchDraft({ digits: code.split(""), busy: true, error: null });
+  // 我的设备里有：带着上次的重连凭证连（对方不在线时等它上线，而不是报错），连上之前就显示它的名字；
+  // 只认记着的对方公钥（带着配对码时认配对码，连上之后记下对方现在的公钥）
+  const saved: SavedDevice | undefined =
+    st.devices.find((d) => d.code === code) ??
+    (opts.hostKey || opts.resume || opts.name
+      ? devices.remember(
+          [],
+          {
+            code,
+            name: opts.name || code,
+            os: "",
+            resume: opts.resume ?? null,
+            quality: settings,
+            hostKey: opts.hostKey ?? null,
+            mouse: "auto",
+          },
+          Date.now(),
+        )[0]
+      : undefined);
+  const s = new RemoteSession(code, settings, saved, opts.pairing);
   pending = s;
   try {
     await s.open();
     if (pending !== s) {
+      // 等待期间关掉了新建连接标签
       s.dispose();
       return;
     }
     store.add(s);
+    // 连上了就记进我的设备（在等对方上线的，等连上时再记）；之后每次重连、改画质也更新
     if (s.sid !== null) {
       rememberSession(s);
       rememberHostMac(s);
@@ -67,69 +89,26 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   }
 }
 
-/**
- * 在控制码为 `code` 的电脑上开一个免亮屏远程终端（不传画面、不传声音），在主页上显示进度和错误，连上后打开一个终端标签。
- * 同一台电脑可以开好几个终端（每个标签一个）
- */
-export async function openTerminal(code: string, opts: OpenOptions = {}): Promise<void> {
+/** 关闭新建连接标签（正在连接就放弃） */
+export function closeDraft() {
   const st = store.get();
-  if (st.draft.busy) return;
-  if (st.view !== "home") store.setView("home");
-  store.patchDraft({ digits: code.split(""), busy: true, error: null, terminal: true });
-  const saved = st.devices.find((d) => d.code === code);
-  const settings = saved?.quality ?? presetSettings(st.draft.preset, bestCodec(st.decoders));
-  const s = new RemoteSession(code, settings, saved, opts.pairing, "terminal");
-  pending = s;
-  try {
-    await s.open();
-    if (pending !== s) {
-      s.dispose();
-      return;
-    }
-    store.add(s);
-    if (s.sid !== null) {
-      rememberSession(s);
-      rememberHostMac(s);
-    }
-    s.onConnected = (sess) => {
-      rememberSession(sess);
-      rememberHostMac(sess);
-    };
-    s.onHostMac = rememberHostMac;
-  } catch (e) {
-    s.dispose();
-    if (pending === s) store.patchDraft({ busy: false, error: toProblem(e) });
-  } finally {
-    if (pending === s) pending = null;
-  }
-}
-
-/** 放弃主页上正在进行的连接 */
-export function cancelConnect() {
-  if (!pending) return;
+  if (!st.draft || st.sessions.length === 0) return;
   pending = null;
-  store.patchDraft({ busy: false, error: null });
+  store.closeDraft();
 }
 
-/** 关闭标签：会话标签 = 断开连接（主页、多屏总览不能关） */
+/** 关闭标签：会话标签 = 断开连接，新建连接标签 = 放弃输入 */
 export function closeTab(view: string) {
-  if (view === "settings") store.closeSettings();
-  else if (view !== "home" && view !== "grid") store.remove(view);
+  if (view === "new") closeDraft();
+  else if (view !== "grid") store.remove(view);
 }
 
 /** 重新打开最近关闭的会话（Ctrl+Shift+T） */
 export function reopenLast() {
   const r = store.get().recent[0];
   if (!r) return;
-  if (r.settings) void openSession(r.code, r.settings);
-  else void openTerminal(r.code);
-}
-
-// ── 本机 ──
-
-/** 对本机（被控端）和 Airhand 本身的操作（桌面版） */
-export function hostAction(action: HostAction) {
-  void api.host?.run(action).catch((e) => console.warn("the action failed", action, e));
+  store.newTab();
+  void openSession(r.code, r.settings);
 }
 
 // ── 我的设备 ──
@@ -181,9 +160,9 @@ export function rememberSession(s: RemoteSession) {
     name: s.hostName,
     os: s.hostOs,
     resume: s.resumeToken,
-    quality: s.kind === "desktop" ? s.settings : null,
-    mouse: s.kind === "desktop" ? s.mouseMode : null,
+    quality: s.settings,
     hostKey: s.hostKey,
+    mouse: s.mouseMode,
     ...(s.swapCtrlCommandPreference !== undefined ? { swapCtrlCommand: s.swapCtrlCommandPreference } : {}),
     ...(s.invertScrollPreference !== undefined ? { invertScroll: s.invertScrollPreference } : {}),
     ...(s.autoPrivacyPreference !== undefined ? { autoPrivacy: s.autoPrivacyPreference } : {}),
@@ -213,7 +192,7 @@ function rememberInputSettings(s: RemoteSession) {
       ...(s.invertScrollPreference !== undefined ? { invertScroll: s.invertScrollPreference } : {}),
       ...(s.autoPrivacyPreference !== undefined ? { autoPrivacy: s.autoPrivacyPreference } : {}),
       ...(s.lockOnDisconnectPreference !== undefined ? { lockOnDisconnect: s.lockOnDisconnectPreference } : {}),
-      ...(s.muteHostAudioPreference !== undefined ? { muteHostAudio: s.muteHostAudioPreference } : {}),
+    ...(s.muteHostAudioPreference !== undefined ? { muteHostAudio: s.muteHostAudioPreference } : {}),
     }),
   );
 }
@@ -272,7 +251,7 @@ export async function wakeDeviceWithRelay(
   return { local: localOk, forwarded };
 }
 
-/** 等正在保存的存完（关闭窗口之前） */
+/** 等正在保存的存完（关闭控制台之前） */
 const devicesSaved = () => Promise.race([saving, new Promise((r) => setTimeout(r, 1500))]);
 
 /** 键盘回到当前会话的远程画面（关掉主菜单之后等） */
@@ -281,19 +260,19 @@ export function focusActive() {
   st.sessions.find((s) => s.id === st.view)?.focus();
 }
 
-/** 主页上的连接：清空输入（画质的选择留着） */
+/** 新建连接标签：清空输入 */
 export function resetDraft() {
-  store.patchDraft({ ...emptyDraft(), preset: store.get().draft.preset });
+  store.patchDraft(emptyDraft());
 }
 
-// ── 关闭窗口 ──
+// ── 关闭控制台 / 切换为被控端 ──
 
-/** 还连着（或者在等、在重连）的会话数：为 0 时关闭窗口不会丢掉什么，不用问 */
+/** 还连着（或者在等、在重连）的会话数：为 0 时关闭控制台不会丢掉什么，不用问 */
 const activeSessions = () => store.get().sessions.filter((s) => s.state !== "closed").length;
 
 /**
  * 窗口要关闭了（标题栏的关闭按钮、任务栏、Alt+F4、macOS 的红灯，见 App 里的 onCloseRequested）：
- * 关闭窗口 = 断开所有会话（本机的被控端不受影响，一直在托盘里运行），有会话时先问一下。返回 true 表示直接关
+ * 关闭控制台 = 断开所有会话、回到被控端模式，有会话时先问一下。返回 true 表示直接关
  */
 export function allowClose(): boolean {
   const n = activeSessions();
@@ -309,18 +288,19 @@ export function allowClose(): boolean {
   return true;
 }
 
-/** 用户确认之后关闭窗口 */
-export async function closeWindow() {
-  store.setConfirm(null);
-  await devicesSaved();
-  await api.frame?.destroy();
+/** 切换为被控端（关闭控制台）。有会话时先问一下 */
+export function requestToHost() {
+  const n = activeSessions();
+  if (n === 0) return void quit("toHost");
+  store.setConfirm({ kind: "toHost", sessions: n });
 }
 
-/** 用户确认之后退出 Airhand（被控端也停下） */
-export async function quitApp() {
+/** 用户确认之后 */
+export async function quit(kind: "close" | "toHost") {
   store.setConfirm(null);
   await devicesSaved();
-  hostAction({ cmd: "quit" });
+  if (kind === "toHost" || !api.frame) await api.switchToHost();
+  else await api.frame.destroy();
 }
 
 // ── 全屏 ──
@@ -351,3 +331,4 @@ export async function toggleFullscreen() {
   store.setImmersive(next);
   await applyFullscreen(next);
 }
+

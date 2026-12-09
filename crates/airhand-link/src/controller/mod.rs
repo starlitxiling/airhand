@@ -328,6 +328,11 @@ pub enum Command {
         sid: u32,
         enabled: bool,
     },
+    /// 跨屏键鼠直控：请求 Windows 笔记本被控端临时点亮并切换到自带内置屏（关闭或断开时恢复原外接屏设置）
+    HostInternalDisplay {
+        sid: u32,
+        enabled: bool,
+    },
     /// 断开会话（先松开所有按着的键）
     Disconnect {
         sid: u32,
@@ -360,6 +365,7 @@ impl Command {
             | Command::TermResize { sid, .. }
             | Command::TermClose { sid, .. }
             | Command::VideoEnabled { sid, .. }
+            | Command::HostInternalDisplay { sid, .. }
             | Command::Disconnect { sid } => *sid,
         }
     }
@@ -875,6 +881,9 @@ impl ControllerService {
             }
             Command::VideoEnabled { sid, enabled } => {
                 (sid, ControllerMsg::SetVideoEnabled { enabled })
+            }
+            Command::HostInternalDisplay { sid, enabled } => {
+                (sid, ControllerMsg::HostInternalDisplay { enabled })
             }
             Command::Disconnect { sid } => {
                 self.disconnect(sid);

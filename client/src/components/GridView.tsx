@@ -2,14 +2,14 @@ import { closeTab, fmtCode } from "../lib/actions";
 import { useT } from "../lib/i18n";
 import { sessionStateText } from "../lib/messages";
 import type { RemoteSession } from "../lib/session";
-import { isDesktop, store, useSession, useSessionTitle, useStore } from "../lib/store";
+import { store, useSession, useSessionTitle, useStore } from "../lib/store";
 import { IconClose, IconPlus } from "./Icons";
 import { CanvasHost } from "./SessionView";
 
-/** 多屏总览：所有桌面会话的实时画面，点击进入控制 */
+/** 多屏总览：所有会话的实时画面，点击进入控制 */
 export function GridView() {
   const t = useT();
-  const sessions = useStore((s) => s.sessions).filter(isDesktop);
+  const sessions = useStore((s) => s.sessions);
   const n = sessions.length;
   const total = n + 1;
   const cols = total <= 1 ? 1 : total <= 4 ? 2 : total <= 9 ? 3 : 4;
@@ -20,7 +20,7 @@ export function GridView() {
         {sessions.map((s) => (
           <Tile key={s.id} s={s} />
         ))}
-        <button className="tile add" onClick={store.goHome}>
+        <button className="tile add" onClick={store.newTab}>
           <IconPlus size={26} />
           <span>{t("grid.add")}</span>
         </button>

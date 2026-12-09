@@ -208,6 +208,8 @@ struct Desktop {
     host_mute: HostMute,
     /// 控制端断开会话时自动锁屏（默认关闭，控制端开启后同步过来）
     lock_on_disconnect: bool,
+    /// 跨屏键鼠直控期间是否临时把 Windows 笔记本切换到了自带内置屏（结束或异常掉线时自动恢复）
+    host_internal_active: bool,
     /// 是否启用连续视频流编码（MCP 控制端可关闭连续视频编码，仅使用按需抓图）
     video_enabled: bool,
     /// 按需高清静态抓图工作线程（懒启动）
@@ -459,6 +461,7 @@ impl Desktop {
                 retry_on_unlock: false,
             },
             lock_on_disconnect: false,
+            host_internal_active: false,
             video_enabled: true,
             shots: None,
             vdisplay: Arc::new(Mutex::new(super::vdisplay::SessionVirtualDisplay::new(
@@ -1156,6 +1159,34 @@ impl Platform for Desktop {
                     let _ = super::automation::send_reply(&out, &stop, &HostMsg::Fs(Some(reply)));
                 });
             }
+            Request::HostInternalDisplay(enabled) => {
+                if self.is_read_only() && enabled {
+                    return Ok(());
+                }
+                let changed = tokio::task::spawn_blocking(move || {
+                    crate::display_topo::set_host_internal_only(enabled)
+                })
+                .await
+                .unwrap_or(false);
+                if enabled {
+                    if changed {
+                        self.host_internal_active = true;
+                    }
+                } else {
+                    self.host_internal_active = false;
+                }
+                if changed {
+                    let now = tokio::task::spawn_blocking(capture::displays)
+                        .await
+                        .unwrap_or_default();
+                    if !now.is_empty() && now != self.displays {
+                        let next = follow_view(&self.displays, &self.view, &now);
+                        self.displays = now;
+                        self.apply_view(next).await;
+                        self.out.send(&self.displays_msg())?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1371,6 +1402,12 @@ impl Platform for Desktop {
         {
             self.wake_guard = None;
         }
+        if std::mem::take(&mut self.host_internal_active) {
+            let _ = tokio::task::spawn_blocking(|| {
+                crate::display_topo::set_host_internal_only(false)
+            })
+            .await;
+        }
         if std::mem::take(&mut self.lock_on_disconnect) {
             info!(
                 session_id = self.session_id,
@@ -1384,6 +1421,13 @@ impl Platform for Desktop {
 impl Drop for Desktop {
     fn drop(&mut self) {
         self.gate.session_ended(self.session_id);
+        if std::mem::take(&mut self.host_internal_active) {
+            let _ = std::thread::Builder::new()
+                .name("airhand-host-topo-restore".into())
+                .spawn(|| {
+                    crate::display_topo::set_host_internal_only(false);
+                });
+        }
         if std::mem::take(&mut self.lock_on_disconnect) {
             let release_privacy = self.privacy.lease.set_active(false);
             let session_id = self.session_id;

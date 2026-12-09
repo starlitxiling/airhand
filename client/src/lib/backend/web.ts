@@ -3,10 +3,53 @@
 // 会话和桌面版一样走 WebSocket（console.ts），连的是同一个端口的 `/ws`。网页版自己的：
 // * 剪贴板在浏览器里同步（navigator.clipboard），规则与桌面版相同：只同步连接之后的变化，并抑制回声；
 // * 没有被控端模式、托盘和窗口；"我的设备"不保存。
-import type { AppInfo, Backend, Command, ConnectOptions, Problem, SessionEvent, SessionInfo } from "../api";
+import type { AppInfo, Backend, Command, ConnectOptions, Problem, ResumeToken, SessionEvent, SessionInfo } from "../api";
 import { ConsoleLink, type MediaView } from "../console";
 import { getLang } from "../i18n";
-import { THEME_KEY, type ThemePref } from "../theme";
+
+export interface IpadLaunchParams {
+  code: string;
+  name: string | null;
+  pairing: string | null;
+  hostKey: string | null;
+  resume: ResumeToken | null;
+  extendDisplay: boolean;
+}
+
+let cachedIpadToken: string | null = null;
+let cachedIpadLaunch: IpadLaunchParams | null | undefined;
+
+/** 解析扫码打开网页版时 URL Hash 中的 `#ipad=1&token=...&code=...` 免输自动连接参数 */
+export function getIpadLaunchParams(): IpadLaunchParams | null {
+  if (cachedIpadLaunch !== undefined) return cachedIpadLaunch;
+  cachedIpadLaunch = null;
+  if (typeof location === "undefined" || !location.hash) return null;
+  const raw = location.hash.startsWith("#") ? location.hash.slice(1) : location.hash;
+  const sp = new URLSearchParams(raw);
+  if (sp.get("ipad") !== "1") return null;
+  const tok = sp.get("token");
+  if (tok) cachedIpadToken = tok;
+  const code = (sp.get("code") ?? "").replace(/\D/g, "");
+  if (code.length !== 6) return null;
+  let resume: ResumeToken | null = null;
+  const resumeRaw = sp.get("resume");
+  if (resumeRaw) {
+    try {
+      resume = JSON.parse(resumeRaw) as ResumeToken;
+    } catch {
+      resume = null;
+    }
+  }
+  cachedIpadLaunch = {
+    code,
+    name: sp.get("name"),
+    pairing: sp.get("pair"),
+    hostKey: sp.get("hk"),
+    resume,
+    extendDisplay: sp.get("ext") !== "0",
+  };
+  return cachedIpadLaunch;
+}
 
 /** 一个会话的剪贴板同步 */
 interface Clip {
@@ -24,9 +67,10 @@ const CLIPBOARD_POLL_MS = 1000;
 
 /** 同一个地址（也可能在反向代理的子路径下）的 `ws` */
 function consoleUrl(): string {
+  getIpadLaunchParams();
   const url = new URL("ws", location.href);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.search = "";
+  url.search = cachedIpadToken ? `?token=${encodeURIComponent(cachedIpadToken)}` : "";
   url.hash = "";
   return url.href;
 }
@@ -201,16 +245,8 @@ class WebConsole extends ConsoleLink implements Backend {
   }
 
   // 网页版没有托盘和窗口
+  async switchToHost() {}
   async setLanguage() {}
-  /** 外观记在浏览器里（跟随系统时不记） */
-  async setTheme(theme: ThemePref) {
-    try {
-      if (theme === "system") localStorage.removeItem(THEME_KEY);
-      else localStorage.setItem(THEME_KEY, theme);
-    } catch {
-      // 浏览器不让用存储：只在这次有效
-    }
-  }
   onLangChanged() {
     return () => {};
   }

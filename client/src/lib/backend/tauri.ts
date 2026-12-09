@@ -8,11 +8,11 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   Backend,
-  HostState,
+  IpadDisplayStatus,
   KvmEdge,
   KvmEdgePoll,
-  LocalHost,
   NativeKeyEvent,
+  Platform,
   PopoutFrames,
   SavedDevice,
   SecondaryDisplayPrep,
@@ -20,7 +20,6 @@ import type {
 } from "../api";
 import { ConsoleLink } from "../console";
 import type { Lang } from "../i18n";
-import type { ThemePref } from "../theme";
 
 /** 把异步注册的监听变成同步返回的取消函数 */
 function unlistenLater(p: Promise<UnlistenFn>): () => void {
@@ -56,18 +55,10 @@ const popoutFrames: PopoutFrames = {
   close: (label) => invoke<void>("popout_close", { label }),
 };
 
-/** 本机的被控端（见 src-tauri/src/status.rs 的 HostView、lib.rs 的 Action）：状态由 Rust 维护，托盘菜单里的操作也会发 host-changed */
-const host: LocalHost = {
-  state: () => invoke<HostState>("host_state"),
-  onChanged: (cb) => unlistenLater(listen<HostState>("host-changed", (e) => cb(e.payload))),
-  run: (action) => invoke<void>("app_action", { action }),
-};
-
 class DesktopConsole extends ConsoleLink implements Backend {
   readonly kind = "desktop" as const;
   readonly frame = windowFrame();
   readonly popouts = popoutFrames;
-  readonly host = host;
 
   constructor() {
     super(() => invoke<string>("console_url"));
@@ -89,12 +80,12 @@ class DesktopConsole extends ConsoleLink implements Backend {
     return invoke<void>("send_wol", { mac });
   }
 
-  setLanguage(lang: Lang) {
-    return invoke<void>("set_language", { lang });
+  switchToHost() {
+    return invoke<void>("switch_to_host");
   }
 
-  setTheme(theme: ThemePref) {
-    return invoke<void>("set_theme", { theme });
+  setLanguage(lang: Lang) {
+    return invoke<void>("set_language", { lang });
   }
 
   onLangChanged(cb: (lang: Lang) => void) {
@@ -147,6 +138,26 @@ class DesktopConsole extends ConsoleLink implements Backend {
 
   kvmReleaseCursor(edge: KvmEdge) {
     return invoke<boolean>("kvm_release_cursor", { edge });
+  }
+
+  ipadDisplayStatus() {
+    return invoke<IpadDisplayStatus>("ipad_display_status");
+  }
+
+  ipadDisplayStart(opts: {
+    targetCode?: string | null;
+    remotePlatform?: Platform | null;
+    extendDisplay: boolean;
+  }) {
+    return invoke<IpadDisplayStatus>("ipad_display_start", {
+      targetCode: opts.targetCode ?? null,
+      remotePlatform: opts.remotePlatform ?? null,
+      extendDisplay: opts.extendDisplay,
+    });
+  }
+
+  ipadDisplayStop() {
+    return invoke<IpadDisplayStatus>("ipad_display_stop");
   }
 }
 

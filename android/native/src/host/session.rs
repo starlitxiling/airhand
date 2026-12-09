@@ -227,7 +227,8 @@ impl Platform for Phone {
             | Request::VirtualDisplay(_)
             | Request::Term(_)
             | Request::Tunnel(_)
-            | Request::Fs(_) => {}
+            | Request::Fs(_)
+            | Request::HostInternalDisplay(_) => {}
         }
         Ok(())
     }

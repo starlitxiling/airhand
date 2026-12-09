@@ -1,9 +1,4 @@
-// 副屏借用、无缝边缘键鼠直控（Edge KVM）与 iPad / 浏览器虚拟扩展副屏面板：
-//
-// 1. 在副屏全屏借用：Windows 控制端自动唤醒关闭中的笔记本小屏为扩展模式（SetDisplayConfig），
-//    可选在远端 Mac 动态创建 1:1 匹配分辨率的 CGVirtualDisplay，将弹出窗口移入副屏全屏并开启滑入自动聚焦；
-// 2. 键鼠跨屏直控（Edge KVM）：当对方电脑自带小屏亮在旁边时，暂停视频流，鼠标滑过本机大屏指定边缘即可接管对方键鼠与剪贴板；
-// 3. iPad Safari Web 虚拟扩展副屏：无需原生客户端签名，一键按当前 iPad 视口尺寸挂载 Retina 虚拟扩展屏。
+// 副屏借用、一套键鼠控两台电脑（带双屏方位示意图与 Windows 笔记本内置屏自动点亮）与 iPad 扫码无线副屏面板：
 import { useEffect, useRef, useState } from "react";
 import { api, type InputEvent, type KvmEdge, type MouseButton } from "../lib/api";
 import { t, useT } from "../lib/i18n";
@@ -13,6 +8,7 @@ import { Popout } from "../lib/popout";
 import type { RemoteSession } from "../lib/session";
 import { useSession } from "../lib/store";
 import { IconCheck, IconClose, IconDualScreen, IconKeyboard, IconMonitor, IconMouse, IconPopIn, IconWarn } from "./Icons";
+import { IpadDisplayPanel } from "./IpadDisplayModal";
 
 const CTRL_COMMAND_SWAP: Record<string, string> = {
   ControlLeft: "MetaLeft",
@@ -21,6 +17,45 @@ const CTRL_COMMAND_SWAP: Record<string, string> = {
   MetaRight: "ControlRight",
 };
 
+/** 双屏桌面方位示意图：随用户选择的 左/右/上/下 实时摆放两台电脑的相对方位与鼠标穿屏箭头 */
+function DualScreenDiagram({
+  edge,
+  remoteName,
+  captured = false,
+}: {
+  edge: KvmEdge;
+  remoteName: string;
+  captured?: boolean;
+}) {
+  const vertical = edge === "top" || edge === "bottom";
+  const remoteFirst = edge === "left" || edge === "top";
+  const arrow =
+    edge === "left" ? "⟵ ⇄" : edge === "right" ? "⇄ ⟶" : edge === "top" ? "↑ ⇅" : "⇅ ↓";
+
+  const localTile = (
+    <div className={`kvm-screen-tile local ${!captured ? "active" : ""}`}>
+      <div className="kvm-tile-title">{t("sm.kvmLocalBox")}</div>
+      <div className="kvm-tile-sub">{t("sm.kvmLocalSub")}</div>
+    </div>
+  );
+  const remoteTile = (
+    <div className={`kvm-screen-tile remote ${captured ? "active" : ""}`}>
+      <div className="kvm-tile-title">{t("sm.kvmRemoteBox", { host: remoteName })}</div>
+      <div className="kvm-tile-sub">{t("sm.kvmRemoteSub")}</div>
+    </div>
+  );
+
+  return (
+    <div className={`kvm-diagram ${vertical ? "vertical" : "horizontal"}`}>
+      {remoteFirst ? remoteTile : localTile}
+      <div className="kvm-arrow-pill" aria-hidden="true">
+        {arrow}
+      </div>
+      {remoteFirst ? localTile : remoteTile}
+    </div>
+  );
+}
+
 export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
   useT();
   useSession(s);
@@ -28,24 +63,31 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
   const vd = s.virtualDisplay;
   const canVirtualDisplay = vd !== null && vd.state !== "unsupported";
 
-  const [matchRes, setMatchRes] = useState(true);
+  // 默认 false：直接复用并展示对方现有的主桌面（保留所有已打开窗口），不再默认新建空白虚拟桌面
+  const [matchRes, setMatchRes] = useState(false);
   const [borrowingBusy, setBorrowingBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [kvmEdge, setKvmEdge] = useState<KvmEdge>(s.kvmMode?.edge ?? "right");
   const [kvmPauseVideo, setKvmPauseVideo] = useState(s.kvmMode?.pauseVideo ?? true);
+  // 对方是 Windows 电脑（常见如外接大屏切到了本机 Mac，而 Windows 笔记本自带内屏还处于关闭状态）时默认开启自动点亮内置屏
+  const [kvmWakeWin, setKvmWakeWin] = useState(
+    s.kvmMode?.wakeHostInternal ?? (s.hostPlatform === "windows"),
+  );
 
-  const [ipadHiDpi, setIpadHiDpi] = useState(() => (typeof window !== "undefined" ? window.devicePixelRatio >= 1.5 : true));
+  const [ipadHiDpi, setIpadHiDpi] = useState(() =>
+    typeof window !== "undefined" ? window.devicePixelRatio >= 1.5 : true,
+  );
 
   const vpW = typeof window !== "undefined" ? Math.max(640, Math.round(window.innerWidth) & ~1) : 1366;
   const vpH = typeof window !== "undefined" ? Math.max(480, Math.round(window.innerHeight) & ~1) : 1024;
+  const remoteLabel = s.hostName || s.code;
 
   const startBorrow = async () => {
     if (s.viewOnly || s.state !== "live" || borrowingBusy) return;
     setBorrowingBusy(true);
     setError(null);
-    // 在点击同步栈内预先打开弹出窗口，兼容浏览器的用户手势限制
-    const preOpened = Popout.open(s.hostName || s.code);
+    const preOpened = Popout.open(remoteLabel);
     if (!preOpened) {
       setBorrowingBusy(false);
       setError("Popout window was blocked");
@@ -65,6 +107,7 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
         hiDpi = prep.hiDpi;
       }
 
+      // 默认直接展示对方当前正在看的显示器（主桌面，已打开的窗口都在）
       let targetDisplay = s.currentDisplay;
       let createdVirtual = false;
 
@@ -82,9 +125,6 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
             break;
           }
         }
-      } else if (s.displays.length > 1) {
-        const alt = s.displays.find((d) => d.index !== s.currentDisplay);
-        if (alt) targetDisplay = alt.index;
       }
 
       s.borrowDisplayToSecondary(targetDisplay, {
@@ -141,64 +181,76 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
           )}
 
           {/* 场景一：在副屏全屏借用 */}
-          <section className="sm-card">
-            <div className="sm-card-head">
-              <IconMonitor size={18} />
-              <div>
-                <div className="sm-card-title">{t("sm.borrowTitle")}</div>
-                <div className="muted small">{t("sm.borrowDesc")}</div>
+          {api.kind === "desktop" && (
+            <section className="sm-card">
+              <div className="sm-card-head">
+                <IconMonitor size={18} />
+                <div>
+                  <div className="sm-card-title">{t("sm.borrowTitle")}</div>
+                  <div className="muted small">{t("sm.borrowDesc")}</div>
+                </div>
               </div>
-            </div>
-            <div className="sm-options">
-              {canVirtualDisplay && (
-                <label className="sm-check">
-                  <input
-                    type="checkbox"
-                    className="switch"
-                    checked={matchRes}
-                    onChange={(e) => setMatchRes(e.target.checked)}
-                  />
-                  <span>{t("sm.borrowMatchRes")}</span>
-                </label>
-              )}
-              {s.canSwapCtrlCommand && (
-                <label className="sm-check">
-                  <input
-                    type="checkbox"
-                    className="switch"
-                    checked={s.swapCtrlCommand}
-                    onChange={(e) => s.setSwapCtrlCommand(e.target.checked)}
-                  />
-                  <span>{t("sm.borrowSwapKeys")}</span>
-                </label>
-              )}
-            </div>
-            <div className="sm-card-foot">
-              {s.isBorrowingSecondary ? (
-                <button
-                  className="ghost-btn small danger-text"
-                  onClick={() => {
-                    s.stopBorrowSecondary();
-                    onClose();
-                  }}
-                >
-                  <IconPopIn size={15} />
-                  <span>{t("sm.borrowStop")}</span>
-                </button>
-              ) : (
-                <button
-                  className="primary-btn small"
-                  disabled={s.viewOnly || s.state !== "live" || borrowingBusy}
-                  onClick={() => void startBorrow()}
-                >
-                  <IconDualScreen size={15} />
-                  <span>{t("sm.borrowStart")}</span>
-                </button>
-              )}
-            </div>
-          </section>
+              <div className="sm-options">
+                {canVirtualDisplay && (
+                  <div className="sm-mode-choice">
+                    <span className="small muted">{t("sm.borrowTargetLabel")}</span>
+                    <div className="segmented sm-edge-seg">
+                      <button
+                        type="button"
+                        className={!matchRes ? "active" : ""}
+                        onClick={() => setMatchRes(false)}
+                      >
+                        {t("sm.borrowReuseMain")}
+                      </button>
+                      <button
+                        type="button"
+                        className={matchRes ? "active" : ""}
+                        onClick={() => setMatchRes(true)}
+                      >
+                        {t("sm.borrowNewVirtual")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {s.canSwapCtrlCommand && (
+                  <label className="sm-check">
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      checked={s.swapCtrlCommand}
+                      onChange={(e) => s.setSwapCtrlCommand(e.target.checked)}
+                    />
+                    <span>{t("sm.borrowSwapKeys")}</span>
+                  </label>
+                )}
+              </div>
+              <div className="sm-card-foot">
+                {s.isBorrowingSecondary ? (
+                  <button
+                    className="ghost-btn small danger-text"
+                    onClick={() => {
+                      s.stopBorrowSecondary();
+                      onClose();
+                    }}
+                  >
+                    <IconPopIn size={15} />
+                    <span>{t("sm.borrowStop")}</span>
+                  </button>
+                ) : (
+                  <button
+                    className="primary-btn small"
+                    disabled={s.viewOnly || s.state !== "live" || borrowingBusy}
+                    onClick={() => void startBorrow()}
+                  >
+                    <IconDualScreen size={15} />
+                    <span>{t("sm.borrowStart")}</span>
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
 
-          {/* 场景二：键鼠跨屏直控（Edge KVM） */}
+          {/* 场景二：一套键鼠控两台已亮屏电脑（带直观双屏方位示意图 + Windows 笔记本内置屏自动点亮） */}
           <section className="sm-card">
             <div className="sm-card-head">
               <IconMouse size={18} />
@@ -208,6 +260,7 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
               </div>
             </div>
             <div className="sm-options">
+              <DualScreenDiagram edge={kvmEdge} remoteName={remoteLabel} />
               <div className="sm-edge-row">
                 <span className="small muted">{t("sm.kvmEdge")}</span>
                 <div className="segmented sm-edge-seg">
@@ -230,6 +283,22 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
                   ))}
                 </div>
               </div>
+
+              {s.hostPlatform === "windows" && (
+                <div className="sm-win-wake-box">
+                  <label className="sm-check">
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      checked={kvmWakeWin}
+                      onChange={(e) => setKvmWakeWin(e.target.checked)}
+                    />
+                    <span>{t("sm.kvmWakeWin")}</span>
+                  </label>
+                  <div className="muted small sm-sub-hint">{t("sm.kvmWakeWinHint")}</div>
+                </div>
+              )}
+
               <label className="sm-check">
                 <input
                   type="checkbox"
@@ -256,7 +325,11 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
                   className="primary-btn small"
                   disabled={s.viewOnly || s.state !== "live"}
                   onClick={() => {
-                    s.startEdgeKvm(kvmEdge, kvmPauseVideo);
+                    s.startEdgeKvm(
+                      kvmEdge,
+                      kvmPauseVideo,
+                      s.hostPlatform === "windows" && kvmWakeWin,
+                    );
                     onClose();
                   }}
                 >
@@ -267,7 +340,7 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
             </div>
           </section>
 
-          {/* 场景三：iPad / 浏览器按需虚拟扩展副屏 */}
+          {/* 场景三：让 iPad 作为无线扩展副屏（电脑端展示二维码 + 局域网直连引导；iPad 浏览器端展示一键挂载当前视口） */}
           <section className="sm-card">
             <div className="sm-card-head">
               <IconDualScreen size={18} />
@@ -276,7 +349,9 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
                 <div className="muted small">{t("sm.vdisplayDesc")}</div>
               </div>
             </div>
-            {canVirtualDisplay ? (
+            {api.kind === "desktop" ? (
+              <IpadDisplayPanel targetCode={s.code} remotePlatform={s.hostPlatform} />
+            ) : canVirtualDisplay ? (
               <>
                 <div className="sm-options">
                   <label className="sm-check">
@@ -325,7 +400,7 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
   );
 }
 
-/** 会话舞台上的无缝边缘键鼠直控（Edge KVM）工作层 */
+/** 会话顶部的紧凑型跨屏键鼠状态条（不再铺满整个黑屏遮挡窗口） */
 export function EdgeKvmStage({ s }: { s: RemoteSession }) {
   useT();
   useSession(s);
@@ -368,7 +443,6 @@ export function EdgeKvmStage({ s }: { s: RemoteSession }) {
       const nx = posRef.current.x + dx / remoteW;
       const ny = posRef.current.y + dy / remoteH;
 
-      // 检测反向边缘滑回本机大屏（越界累计 48px 释放）
       let returning = false;
       if (edge === "right" && nx <= 0) {
         posRef.current.push += -dx;
@@ -396,7 +470,6 @@ export function EdgeKvmStage({ s }: { s: RemoteSession }) {
       s.sendRawInput([{ type: "mouseMove", x: posRef.current.x, y: posRef.current.y }], false);
     };
 
-    // 桌面版：轮询系统全局光标边缘触发与锚定位移
     let timer: ReturnType<typeof setInterval> | undefined;
     if (api.kvmPollCursor) {
       timer = setInterval(() => {
@@ -420,7 +493,6 @@ export function EdgeKvmStage({ s }: { s: RemoteSession }) {
       }, 16);
     }
 
-    // 浏览器 PointerLock 兜底监听
     const onLockChange = () => {
       if (!api.kvmPollCursor && s.kvmMode) {
         const locked = document.pointerLockElement === padRef.current;
@@ -444,6 +516,7 @@ export function EdgeKvmStage({ s }: { s: RemoteSession }) {
 
   if (!kvm) return null;
 
+  const remoteName = s.hostName || s.code;
   const edgeLabel = t(
     kvm.edge === "left"
       ? "sm.edgeLeft"
@@ -457,106 +530,135 @@ export function EdgeKvmStage({ s }: { s: RemoteSession }) {
   const mapButton = (b: number): MouseButton | null =>
     b === 0 ? "left" : b === 2 ? "right" : b === 1 ? "middle" : b === 3 ? "back" : b === 4 ? "forward" : null;
 
+  const releaseAllKeys = () => {
+    for (const outCode of pressedRef.current.values()) {
+      s.sendRawInput([{ type: "key", code: outCode, down: false }]);
+    }
+    pressedRef.current.clear();
+    s.sendRawInput([{ type: "releaseAll" }]);
+    void api.kvmReleaseCursor?.(kvm.edge);
+    s.setEdgeKvmCaptured(false);
+  };
+
   return (
-    <div className="kvm-stage">
-      <div className="kvm-card">
-        <div className="kvm-header">
-          <span className={`dot ${kvm.captured ? "live" : "waiting"}`} />
-          <span className="kvm-title">
-            {kvm.captured
-              ? t("sm.kvmCapturingTitle", { host: s.hostName || s.code })
-              : t("sm.kvmReadyTitle")}
+    <>
+      {/* 顶部紧凑悬浮状态条：无论是否暂停视频都不再铺满黑屏 */}
+      <div
+        ref={padRef}
+        className={`kvm-bar ${kvm.captured ? "captured" : ""}`}
+        tabIndex={0}
+        onContextMenu={(e) => e.preventDefault()}
+        onMouseDown={(e) => {
+          if (!kvm.captured) return;
+          e.preventDefault();
+          const btn = mapButton(e.button);
+          if (btn) s.sendRawInput([{ type: "mouseButton", button: btn, down: true }]);
+        }}
+        onMouseUp={(e) => {
+          if (!kvm.captured) return;
+          e.preventDefault();
+          const btn = mapButton(e.button);
+          if (btn) s.sendRawInput([{ type: "mouseButton", button: btn, down: false }]);
+        }}
+        onMouseMove={(e) => {
+          if (!kvm.captured || api.kvmPollCursor) return;
+          if (e.movementX || e.movementY) {
+            const nx = Math.max(0, Math.min(1, posRef.current.x + e.movementX / remoteW));
+            const ny = Math.max(0, Math.min(1, posRef.current.y + e.movementY / remoteH));
+            posRef.current.x = nx;
+            posRef.current.y = ny;
+            s.sendRawInput([{ type: "mouseMove", x: nx, y: ny }], false);
+          }
+        }}
+        onWheel={(e) => {
+          if (!kvm.captured) return;
+          e.preventDefault();
+          const sign = s.invertScroll ? -1 : 1;
+          const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 360 : 1.2;
+          const dx = Math.trunc(e.deltaX * sign * unit);
+          const dy = Math.trunc(-e.deltaY * sign * unit);
+          if (dx || dy) s.sendRawInput([{ type: "wheel", dx, dy }]);
+        }}
+        onKeyDown={(e) => {
+          if (!kvm.captured) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.code === "Escape" || (e.ctrlKey && e.altKey && e.code === "KeyK")) {
+            releaseAllKeys();
+            return;
+          }
+          const code = physicalCode(e.nativeEvent);
+          if (!code) return;
+          const swap = s.canSwapCtrlCommand && s.swapCtrlCommand;
+          const outgoing = pressedRef.current.get(code) ?? (swap ? (CTRL_COMMAND_SWAP[code] ?? code) : code);
+          pressedRef.current.set(code, outgoing);
+          s.sendRawInput([{ type: "key", code: outgoing, down: true }]);
+        }}
+        onKeyUp={(e) => {
+          if (!kvm.captured) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const code = physicalCode(e.nativeEvent);
+          if (!code) return;
+          const outgoing = pressedRef.current.get(code) ?? code;
+          pressedRef.current.delete(code);
+          const evs: InputEvent[] = [{ type: "key", code: outgoing, down: false }];
+          s.sendRawInput(evs);
+        }}
+      >
+        <span className={`dot ${kvm.captured ? "live" : "waiting"}`} />
+        <span className="kvm-bar-text">
+          {kvm.captured
+            ? t("sm.kvmCapturingTitle", { host: remoteName })
+            : t("sm.kvmReadyTitle", { edge: edgeLabel, host: remoteName })}
+        </span>
+        {kvm.wakeHostInternal && (
+          <span className="sm-active-pill kvm-mini-pill">
+            <IconCheck size={12} />
+            <span>{t("sm.kvmWokeBadge")}</span>
           </span>
-        </div>
-        <div className="muted small">{t("sm.kvmReadyHint", { edge: edgeLabel })}</div>
-
-        <div
-          ref={padRef}
-          className={`kvm-pad ${kvm.captured ? "captured" : ""}`}
-          tabIndex={0}
-          onContextMenu={(e) => e.preventDefault()}
-          onMouseDown={(e) => {
-            e.preventDefault();
-            padRef.current?.focus();
-            if (!kvm.captured) {
-              if (!api.kvmPollCursor) {
-                padRef.current?.requestPointerLock?.();
-              } else {
-                s.setEdgeKvmCaptured(true);
-              }
-              return;
-            }
-            const btn = mapButton(e.button);
-            if (btn) s.sendRawInput([{ type: "mouseButton", button: btn, down: true }]);
-          }}
-          onMouseUp={(e) => {
-            if (!kvm.captured) return;
-            e.preventDefault();
-            const btn = mapButton(e.button);
-            if (btn) s.sendRawInput([{ type: "mouseButton", button: btn, down: false }]);
-          }}
-          onMouseMove={(e) => {
-            if (!kvm.captured || api.kvmPollCursor) return;
-            if (e.movementX || e.movementY) {
-              const nx = Math.max(0, Math.min(1, posRef.current.x + e.movementX / remoteW));
-              const ny = Math.max(0, Math.min(1, posRef.current.y + e.movementY / remoteH));
-              posRef.current.x = nx;
-              posRef.current.y = ny;
-              s.sendRawInput([{ type: "mouseMove", x: nx, y: ny }], false);
-            }
-          }}
-          onWheel={(e) => {
-            if (!kvm.captured) return;
-            e.preventDefault();
-            const sign = s.invertScroll ? -1 : 1;
-            const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 360 : 1.2;
-            const dx = Math.trunc(e.deltaX * sign * unit);
-            const dy = Math.trunc(-e.deltaY * sign * unit);
-            if (dx || dy) s.sendRawInput([{ type: "wheel", dx, dy }]);
-          }}
-          onKeyDown={(e) => {
-            if (!kvm.captured) return;
-            e.preventDefault();
-            e.stopPropagation();
-            if (e.ctrlKey && e.altKey && e.code === "KeyK") {
-              for (const outCode of pressedRef.current.values()) {
-                s.sendRawInput([{ type: "key", code: outCode, down: false }]);
-              }
-              pressedRef.current.clear();
-              s.sendRawInput([{ type: "releaseAll" }]);
-              void api.kvmReleaseCursor?.(kvm.edge);
-              s.setEdgeKvmCaptured(false);
-              return;
-            }
-            const code = physicalCode(e.nativeEvent);
-            if (!code) return;
-            const swap = s.canSwapCtrlCommand && s.swapCtrlCommand;
-            const outgoing = pressedRef.current.get(code) ?? (swap ? (CTRL_COMMAND_SWAP[code] ?? code) : code);
-            pressedRef.current.set(code, outgoing);
-            s.sendRawInput([{ type: "key", code: outgoing, down: true }]);
-          }}
-          onKeyUp={(e) => {
-            if (!kvm.captured) return;
-            e.preventDefault();
-            e.stopPropagation();
-            const code = physicalCode(e.nativeEvent);
-            if (!code) return;
-            const outgoing = pressedRef.current.get(code) ?? code;
-            pressedRef.current.delete(code);
-            const evs: InputEvent[] = [{ type: "key", code: outgoing, down: false }];
-            s.sendRawInput(evs);
-          }}
-        >
-          <IconMouse size={22} />
-          <span>{kvm.captured ? t("sm.kvmPadActive") : t("sm.kvmPadClick")}</span>
-        </div>
-
-        <div className="kvm-actions">
-          <button className="ghost-btn small danger-text" onClick={() => s.stopEdgeKvm()}>
-            {t("sm.kvmStop")}
+        )}
+        <div className="kvm-bar-actions">
+          {!kvm.captured ? (
+            <button
+              type="button"
+              className="primary-btn small"
+              onClick={() => {
+                padRef.current?.focus();
+                if (!api.kvmPollCursor) {
+                  padRef.current?.requestPointerLock?.();
+                } else {
+                  s.setEdgeKvmCaptured(true);
+                }
+              }}
+            >
+              <IconMouse size={14} />
+              <span>{t("sm.kvmPadClick")}</span>
+            </button>
+          ) : (
+            <button type="button" className="ghost-btn small" onClick={releaseAllKeys}>
+              <span>{t("sm.kvmPadActive")}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="ghost-btn small danger-text"
+            onClick={() => s.stopEdgeKvm()}
+          >
+            <span>{t("sm.kvmStop")}</span>
           </button>
         </div>
       </div>
-    </div>
+
+      {/* 仅当用户勾选了"暂停画面回传"时，在背景区域温和展示双屏方位示意图，不再是一片莫名其妙的黑屏 */}
+      {kvm.pauseVideo && (
+        <div className="kvm-desk-backdrop">
+          <div className="kvm-desk-illustration">
+            <DualScreenDiagram edge={kvm.edge} remoteName={remoteName} captured={kvm.captured} />
+            <div className="muted small">{t("sm.kvmStageHint")}</div>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
