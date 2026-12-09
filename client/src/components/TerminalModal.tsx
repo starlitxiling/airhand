@@ -13,6 +13,7 @@ interface TabState {
   id: number;
   label: string;
   shell: string;
+  admin: boolean;
   opened: boolean;
   exited: number | null | undefined;
   error: string | null;
@@ -34,9 +35,13 @@ export function TerminalModal({
 }) {
   useT();
   useSession(s);
+  const isWinHost = s.hostPlatform === "windows";
   const nextTermId = useRef(1);
   const [tabs, setTabs] = useState<TabState[]>([]);
   const [activeId, setActiveId] = useState<number>(0);
+  const [shellChoice, setShellChoice] = useState<string>("auto");
+  const shellChoiceRef = useRef(shellChoice);
+  shellChoiceRef.current = shellChoice;
   const [, setTick] = useState(0);
   const [copied, setCopied] = useState(false);
   const [mobileCmd, setMobileCmd] = useState("");
@@ -47,23 +52,39 @@ export function TerminalModal({
 
   const bump = useCallback(() => setTick((n) => n + 1), []);
 
-  const openNewTab = useCallback(() => {
-    if (tabsRef.current.length >= MAX_TABS || s.viewOnly) return;
-    const id = nextTermId.current++;
-    const { cols, rows } = dimsRef.current;
-    const tab: TabState = {
-      id,
-      label: `#${id}`,
-      shell: "",
-      opened: false,
-      exited: undefined,
-      error: null,
-      buf: new TermBuffer(cols, rows),
-    };
-    setTabs((prev) => [...prev, tab]);
-    setActiveId(id);
-    s.termOpen(id, cols, rows);
-  }, [s]);
+  const openNewTab = useCallback(
+    (opts?: { shell?: string; admin?: boolean }) => {
+      if (tabsRef.current.length >= MAX_TABS || s.viewOnly) return;
+      const id = nextTermId.current++;
+      const { cols, rows } = dimsRef.current;
+      const reqShell = opts?.shell ?? shellChoiceRef.current;
+      const reqAdmin = Boolean(opts?.admin);
+      const buf = new TermBuffer(cols, rows);
+      buf.onReply = (seq) => {
+        if (!s.viewOnly) {
+          s.termInput(id, textToBase64(seq));
+        }
+      };
+      const tab: TabState = {
+        id,
+        label: `#${id}`,
+        shell: "",
+        admin: reqAdmin,
+        opened: false,
+        exited: undefined,
+        error: null,
+        buf,
+      };
+      setTabs((prev) => [...prev, tab]);
+      setActiveId(id);
+      s.termOpen(id, cols, rows, {
+        shell: reqShell === "auto" ? null : reqShell,
+        admin: reqAdmin,
+      });
+      requestAnimationFrame(() => viewportRef.current?.focus());
+    },
+    [s],
+  );
 
   const closeTab = useCallback(
     (id: number) => {
@@ -92,6 +113,9 @@ export function TerminalModal({
       if (ev.type === "termOpened") {
         target.opened = ev.ok;
         target.shell = ev.shell;
+        if (typeof ev.admin === "boolean") {
+          target.admin = ev.admin;
+        }
         if (!ev.ok) {
           target.error = ev.detail ?? "failed to open terminal";
         } else {
@@ -198,12 +222,17 @@ export function TerminalModal({
             {tabs.map((tab) => (
               <div
                 key={tab.id}
-                className={`term-tab ${tab.id === active?.id ? "active" : ""}`}
+                className={`term-tab ${tab.id === active?.id ? "active" : ""} ${tab.admin ? "is-admin" : ""}`}
                 onClick={() => {
                   setActiveId(tab.id);
                   viewportRef.current?.focus();
                 }}
               >
+                {tab.admin && (
+                  <span className="term-admin-badge" title={t("term.adminBadgeTip")}>
+                    {t("term.adminBadge")}
+                  </span>
+                )}
                 <span className="ellipsis">{tab.label}</span>
                 <button
                   className="term-tab-close"
@@ -216,12 +245,54 @@ export function TerminalModal({
                 </button>
               </div>
             ))}
-            {tabs.length < MAX_TABS && !s.viewOnly && (
-              <button className="icon-btn" title={t("term.newTab")} onClick={openNewTab}>
+          </div>
+
+          {tabs.length < MAX_TABS && !s.viewOnly && (
+            <div className="term-new-group">
+              <select
+                className="term-shell-select"
+                value={shellChoice}
+                aria-label={t("term.shellSelect")}
+                title={t("term.shellSelect")}
+                onChange={(e) => setShellChoice(e.target.value)}
+              >
+                {isWinHost ? (
+                  <>
+                    <option value="auto">{t("term.shellAutoWin")}</option>
+                    <option value="pwsh">PowerShell 7 (pwsh)</option>
+                    <option value="powershell">Windows PowerShell</option>
+                    <option value="cmd">CMD (cmd.exe)</option>
+                  </>
+                ) : (
+                  <>
+                    <option value="auto">{t("term.shellAutoUnix")}</option>
+                    <option value="zsh">zsh</option>
+                    <option value="bash">bash</option>
+                    <option value="sh">sh</option>
+                  </>
+                )}
+              </select>
+              <button
+                type="button"
+                className="icon-btn term-add-btn"
+                title={t("term.newTab")}
+                onClick={() => openNewTab({ admin: false })}
+              >
                 <IconPlus size={15} />
               </button>
-            )}
-          </div>
+              {isWinHost && (
+                <button
+                  type="button"
+                  className="term-admin-btn"
+                  title={t("term.newAdminTabTip")}
+                  onClick={() => openNewTab({ admin: true })}
+                >
+                  <span className="term-admin-bolt" aria-hidden="true">⚡</span>
+                  <span>{t("term.newAdminTab")}</span>
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="term-actions">
             {active && (

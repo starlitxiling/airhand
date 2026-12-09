@@ -25,6 +25,14 @@
 !endif
 !define AIRHAND_USBIP_UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\{199505b0-b93d-4521-a8c7-897818e0205a}_is1"
 
+; Virtual-Display-Driver（IddCx 按需虚拟扩展副屏驱动，打包前由 scripts/fetch-vdd-win.mjs 下载解压到 windows/vdd/）
+!if /FileExists "${__FILEDIR__}\vdd\MttVDD.inf"
+  !if /FileExists "${__FILEDIR__}\vdd\vdd.nsh"
+    !include "${__FILEDIR__}\vdd\vdd.nsh"
+    !define AIRHAND_VDD_DIR "${__FILEDIR__}\vdd"
+  !endif
+!endif
+
 LangString AirhandAskUsbip 2052 "要安装手柄驱动 usbip-win2 吗？$\r$\n$\r$\n装上之后，控制端接着的手柄（电脑、手机、平板上的）和手机屏幕上的虚拟手柄可以作为 Xbox 360 手柄插到这台电脑上玩游戏，游戏也能让手柄震动。$\r$\n$\r$\nusbip-win2 是免费的开源 USB/IP 驱动（BSD 许可，有微软的签名），随安装包带着，作为单独的程序装上，以后可以在$\"设置 → 应用$\"里卸载。安装时这台电脑的 USB 设备（键盘、鼠标等）会断开一两秒再恢复；usbip-win2 建议装好后重新启动一次电脑。$\r$\n$\r$\n现在不装的话，以后重新运行 Airhand 的安装程序会再问。"
 LangString AirhandAskUsbip 1033 "Install the gamepad driver usbip-win2?$\r$\n$\r$\nWith it, gamepads on the controller's side (on a computer, phone or tablet) and the on-screen gamepad of the phone app are plugged into this computer as Xbox 360 controllers for games, and games can make them vibrate.$\r$\n$\r$\nusbip-win2 is a free, open-source USB/IP driver (BSD license, signed by Microsoft). It's shipped with this installer and installed as a separate program, which you can remove under Settings → Apps. While it installs, this computer's USB devices (keyboard, mouse…) disconnect for a second or two; usbip-win2 recommends restarting the computer afterwards.$\r$\n$\r$\nIf you skip it now, running the Airhand installer again asks again."
 LangString AirhandUsbipFailed 2052 "没能安装 usbip-win2（$0），这台电脑暂时不能接控制端的手柄。$\r$\n$\r$\n以后可以重新运行 Airhand 的安装程序再装，或者从 github.com/vadimgrn/usbip-win2/releases 下载安装。"
@@ -153,6 +161,13 @@ FunctionEnd
       ${EndIf}
     ${EndIf}
   !endif
+  !ifdef AIRHAND_VDD_DIR
+    SetOutPath "$INSTDIR\vdd"
+    File "${AIRHAND_VDD_DIR}\MttVDD.cat"
+    File "${AIRHAND_VDD_DIR}\MttVDD.dll"
+    File "${AIRHAND_VDD_DIR}\MttVDD.inf"
+    SetOutPath "$INSTDIR"
+  !endif
   DetailPrint "Installing the Airhand service…"
   nsExec::ExecToLog '"$INSTDIR\${MAINBINARYNAME}.exe" --install'
   Pop $0
@@ -187,6 +202,10 @@ FunctionEnd
   ${AndIf} $0 != "1"
     Delete "$INSTDIR\config.toml"
     Delete "$INSTDIR\config.toml.tmp"
+    Delete "$INSTDIR\vdd\MttVDD.cat"
+    Delete "$INSTDIR\vdd\MttVDD.dll"
+    Delete "$INSTDIR\vdd\MttVDD.inf"
+    RMDir "$INSTDIR\vdd"
     RMDir "$INSTDIR"
     ; 安装程序记下的安装位置和语言（Tauri 只在勾选"删除应用程序数据"时删除）
     DeleteRegKey SHCTX "${MANUPRODUCTKEY}"

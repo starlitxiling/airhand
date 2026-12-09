@@ -304,6 +304,10 @@ pub enum Command {
         rows: u16,
         #[serde(default)]
         cwd: Option<String>,
+        #[serde(default)]
+        shell: Option<String>,
+        #[serde(default)]
+        admin: bool,
     },
     /// 向伪终端发送输入字节（Base64）
     TermInput {
@@ -839,6 +843,8 @@ impl ControllerService {
                 cols,
                 rows,
                 cwd,
+                shell,
+                admin,
             } => (
                 sid,
                 ControllerMsg::Term(Some(TermCtrlMsg::Open {
@@ -846,6 +852,8 @@ impl ControllerService {
                     cols: cols.clamp(20, 500),
                     rows: rows.clamp(5, 250),
                     cwd,
+                    shell,
+                    admin,
                 })),
             ),
             Command::TermInput {

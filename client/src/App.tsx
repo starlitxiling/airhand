@@ -133,7 +133,7 @@ function Console() {
           const vpH = Math.max(480, Math.round(window.innerHeight) & ~1);
           const hiDpi = window.devicePixelRatio >= 1.5;
           sess.configureVirtualDisplay(true, vpW, vpH, hiDpi, 60);
-          const vdDeadline = performance.now() + 2600;
+          const vdDeadline = performance.now() + 7000;
           while (performance.now() < vdDeadline) {
             await new Promise((r) => setTimeout(r, 80));
             if (sess.virtualDisplay?.state === "active" && sess.virtualDisplay.displayIndex !== null) {

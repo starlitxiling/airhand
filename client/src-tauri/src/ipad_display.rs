@@ -147,7 +147,7 @@ fn empty_status() -> IpadDisplayStatus {
         target_code: String::new(),
         target_name: String::new(),
         is_local_host: true,
-        supports_virtual_display: cfg!(target_os = "macos"),
+        supports_virtual_display: cfg!(any(target_os = "macos", windows)),
         extend_display: true,
         endpoints: Vec::new(),
     }
@@ -295,7 +295,7 @@ fn resolve_target(
                 "local host control code is not ready yet (check server connection)",
             ));
         };
-        let supports_vd = cfg!(target_os = "macos");
+        let supports_vd = cfg!(any(target_os = "macos", windows));
         return Ok(TargetLaunch {
             code,
             name: crate::app_info().hostname,
@@ -311,7 +311,7 @@ fn resolve_target(
 
     let code = clean_req.unwrap();
     let saved = devices::load().into_iter().find(|d| d.code == code);
-    let supports_vd = remote_platform.as_deref() == Some("mac");
+    let supports_vd = matches!(remote_platform.as_deref(), Some("mac" | "windows"));
     let resume_json = saved
         .as_ref()
         .and_then(|d| d.resume.as_ref())

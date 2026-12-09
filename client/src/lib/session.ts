@@ -2546,9 +2546,23 @@ export class RemoteSession implements GamepadTarget {
     return () => void this.termListeners.delete(cb);
   }
 
-  termOpen(termId: number, cols: number, rows: number, cwd?: string | null) {
+  termOpen(
+    termId: number,
+    cols: number,
+    rows: number,
+    opts?: { cwd?: string | null; shell?: string | null; admin?: boolean },
+  ) {
     if (this.sid === null || this.viewOnly) return;
-    this.command({ cmd: "termOpen", sid: this.sid, termId, cols, rows, cwd: cwd ?? null });
+    this.command({
+      cmd: "termOpen",
+      sid: this.sid,
+      termId,
+      cols,
+      rows,
+      cwd: opts?.cwd ?? null,
+      shell: opts?.shell ?? null,
+      admin: opts?.admin ?? false,
+    });
   }
 
   termInput(termId: number, dataB64: string) {

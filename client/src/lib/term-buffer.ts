@@ -97,6 +97,8 @@ export class TermBuffer {
   title = "";
   cursorVisible = true;
   appCursorKeys = false;
+  /** 当远端 ConPTY / PSReadLine 发送终端查询序列（如 `\x1b[6n` 光标位置查询）时回写给 PTY 输入流 */
+  onReply?: (seq: string) => void;
 
   private fg: string | null = null;
   private bg: string | null = null;
@@ -463,6 +465,18 @@ export class TermBuffer {
         break;
       case "m":
         this.applySgr(nums.length ? nums : [0]);
+        break;
+      case "n":
+        if (p0 === 6) {
+          this.onReply?.(`\x1b[${this.cy + 1};${this.cx + 1}R`);
+        } else if (p0 === 5) {
+          this.onReply?.("\x1b[0n");
+        }
+        break;
+      case "c":
+        if (!raw.startsWith(">") && p0 === 0) {
+          this.onReply?.("\x1b[?1;2c");
+        }
         break;
     }
   }

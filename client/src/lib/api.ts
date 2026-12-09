@@ -440,7 +440,7 @@ export type SessionEvent =
   /** 被控端按需虚拟扩展副屏状态 */
   | ({ type: "virtualDisplay" } & VirtualDisplayReply)
   /** 免亮屏加密终端已打开（或失败） */
-  | { type: "termOpened"; termId: number; ok: boolean; shell: string; detail: string | null }
+  | { type: "termOpened"; termId: number; ok: boolean; shell: string; detail: string | null; admin?: boolean }
   /** 免亮屏加密终端输出块（Base64） */
   | { type: "termOutput"; termId: number; dataB64: string }
   /** 免亮屏加密终端进程退出 */
@@ -518,7 +518,16 @@ export type Command =
   /** 请求被控端开启、调整或关闭按需虚拟扩展副屏 */
   | { cmd: "virtualDisplay"; sid: number; enabled: boolean; width?: number; height?: number; hiDpi?: boolean; refreshHz?: number }
   /** 免亮屏加密终端操作 */
-  | { cmd: "termOpen"; sid: number; termId: number; cols: number; rows: number; cwd?: string | null }
+  | {
+      cmd: "termOpen";
+      sid: number;
+      termId: number;
+      cols: number;
+      rows: number;
+      cwd?: string | null;
+      shell?: string | null;
+      admin?: boolean;
+    }
   | { cmd: "termInput"; sid: number; termId: number; dataB64: string }
   | { cmd: "termResize"; sid: number; termId: number; cols: number; rows: number }
   | { cmd: "termClose"; sid: number; termId: number }

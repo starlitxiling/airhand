@@ -52,6 +52,7 @@ export function IpadDisplayPanel({
           extendDisplay: ext,
         });
         setStatus(res);
+        setExtendDisplay(res.extendDisplay);
         setEpIdx(0);
       } catch (e) {
         setError(errorText(e));

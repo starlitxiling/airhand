@@ -714,6 +714,42 @@ fn v040_tools_virtual_display_term_tunnel_fs_roundtrip_and_lane_routing() {
         HostMsg::Term(Some(TermHostMsg::Output { term_id: 1, .. }))
     ));
 
+    // TermCtrlMsg::Open / TermHostMsg::Opened 新增可选 shell 与 admin 字段向后兼容测试
+    let open_admin = ControllerMsg::Term(Some(TermCtrlMsg::Open {
+        term_id: 2,
+        cols: 120,
+        rows: 32,
+        cwd: None,
+        shell: Some("pwsh".into()),
+        admin: true,
+    }));
+    assert_eq!(open_admin.lane(), SessionLane::Control);
+    assert!(matches!(
+        framing::decode_known::<ControllerMsg>(&framing::to_vec(&open_admin)).unwrap(),
+        ControllerMsg::Term(Some(TermCtrlMsg::Open {
+            term_id: 2,
+            shell: Some(ref sh),
+            admin: true,
+            ..
+        })) if sh == "pwsh"
+    ));
+    let opened_admin = HostMsg::Term(Some(TermHostMsg::Opened {
+        term_id: 2,
+        ok: true,
+        shell: "pwsh.exe".into(),
+        detail: None,
+        admin: true,
+    }));
+    assert!(matches!(
+        framing::decode_known::<HostMsg>(&framing::to_vec(&opened_admin)).unwrap(),
+        HostMsg::Term(Some(TermHostMsg::Opened {
+            term_id: 2,
+            ok: true,
+            admin: true,
+            ..
+        }))
+    ));
+
     // 3. Tunnel Open/Credit on Control; Data/Eof/Close ordered together on Bulk
     let tun_open = ControllerMsg::Tunnel(Some(TunnelCtrlMsg::Open {
         conn_id: 9,

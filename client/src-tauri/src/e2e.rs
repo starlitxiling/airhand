@@ -1203,6 +1203,8 @@ async fn e2e_live_040_cross_machine() {
         cols: 100,
         rows: 30,
         cwd: None,
+        shell: None,
+        admin: false,
     })
     .unwrap();
 
@@ -1214,6 +1216,7 @@ async fn e2e_live_040_cross_machine() {
             ok,
             shell,
             detail,
+            ..
         })) = tokio::time::timeout(Duration::from_millis(400), ev_rx.recv()).await
         {
             println!("远端终端已打开: ok={ok} shell={shell} detail={detail:?}");
@@ -1430,6 +1433,8 @@ async fn e2e_live_040_cross_machine() {
         cols: 80,
         rows: 24,
         cwd: None,
+        shell: None,
+        admin: false,
     })
     .unwrap();
     let mut term_denied = false;

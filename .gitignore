@@ -11,3 +11,6 @@ web/.env
 /web/data/
 client/src-tauri/windows/usbip/usbip-win2-setup.exe*
 client/src-tauri/windows/usbip/usbip-win2.nsh
+client/src-tauri/windows/vdd/MttVDD.*
+client/src-tauri/windows/vdd/vdd.nsh
+client/src-tauri/windows/vdd/*.zip*

@@ -2957,20 +2957,25 @@ html.os-web .app {
   font-display: swap;
 }
 .term-modal {
-  width: min(940px, 100%);
+  width: min(1040px, 100%);
   height: min(640px, calc(100vh - 48px));
   background: #0a0c13;
 }
 .term-head {
   padding: 8px 12px;
+  gap: 8px;
 }
 .term-tabs {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   display: flex;
   align-items: center;
   gap: 6px;
   overflow-x: auto;
+  scrollbar-width: none;
+}
+.term-tabs::-webkit-scrollbar {
+  display: none;
 }
 .term-brand {
   display: grid;
@@ -2982,7 +2987,7 @@ html.os-web .app {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  max-width: 180px;
+  max-width: 220px;
   height: 30px;
   padding: 0 8px 0 11px;
   border-radius: 8px;
@@ -2991,11 +2996,85 @@ html.os-web .app {
   font-size: 12.5px;
   color: var(--text-2);
   cursor: pointer;
+  flex-shrink: 0;
 }
 .term-tab.active {
   background: rgba(124, 149, 255, 0.16);
   border-color: rgba(124, 149, 255, 0.45);
   color: #fff;
+}
+.term-tab.is-admin {
+  border-color: rgba(245, 184, 74, 0.35);
+}
+.term-tab.is-admin.active {
+  background: rgba(245, 184, 74, 0.16);
+  border-color: rgba(245, 184, 74, 0.6);
+}
+.term-admin-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(245, 184, 74, 0.22);
+  color: #ffd175;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+}
+.term-new-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  margin-left: 2px;
+}
+.term-shell-select {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--edge-2);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+  cursor: pointer;
+}
+.term-shell-select:hover,
+.term-shell-select:focus {
+  border-color: rgba(124, 149, 255, 0.55);
+  color: var(--text);
+}
+.term-shell-select option {
+  background: #141724;
+  color: #eef0f8;
+}
+.term-admin-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(245, 184, 74, 0.42);
+  background: rgba(245, 184, 74, 0.13);
+  color: #ffd47e;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s;
+}
+.term-admin-btn:hover {
+  background: rgba(245, 184, 74, 0.23);
+  border-color: rgba(245, 184, 74, 0.72);
+  color: #ffe3a8;
+}
+.term-admin-bolt {
+  font-size: 11.5px;
+  line-height: 1;
 }
 .term-tab-close {
   display: grid;
@@ -3013,6 +3092,8 @@ html.os-web .app {
   display: flex;
   align-items: center;
   gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
 }
 .term-viewport {
   flex: 1;

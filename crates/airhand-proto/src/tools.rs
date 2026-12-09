@@ -89,6 +89,10 @@ pub struct VirtualDisplayReply {
 
 // ───────────────────────────── 免亮屏加密终端 ─────────────────────────────
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Encode, Decode, Debug, Clone, PartialEq, Eq)]
 pub enum TermCtrlMsg {
     #[n(0)]
@@ -101,6 +105,12 @@ pub enum TermCtrlMsg {
         rows: u16,
         #[n(3)]
         cwd: Option<String>,
+        /// 指定要启动的 Shell（如 `"pwsh"` / `"powershell"` / `"cmd"` / `"zsh"` / `"bash"`，`None` 为自动选择）
+        #[cbor(n(4), default, skip_if = "Option::is_none")]
+        shell: Option<String>,
+        /// 是否请求以管理员（Elevated Administrator）身份开启终端（默认 `false` 普通登录用户权限）
+        #[cbor(n(5), default, skip_if = "is_false")]
+        admin: bool,
     },
     #[n(1)]
     Input {
@@ -148,6 +158,9 @@ pub enum TermHostMsg {
         shell: String,
         #[n(3)]
         detail: Option<String>,
+        /// 当前已打开的终端实际是否处于管理员（High Mandatory / root）权限
+        #[cbor(n(4), default, skip_if = "is_false")]
+        admin: bool,
     },
     #[n(1)]
     Output {

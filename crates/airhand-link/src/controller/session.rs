@@ -340,6 +340,7 @@ pub enum SessionEvent {
         ok: bool,
         shell: String,
         detail: Option<String>,
+        admin: bool,
     },
     /// 免亮屏加密伪终端输出块（Base64）
     TermOutput {
@@ -882,12 +883,14 @@ pub(super) async fn run(
                         ok,
                         shell,
                         detail,
+                        admin,
                     } => {
                         let _ = out.event(SessionEvent::TermOpened {
                             term_id,
                             ok,
                             shell,
                             detail,
+                            admin,
                         });
                     }
                     TermHostMsg::Output { term_id, data } => {

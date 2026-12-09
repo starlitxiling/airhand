@@ -473,6 +473,7 @@ fn install() -> Result<()> {
     }
 
     set_run_key(autostart)?;
+    crate::host::vdisplay::stage_windows_driver();
     match unsafe { StartServiceW(svc.0, None) } {
         Err(e) if e.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => {}
         r => r.context("StartService")?,
@@ -498,6 +499,7 @@ fn uninstall() -> Result<()> {
         info!("the Airhand service is removed");
     }
     set_run_key(false)?;
+    crate::host::vdisplay::cleanup_windows_driver();
     wait_for_other_instances(Duration::from_secs(8));
     Ok(())
 }

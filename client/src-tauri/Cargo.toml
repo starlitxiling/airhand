@@ -1,7 +1,7 @@
 [package]
 name = "airhand"
 description = "Airhand remote desktop client (controller and host in one program)"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 license = "MIT"
 default-run = "airhand"
@@ -68,6 +68,9 @@ windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Devices_Display",
+  "Win32_Devices_Enumeration_Pnp",
+  "Win32_Devices_Properties",
+  "Win32_System_Environment",
   "Win32_System_SystemInformation",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D_Fxc",
