@@ -89,22 +89,15 @@ jobs:
 
   build-macos-arm64:
     name: Build macOS arm64
-    runs-on: xcode-27
+    runs-on: macos-26-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode
+      - name: Verify Xcode and CMake
         run: |
           set -euo pipefail
-          if [[ -d "/Applications/Xcode_27.2.app" ]]; then
-            sudo xcode-select -s "/Applications/Xcode_27.2.app"
-          fi
           xcodebuild -version
-
-      - name: Ensure CMake is installed
-        run: |
-          set -euo pipefail
           if ! command -v cmake >/dev/null 2>&1; then
             brew install cmake
           fi
@@ -117,8 +110,10 @@ jobs:
           cache: npm
           cache-dependency-path: client/package-lock.json
 
-      - name: Setup Rust stable
+      - name: Setup Rust stable (aarch64-apple-darwin)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -135,6 +130,7 @@ jobs:
       - name: Build macOS arm64 app and dmg
         working-directory: client
         env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
           SECRET_AIRHAND_SERVER: ${{ secrets.AIRHAND_SERVER }}
           SECRET_AIRHAND_SERVER_FP: ${{ secrets.AIRHAND_SERVER_FP }}
         run: |
@@ -154,7 +150,8 @@ jobs:
           if [[ -n "$fp" ]]; then
             export AIRHAND_SERVER_FP="$fp"
           fi
-          npm run tauri build -- --config src-tauri/tauri.macos.conf.json --bundles app,dmg
+          npm run tauri build -- --target aarch64-apple-darwin --config src-tauri/tauri.macos.conf.json --bundles app,dmg
+          lipo -archs src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Airhand.app/Contents/MacOS/airhand
 
       - name: Sign Airhand.app with persistent certificate and rebuild DMG (if configured)
         env:
@@ -172,7 +169,7 @@ jobs:
             exit 1
           fi
 
-          APP_BUNDLE="client/src-tauri/target/release/bundle/macos/Airhand.app"
+          APP_BUNDLE="client/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Airhand.app"
           ENTITLEMENTS="client/src-tauri/Entitlements.plist"
           KEYCHAIN_PATH="${RUNNER_TEMP}/airhand-signing.keychain-db"
           P12_PATH="${RUNNER_TEMP}/airhand-cert.p12"
@@ -227,16 +224,11 @@ jobs:
           codesign --verify --deep --strict "$APP_BUNDLE"
           echo "Signed bundle: $(codesign -dr - "$APP_BUNDLE" 2>&1 | tail -n 1)"
 
-          DMG_DIR="client/src-tauri/target/release/bundle/dmg"
+          DMG_DIR="client/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg"
           mkdir -p "$DMG_DIR"
-          existing_dmg="$(find "$DMG_DIR" -maxdepth 1 -name '*.dmg' -print -quit || true)"
-          if [[ -n "$existing_dmg" ]]; then
-            DMG_PATH="$existing_dmg"
-            rm -f "$DMG_PATH"
-          else
-            VERSION="$(node -p "require('./client/src-tauri/tauri.conf.json').version")"
-            DMG_PATH="${DMG_DIR}/Airhand_${VERSION}_aarch64.dmg"
-          fi
+          VERSION="$(node -p "require('./client/src-tauri/tauri.conf.json').version")"
+          rm -f "$DMG_DIR"/*.dmg
+          DMG_PATH="${DMG_DIR}/Airhand_${VERSION}_aarch64.dmg"
 
           DMG_STAGE="$(mktemp -d "${RUNNER_TEMP}/airhand-dmg-stage.XXXXXX")"
           trap 'rm -rf "$DMG_STAGE"' EXIT
@@ -265,7 +257,7 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="$(node -p "require('./client/src-tauri/tauri.conf.json').version")"
-          APP_DIR="client/src-tauri/target/release/bundle/macos"
+          APP_DIR="client/src-tauri/target/aarch64-apple-darwin/release/bundle/macos"
           ARCHIVE_PATH="${APP_DIR}/Airhand_${VERSION}_aarch64.app.tar.gz"
           COPYFILE_DISABLE=1 tar -C "$APP_DIR" -czf "$ARCHIVE_PATH" Airhand.app
           ls -lh "$ARCHIVE_PATH"
@@ -275,8 +267,8 @@ jobs:
         with:
           name: airhand-macos-arm64
           path: |
-            client/src-tauri/target/release/bundle/dmg/*.dmg
-            client/src-tauri/target/release/bundle/macos/*.app.tar.gz
+            client/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            client/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz
           if-no-files-found: error
 
   build-android-arm64:
