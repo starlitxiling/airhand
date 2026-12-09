@@ -188,6 +188,30 @@ enum class HostMuteState(val wire: String) {
     }
 }
 
+/** 被控端能不能接本机的手柄（`airhand_proto::session::GamepadSupport`，见 [app.airhand.android.controller.Gamepads]） */
+enum class GamepadSupport(val wire: String) {
+    /** 对方的平台不支持（macOS） */
+    UNSUPPORTED("unsupported"),
+
+    /** 缺驱动：Windows 没装 usbip-win2，Linux 没有 vhci-hcd / uinput */
+    NO_DRIVER("noDriver"),
+
+    /** Linux 上对方的 Airhand 不能用 /dev/uinput */
+    NO_PERMISSION("noPermission"),
+    READY("ready"),
+
+    /** 插不上虚拟手柄（detail 是原因），对方在用到时重试 */
+    FAILED("failed");
+
+    /** 手柄的输入发得过去（插不上的也发：对方在用到时重试） */
+    val usable get() = this == READY || this == FAILED
+
+    companion object {
+        /** 不认识的（对方版本新增的；Rust 那边已经报成 unsupported）当作不支持 */
+        fun fromWire(s: String?): GamepadSupport = entries.firstOrNull { it.wire == s } ?: UNSUPPORTED
+    }
+}
+
 /**
  * `direct`：画面是从直连来的（两台设备之间打通的路，不经过服务器），否则经过中转。
  */

@@ -9,3 +9,5 @@ web/.env
 # （写成 /data/ 只匹配根目录这一个；android 里有个同名的 data 包，不能用不带斜杠开头的 data/）
 /data/
 /web/data/
+client/src-tauri/windows/usbip/usbip-win2-setup.exe*
+client/src-tauri/windows/usbip/usbip-win2.nsh

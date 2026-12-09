@@ -99,6 +99,37 @@ class GameLayoutsTest {
         assertEquals(120, GameBind.wheel(GameBind.WHEEL_UP))
         assertEquals(-120, GameBind.wheel(GameBind.WHEEL_DOWN))
         assertEquals(0, GameBind.wheel("KeyW"))
+        assertTrue(GameBind.valid("pad:a"))
+        assertTrue(GameBind.valid("pad:lt"))
+        assertFalse(GameBind.valid("pad:z"))
+        assertEquals("lt", GameBind.padButton("pad:lt"))
+        assertNull(GameBind.padButton("KeyA"))
+        assertTrue(GameBind.DPAD.all(GameBind::valid))
+    }
+
+    /** 画面上的手柄：存取、认得出来、换一种摇杆时去掉不合适的加按键 */
+    @Test
+    fun padControls() {
+        val l = GameTemplate.GAMEPAD.build("g", "pad")
+        assertEquals(l, GameLayout.parse(JSONObject(l.toJson().toString())))
+        assertTrue(l.usesPad)
+        assertFalse(sample.usesPad)
+        assertEquals(2, l.controls.count { it is GameStick && it.analog != null })
+
+        val s = GameStick(1, 0.5f, 0.5f, sprint = "ShiftLeft")
+        assertFalse(s.usesPad)
+        val left = s.kind(GameBind.WASD, PadStick.LEFT)
+        assertEquals(PadStick.LEFT, left.analog)
+        assertNull("Shift 不是手柄摇杆的加按键", left.sprint)
+        assertTrue(left.usesPad)
+        val withLs = left.copy(sprint = GameBind.pad("ls"))
+        assertEquals(GameBind.pad("ls"), withLs.kind(GameBind.WASD, PadStick.RIGHT).sprint)
+        assertNull(withLs.kind(GameBind.ARROWS, null).sprint)
+        assertTrue(s.kind(GameBind.DPAD, null).usesPad)
+
+        // 不认识的摇杆（新版本的）当作按键的摇杆
+        val o = JSONObject().put("type", "stick").put("id", 1).put("analog", "middle")
+        assertNull((GameLayout.parseControl(o) as GameStick).analog)
     }
 
     /**

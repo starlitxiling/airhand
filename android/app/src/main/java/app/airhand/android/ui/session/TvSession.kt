@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AspectRatio
+import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material.icons.outlined.VideoSettings
 import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Sync
@@ -42,6 +43,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -68,9 +70,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.airhand.android.AirhandApp
 import app.airhand.android.R
+import app.airhand.android.controller.Gamepads
 import app.airhand.android.controller.RemoteSession
 import app.airhand.android.core.Code
 import app.airhand.android.core.Codec
+import app.airhand.android.core.GamepadSupport
 import app.airhand.android.core.HostMuteState
 import app.airhand.android.core.OsKind
 import app.airhand.android.core.Preset
@@ -90,7 +94,7 @@ import kotlin.math.roundToInt
  * * 返回：关菜单；没开菜单时确认断开
  */
 @Composable
-fun TvSession(session: RemoteSession, view: RemoteView, onExit: () -> Unit) {
+fun TvSession(session: RemoteSession, view: RemoteView, pads: Gamepads?, onExit: () -> Unit) {
     val ctx = LocalContext.current
     val video by session.videoSize.collectAsState()
     val phase by session.phase.collectAsState()
@@ -133,6 +137,12 @@ fun TvSession(session: RemoteSession, view: RemoteView, onExit: () -> Unit) {
         }
     }
     LaunchedEffect(menu, confirmExit) { if (!menu && !confirmExit) runCatching { root.requestFocus() } }
+    // 菜单、对话框开着时手柄用来选；只有手柄的人用 Select + Start 打开菜单
+    LaunchedEffect(pads, menu, confirmExit) { pads?.paused = menu || confirmExit }
+    DisposableEffect(pads) {
+        pads?.onMenuChord = { menu = true }
+        onDispose { pads?.onMenuChord = null }
+    }
 
     fun switchDisplay(step: Int) {
         if (displays.size < 2) return
@@ -407,6 +417,26 @@ private fun TvMenu(
             ) { session.setLockOnDisconnect(!lockOnDisconnect) }
         }
         TvMenuItem(Icons.Outlined.Info, stringResource(R.string.tv_info), stringResource(if (info) R.string.on else R.string.off)) { onInfo() }
+        // 手柄：对方说了它能不能接才显示（电脑能接，手机不能）
+        val gamepad by session.gamepadState.collectAsState()
+        val gamepadOn by session.gamepadEnabled.collectAsState()
+        gamepad?.let { st ->
+            TvMenuItem(
+                Icons.Outlined.SportsEsports,
+                stringResource(R.string.gamepads),
+                when {
+                    !gamepadOn -> stringResource(R.string.off)
+                    st == GamepadSupport.READY -> stringResource(R.string.on)
+                    else -> Messages.gamepadHint(LocalContext.current, st, session.os, session.gamepadDetail.value)
+                },
+            ) { session.setGamepadEnabled(!gamepadOn) }
+            Text(
+                stringResource(R.string.gamepad_tv_hint),
+                color = Color.White.copy(alpha = 0.6f),
+                fontSize = 14.sp,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+        }
         TvMenuItem(Icons.Outlined.LinkOff, stringResource(R.string.disconnect), null, danger = true) { onDisconnect() }
     }
 }

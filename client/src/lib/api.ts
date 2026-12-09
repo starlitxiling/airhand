@@ -16,6 +16,7 @@ import { webBackend } from "./backend/web";
 import type { MediaView, ViewOutput } from "./console";
 import type { LocalFiles } from "./files";
 import type { Lang } from "./i18n";
+import type { ThemePref } from "./theme";
 
 export type Codec = "h264" | "h265" | "av1";
 
@@ -115,7 +116,9 @@ export type Problem =
   /** 与控制端服务（桌面版：本程序；网页版：airhand-web）的连接断了 */
   | { kind: "consoleLost" }
   /** 浏览器不允许读取剪贴板 */
-  | { kind: "clipboardBlocked" };
+  | { kind: "clipboardBlocked" }
+  /** 对方设备（手机）不支持远程终端 */
+  | { kind: "terminalUnavailable" };
 
 /** 被控端发来的提示，与 Rust 端 airhand_link::controller::NoticeView 对应 */
 export type RemoteNotice =
@@ -348,6 +351,8 @@ export interface KvmEdgePoll {
 }
 
 /** 系统操作（手机的导航键等），与 airhand_proto::session::SystemAction 对应 */
+export type GamepadSupport = "unsupported" | "noDriver" | "noPermission" | "ready" | "failed";
+
 export type SystemAction =
   | "back"
   | "home"
@@ -407,6 +412,10 @@ export type SessionEvent =
   | { type: "privacy"; state: PrivacyState; detail: string | null }
   /** 被控端外放静音状态：会话开始时一次，之后有变化再来；对方的版本旧时没有。detail：失败时的技术信息 */
   | { type: "hostMute"; state: HostMuteState; detail: string | null }
+  /** 被控端能不能接本机的手柄：会话开始时一次，之后有变化再来；对方不能接（手机、版本旧）时没有。detail：出错时的技术信息 */
+  | { type: "gamepad"; state: GamepadSupport; detail: string | null }
+  /** 游戏让第 pad 个手柄震动：大马达、小马达 0-255，照着震到下一次；都是 0 是停下 */
+  | { type: "rumble"; pad: number; large: number; small: number }
   /** 被控端复制了文件（只有网页版会收到；桌面版直接放进本机剪贴板）：要内容时用 remoteList / remoteRead 取 */
   | { type: "clipboardFiles"; clip: number; items: FileEntry[] }
   /** 剪贴板里的文件传不了（被控端那边的、这边的）：哪个文件、为什么 */
@@ -438,7 +447,24 @@ export type InputEvent =
   /** 触摸点（只发给能接收触摸的被控端；控制台用鼠标，不发） */
   | { type: "touch"; id: number; phase: TouchPhase; x: number; y: number }
   | { type: "system"; action: SystemAction }
-  | { type: "releaseAll" };
+  | { type: "releaseAll" }
+  /**
+   * 第 pad 个手柄现在的样子（同 XInput 的 XINPUT_GAMEPAD）：buttons 是 XInput 的位，扳机 0-255，摇杆 -32768..32767、
+   * Y 向上为正。是 0 的可以不写。只发给说了能接手柄的被控端（见 gamepad.ts）
+   */
+  | {
+      type: "gamepad";
+      pad: number;
+      buttons?: number;
+      leftTrigger?: number;
+      rightTrigger?: number;
+      leftX?: number;
+      leftY?: number;
+      rightX?: number;
+      rightY?: number;
+    }
+  /** 第 pad 个手柄拔掉了：被控端拔掉对应的虚拟手柄 */
+  | { type: "gamepadRemoved"; pad: number };
 
 /** 对会话的操作，与 airhand_link::controller::Command 对应（JSON 以 cmd 区分） */
 export type Command =
@@ -501,6 +527,75 @@ export interface NativeKeyEvent {
   modifier: NativeKeyModifier | null;
 }
 
+/** 正在控制本机的一个控制端（Rust 的 status::ControllerView） */
+export interface HostController {
+  id: number;
+  /** 对方自己报的设备名，空的是不知道 */
+  name: string;
+  /** 服务器看到的 IP */
+  ip: string;
+  /** 安全码（端到端握手之后才有）：对方显示的是同一个 */
+  safety: string | null;
+}
+
+/**
+ * 主窗口里"本机"显示的（桌面版，与 Rust 的 status::HostView 对应）：本机的控制码、配对码、谁在控制本机，
+ * 还有设置里本机的选项。某一项是 null 表示这里没有这一项（那个系统没有、还不知道），不显示
+ */
+export interface HostState {
+  /** 本机有被控端（调试构建只当控制端时没有） */
+  available: boolean;
+  /** Windows 安装版：系统服务里的被控端没在运行 / 正在启动 / 在屏幕前的另一个用户那里运行 */
+  runtime: "running" | "stopped" | "starting" | "elsewhere";
+  server: ServerState;
+  /** 控制码（6 位数字，连上服务器时才有） */
+  code: string | null;
+  pairing: string | null;
+  /** 有人多次输错配对码，配对暂停了：换一个配对码才恢复 */
+  pairingLocked: boolean;
+  /** 配对过的控制端有几个 */
+  paired: number;
+  controllers: HostController[];
+  /** 开机 / 登录时自动启动。note（macOS）：notInstalled = 先拖进"应用程序"文件夹，needsApproval = 要在系统设置里允许 */
+  autostart: { on: boolean; enabled: boolean; note: "notInstalled" | "needsApproval" | null } | null;
+  /** macOS：还没授予的权限（都授予了时为 null） */
+  permissions: { screen: boolean; input: boolean } | null;
+  /** macOS：可以在设置里卸载 */
+  canUninstall: boolean;
+  /** 当前是否开启了防窥隐私屏 */
+  privacyScreen: boolean;
+  /** 当前配置的防窥隐私屏自定义壁纸路径 */
+  privacyWallpaper: string | null;
+  /** macOS：被控端自动接收远程文件的保存目录 */
+  autoReceiveDir: string | null;
+}
+
+/** 主窗口里对本机和 Airhand 本身的操作（与 Rust 的 Action 对应，以 cmd 区分） */
+export type HostAction =
+  | { cmd: "kickAll" }
+  | { cmd: "newCode" }
+  | { cmd: "newPairing" }
+  | { cmd: "forgetPaired" }
+  | { cmd: "setAutostart"; on: boolean }
+  | { cmd: "startService" }
+  | { cmd: "openPermission"; pane: "screen" | "input" }
+  | { cmd: "disablePrivacy" }
+  | { cmd: "setPrivacyWallpaper" }
+  | { cmd: "clearPrivacyWallpaper" }
+  | { cmd: "setAutoReceiveDir" }
+  | { cmd: "clearAutoReceiveDir" }
+  | { cmd: "checkUpdate" }
+  | { cmd: "uninstall" }
+  | { cmd: "quit" };
+
+/** 桌面版：本机的被控端（见 src-tauri/src/status.rs 的 HostView） */
+export interface LocalHost {
+  state(): Promise<HostState>;
+  /** 变了（包括在托盘菜单里操作的）。返回取消订阅的函数 */
+  onChanged(cb: (s: HostState) => void): () => void;
+  run(action: HostAction): Promise<void>;
+}
+
 /** 跨网代发 WOL 时用于向服务器证明控制权的可信在线节点（控制码 + 该节点颁发的重连凭证） */
 export interface WolRelayPeer {
   code: number;
@@ -534,16 +629,23 @@ export interface Backend {
   command(c: Command): Promise<void>;
   /** 读取本机剪贴板文本（用于"作为按键输入"） */
   localClipboardText(): Promise<string>;
-  /** 切换到被控端（只有桌面版） */
-  switchToHost(): Promise<void>;
   /** 切换界面语言（桌面版同时作用于托盘菜单） */
   setLanguage(lang: Lang): Promise<void>;
+  /** 记下选的外观（桌面版：config.toml，窗口本身也跟着换；网页版：localStorage）。界面由 theme.ts 切换 */
+  setTheme(theme: ThemePref): Promise<void>;
   /** 语言被切换（包括在托盘菜单里切换） */
   onLangChanged(cb: (lang: Lang) => void): () => void;
+  /** 本机的被控端（只有桌面版；网页版的控制端不能被控制） */
+  readonly host?: LocalHost;
   /** 让窗口全屏（桌面版；网页版只有网页全屏，什么也不做） */
   setWindowFullscreen(on: boolean): Promise<void>;
   /** 窗口退出了全屏（例如按了系统快捷键） */
   onWindowFullscreenExit(cb: () => void): () => void;
+  /**
+   * 把系统指针移到主窗口网页里的 (x, y)（CSS 像素），见 scroll-style.ts 的边缘模式。只有桌面版（网页不能移动系统指针）；
+   * 系统不让移（Linux 的 Wayland）时 reject
+   */
+  readonly warpPointer?: (x: number, y: number) => Promise<void>;
   /** macOS 桌面版：告知原生事件拦截器当前是否有活跃可交互的远程画面 */
   setShortcutCapture?(active: boolean): Promise<void>;
   /** macOS 桌面版：接收原生事件拦截器转发的系统快捷键 */

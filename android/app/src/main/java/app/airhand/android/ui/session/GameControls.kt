@@ -2,12 +2,15 @@ package app.airhand.android.ui.session
 
 import androidx.annotation.StringRes
 import app.airhand.android.R
+import app.airhand.android.controller.PadState
+import app.airhand.android.controller.XInput
 import app.airhand.android.data.GameBind
 import app.airhand.android.data.GameControl
 import app.airhand.android.data.GameKey
 import app.airhand.android.data.GameLayout
 import app.airhand.android.data.GameStick
 import app.airhand.android.data.KeyMode
+import app.airhand.android.data.PadStick
 import kotlin.math.hypot
 
 /**
@@ -78,6 +81,8 @@ class GameGeometry(val density: Float) {
  * * 按钮：按住就按着键（组合键按顺序按下、倒序松开），或者点一下切换；滚轮按着会一格一格地转下去；
  *   可以转视角的按钮（开火）按着拖动时发相对移动，一边开火一边瞄准；
  * * 摇杆：8 个方向，方向边界和死区都有回差，手指在边界上抖不会让键来回按；推出边缘再往外加按一个键（奔跑）；
+ * * 画面上的手柄（[GameBind.PAD] 的按钮、手柄的摇杆）：按钮和键一样按着、松开，扳机按着是按到底；手柄的摇杆推多远发多远
+ *   （中间一点死区，推到边缘是推到底）。手柄有变化就把它整个现在的样子交出去（[Out.pad]），由 Gamepads 插到对方电脑上；
  * * 同一个键被几处按着（摇杆的 W 和一个 W 按钮）时数着：都松开才松开，不会提前松掉；
  * * 一个手指从按下到抬起都归同一个按钮：开火时手指滑出按钮也不会松开。
  *
@@ -96,6 +101,9 @@ class GameControls(
 
         /** 转视角：手指移动了多少（视图像素），由接收方乘上灵敏度、换算成被控端的移动量 */
         fun look(dx: Float, dy: Float)
+
+        /** 画面上的手柄现在的样子（变了才给） */
+        fun pad(state: PadState)
         fun haptic()
 
         /** 要重画（按下、松开、摇杆动了）；按着的鼠标键也可能变了（[holdsMouse]） */
@@ -118,12 +126,17 @@ class GameControls(
         var repeat: Any? = null
     }
 
-    /** 摇杆上的手指：(`cx`, `cy`) 是这一次的中心（浮动摇杆是按下的地方），(`x`, `y`) 是手指 */
+    /**
+     * 摇杆上的手指：(`cx`, `cy`) 是这一次的中心（浮动摇杆是按下的地方），(`x`, `y`) 是手指。
+     * 手柄的摇杆：(`ax`, `ay`) 是推到哪里（-1..1，Y 向上为正）
+     */
     private class StickTouch(val stick: GameStick, val cx: Float, val cy: Float) {
         var x = cx
         var y = cy
         val dirs = BooleanArray(4)
         var sprint = false
+        var ax = 0f
+        var ay = 0f
     }
 
     /** 手指（MotionEvent 的 pointer id）→ 它按着的按钮 */
@@ -134,6 +147,9 @@ class GameControls(
 
     /** 按着的键 → 几处按着 */
     private val held = HashMap<String, Int>()
+
+    /** 最近交出去的画面上的手柄的样子 */
+    private var padSent = PadState()
 
     /** 这个手指归游戏按键 */
     fun owns(pointer: Int) = pointer in touches
@@ -229,14 +245,17 @@ class GameControls(
         out.changed()
     }
 
-    /** 全部松开：手指按着的、切换着的，再加上万一漏掉的 */
+    /** 全部松开：手指按着的、切换着的，再加上万一漏掉的；画面上的手柄放回原位 */
     fun releaseAll() {
         touches.values.toList().forEach(::endTouch)
         touches.clear()
         latched.values.toList().forEach(::releaseBinds)
         latched.clear()
-        for (token in held.keys.toList()) emit(token, false)
-        held.clear()
+        for (token in held.keys.toList()) {
+            held.remove(token)
+            emit(token, false)
+        }
+        pushPad()
         out.changed()
     }
 
@@ -252,6 +271,11 @@ class GameControls(
                 for (i in 3 downTo 0) if (t.dirs[i]) release(t.stick.keys[i])
                 t.sprint = false
                 t.dirs.fill(false)
+                if (t.stick.analog != null && (t.ax != 0f || t.ay != 0f)) {
+                    t.ax = 0f
+                    t.ay = 0f
+                    pushPad()
+                }
             }
         }
     }
@@ -268,7 +292,7 @@ class GameControls(
         return if (c is GameStick) r * 0.3f else maxOf(r * 0.15f, 6 * geo.density)
     }
 
-    /** 摇杆：按手指相对中心的方向决定按着哪几个方向键 */
+    /** 摇杆：按手指相对中心的方向决定按着哪几个方向键；手柄的摇杆按手指离中心多远、往哪边推 */
     private fun steer(t: StickTouch, x: Float, y: Float) {
         t.x = x
         t.y = y
@@ -278,13 +302,20 @@ class GameControls(
         val d = hypot(vx, vy)
         val active = t.dirs.any { it }
         val want = BooleanArray(4)
-        if (d > r * (if (active) DEAD_OUT else DEAD_IN)) {
+        val analog = t.stick.analog != null
+        if (analog) {
+            // 死区以外按比例到边缘（推到边缘是推到底）；Y 向上为正
+            val m = if (d <= r * ANALOG_DEAD || r <= 0f) 0f else ((d / r).coerceAtMost(1f) - ANALOG_DEAD) / (1f - ANALOG_DEAD)
+            t.ax = if (m > 0f) vx / d * m else 0f
+            t.ay = if (m > 0f) -vy / d * m else 0f
+        } else if (d > r * (if (active) DEAD_OUT else DEAD_IN)) {
             // 上、左、下、右方向上的分量（单位向量）
             val comp = floatArrayOf(-vy / d, -vx / d, vy / d, vx / d)
             for (i in 0..3) want[i] = comp[i] > if (t.dirs[i]) AXIS_OUT else AXIS_IN
         }
         val sprintKey = t.stick.sprint
-        val sprint = sprintKey != null && want.any { it } && d > r * (if (t.sprint) SPRINT_OUT else SPRINT_IN)
+        val pushed = if (analog) t.ax != 0f || t.ay != 0f else want.any { it }
+        val sprint = sprintKey != null && pushed && d > r * (if (t.sprint) SPRINT_OUT else SPRINT_IN)
         // 先松开再按下：手指一下子从上甩到下时先松 W 再按 S，不会两个一起按着
         if (t.sprint && !sprint) sprintKey?.let(::release)
         for (i in 0..3) if (t.dirs[i] && !want[i]) release(t.stick.keys[i])
@@ -295,6 +326,43 @@ class GameControls(
         }
         want.copyInto(t.dirs)
         t.sprint = sprint
+        if (analog) pushPad()
+    }
+
+    /** 画面上的手柄现在的样子：按着的手柄按钮、扳机，手柄的摇杆推到哪里（同一边有两个摇杆按着时加起来）。变了才交出去 */
+    private fun pushPad() {
+        var buttons = 0
+        var lt = 0
+        var rt = 0
+        for (token in held.keys) {
+            when (val b = GameBind.padButton(token) ?: continue) {
+                "lt" -> lt = 255
+                "rt" -> rt = 255
+                else -> buttons = buttons or (XInput.NAMES[b] ?: 0)
+            }
+        }
+        var lx = 0f
+        var ly = 0f
+        var rx = 0f
+        var ry = 0f
+        for (t in touches.values) {
+            if (t !is StickTouch) continue
+            when (t.stick.analog) {
+                PadStick.LEFT -> {
+                    lx += t.ax
+                    ly += t.ay
+                }
+                PadStick.RIGHT -> {
+                    rx += t.ax
+                    ry += t.ay
+                }
+                null -> {}
+            }
+        }
+        val s = PadState(buttons, lt, rt, PadState.stick(lx), PadState.stick(ly), PadState.stick(rx), PadState.stick(ry))
+        if (s == padSent) return
+        padSent = s
+        out.pad(s)
     }
 
     private fun pressBinds(binds: List<String>) {
@@ -325,6 +393,10 @@ class GameControls(
     }
 
     private fun emit(token: String, down: Boolean) {
+        if (GameBind.padButton(token) != null) {
+            pushPad()
+            return
+        }
         val b = GameBind.mouseButton(token)
         if (b != null) out.button(b, down) else out.key(token, down)
     }
@@ -342,6 +414,9 @@ class GameControls(
         const val SPRINT_IN = 1.15f
         const val SPRINT_OUT = 1.0f
 
+        /** 手柄的摇杆中间的死区（半径的比例）：拇指放着不动、轻轻一碰不算推 */
+        const val ANALOG_DEAD = 0.06f
+
         /** 按着滚轮按钮：多久之后开始一格一格地转，之后每格隔多久 */
         const val WHEEL_DELAY_MS = 350L
         const val WHEEL_REPEAT_MS = 110L
@@ -356,17 +431,25 @@ object GameKeys {
         Group(R.string.game_group_mouse, GameBind.MOUSE_BUTTONS.map(GameBind::mouse) + listOf(GameBind.WHEEL_UP, GameBind.WHEEL_DOWN)),
         Group(
             R.string.game_group_common,
-            listOf("Space", "ShiftLeft", "ControlLeft", "AltLeft", "Tab", "Escape", "Enter", "Backspace", "CapsLock", "Backquote", "ShiftRight", "ControlRight", "AltRight"),
+            listOf("Space", "ShiftLeft", "ControlLeft", "AltLeft", "MetaLeft", "Tab", "Escape", "Enter", "Backspace", "CapsLock", "Backquote", "ShiftRight", "ControlRight", "AltRight", "MetaRight"),
         ),
         Group(R.string.game_group_letters, "QWERTYUIOPASDFGHJKLZXCVBNM".map { "Key$it" }),
         Group(R.string.game_group_digits, (1..9).map { "Digit$it" } + listOf("Digit0", "Minus", "Equal")),
         Group(R.string.game_group_function, (1..12).map { "F$it" }),
-        Group(R.string.game_group_nav, listOf("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Insert", "Delete", "Home", "End", "PageUp", "PageDown")),
+        Group(R.string.game_group_nav, listOf("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Insert", "Delete", "Home", "End", "PageUp", "PageDown", "PrintScreen")),
         Group(R.string.game_group_symbols, listOf("BracketLeft", "BracketRight", "Backslash", "Semicolon", "Quote", "Comma", "Period", "Slash")),
         Group(
             R.string.game_group_numpad,
             (0..9).map { "Numpad$it" } + listOf("NumpadAdd", "NumpadSubtract", "NumpadMultiply", "NumpadDivide", "NumpadDecimal", "NumpadEnter"),
         ),
+        Group(R.string.game_group_pad, GameBind.PAD_BUTTONS.map(GameBind::pad)),
+    )
+
+    /** 手柄的按钮上写的（和 Xbox 手柄一样）；方向键前面加个 D，和键盘的方向键分开 */
+    private val PAD_NAMES = mapOf(
+        "a" to "A", "b" to "B", "x" to "X", "y" to "Y", "lb" to "LB", "rb" to "RB", "lt" to "LT", "rt" to "RT",
+        "back" to "Back", "start" to "Start", "guide" to "Xbox", "ls" to "LS", "rs" to "RS",
+        "up" to "D↑", "down" to "D↓", "left" to "D←", "right" to "D→",
     )
 
     private val NAMES = mapOf(
@@ -398,6 +481,7 @@ object GameKeys {
             GameBind.WHEEL_UP -> return text(R.string.game_wheel_up)
             GameBind.WHEEL_DOWN -> return text(R.string.game_wheel_down)
         }
+        GameBind.padButton(token)?.let { return PAD_NAMES[it] ?: it }
         NAMES[token]?.let { return it }
         return when {
             token.startsWith("Key") && token.length == 4 -> token.substring(3)
@@ -413,13 +497,23 @@ object GameKeys {
     /** 按钮上显示的字：自己写的，或者按键名 */
     fun caption(k: GameKey, text: (Int) -> String): String = k.label.ifBlank { label(k.binds, text) }
 
-    /** 摇杆四个方向的名字（上、左、下、右）：W A S D，方向键用箭头 */
-    fun stickLabels(s: GameStick, text: (Int) -> String): List<String> = s.keys.map { label(it, text) }
+    /** 摇杆四个方向的名字（上、左、下、右）：W A S D，方向键用箭头，手柄的方向键用三角；手柄的摇杆没有 */
+    fun stickLabels(s: GameStick, text: (Int) -> String): List<String> = when {
+        s.analog != null -> emptyList()
+        s.keys == GameBind.DPAD -> listOf("▲", "◀", "▼", "▶")
+        else -> s.keys.map { label(it, text) }
+    }
 
-    /** 摇杆是哪一种：WASD / 方向键 / 别的 */
-    fun stickName(s: GameStick, text: (Int) -> String): String = when (s.keys) {
-        GameBind.WASD -> "WASD"
-        GameBind.ARROWS -> "↑←↓→"
+    /** 手柄的摇杆头上写的：L / R */
+    fun analogLabel(s: GameStick): String = if (s.analog == PadStick.RIGHT) "R" else "L"
+
+    /** 摇杆是哪一种：WASD / 方向键 / 手柄的方向键、左右摇杆 / 别的 */
+    fun stickName(s: GameStick, text: (Int) -> String): String = when {
+        s.analog == PadStick.LEFT -> text(R.string.game_pad_left_stick)
+        s.analog == PadStick.RIGHT -> text(R.string.game_pad_right_stick)
+        s.keys == GameBind.DPAD -> text(R.string.game_pad_dpad)
+        s.keys == GameBind.WASD -> "WASD"
+        s.keys == GameBind.ARROWS -> "↑←↓→"
         else -> stickLabels(s, text).joinToString("")
     }
 
@@ -428,7 +522,12 @@ object GameKeys {
         l.controls.joinToString(" · ") {
             when (it) {
                 is GameKey -> caption(it, text)
-                is GameStick -> text(R.string.game_stick) + " " + stickName(it, text)
+                // 手柄的摇杆、方向键：名字里已经说了是什么
+                is GameStick -> if (it.analog != null || it.keys == GameBind.DPAD) {
+                    stickName(it, text)
+                } else {
+                    text(R.string.game_stick) + " " + stickName(it, text)
+                }
             }
         }
 

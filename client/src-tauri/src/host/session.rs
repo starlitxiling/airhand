@@ -16,8 +16,8 @@ use airhand_link::host::{
 use airhand_link::tunnel::HostTunnels;
 use airhand_proto::MAX_STREAMS;
 use airhand_proto::session::{
-    DisplayInfo, HostHello, HostMsg, HostMuteState, MicState, Notice, PowerAction, PrivacyState,
-    QualitySettings, StreamView, stricter_short,
+    DisplayInfo, HostHello, HostMsg, HostMuteState, InputEvent, MicState, Notice, PowerAction,
+    PrivacyState, QualitySettings, StreamView, stricter_short,
 };
 use airhand_proto::tools::{
     TunnelCtrlMsg, TunnelHostMsg, VirtualDisplayReply, VirtualDisplayState,
@@ -32,6 +32,7 @@ use super::audio::mute::{self as host_mute, HostMuteLease};
 use super::audio::{self, AudioSubscription};
 use super::capture;
 use super::cursor::SharedCursor;
+use super::gamepad::{self, Gamepads};
 use super::gate::DesktopGate;
 use super::input::InjectorThread;
 use super::mic::{self, MicInput, MicLease};
@@ -57,6 +58,8 @@ const PERMISSION_CHECK: Duration = Duration::from_secs(2);
 const DISPLAY_CHECK: Duration = Duration::from_secs(2);
 /// 没有虚拟麦克风（或者打不开）时隔多久再找一次，例如对方刚装好 Steam
 const MIC_CHECK: Duration = Duration::from_secs(5);
+/// 接不了手柄（缺驱动、没有权限）时隔多久再看一次，例如对方刚装好 usbip-win2
+const GAMEPAD_CHECK: Duration = Duration::from_secs(5);
 
 /// 显示器列表变了之后，每一路画面看的显示器在新列表里的序号：按名字找（插拔别的显示器时序号可能变），
 /// 找不到（被拔掉了）的那一路不要了；一路都不剩就改看主显示器（新列表的第一个，见 [`resolve_view`]）。
@@ -138,7 +141,7 @@ pub async fn run(inc: Incoming, gate: Arc<DesktopGate>) -> Result<()> {
     let ip = inc.peer.ip;
     // 端到端握手：没配对过、又没有配对码的控制端，在这里就被拒绝了（见 gate）。
     // 握手通过就开始采集（不等控制端的确认，省一个往返），确认了才在托盘里显示它（见 Platform::confirmed）
-    serve(
+    let result = serve(
         inc,
         &*gate,
         VIDEO_QUEUE,
@@ -146,12 +149,16 @@ pub async fn run(inc: Incoming, gate: Arc<DesktopGate>) -> Result<()> {
         |admitted, senders| {
             let is_mcp = DesktopGate::is_mcp_name(&admitted.name);
             gate.register_early(session_id, &admitted.name);
-            let mut desktop = Desktop::new(session_id, gate.clone(), is_mcp, senders);
+            let mut desktop =
+                Desktop::new(session_id, gate.clone(), is_mcp, senders, admitted.key);
             desktop.identity = Some((ip, admitted.clone()));
             desktop
         },
     )
-    .await
+    .await;
+    // 手柄：正常结束的马上拔掉，断掉的等控制端重连（见 gamepad）
+    gamepad::ended(session_id, result.is_ok());
+    result
 }
 
 /// 桌面版一个会话里的东西
@@ -211,6 +218,14 @@ struct Desktop {
     terms: super::term::SessionTerms,
     /// 端到端加密本地端口映射（回环连接代理）
     tunnels: HostTunnels,
+    /// 控制端的手柄（见 [`gamepad`]）
+    gamepads: Gamepads,
+    /// 这台电脑能不能接手柄变了
+    gamepad_changes: watch::Receiver<gamepad::Status>,
+    /// 告诉过控制端的（一样的不再发）
+    gamepad_sent: Option<gamepad::Status>,
+    /// 接不了手柄（缺驱动、没有权限）时定时再看看
+    gamepad_tick: Interval,
 }
 
 /// 把需要 `spawn_blocking` 的开关请求（隐私屏 / 被控端外放静音）放到会话独立的串行后台任务里执行：
@@ -353,10 +368,20 @@ enum Tick {
     HostMute(host_mute::Snapshot),
     /// 本会话提交的被控端外放静音异步切换完成
     HostMuteDone(bool, host_mute::Snapshot),
+    /// 这台电脑能不能接手柄变了（插不上、又插上了）
+    Gamepad,
+    /// 该再看一下能不能接手柄了（装好驱动了没有）
+    GamepadCheck,
 }
 
 impl Desktop {
-    fn new(session_id: u64, gate: Arc<DesktopGate>, is_mcp: bool, senders: Senders) -> Self {
+    fn new(
+        session_id: u64,
+        gate: Arc<DesktopGate>,
+        is_mcp: bool,
+        senders: Senders,
+        controller: gamepad::Controller,
+    ) -> Self {
         let out_for_terms = senders.out.clone();
         let out_for_tunnels = senders.out.clone();
         let tunnels = HostTunnels::new(
@@ -385,7 +410,7 @@ impl Desktop {
             is_mcp,
             mcp_read_only: false,
             view_only: false,
-            out: senders.out,
+            out: senders.out.clone(),
             video: senders.video,
             audio: senders.audio,
             displays: Vec::new(),
@@ -441,6 +466,10 @@ impl Desktop {
             ))),
             terms: super::term::SessionTerms::new(session_id, out_for_terms),
             tunnels,
+            gamepads: Gamepads::new(controller, session_id, senders.out),
+            gamepad_changes: gamepad::status_changes(),
+            gamepad_sent: None,
+            gamepad_tick: ticker(GAMEPAD_CHECK),
         }
     }
 
@@ -475,6 +504,18 @@ impl Desktop {
         let (state, detail) = status.clone();
         self.out.send(&HostMsg::HostMute { state, detail })?;
         self.host_mute.sent = Some(status);
+        Ok(())
+    }
+
+    /// 告诉控制端能不能接手柄（和上次说的一样就不说了）
+    fn send_gamepad(&mut self, status: gamepad::Status) -> Result<()> {
+        if self.gamepad_sent.as_ref() == Some(&status) {
+            return Ok(());
+        }
+        let (state, detail) = status.clone();
+        info!(session_id = self.session_id, ?state, ?detail, "gamepads");
+        self.out.send(&HostMsg::Gamepad { state, detail })?;
+        self.gamepad_sent = Some(status);
         Ok(())
     }
 
@@ -740,6 +781,10 @@ impl Platform for Desktop {
         self.send_privacy(privacy_snap)?;
         let mute_snap = self.host_mute.watch.borrow_and_update().clone();
         self.send_host_mute(mute_snap)?;
+        let status = tokio::task::spawn_blocking(gamepad::probe)
+            .await
+            .unwrap_or_else(|_| gamepad::status());
+        self.send_gamepad(status)?;
         Ok(())
     }
 
@@ -748,25 +793,43 @@ impl Platform for Desktop {
         if let Some((ip, admitted)) = self.identity.take() {
             self.gate.admitted(self.session_id, ip, &admitted);
         }
+        // 这个控制端的手柄（断线重连的：还插着的那几个）从现在起归这个会话
+        self.gamepads.confirmed();
     }
 
     async fn request(&mut self, req: Request) -> Result<()> {
         match req {
             // 晚到太久的输入已经换成了"释放所有按键"。交给注入线程就返回：在这里等它注入完的话，
             // 这期间 Pong、画面的确认、本机用户的断开都处理不了（见 input::thread）
-            Request::Input(events) => {
+            Request::Input(mut events) => {
                 if self.is_read_only() {
+                    events.retain(|e| matches!(e, InputEvent::GamepadRemoved { .. }));
+                    if !events.is_empty() {
+                        self.gamepads.handle(&events);
+                    }
                     return Ok(());
                 }
                 if !self.is_mcp
                     && events
                         .iter()
-                        .any(|e| !matches!(e, airhand_proto::session::InputEvent::ReleaseAll))
+                        .any(|e| !matches!(e, InputEvent::ReleaseAll))
                 {
                     self.gate.record_remote_input(self.session_id);
                 }
-                let displays = self.stream_displays();
-                self.injector.handle(events, &displays);
+                // 手柄不经过注入线程（那里可能正慢慢地输入一长段文字），直接交给虚拟手柄；"释放所有按键"两边都要
+                if gamepad::involves_gamepads(&events) {
+                    self.gamepads.handle(&events);
+                    events.retain(|e| {
+                        !matches!(
+                            e,
+                            InputEvent::Gamepad { .. } | InputEvent::GamepadRemoved { .. }
+                        )
+                    });
+                }
+                if !events.is_empty() {
+                    let displays = self.stream_displays();
+                    self.injector.handle(events, &displays);
+                }
             }
             Request::Settings(s) => {
                 self.settings = s;
@@ -988,6 +1051,7 @@ impl Platform for Desktop {
                 self.gate.set_mcp_session(self.session_id, read_only);
                 if read_only {
                     self.injector.release_all();
+                    self.gamepads.handle(&[InputEvent::ReleaseAll]);
                     self.lock_on_disconnect = false;
                     self.privacy.lease.set_active(false);
                     self.privacy.worker.set(false);
@@ -1014,6 +1078,7 @@ impl Platform for Desktop {
                 self.view_only = view_only;
                 if view_only {
                     self.injector.release_all();
+                    self.gamepads.handle(&[InputEvent::ReleaseAll]);
                     self.terms.clear();
                     self.tunnels.close();
                     if self.mic.wanted || self.mic.lease.is_some() {
@@ -1110,6 +1175,10 @@ impl Platform for Desktop {
             (enabled, snap) = self.privacy.worker.next_done() => Tick::PrivacyDone(enabled, snap),
             snap = host_mute_changed(&mut self.host_mute.watch) => Tick::HostMute(snap),
             (enabled, snap) = self.host_mute.worker.next_done() => Tick::HostMuteDone(enabled, snap),
+            Ok(()) = self.gamepad_changes.changed() => Tick::Gamepad,
+            _ = self.gamepad_tick.tick(), if self.gamepad_sent.as_ref().is_some_and(gamepad::missing) => {
+                Tick::GamepadCheck
+            }
         }
     }
 
@@ -1250,6 +1319,14 @@ impl Platform for Desktop {
                     self.host_mute.sent = None;
                 }
                 self.send_host_mute(snap)?;
+            }
+            Tick::Gamepad => {
+                let status = self.gamepad_changes.borrow_and_update().clone();
+                self.send_gamepad(status)?;
+            }
+            // 装好了驱动的话，状态随之变成能接（Tick::Gamepad 再告诉控制端）
+            Tick::GamepadCheck => {
+                let _ = tokio::task::spawn_blocking(gamepad::probe).await;
             }
         }
         Ok(())

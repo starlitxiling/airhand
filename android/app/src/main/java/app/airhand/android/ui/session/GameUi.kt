@@ -95,6 +95,8 @@ import app.airhand.android.data.GameLayout
 import app.airhand.android.data.GameStick
 import app.airhand.android.data.GameTemplate
 import app.airhand.android.data.KeyMode
+import app.airhand.android.data.PadStick
+import app.airhand.android.data.SavedShortcut
 import app.airhand.android.ui.ConfirmDialog
 import app.airhand.android.ui.EditTextDialog
 import kotlin.math.ln
@@ -367,9 +369,10 @@ fun GameEditOverlay(ed: LayoutEditor, onCancel: () -> Unit, onDone: () -> Unit) 
         null -> {}
         Pick.Add -> KeyPicker(
             initial = emptyList(),
-            onStick = { keys ->
+            onStick = { keys, analog ->
                 pick = null
-                ed.add { id -> GameStick(id, 0.5f, 0.5f, keys = keys) }
+                // 方向键不浮动：和手柄上的一样按在哪个方向就是哪个
+                ed.add { id -> GameStick(id, 0.5f, 0.5f, keys = keys, analog = analog, floating = keys != GameBind.DPAD) }
             },
             onPick = { binds ->
                 pick = null
@@ -564,6 +567,7 @@ private fun ColumnScope.ControlPanel(ed: LayoutEditor, c: GameControl, onPick: (
                 }
                 TextButton(onClick = onPick) { Text(stringResource(R.string.game_change)) }
             }
+            if (c.usesPad) PadNote()
             ValueRow(stringResource(R.string.game_label), c.label.ifBlank { stringResource(R.string.game_label_auto, GameKeys.label(c.binds, text)) }) {
                 labeling = true
             }
@@ -588,18 +592,17 @@ private fun ColumnScope.ControlPanel(ed: LayoutEditor, c: GameControl, onPick: (
         }
         is GameStick -> {
             FieldLabel(stringResource(R.string.game_stick_keys))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = c.keys == GameBind.WASD,
-                    onClick = { ed.update(c.id) { (it as GameStick).copy(keys = GameBind.WASD) } },
-                    label = { Text("W A S D") },
-                )
-                FilterChip(
-                    selected = c.keys == GameBind.ARROWS,
-                    onClick = { ed.update(c.id) { (it as GameStick).copy(keys = GameBind.ARROWS) } },
-                    label = { Text("↑ ← ↓ →") },
-                )
+            // 键盘的 WASD / 方向键，画面上的手柄的方向键 / 左摇杆 / 右摇杆
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StickKinds.forEach { (keys, analog, title) ->
+                    FilterChip(
+                        selected = if (analog != null) c.analog == analog else c.analog == null && c.keys == keys,
+                        onClick = { ed.update(c.id) { (it as GameStick).kind(keys, analog) } },
+                        label = { Text(title ?: stringResource(stickKindTitle(analog))) },
+                    )
+                }
             }
+            if (c.usesPad) PadNote()
             FieldLabel(stringResource(R.string.game_sprint))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(
@@ -607,7 +610,7 @@ private fun ColumnScope.ControlPanel(ed: LayoutEditor, c: GameControl, onPick: (
                     onClick = { ed.update(c.id) { (it as GameStick).copy(sprint = null) } },
                     label = { Text(stringResource(R.string.game_sprint_none)) },
                 )
-                GameStick.SPRINT_KEYS.forEach { k ->
+                c.sprintKeys.forEach { k ->
                     FilterChip(
                         selected = c.sprint == k,
                         onClick = { ed.update(c.id) { (it as GameStick).copy(sprint = k) } },
@@ -650,6 +653,32 @@ private fun ColumnScope.ControlPanel(ed: LayoutEditor, c: GameControl, onPick: (
             },
         )
     }
+}
+
+/** 摇杆的几种：按哪几个键（手柄的摇杆不按键）、手柄的哪个摇杆、显示的名字（null 用 [stickKindTitle]） */
+private val StickKinds: List<Triple<List<String>, PadStick?, String?>> = listOf(
+    Triple(GameBind.WASD, null, "W A S D"),
+    Triple(GameBind.ARROWS, null, "↑ ← ↓ →"),
+    Triple(GameBind.DPAD, null, null),
+    Triple(GameBind.WASD, PadStick.LEFT, null),
+    Triple(GameBind.WASD, PadStick.RIGHT, null),
+)
+
+private fun stickKindTitle(analog: PadStick?): Int = when (analog) {
+    PadStick.LEFT -> R.string.game_pad_left_stick
+    PadStick.RIGHT -> R.string.game_pad_right_stick
+    null -> R.string.game_pad_dpad
+}
+
+/** 手柄的按钮、摇杆：说一声它们发给对方电脑上的虚拟手柄，对方要能接手柄 */
+@Composable
+private fun PadNote() {
+    Text(
+        stringResource(R.string.game_pad_note),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 6.dp, end = 8.dp),
+    )
 }
 
 /** 转视角灵敏度的滑块按对数走：0.25× … 1× … 4×，1× 在正中间 */
@@ -697,19 +726,24 @@ private fun ColumnScope.LayoutPanel(ed: LayoutEditor) {
 
 /**
  * 选键：平时点一个键就选好了；打开"组合键"之后可以按顺序点最多 3 个（一起按下，例如 Ctrl+1），再点"确定"。
- * [onStick] 不为 null 时（添加）最上面还有摇杆
+ * [onStick] 不为 null 时（添加）最上面还有摇杆（按哪几个键、手柄的哪个摇杆）；最下面是画面上的手柄的按钮。
+ * 选快捷键时 [keyboardOnly]：只列键盘上的键、一直是组合键（最多 [maxKeys] 个）；[macKeys] 控制 Mac 时 Win / Alt 写成 ⌘ / ⌥
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun KeyPicker(
+internal fun KeyPicker(
     initial: List<String>,
-    onStick: ((List<String>) -> Unit)?,
+    onStick: ((keys: List<String>, analog: PadStick?) -> Unit)?,
     onPick: (List<String>) -> Unit,
     onDismiss: () -> Unit,
+    keyboardOnly: Boolean = false,
+    macKeys: Boolean = false,
+    maxKeys: Int = GameBind.MAX_BINDS,
 ) {
     val text = strings()
-    var combo by remember { mutableStateOf(initial.size > 1) }
-    val chosen = remember { mutableStateListOf<String>().apply { if (initial.size > 1) addAll(initial) } }
+    fun keyName(code: String) = keyLabel(code, macKeys, text)
+    var combo by remember { mutableStateOf(keyboardOnly || initial.size > 1) }
+    val chosen = remember { mutableStateListOf<String>().apply { if (keyboardOnly || initial.size > 1) addAll(initial) } }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -727,7 +761,7 @@ private fun KeyPicker(
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.weight(1f),
                 )
-                FilterChip(
+                if (!keyboardOnly) FilterChip(
                     selected = combo,
                     onClick = {
                         combo = !combo
@@ -738,13 +772,13 @@ private fun KeyPicker(
             }
             if (combo) {
                 Text(
-                    stringResource(R.string.game_pick_combo_desc, GameBind.MAX_BINDS),
+                    stringResource(R.string.game_pick_combo_desc, maxKeys),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        if (chosen.isEmpty()) "—" else GameKeys.label(chosen, text),
+                        if (chosen.isEmpty()) "—" else chosen.joinToString("+") { keyName(it) },
                         style = MaterialTheme.typography.titleLarge,
                         modifier = Modifier.weight(1f),
                     )
@@ -754,25 +788,28 @@ private fun KeyPicker(
             }
             if (onStick != null && !combo) {
                 GroupTitle(stringResource(R.string.game_stick))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    KeyCap(stringResource(R.string.game_stick) + " · WASD") { onStick(GameBind.WASD) }
-                    KeyCap(stringResource(R.string.game_stick) + " · ↑←↓→") { onStick(GameBind.ARROWS) }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    KeyCap(stringResource(R.string.game_stick) + " · WASD") { onStick(GameBind.WASD, null) }
+                    KeyCap(stringResource(R.string.game_stick) + " · ↑←↓→") { onStick(GameBind.ARROWS, null) }
+                    KeyCap(stringResource(R.string.game_pad_dpad)) { onStick(GameBind.DPAD, null) }
+                    KeyCap(stringResource(R.string.game_pad_left_stick)) { onStick(GameBind.WASD, PadStick.LEFT) }
+                    KeyCap(stringResource(R.string.game_pad_right_stick)) { onStick(GameBind.WASD, PadStick.RIGHT) }
                 }
             }
-            GameKeys.groups.forEach { g ->
+            GameKeys.groups.filter { !keyboardOnly || it.tokens.all(SavedShortcut::isKey) }.forEach { g ->
                 GroupTitle(stringResource(g.title))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     g.tokens.forEach { t ->
                         val i = chosen.indexOf(t)
                         KeyCap(
-                            GameKeys.label(t, text),
+                            keyName(t),
                             selected = if (combo) i >= 0 else initial == listOf(t),
                             badge = if (combo && i >= 0) "${i + 1}" else null,
                         ) {
                             when {
                                 !combo -> onPick(listOf(t))
                                 i >= 0 -> chosen.removeAt(i)
-                                chosen.size < GameBind.MAX_BINDS -> chosen += t
+                                chosen.size < maxKeys -> chosen += t
                             }
                         }
                     }
@@ -780,6 +817,16 @@ private fun KeyPicker(
             }
         }
     }
+}
+
+/** 键名；控制 Mac 时 Win 键写成 ⌘、Alt 写成 ⌥（和键盘上方的特殊键一样） */
+internal fun keyLabel(code: String, mac: Boolean, text: (Int) -> String): String = when {
+    !mac -> GameKeys.label(code, text)
+    code == "MetaLeft" -> "⌘"
+    code == "MetaRight" -> "R-⌘"
+    code == "AltLeft" -> "⌥"
+    code == "AltRight" -> "R-⌥"
+    else -> GameKeys.label(code, text)
 }
 
 @Composable
@@ -843,6 +890,7 @@ fun GameTips(onDone: () -> Unit) {
                     R.string.game_tip_stick to R.string.game_tip_stick_desc,
                     R.string.game_tip_look to R.string.game_tip_look_desc,
                     R.string.game_tip_aim to R.string.game_tip_aim_desc,
+                    R.string.game_tip_pad to R.string.game_tip_pad_desc,
                 ).forEach { (g, a) ->
                     Row(Modifier.padding(horizontal = 24.dp, vertical = 6.dp)) {
                         Text(stringResource(g), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(130.dp))

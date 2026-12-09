@@ -234,6 +234,42 @@
     <string name="session_waiting_host_detail">对方重新上线后会自动连接</string>
     <string name="session_ended">连接已结束</string>
     <string name="session_active">正在连接 · 点按回到远程画面</string>
+
+    <!-- 远程终端（不传画面，见 TerminalSession / TerminalActivity） -->
+    <string name="terminal">终端</string>
+    <string name="terminal_open">打开终端（不传画面）</string>
+    <string name="terminal_connect_hint">终端：不传画面，在对方电脑上运行命令行程序（claude、codex、pi……）</string>
+    <string name="terminal_active">终端 · 点按回到终端</string>
+    <string name="terminal_opening">正在打开终端…</string>
+    <string name="terminal_exited">终端里的程序已退出</string>
+    <string name="terminal_exited_code">终端里的程序已退出（退出码 %1$d）</string>
+    <string name="terminal_failed">打不开终端</string>
+    <string name="terminal_restart">重新打开终端</string>
+    <string name="terminal_gap">……断开期间的输出太多，有一段没有留住……</string>
+    <string name="terminal_new_shell">（原来的终端已经不在了，这是一个新的终端）</string>
+    <string name="terminal_expired">原来的终端已经不在了（断开太久，或者对方重启过），正在打开一个新的……</string>
+    <string name="terminal_redrawn">（显示重新开始了，之前的输出不再显示）</string>
+    <string name="terminal_font_smaller">缩小字号</string>
+    <string name="terminal_font_larger">放大字号</string>
+    <string name="terminal_font_size">字号 %1$d</string>
+    <string name="terminal_copy">复制文字</string>
+    <string name="terminal_copy_hint">选中要复制的部分，或者全部复制</string>
+    <string name="terminal_copy_all">全部复制</string>
+    <string name="terminal_copy_empty">还没有可以复制的文字</string>
+    <string name="terminal_paste">粘贴</string>
+    <string name="terminal_bottom">回到最新的输出</string>
+    <string name="terminal_minimize">返回（终端保持打开）</string>
+    <string name="terminal_close">关闭终端</string>
+    <string name="terminal_close_title">关闭终端？</string>
+    <string name="terminal_close_text">“%1$s”上终端里正在运行的程序会随之结束。</string>
+    <string name="terminal_replace_title">关闭现在的终端？</string>
+    <string name="terminal_replace_text">同一时间只能开一个终端。“%1$s”上终端里正在运行的程序会随之结束。</string>
+    <string name="terminal_help">上下滑动看前面的输出，双指捏合改字号，长按复制文字。快捷键栏上的 Ctrl、Alt 对下一个键有效（点两下锁定）。断线后自动重连</string>
+    <string name="terminal_error_unavailable">对方开不了终端（%1$s）</string>
+    <string name="terminal_error_no_user">对方电脑上没有登录的用户（停在登录界面）：终端要以登录的用户的身份运行</string>
+    <string name="terminal_error_too_many">对方开的终端太多了，先关掉几个</string>
+    <string name="terminal_error_expired">要接回的终端已经不在了</string>
+    <string name="terminal_error_spawn_failed">启动 shell 失败：%1$s</string>
     <string name="disconnect_title">断开连接？</string>
     <string name="disconnect_text">断开与“%1$s”的连接。</string>
     <string name="latency_ms">延迟 %1$d ms</string>
@@ -281,6 +317,25 @@
     <string name="lock_on_disconnect">断开后自动锁屏</string>
     <string name="lock_on_disconnect_desc">断开这台电脑的连接时自动锁定对方屏幕</string>
 
+    <!-- 手柄：这台设备接着的手柄作为 Xbox 360 手柄插到对方电脑上 -->
+    <string name="gamepads">手柄</string>
+    <string name="gamepad_toggle">把手柄插到对方电脑上</string>
+    <string name="gamepad_ready">这里接着的每个手柄都会作为一个 Xbox 360 手柄插到对方电脑上，游戏可以让它震动</string>
+    <string name="gamepad_no_driver_windows">对方电脑要先装手柄驱动 usbip-win2：在那台电脑上重新运行 Airhand 的安装程序，选择安装它（也可以从 github.com/vadimgrn/usbip-win2/releases 下载），不用重启 Airhand</string>
+    <string name="gamepad_no_driver_linux">对方电脑既没有 uinput 也没有 vhci-hcd：在那台电脑上运行 sudo modprobe uinput</string>
+    <string name="gamepad_no_permission">对方电脑上的 Airhand 不能用 /dev/uinput：装上 Steam 的手柄规则（steam-devices），或者照 Airhand 文档加一条 udev 规则</string>
+    <string name="gamepad_failed">对方电脑没能插上虚拟手柄（%1$s），再用手柄时会重试</string>
+    <string name="gamepad_unsupported">对方电脑不能接手柄</string>
+    <string name="gamepad_unsupported_mac">对方是 Mac：macOS 不允许插虚拟手柄</string>
+    <string name="gamepad_none">在这台设备接着的手柄上按一下按键就开始用它</string>
+    <string name="gamepad_item">%1$d. %2$s</string>
+    <string name="gamepad_no_rumble">%1$d. %2$s（不能震动）</string>
+    <string name="gamepad_refused">手柄没有发给对方：%1$s</string>
+    <string name="gamepad_tv_hint">在手柄上同时按 Select 和 Start 打开这个菜单</string>
+    <string name="gamepad_screen">屏幕上的手柄（游戏按键）</string>
+    <string name="gamepad_screen_off">屏幕上的手柄没有发给对方：菜单里的“手柄”关着</string>
+    <string name="gamepad_screen_unknown">屏幕上的手柄没有发给对方：对方电脑上的 Airhand 版本太旧，不能接手柄，在那台电脑上更新一下</string>
+
     <!-- 游戏按键：控制电脑时叠在画面上的按钮和摇杆 -->
     <string name="menu_game">游戏按键</string>
     <string name="game_show">在画面上显示</string>
@@ -303,6 +358,8 @@
     <string name="game_tpl_skills_desc">Q W E R、D F、物品 1–4、B、空格；点画面就是点击</string>
     <string name="game_tpl_arrows">方向键（横版 / 模拟器）</string>
     <string name="game_tpl_arrows_desc">方向键摇杆、Z X C、空格、回车、Esc</string>
+    <string name="game_tpl_gamepad">手柄（Xbox）</string>
+    <string name="game_tpl_gamepad_desc">画面上的 Xbox 360 手柄：左右摇杆、方向键、A B X Y、LB RB LT RT、Back、Start；对方电脑要能接手柄</string>
     <string name="game_tpl_blank">空白</string>
     <string name="game_tpl_blank_desc">自己添加按钮</string>
     <string name="game_add">添加</string>
@@ -331,6 +388,10 @@
     <string name="game_sprint_none">不加</string>
     <string name="game_floating">从按下的地方开始</string>
     <string name="game_floating_desc">拇指不用正好落在摇杆中间</string>
+    <string name="game_pad_dpad">手柄方向键</string>
+    <string name="game_pad_left_stick">手柄左摇杆</string>
+    <string name="game_pad_right_stick">手柄右摇杆</string>
+    <string name="game_pad_note">手柄的按钮、摇杆发给对方电脑上的虚拟 Xbox 360 手柄（和这里接着的手柄一样），对方要能接手柄（Windows 要装 usbip-win2）</string>
     <string name="game_opacity">不透明度</string>
     <string name="game_look_speed">转视角灵敏度</string>
     <string name="game_look_speed_desc">空白处拖动、能转视角的按钮都按这个</string>
@@ -348,6 +409,7 @@
     <string name="game_group_nav">方向和编辑</string>
     <string name="game_group_symbols">符号</string>
     <string name="game_group_numpad">小键盘</string>
+    <string name="game_group_pad">手柄（Xbox）</string>
     <string name="game_mouse_left">左键</string>
     <string name="game_mouse_right">右键</string>
     <string name="game_mouse_middle">中键</string>
@@ -364,9 +426,18 @@
     <string name="game_tip_look_desc">游戏隐藏了光标时转视角，否则照常操作</string>
     <string name="game_tip_aim">按住开火键拖动</string>
     <string name="game_tip_aim_desc">一边开火一边瞄准</string>
+    <string name="game_tip_pad">手柄按钮</string>
+    <string name="game_tip_pad_desc">A B X Y、摇杆、方向键：画面上的 Xbox 手柄，插在对方电脑上</string>
     <string name="game_tip_edit">菜单 → 游戏按键 → 编辑布局：拖动摆放、换按键、调大小，也可以自己添加。</string>
 
     <!-- 快捷键 -->
+    <string name="shortcut_add">添加快捷键</string>
+    <string name="shortcut_edit">编辑</string>
+    <string name="shortcut_name">名称</string>
+    <string name="shortcut_pick">选择按键</string>
+    <string name="shortcut_move_up">上移</string>
+    <string name="shortcut_move_down">下移</string>
+    <string name="shortcut_done">完成</string>
     <string name="combo_ctrl_alt_del">Ctrl + Alt + Del</string>
     <string name="combo_alt_tab">Alt + Tab 切换窗口</string>
     <string name="combo_win">Win 开始菜单</string>
@@ -467,6 +538,7 @@
     <string name="problem_pairing_unavailable">对方暂停了配对（有人多次输错配对码）：请对方换一个配对码</string>
     <string name="problem_peer_incompatible_update_app">与对方设备的版本不兼容：对方较新，请更新这台手机上的 Airhand</string>
     <string name="problem_peer_incompatible_update_peer">与对方设备的版本不兼容：对方较旧，请对方更新 Airhand</string>
+    <string name="problem_terminal_unavailable">对方设备不支持远程终端（例如手机），或者对方版本过旧</string>
     <string name="problem_host_ended">对方结束了会话</string>
     <string name="problem_host_unresponsive">对方无响应</string>
     <string name="problem_kicked">对方断开了你的连接</string>

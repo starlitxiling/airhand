@@ -3,11 +3,12 @@
 //! * 只关心最新值的画质设置不排队：它占一个槽位，只留最新的一个，写任务**先发它**，再按顺序发排着队的
 //!   输入和其它命令。Ping、画面确认不在这里：它们是控制数据报（见 `super::session::Feedback`），不排在输入后面；
 //! * 连续的绝对移动只留最后一个，连续的相对移动加起来；移动只和紧挨着的移动合并，
-//!   不会越过点击、按键（松开按键不会被合并掉）；
+//!   不会越过点击、按键（松开按键不会被合并掉）。手柄也一样：同一个手柄连续几个按钮没变的状态只留最后一个；
 //! * 排着的输入太旧了（网络卡了一阵子，[`INPUT_MAX_AGE`]），或者队列满了：丢掉排着的输入、
 //!   补发一个"释放所有按键"（丢掉的里面可能有松开按键），会话照常继续——不在网络恢复时把一串过时的远程操作补发出去，
 //!   也不因为网络卡了一下就断开重连。真正失联由会话的超时处理。
 //!   丢掉输入之后还是放不下（例如排满了不能丢的命令）才算会话失败（[`Sender::failed`]）。
+//!   手柄不一样：它的状态只在变了的时候发，按着不动的被放回原位之后就没人再告诉被控端了，所以另外记着、补上（见 [`Pads`]）。
 //!
 //! 这里只管得了还在队列里的输入：断网时往 QUIC 里写不会阻塞，写出去的输入进了 QUIC 的发送缓冲，
 //! 网络恢复后照样发出去。所以输入还带着排进队列的时刻（[`ControllerMsg::Input`] 的 `t`），
@@ -18,12 +19,12 @@ use crate::queue::{Item, Limit, Mail, Mailbox};
 use crate::transport::Frames;
 use airhand_proto::{
     framing,
-    session::{ControllerMsg, INPUT_MAX_AGE, InputEvent},
+    session::{ControllerMsg, INPUT_MAX_AGE, InputEvent, MAX_GAMEPADS},
 };
 use bytes::Bytes;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::warn;
 
 const LIMIT: Limit = Limit {
@@ -40,6 +41,8 @@ enum Kind {
     Move,
     /// 只有相对移动：加起来
     Delta,
+    /// 只有第几个手柄、按着哪些按钮的状态：按钮一样的只留最后一个（只是摇杆、扳机动了）
+    Pad(u8, u16),
     /// 不是输入的命令（切换显示器、请求关键帧、剪贴板……）：不会过时，不丢
     Command,
 }
@@ -58,6 +61,80 @@ struct Meta {
     at: Instant,
     /// 输入里的 `t`（合并相对移动时用最早的那一个）
     t: u64,
+    /// 这条输入拔掉了哪几个手柄（第 `i` 位是第 `i` 个）：丢掉它时要另外告诉被控端（见 [`drop_input`]）
+    removed: u8,
+}
+
+/// 按着的手柄隔这么久再告诉被控端一次（见 [`Pads`]）：网络卡过之后，最多这么久被控端就又知道它按着了
+pub(super) const PAD_REFRESH: Duration = Duration::from_millis(500);
+
+/// 界面最近说的每个手柄现在的样子（`InputEvent::Gamepad`；没有、拔掉了的是 `None`）。
+///
+/// 手柄的状态只在变了的时候发。被控端把手柄放回原位之后——这里丢掉了排着的输入，或者被控端丢掉了晚到的输入，
+/// 两种都换成了"释放所有按键"——按着不动的扳机、按钮、推到头的摇杆就再也没人告诉它了（赛车游戏的油门）。所以：
+///
+/// * 这里丢掉输入时，补的"释放所有按键"后面跟着丢掉的"拔掉了"和每个手柄现在的样子（[`drop_input`]），一条消息；
+/// * 被控端丢掉的这里不知道：不在原位的手柄每 [`PAD_REFRESH`] 再说一次（[`Sender::refresh_pads`]）。
+///   在原位的不说：被控端放回原位本来就是原位；同一个控制端的另一个会话连着同一台被控端、正在用这几个手柄时
+///   （被控端的手柄按控制端算，几个会话共用），不在用的这个会话也不会每隔一会儿把它们拉回原位——界面不再把手柄交给
+///   一个会话之前，先让它把手柄放回原位（控制台的 `GamepadHub.release`、手机上的 `Gamepads`）。
+///
+/// 界面的"释放所有按键"同样把这里记着的放回原位（被控端也是这么做的），之后界面再说现在的样子。
+#[derive(Default)]
+struct Pads([Option<InputEvent>; MAX_GAMEPADS as usize]);
+
+impl Pads {
+    /// 界面发了这些输入
+    fn saw(&mut self, events: &[InputEvent]) {
+        for e in events {
+            match *e {
+                InputEvent::Gamepad { pad, .. } if pad < MAX_GAMEPADS => {
+                    self.0[pad as usize] = Some(e.clone());
+                }
+                InputEvent::GamepadRemoved { pad } if pad < MAX_GAMEPADS => {
+                    self.0[pad as usize] = None
+                }
+                InputEvent::ReleaseAll => {
+                    for (pad, s) in (0..).zip(&mut self.0) {
+                        if s.is_some() {
+                            *s = Some(at_rest(pad));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 不在原位的手柄（[`Sender::refresh_pads`] 再说一次的）
+    fn held(&self) -> impl Iterator<Item = &InputEvent> {
+        self.0
+            .iter()
+            .zip(0..)
+            .filter_map(|(s, pad)| s.as_ref().filter(|s| **s != at_rest(pad)))
+    }
+}
+
+/// 第 `pad` 个手柄在原位：什么也没按，摇杆在正中
+fn at_rest(pad: u8) -> InputEvent {
+    InputEvent::Gamepad {
+        pad,
+        buttons: 0,
+        left_trigger: 0,
+        right_trigger: 0,
+        left_x: 0,
+        left_y: 0,
+        right_x: 0,
+        right_y: 0,
+    }
+}
+
+/// 这批输入拔掉了哪几个手柄（[`Meta::removed`]）
+fn removed_pads(events: &[InputEvent]) -> u8 {
+    events.iter().fold(0, |r, e| match *e {
+        InputEvent::GamepadRemoved { pad } if pad < MAX_GAMEPADS => r | (1 << pad),
+        _ => r,
+    })
 }
 
 /// 只留最新值的槽位：画质设置
@@ -68,6 +145,9 @@ struct Shared {
     mail: Mailbox<Meta>,
     /// 排满了不能丢的命令：会话失败
     failed: AtomicBool,
+    /// 界面说的每个手柄现在的样子。排进 `mail` 时才记（拿着它的锁，[`Sender::queue`]），所以总是队列里最后说的；
+    /// 和 `mail` 一起锁时先锁 `mail`
+    pads: Mutex<Pads>,
 }
 
 #[derive(Clone)]
@@ -78,6 +158,7 @@ pub(super) fn channel() -> (Sender, Receiver) {
     let shared = Arc::new(Shared {
         mail: Mailbox::new(SLOTS),
         failed: AtomicBool::new(false),
+        pads: Mutex::default(),
     });
     (Sender(shared.clone()), Receiver(shared))
 }
@@ -104,13 +185,6 @@ pub(super) fn input(events: Vec<InputEvent>) -> ControllerMsg {
     }
 }
 
-fn release_msg(t: u64) -> ControllerMsg {
-    ControllerMsg::Input {
-        t,
-        events: vec![InputEvent::ReleaseAll],
-    }
-}
-
 fn delta_msg(t: u64, (dx, dy): (i32, i32)) -> ControllerMsg {
     ControllerMsg::Input {
         t,
@@ -118,13 +192,29 @@ fn delta_msg(t: u64, (dx, dy): (i32, i32)) -> ControllerMsg {
     }
 }
 
-/// 丢掉排着的输入，补一个"释放所有按键"排在最前面。返回丢掉了几条（没有可丢的就什么也不做）
-fn drop_input(m: &mut Mail<Meta>) -> usize {
+/// 丢掉排着的输入，补一个"释放所有按键"排在最前面。返回丢掉了几条（没有可丢的就什么也不做）。
+///
+/// 被控端释放所有按键时把手柄也放回原位，所以同一条消息里接着补上手柄（见 [`Pads`]）：先是丢掉的输入里拔掉的手柄
+/// （不说的话被控端会一直插着它），再是每个手柄现在的样子（之后又插上的手柄也在里面）。这条消息也是输入，
+/// 它也丢掉的话（网络还没好）下一条照样补上：拔掉的记在它的 [`Meta::removed`] 里
+fn drop_input(m: &mut Mail<Meta>, pads: &Mutex<Pads>) -> usize {
+    let removed = m
+        .items()
+        .filter(|i| i.meta.kind.is_input())
+        .fold(0, |r, i| r | i.meta.removed);
     let dropped = m.retain(|i| !i.meta.kind.is_input());
     if dropped > 0 {
+        let mut events = vec![InputEvent::ReleaseAll];
+        events.extend(
+            (0..MAX_GAMEPADS)
+                .filter(|pad| removed & (1 << pad) != 0)
+                .map(|pad| InputEvent::GamepadRemoved { pad }),
+        );
+        events.extend(pads.lock().unwrap().0.iter().flatten().cloned());
         // 现在的时刻：被控端不会把它当成过时的输入
         let t = now_us();
-        let release = encode(&release_msg(t)).expect("ReleaseAll always encodes");
+        let release = encode(&ControllerMsg::Input { t, events })
+            .expect("releasing keys and at most every gamepad fits the control lane");
         m.push_front(
             release,
             Meta {
@@ -132,6 +222,7 @@ fn drop_input(m: &mut Mail<Meta>) -> usize {
                 delta: (0, 0),
                 at: Instant::now(),
                 t,
+                removed,
             },
         );
     }
@@ -209,36 +300,78 @@ impl Sender {
         self.0.failed.load(Ordering::Relaxed)
     }
 
+    /// 不在原位的手柄再告诉被控端一次（见 [`Pads`]）。会话每 [`PAD_REFRESH`] 调用一次。
+    /// 一个手柄一条：和排着的、同一个手柄按钮一样的状态合并，网络卡着的时候不会越积越多。
+    ///
+    /// 读记着的样子和排进队列在同一把锁里：记着的总是队列里最后说的（[`Sender::queue`] 排进去时才记），
+    /// 这里排的就是最新的。分开的话，界面刚松开的扳机可能排在这里读到的"按着"前面，被控端就一直按着了
+    /// （松开的手柄不会再说）
+    pub fn refresh_pads(&self) -> Result<(), Problem> {
+        let mail = &self.0.mail;
+        let mut m = mail.lock();
+        let held: Vec<InputEvent> = self.0.pads.lock().unwrap().held().cloned().collect();
+        let mut result = Ok(());
+        for e in held {
+            let msg = input(vec![e]);
+            result = encode(&msg).and_then(|bytes| self.queue(&mut m, &msg, bytes));
+            if result.is_err() {
+                break;
+            }
+        }
+        drop(m);
+        mail.wake();
+        result
+    }
+
     fn send_one(&self, msg: ControllerMsg) -> Result<(), Problem> {
-        let slot = matches!(msg, ControllerMsg::Settings(_)).then_some(SETTINGS);
-        let (kind, delta, t) = match &msg {
+        // 编码不拿着锁
+        let bytes = encode(&msg)?;
+        let mail = &self.0.mail;
+        let mut m = mail.lock();
+        let result = self.queue(&mut m, &msg, bytes);
+        drop(m);
+        mail.wake();
+        result
+    }
+
+    /// 把编好的 `msg` 排进队列（拿着队列的锁）。界面说的手柄的样子在这时记下（[`Pads`]）：和队列里的先后一致
+    fn queue(
+        &self,
+        m: &mut Mail<Meta>,
+        msg: &ControllerMsg,
+        mut bytes: Bytes,
+    ) -> Result<(), Problem> {
+        if m.closed {
+            return Err(Problem::SessionEnded);
+        }
+        if matches!(msg, ControllerMsg::Settings(_)) {
+            m.set(SETTINGS, bytes);
+            return Ok(());
+        }
+        let (kind, delta, t) = match msg {
             ControllerMsg::Input { t, events } => match events[..] {
                 [InputEvent::MouseMove { .. }] => (Kind::Move, (0, 0), *t),
                 [InputEvent::MouseDelta { dx, dy }] => (Kind::Delta, (dx, dy), *t),
+                [InputEvent::Gamepad { pad, buttons, .. }] => (Kind::Pad(pad, buttons), (0, 0), *t),
                 _ => (Kind::Input, (0, 0), *t),
             },
             _ => (Kind::Command, (0, 0), 0),
         };
-        let mut bytes = encode(&msg)?;
-        let mail = &self.0.mail;
-        let mut m = mail.lock();
-        if m.closed {
-            return Err(Problem::SessionEnded);
-        }
-        if let Some(slot) = slot {
-            m.set(slot, bytes);
-            drop(m);
-            mail.wake();
-            return Ok(());
-        }
+        let removed = match msg {
+            ControllerMsg::Input { events, .. } => removed_pads(events),
+            _ => 0,
+        };
         let mut meta = Meta {
             kind,
             delta,
             at: Instant::now(),
             t,
+            removed,
         };
-        // 移动只和紧挨着的移动合并（队尾只会是输入或命令，确认这类状态不在队列里）
-        if matches!(kind, Kind::Move | Kind::Delta) && m.back().is_some_and(|i| i.meta.kind == kind)
+        // 移动只和紧挨着的移动合并（队尾只会是输入或命令，确认这类状态不在队列里）；手柄只和紧挨着的、
+        // 同一个手柄按钮一样的状态合并
+        if matches!(kind, Kind::Move | Kind::Delta | Kind::Pad(..))
+            && m.back().is_some_and(|i| i.meta.kind == kind)
         {
             let old = m.pop_back().expect("checked above").meta;
             if kind == Kind::Delta {
@@ -254,7 +387,7 @@ impl Sender {
         }
         if m.full(LIMIT, bytes.len()) {
             // 网络卡住了：排着的输入已经没有意义，丢掉它们再放这一条
-            let dropped = drop_input(&mut m);
+            let dropped = drop_input(m, &self.0.pads);
             warn!(
                 dropped,
                 "controller command queue full, dropped the queued input"
@@ -262,8 +395,6 @@ impl Sender {
             if m.full(LIMIT, bytes.len()) {
                 self.0.failed.store(true, Ordering::Relaxed);
                 m.close();
-                drop(m);
-                mail.wake();
                 return Err(Problem::failed("controller command queue overflow"));
             }
         }
@@ -272,8 +403,9 @@ impl Sender {
             before: None,
             meta,
         });
-        drop(m);
-        mail.wake();
+        if let ControllerMsg::Input { events, .. } = msg {
+            self.0.pads.lock().unwrap().saw(events);
+        }
         Ok(())
     }
 }
@@ -289,7 +421,7 @@ impl Receiver {
                     .find(|i| i.meta.kind.is_input())
                     .is_some_and(|i| i.meta.at.elapsed() > INPUT_MAX_AGE)
                 {
-                    let dropped = drop_input(m);
+                    let dropped = drop_input(m, &self.0.pads);
                     warn!(
                         dropped,
                         "dropped stale input queued for more than {INPUT_MAX_AGE:?}"
@@ -517,6 +649,161 @@ mod tests {
         assert_eq!(queued(&tx).len(), 5);
     }
 
+    /// 手柄：网络慢、排着的时候，只有摇杆、扳机变了的状态只留最新的；按钮变了的、别的手柄的不合并
+    #[test]
+    fn gamepad_states_coalesce_until_a_button_changes() {
+        let (tx, _rx) = channel();
+        let pad = |pad, buttons, left_x| {
+            input(vec![InputEvent::Gamepad {
+                pad,
+                buttons,
+                left_trigger: 0,
+                right_trigger: 0,
+                left_x,
+                left_y: 0,
+                right_x: 0,
+                right_y: 0,
+            }])
+        };
+        for x in 0..100 {
+            tx.send(pad(0, 0, x)).unwrap();
+        }
+        tx.send(pad(0, 0x1000, 100)).unwrap();
+        tx.send(pad(0, 0, 101)).unwrap();
+        tx.send(pad(1, 0, 102)).unwrap();
+        tx.send(pad(0, 0, 103)).unwrap();
+        let x = |m: &ControllerMsg| match events(m) {
+            [InputEvent::Gamepad { left_x, .. }] => *left_x,
+            other => panic!("{other:?}"),
+        };
+        let q = queued(&tx);
+        assert_eq!(
+            q.iter().map(x).collect::<Vec<_>>(),
+            [99, 100, 101, 102, 103]
+        );
+    }
+
+    fn gamepad(pad: u8, buttons: u16, left_x: i16) -> InputEvent {
+        InputEvent::Gamepad {
+            pad,
+            buttons,
+            left_trigger: 0,
+            right_trigger: 0,
+            left_x,
+            left_y: 0,
+            right_x: 0,
+            right_y: 0,
+        }
+    }
+
+    /// 丢掉排着的输入时，补的"释放所有按键"后面跟着丢掉的"拔掉了"和每个手柄现在的样子：被控端放回原位之后，
+    /// 按着不动的没人会再说。补的这条也丢掉的话下一条照样补上；界面让释放所有按键之后，补的是原位
+    #[tokio::test]
+    async fn dropping_input_restores_the_gamepads() {
+        let (tx, mut rx) = channel();
+        tx.send(input(vec![gamepad(0, 0x1000, 100)])).unwrap();
+        tx.send(input(vec![gamepad(1, 0, 0)])).unwrap();
+        tx.send(input(vec![gamepad(2, 0, 5)])).unwrap();
+        // 拔掉了、又插上一个：被控端要先拔掉旧的
+        tx.send(input(vec![InputEvent::GamepadRemoved { pad: 2 }]))
+            .unwrap();
+        tx.send(input(vec![gamepad(2, 0x2000, 0)])).unwrap();
+        let restore = [
+            InputEvent::ReleaseAll,
+            InputEvent::GamepadRemoved { pad: 2 },
+            gamepad(0, 0x1000, 100),
+            gamepad(1, 0, 0),
+            gamepad(2, 0x2000, 0),
+        ];
+        assert_eq!(drop_input(&mut tx.0.mail.lock(), &tx.0.pads), 5);
+        assert_eq!(events(&queued(&tx)[0]), restore);
+        // 网络还没好，补的这条也丢掉了：下一条一样（拔掉的也在）
+        assert_eq!(drop_input(&mut tx.0.mail.lock(), &tx.0.pads), 1);
+        assert_eq!(events(&queued(&tx)[0]), restore);
+        assert_eq!(events(&decode(&rx.recv().await.unwrap())), restore);
+
+        // 界面让释放所有按键：记着的都在原位（被控端也是），之后界面再说现在的样子
+        tx.send(input(vec![InputEvent::ReleaseAll])).unwrap();
+        drop_input(&mut tx.0.mail.lock(), &tx.0.pads);
+        assert_eq!(
+            events(&queued(&tx)[0]),
+            [
+                InputEvent::ReleaseAll,
+                gamepad(0, 0, 0),
+                gamepad(1, 0, 0),
+                gamepad(2, 0, 0)
+            ]
+        );
+        // 没有手柄的会话：和以前一样只有"释放所有按键"
+        let (tx, _rx) = channel();
+        tx.send(input(vec![InputEvent::Key {
+            code: "KeyA".into(),
+            down: true,
+        }]))
+        .unwrap();
+        drop_input(&mut tx.0.mail.lock(), &tx.0.pads);
+        assert!(is_release(&queued(&tx)[0]));
+    }
+
+    /// 不在原位的手柄每隔一会儿再说一次（被控端丢掉了晚到的输入、把它们放回了原位的话，这样就又按上了），
+    /// 和排着的同一个手柄的状态合并；在原位的、拔掉了的、界面让释放所有按键之后的不说
+    #[test]
+    fn held_gamepads_are_refreshed() {
+        let (tx, _rx) = channel();
+        tx.send(input(vec![gamepad(0, 0x1000, 0), gamepad(1, 0, 0)]))
+            .unwrap();
+        tx.refresh_pads().unwrap();
+        let q = queued(&tx);
+        assert_eq!(q.len(), 2);
+        assert_eq!(events(&q[1]), [gamepad(0, 0x1000, 0)]);
+        tx.refresh_pads().unwrap();
+        assert_eq!(queued(&tx).len(), 2, "merged with the queued state");
+        tx.send(input(vec![InputEvent::ReleaseAll])).unwrap();
+        tx.refresh_pads().unwrap();
+        assert_eq!(queued(&tx).len(), 3, "at rest after releasing all");
+        tx.send(input(vec![gamepad(1, 0, -300)])).unwrap();
+        tx.refresh_pads().unwrap();
+        let q = queued(&tx);
+        assert_eq!(q.len(), 4);
+        assert_eq!(events(&q[3]), [gamepad(1, 0, -300)]);
+        // 松开了：最后排着的是原位，这里不会再把它推回去
+        tx.send(input(vec![gamepad(1, 0, 0)])).unwrap();
+        tx.refresh_pads().unwrap();
+        assert_eq!(events(queued(&tx).last().unwrap()), [gamepad(1, 0, 0)]);
+        tx.send(input(vec![InputEvent::GamepadRemoved { pad: 1 }]))
+            .unwrap();
+        let n = queued(&tx).len();
+        tx.refresh_pads().unwrap();
+        assert_eq!(queued(&tx).len(), n, "unplugged");
+    }
+
+    /// 界面松开手柄的同时会话在补发按着的：补发的不会排到松开后面（不然被控端就一直按着了，松开的不会再说）
+    #[test]
+    fn refreshing_never_overtakes_a_release() {
+        for _ in 0..20 {
+            let (tx, _rx) = channel();
+            let refresher = tx.clone();
+            let done = Arc::new(AtomicBool::new(false));
+            let stop = done.clone();
+            let t = std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    refresher.refresh_pads().unwrap();
+                }
+            });
+            for x in 0..200 {
+                tx.send(input(vec![gamepad(0, 0x1000, x)])).unwrap();
+                tx.send(input(vec![gamepad(0, 0, 0)])).unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            t.join().unwrap();
+            let last = queued(&tx)
+                .iter()
+                .flat_map(|m| events(m).to_vec())
+                .rfind(|e| matches!(e, InputEvent::Gamepad { pad: 0, .. }));
+            assert_eq!(last, Some(gamepad(0, 0, 0)));
+        }
+    }
+
     /// 输入过时了：丢掉排着的输入、补一个"释放所有按键"，其它命令照发，会话继续
     #[tokio::test]
     async fn stale_input_is_dropped_and_keys_released() {
@@ -563,7 +850,7 @@ mod tests {
             [ControllerMsg::Input { t: 100, events }] if events[..] == [InputEvent::MouseDelta { dx: 3, dy: 0 }]
         ));
         let before = now_us();
-        assert_eq!(drop_input(&mut tx.0.mail.lock()), 1);
+        assert_eq!(drop_input(&mut tx.0.mail.lock(), &tx.0.pads), 1);
         let q = queued(&tx);
         assert!(is_release(&q[0]));
         assert!(matches!(q[0], ControllerMsg::Input { t, .. } if t >= before));

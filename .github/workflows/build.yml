@@ -284,6 +284,19 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install frontend dependencies for mobile terminal assets
+        working-directory: client
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund --omit=dev --ignore-scripts
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 

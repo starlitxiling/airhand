@@ -93,6 +93,13 @@ data class Settings(
      * 做被控端和做控制端用同一个；配对过的电脑靠它认出本机。空字符串表示还没有（见 [SettingsStore.identity]）
      */
     val identity: String = "",
+    /** 远程终端的字号（终端页面的 CSS 像素，[TERMINAL_FONT_MIN]..[TERMINAL_FONT_MAX]）：双指缩放、菜单里改，所有终端共用 */
+    val terminalFont: Int = TERMINAL_FONT_DEFAULT,
+    /**
+     * 首页输满控制码（、粘贴控制码）时开终端而不是远程画面：跟着最近一次点的是"终端"还是"连接"
+     * （和桌面控制台按回车接着最近一次的连法一样）
+     */
+    val preferTerminal: Boolean = false,
 ) {
     /** 为现在的服务器记下的指纹（换了服务器就不算） */
     val learnedFp: String? get() = trustedFp.takeIf { it.isNotBlank() && trustedServer.trim() == server.trim() }
@@ -117,8 +124,15 @@ data class Settings(
         .put("localCursor", localCursor)
         .put("tipsSeen", JSONArray(tipsSeen.toList()))
         .put("identity", identity)
+        .put("terminalFont", terminalFont)
+        .put("preferTerminal", preferTerminal)
 
     companion object {
+        /** 远程终端的字号（和终端页面 client/mobile-terminal/terminal.js 的 FONT_MIN / FONT_MAX 一样） */
+        const val TERMINAL_FONT_MIN = 8
+        const val TERMINAL_FONT_MAX = 28
+        const val TERMINAL_FONT_DEFAULT = 13
+
         fun parse(o: JSONObject): Settings {
             val d = Settings()
             val tips = o.optJSONArray("tipsSeen")
@@ -138,6 +152,9 @@ data class Settings(
                 localCursor = o.optBoolean("localCursor", d.localCursor),
                 tipsSeen = if (tips == null) emptySet() else (0 until tips.length()).map { tips.getString(it) }.toSet(),
                 identity = o.optString("identity", ""),
+                terminalFont = o.optInt("terminalFont", d.terminalFont)
+                    .takeIf { it in TERMINAL_FONT_MIN..TERMINAL_FONT_MAX } ?: d.terminalFont,
+                preferTerminal = o.optBoolean("preferTerminal", d.preferTerminal),
             )
         }
     }

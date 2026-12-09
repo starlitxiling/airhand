@@ -8,8 +8,10 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   Backend,
+  HostState,
   KvmEdge,
   KvmEdgePoll,
+  LocalHost,
   NativeKeyEvent,
   PopoutFrames,
   SavedDevice,
@@ -18,6 +20,7 @@ import type {
 } from "../api";
 import { ConsoleLink } from "../console";
 import type { Lang } from "../i18n";
+import type { ThemePref } from "../theme";
 
 /** 把异步注册的监听变成同步返回的取消函数 */
 function unlistenLater(p: Promise<UnlistenFn>): () => void {
@@ -53,10 +56,18 @@ const popoutFrames: PopoutFrames = {
   close: (label) => invoke<void>("popout_close", { label }),
 };
 
+/** 本机的被控端（见 src-tauri/src/status.rs 的 HostView、lib.rs 的 Action）：状态由 Rust 维护，托盘菜单里的操作也会发 host-changed */
+const host: LocalHost = {
+  state: () => invoke<HostState>("host_state"),
+  onChanged: (cb) => unlistenLater(listen<HostState>("host-changed", (e) => cb(e.payload))),
+  run: (action) => invoke<void>("app_action", { action }),
+};
+
 class DesktopConsole extends ConsoleLink implements Backend {
   readonly kind = "desktop" as const;
   readonly frame = windowFrame();
   readonly popouts = popoutFrames;
+  readonly host = host;
 
   constructor() {
     super(() => invoke<string>("console_url"));
@@ -64,10 +75,6 @@ class DesktopConsole extends ConsoleLink implements Backend {
 
   localClipboardText() {
     return invoke<string>("clipboard_text");
-  }
-
-  switchToHost() {
-    return invoke<void>("switch_to_host");
   }
 
   loadDevices() {
@@ -86,9 +93,19 @@ class DesktopConsole extends ConsoleLink implements Backend {
     return invoke<void>("set_language", { lang });
   }
 
+  setTheme(theme: ThemePref) {
+    return invoke<void>("set_theme", { theme });
+  }
+
   onLangChanged(cb: (lang: Lang) => void) {
     return unlistenLater(listen<Lang>("lang-changed", (e) => cb(e.payload)));
   }
+
+  // 换成物理像素交给 Rust：各系统怎么移、移不了时报错，见 src-tauri/src/pointer.rs
+  readonly warpPointer = (x: number, y: number) => {
+    const dpr = devicePixelRatio || 1;
+    return invoke<void>("warp_pointer", { x: Math.round(x * dpr), y: Math.round(y * dpr) });
+  };
 
   // 不直接用 setFullscreen：无边框窗口全屏时还要停用拖动边缘改大小（见 src-tauri/src/fullscreen.rs）
   setWindowFullscreen(on: boolean) {

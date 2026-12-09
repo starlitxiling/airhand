@@ -1,5 +1,6 @@
 package app.airhand.android.ui.session
 
+import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -10,6 +11,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -38,9 +41,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.ArrowDownward
+import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Crop
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Sync
@@ -59,26 +65,32 @@ import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -92,6 +104,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -107,11 +120,14 @@ import app.airhand.android.controller.RemoteSession
 import app.airhand.android.controller.VideoDecoder
 import app.airhand.android.core.Code
 import app.airhand.android.core.Codec
+import app.airhand.android.core.GamepadSupport
 import app.airhand.android.core.HostMuteState
 import app.airhand.android.core.OsKind
 import app.airhand.android.core.Preset
 import app.airhand.android.core.PrivacyState
 import app.airhand.android.core.SystemAction
+import app.airhand.android.data.SavedShortcut
+import app.airhand.android.data.ShortcutDefaults
 import app.airhand.android.data.TouchMode
 import app.airhand.android.ui.ConfirmDialog
 import app.airhand.android.ui.Messages
@@ -119,6 +135,7 @@ import app.airhand.android.ui.OsAvatar
 import app.airhand.android.ui.phone.presetDesc
 import app.airhand.android.ui.phone.presetName
 import app.airhand.android.ui.theme.Brand
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 /** 手机上看到的操作方式：触控板 / 触屏（控制手机时"触屏"就是直通） */
@@ -179,6 +196,9 @@ fun PhoneSession(
 
     var mode by remember(os) { mutableStateOf(initialMode(settings.touchMode, os)) }
     var menu by remember { mutableStateOf(false) }
+    // 键盘换成了快捷键面板（控制电脑时）；关了键盘再打开是系统键盘
+    var shortcutsOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(keyboardOpen.value) { if (!keyboardOpen.value) shortcutsOpen = false }
     var page by remember { mutableStateOf(Page.MAIN) }
     var confirmExit by remember { mutableStateOf(false) }
     var dismissed by remember { mutableStateOf(setOf<String>()) }
@@ -211,36 +231,60 @@ fun PhoneSession(
         view.showCursor = gm == Gestures.Mode.TRACKPAD || gm == Gestures.Mode.TOUCH
     }
 
-    // 键盘：按钮 / 三指点击打开；用系统的返回收起时同步状态
+    // 键盘：按钮 / 三指点击打开；用系统的返回收起时同步状态。
+    // 控制电脑时特殊键那一排上有“快捷键”：把系统键盘换成快捷键面板，再点换回来
     val imeVisible = WindowInsets.isImeVisible
     var imeWasVisible by remember { mutableStateOf(false) }
-    LaunchedEffect(keyboardOpen.value) { if (keyboardOpen.value) view.showKeyboard() else view.hideKeyboard() }
+    val hasShortcuts = ShortcutDefaults.supports(os)
+    val shortcutPanel = hasShortcuts && keyboardOpen.value && shortcutsOpen
+    LaunchedEffect(keyboardOpen.value, shortcutPanel) {
+        if (keyboardOpen.value && !shortcutPanel) view.showKeyboard() else view.hideKeyboard()
+    }
     LaunchedEffect(imeVisible) {
-        if (imeWasVisible && !imeVisible) keyboardOpen.value = false
+        // 换成快捷键面板时系统键盘是我们收起来的，不算关键盘
+        if (imeWasVisible && !imeVisible && !shortcutPanel) keyboardOpen.value = false
         imeWasVisible = imeVisible
     }
+    // 特殊键那一排：控制电脑时键盘一打开就有（换成快捷键面板、接着实体键盘没弹出系统键盘时也在），控制手机时跟着系统键盘
+    val inputBar = if (hasShortcuts) keyboardOpen.value else imeVisible
 
     BackHandler(enabled = !menu && editor == null) { confirmExit = true }
+    // 系统键盘没弹出来（快捷键面板、实体键盘）时返回键关掉键盘；弹出来时返回键是系统键盘自己收
+    BackHandler(enabled = inputBar && !imeVisible && !menu && editor == null) { keyboardOpen.value = false }
 
     val imeBottom = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
-    val keysBar = if (imeVisible) 44.dp else 0.dp
+    val keyRow = if (landscape) 36.dp else 44.dp
+    // 快捷键面板和刚才的系统键盘一样高，换的时候画面不跳；这个方向上还没弹出过系统键盘时用个差不多的高度
+    var imeHeight by remember(landscape) { mutableStateOf(0.dp) }
+    LaunchedEffect(imeBottom) { if (imeVisible && imeBottom > imeHeight) imeHeight = imeBottom }
+    val panelHeight = if (imeHeight >= 120.dp) imeHeight else if (landscape) 180.dp else 260.dp
+    val keysBar = when {
+        shortcutPanel -> keyRow + panelHeight
+        inputBar -> keyRow
+        else -> 0.dp
+    }
+    // 特殊键下面是系统键盘；快捷键面板时它们在最下面
+    val barBottom = if (shortcutPanel) 0.dp else imeBottom
     val navActions = listOf(SystemAction.BACK, SystemAction.HOME, SystemAction.RECENTS).filter { it in actions }
-    val navBar = if (navActions.isNotEmpty() && settings.navKeys && !imeVisible) 48.dp else 0.dp
+    val navBar = if (navActions.isNotEmpty() && settings.navKeys && !inputBar) 48.dp else 0.dp
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             factory = { view },
             modifier = Modifier
                 .fillMaxSize()
-                .padding(bottom = imeBottom + keysBar + navBar),
+                .padding(bottom = barBottom + keysBar + navBar),
         )
 
         val covered = SessionStatus(session, big = false, onExit = onExit)
 
         // 游戏按键：连上了、没盖住、没开键盘（键盘会挡住）、没在编辑时才显示；收起、换方案都先松开按着的键
         val live = phase == RemoteSession.Phase.Live && video != null
-        val showGame = gameOn && live && !covered && !imeVisible && editor == null
+        val showGame = gameOn && live && !covered && !inputBar && editor == null
         LaunchedEffect(showGame, gameLayout) { view.setGame(if (showGame) gameLayout else null) }
+        // 画面上的手柄：只是收起时放回原位、不拔掉（游戏不会以为手柄断开了）；关掉游戏按键、换成没有手柄的方案时拔掉
+        val padLayout = gameOn && gameLayout?.usesPad == true
+        LaunchedEffect(padLayout) { if (!padLayout) view.screenPadGone() }
 
         // 被控端的提示（采集失败、不能操作……）和本机的问题
         val messages = notices.entries.filter { it.key !in dismissed }.map { it.key to Messages.notice(ctx, it.value, os) } +
@@ -270,26 +314,29 @@ fun PhoneSession(
         }
 
         // 组字中的文字（拼音等），显示在特殊键上方
-        if (imeVisible && kb.composing.isNotEmpty()) {
+        if (inputBar && kb.composing.isNotEmpty()) {
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = Color.Black.copy(alpha = 0.8f),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = imeBottom + keysBar + 8.dp),
+                    .padding(bottom = barBottom + keysBar + 8.dp),
             ) {
                 Text(kb.composing, color = Color.White, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp), fontSize = 18.sp)
             }
         }
 
-        if (imeVisible) {
+        if (inputBar) {
             KeysBar(
                 kb,
                 os,
+                compact = landscape,
+                shortcuts = shortcutPanel,
+                onShortcuts = if (hasShortcuts) ({ shortcutsOpen = !shortcutsOpen }) else null,
                 onHide = { keyboardOpen.value = false },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = imeBottom)
+                    .padding(bottom = barBottom)
                     .height(keysBar),
             )
         } else if (navBar > 0.dp) {
@@ -304,7 +351,7 @@ fun PhoneSession(
 
         if (!covered && editor == null) {
             MenuHandle(
-                bottomInset = imeBottom + keysBar + navBar,
+                bottomInset = barBottom + keysBar + navBar,
                 onClick = {
                     page = Page.MAIN
                     menu = true
@@ -611,9 +658,37 @@ private fun MainMenu(
 
     val canPrivacy = privacyState != null && privacyState != PrivacyState.UNSUPPORTED
     val canHostMute = hostMuteState != null && hostMuteState != HostMuteState.UNSUPPORTED
+    val gamepadState by session.gamepadState.collectAsState()
+    val gamepadDetail by session.gamepadDetail.collectAsState()
+    val gamepadEnabled by session.gamepadEnabled.collectAsState()
+    val localPads by session.localPads.collectAsState()
+    val canGamepad = gamepadState != null
     val isDesktop = os != OsKind.ANDROID
-    if (canHostMute || canPrivacy || isDesktop) {
+    val ctx = LocalContext.current
+    if (canHostMute || canPrivacy || isDesktop || canGamepad) {
         HorizontalDivider(Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+        gamepadState?.let { gs ->
+            SessionSwitchRow(
+                icon = Icons.Outlined.SportsEsports,
+                title = stringResource(R.string.gamepad_toggle),
+                subtitle = Messages.gamepadHint(ctx, gs, os, gamepadDetail),
+                subtitleError = gs != GamepadSupport.READY,
+                checked = gamepadEnabled,
+                onCheckedChange = { session.setGamepadEnabled(it) },
+            )
+            Text(
+                if (localPads.isEmpty()) {
+                    stringResource(R.string.gamepad_none)
+                } else {
+                    localPads.joinToString("\n") {
+                        ctx.getString(if (it.rumble) R.string.gamepad_item else R.string.gamepad_no_rumble, it.pad + 1, it.name)
+                    }
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 56.dp, end = 20.dp, bottom = 6.dp),
+            )
+        }
         if (canHostMute) {
             val hostMuteSubtitle = when (hostMuteState) {
                 HostMuteState.ON -> stringResource(R.string.host_mute_status_on)
@@ -773,50 +848,142 @@ private fun SubPage(title: String, onBack: () -> Unit, content: @Composable () -
     content()
 }
 
-private data class Combo(val label: Int, val codes: List<String>)
-
-private fun combos(os: OsKind): List<Combo> = when (os) {
-    OsKind.MAC -> listOf(
-        Combo(R.string.combo_cmd_tab, listOf("MetaLeft", "Tab")),
-        Combo(R.string.combo_spotlight, listOf("MetaLeft", "Space")),
-        Combo(R.string.combo_mission_control, listOf("ControlLeft", "ArrowUp")),
-        Combo(R.string.combo_cmd_w, listOf("MetaLeft", "KeyW")),
-        Combo(R.string.combo_cmd_q, listOf("MetaLeft", "KeyQ")),
-        Combo(R.string.combo_force_quit, listOf("MetaLeft", "AltLeft", "Escape")),
-        Combo(R.string.combo_lock_mac, listOf("ControlLeft", "MetaLeft", "KeyQ")),
-        Combo(R.string.combo_screenshot_mac, listOf("MetaLeft", "ShiftLeft", "Digit5")),
-        Combo(R.string.combo_copy_mac, listOf("MetaLeft", "KeyC")),
-        Combo(R.string.combo_paste_mac, listOf("MetaLeft", "KeyV")),
-        Combo(R.string.combo_undo_mac, listOf("MetaLeft", "KeyZ")),
-    )
-    else -> listOf(
-        Combo(R.string.combo_ctrl_alt_del, listOf("ControlLeft", "AltLeft", "Delete")),
-        Combo(R.string.combo_alt_tab, listOf("AltLeft", "Tab")),
-        Combo(R.string.combo_win, listOf("MetaLeft")),
-        Combo(R.string.combo_win_d, listOf("MetaLeft", "KeyD")),
-        Combo(R.string.combo_win_e, listOf("MetaLeft", "KeyE")),
-        Combo(R.string.combo_win_l, listOf("MetaLeft", "KeyL")),
-        Combo(R.string.combo_alt_f4, listOf("AltLeft", "F4")),
-        Combo(R.string.combo_task_manager, listOf("ControlLeft", "ShiftLeft", "Escape")),
-        Combo(R.string.combo_copy, listOf("ControlLeft", "KeyC")),
-        Combo(R.string.combo_paste, listOf("ControlLeft", "KeyV")),
-        Combo(R.string.combo_undo, listOf("ControlLeft", "KeyZ")),
-        Combo(R.string.combo_print_screen, listOf("PrintScreen")),
-    )
-}
-
+/**
+ * 快捷键（控制电脑时）：菜单里是一列，键盘的快捷键面板（[panel]）里是一格格的按钮，点了就发。
+ * 两处都能添加、编辑（点名字改名字和按键、上下移、删自己加的）；按被控端的系统分开存，两处看的是同一份（[ShortcutStore]）
+ */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Shortcuts(os: OsKind, onSend: (List<String>) -> Unit) {
-    combos(os).forEach { c ->
-        Text(
-            stringResource(c.label),
-            style = MaterialTheme.typography.bodyLarge,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { onSend(c.codes) }
-                .padding(horizontal = 24.dp, vertical = 14.dp),
+private fun Shortcuts(os: OsKind, onSend: (List<String>) -> Unit, panel: Boolean = false) {
+    if (!ShortcutDefaults.supports(os)) return
+    val store = AirhandApp.instance.shortcuts
+    val saved by store.flow.collectAsState()
+    val items = store.list(os, saved)
+    val context = LocalContext.current
+    val labels = remember(os) { ShortcutDefaults.forOs(os).associate { it.id to it.label } }
+    fun defaultName(item: SavedShortcut): String? = labels[item.id]?.let { context.getString(it) }
+    fun name(item: SavedShortcut): String = item.title ?: defaultName(item) ?: item.id
+    var editing by remember(os) { mutableStateOf(false) }
+    var selected by remember(os) { mutableStateOf<SavedShortcut?>(null) }
+    fun move(index: Int, by: Int) = store.save(os, items.toMutableList().apply { add(index + by, removeAt(index)) })
+
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = { selected = SavedShortcut.custom() }) { Text(stringResource(R.string.shortcut_add)) }
+        Spacer(Modifier.weight(1f))
+        TextButton(onClick = { editing = !editing }) {
+            Text(stringResource(if (editing) R.string.shortcut_done else R.string.shortcut_edit))
+        }
+    }
+    if (panel && !editing) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            items.forEach { item -> Key(name(item), compact = true, feedback = true) { onSend(item.codes) } }
+        }
+    } else items.forEachIndexed { index, item ->
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                name(item),
+                style = MaterialTheme.typography.bodyLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { if (editing) selected = item else onSend(item.codes) }
+                    .padding(horizontal = 8.dp, vertical = 12.dp),
+            )
+            if (editing) {
+                IconButton(onClick = { move(index, -1) }, enabled = index > 0) {
+                    Icon(Icons.Outlined.ArrowUpward, stringResource(R.string.shortcut_move_up))
+                }
+                IconButton(onClick = { move(index, 1) }, enabled = index < items.lastIndex) {
+                    Icon(Icons.Outlined.ArrowDownward, stringResource(R.string.shortcut_move_down))
+                }
+                if (item.custom) {
+                    IconButton(onClick = { store.save(os, items.filterNot { it.id == item.id }) }) {
+                        Icon(Icons.Outlined.Delete, stringResource(R.string.delete))
+                    }
+                } else {
+                    Spacer(Modifier.size(48.dp))
+                }
+            }
+        }
+    }
+    selected?.let { item ->
+        ShortcutDialog(
+            os,
+            item,
+            isNew = items.none { it.id == item.id },
+            defaultName = defaultName(item),
+            onDismiss = { selected = null },
+            onSave = { changed ->
+                store.save(os, if (items.any { it.id == changed.id }) items.map { if (it.id == changed.id) changed else it } else items + changed)
+                selected = null
+            },
         )
     }
+}
+
+/** 添加 / 编辑一个快捷键：名字和按键（选键时名字还空着就先填上按键）。名字和内置的一样时不存，换了语言跟着变 */
+@Composable
+private fun ShortcutDialog(
+    os: OsKind,
+    item: SavedShortcut,
+    isNew: Boolean,
+    defaultName: String?,
+    onDismiss: () -> Unit,
+    onSave: (SavedShortcut) -> Unit,
+) {
+    val context = LocalContext.current
+    val text: (Int) -> String = { context.getString(it) }
+    fun keysName(codes: List<String>) = codes.joinToString("+") { keyLabel(it, os == OsKind.MAC, text) }
+    var title by remember { mutableStateOf(item.title ?: defaultName.orEmpty()) }
+    var codes by remember { mutableStateOf(item.codes) }
+    var picking by remember { mutableStateOf(false) }
+    if (picking) {
+        KeyPicker(
+            initial = codes,
+            onStick = null,
+            onPick = {
+                codes = SavedShortcut.ordered(it)
+                if (title.isBlank()) title = keysName(codes)
+                picking = false
+            },
+            onDismiss = { picking = false },
+            keyboardOnly = true,
+            macKeys = os == OsKind.MAC,
+            maxKeys = SavedShortcut.MAX_KEYS,
+        )
+        return
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(if (isNew) R.string.shortcut_add else R.string.shortcut_edit)) },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text(stringResource(R.string.shortcut_name)) },
+                    singleLine = true,
+                )
+                TextButton(onClick = { picking = true }) {
+                    Text(if (codes.isEmpty()) stringResource(R.string.shortcut_pick) else keysName(codes))
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val name = title.trim()
+                    onSave(item.copy(title = name.takeUnless { it == defaultName }, codes = codes))
+                },
+                enabled = title.isNotBlank() && codes.isNotEmpty(),
+            ) { Text(stringResource(R.string.save)) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
 }
 
 /** 系统操作的名字 */
@@ -1049,68 +1216,111 @@ private fun GestureTips(mode: Gestures.Mode, onDone: () -> Unit) {
 
 // ───────────────────────────── 键盘上方的特殊键 / 手机导航键 ─────────────────────────────
 
+/**
+ * 键盘上方的特殊键。控制电脑时右边多一个“快捷键”（[onShortcuts]）：点了把系统键盘换成快捷键面板
+ * （[shortcuts]，在特殊键下面），这时它变成“键盘”，再点换回来
+ */
 @Composable
-private fun KeysBar(kb: KeyboardController, os: OsKind, onHide: () -> Unit, modifier: Modifier) {
+private fun KeysBar(
+    kb: KeyboardController,
+    os: OsKind,
+    compact: Boolean = false,
+    shortcuts: Boolean = false,
+    onShortcuts: (() -> Unit)? = null,
+    onHide: () -> Unit,
+    modifier: Modifier,
+) {
     val meta = if (os == OsKind.MAC) "⌘" else if (os == OsKind.ANDROID) "◯" else "Win"
-    Row(
-        modifier
-            .fillMaxWidth()
-            .background(Color(0xFF1B1F2B)),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Row(
-            Modifier
-                .weight(1f)
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Key("Esc") { kb.press("Escape") }
-            Key("Tab") { kb.press("Tab") }
-            ModKey("Ctrl", kb, KeyboardController.Mod.CTRL)
-            ModKey(if (os == OsKind.MAC) "⌥" else "Alt", kb, KeyboardController.Mod.ALT)
-            ModKey("⇧", kb, KeyboardController.Mod.SHIFT)
-            ModKey(meta, kb, KeyboardController.Mod.META)
-            Key("←") { kb.press("ArrowLeft") }
-            Key("↑") { kb.press("ArrowUp") }
-            Key("↓") { kb.press("ArrowDown") }
-            Key("→") { kb.press("ArrowRight") }
-            Key("Del") { kb.press("Delete") }
-            Key("Home") { kb.press("Home") }
-            Key("End") { kb.press("End") }
-            Key("PgUp") { kb.press("PageUp") }
-            Key("PgDn") { kb.press("PageDown") }
-            for (i in 1..12) Key("F$i") { kb.press("F$i") }
+    Column(modifier.fillMaxWidth().background(Color(0xFF1B1F2B))) {
+        Row(Modifier.height(if (compact) 36.dp else 44.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Key("Esc", compact) { kb.press("Escape") }
+                Key("Tab", compact) { kb.press("Tab") }
+                ModKey("Ctrl", kb, KeyboardController.Mod.CTRL, compact)
+                ModKey(if (os == OsKind.MAC) "⌥" else "Alt", kb, KeyboardController.Mod.ALT, compact)
+                ModKey("⇧", kb, KeyboardController.Mod.SHIFT, compact)
+                ModKey(meta, kb, KeyboardController.Mod.META, compact)
+                Key("←", compact) { kb.press("ArrowLeft") }
+                Key("↑", compact) { kb.press("ArrowUp") }
+                Key("↓", compact) { kb.press("ArrowDown") }
+                Key("→", compact) { kb.press("ArrowRight") }
+                Key("Del", compact) { kb.press("Delete") }
+                Key("Home", compact) { kb.press("Home") }
+                Key("End", compact) { kb.press("End") }
+                Key("PgUp", compact) { kb.press("PageUp") }
+                Key("PgDn", compact) { kb.press("PageDown") }
+                for (i in 1..12) Key("F$i", compact) { kb.press("F$i") }
+            }
+            if (onShortcuts != null) {
+                Key(stringResource(if (shortcuts) R.string.menu_keyboard else R.string.menu_shortcuts), compact, onClick = onShortcuts)
+            }
+            IconButton(onClick = onHide, modifier = Modifier.size(if (compact) 36.dp else 44.dp)) {
+                Icon(Icons.Outlined.KeyboardHide, stringResource(R.string.hide_keyboard), tint = Color.White)
+            }
         }
-        IconButton(onClick = onHide) { Icon(Icons.Outlined.KeyboardHide, stringResource(R.string.hide_keyboard), tint = Color.White) }
+        if (shortcuts) {
+            // 没套 Surface：面板里没写颜色的字和图标用白色（不然是黑色）
+            CompositionLocalProvider(LocalContentColor provides Color.White) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(bottom = 8.dp),
+                ) {
+                    Shortcuts(os, kb::chord, panel = true)
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun Key(label: String, onClick: () -> Unit) {
+private fun Key(label: String, compact: Boolean = false, feedback: Boolean = false, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    var flashSerial by remember { mutableIntStateOf(0) }
+    val view = LocalView.current
+    LaunchedEffect(flashSerial) {
+        if (flashSerial > 0) {
+            delay(220)
+            flashSerial = 0
+        }
+    }
+    val click = if (feedback) Modifier.clickable(interactionSource = interaction, indication = null) {
+        onClick()
+        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        flashSerial++
+    } else Modifier.clickable(onClick = onClick)
     Box(
         Modifier
-            .padding(horizontal = 2.dp, vertical = 4.dp)
-            .widthIn(min = 44.dp)
-            .height(36.dp)
+            .padding(horizontal = 2.dp, vertical = if (compact) 3.dp else 4.dp)
+            .widthIn(min = if (compact) 40.dp else 44.dp)
+            .height(if (compact) 30.dp else 36.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xFF2C3244))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .background(if (feedback && (pressed || flashSerial > 0)) Color(0xFF474A53) else Color(0xFF2C3244))
+            .then(click)
+            .padding(horizontal = if (compact) 8.dp else 10.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, color = Color.White, fontSize = 14.sp)
+        Text(label, color = Color.White, fontSize = if (compact) 13.sp else 14.sp)
     }
 }
 
 @Composable
-private fun ModKey(label: String, kb: KeyboardController, m: KeyboardController.Mod) {
+private fun ModKey(label: String, kb: KeyboardController, m: KeyboardController.Mod, compact: Boolean = false) {
     val st = kb.state(m)
     Box(
         Modifier
-            .padding(horizontal = 2.dp, vertical = 4.dp)
-            .widthIn(min = 48.dp)
-            .height(36.dp)
+            .padding(horizontal = 2.dp, vertical = if (compact) 3.dp else 4.dp)
+            .widthIn(min = if (compact) 44.dp else 48.dp)
+            .height(if (compact) 30.dp else 36.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(
                 when (st) {
@@ -1121,10 +1331,10 @@ private fun ModKey(label: String, kb: KeyboardController, m: KeyboardController.
             )
             .then(if (st == KeyboardController.Sticky.LOCK) Modifier.border(2.dp, Color.White.copy(alpha = 0.7f), RoundedCornerShape(8.dp)) else Modifier)
             .clickable { kb.toggle(m) }
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = if (compact) 8.dp else 10.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, color = Color.White, fontSize = 14.sp, fontWeight = if (st != KeyboardController.Sticky.OFF) FontWeight.Bold else FontWeight.Normal)
+        Text(label, color = Color.White, fontSize = if (compact) 13.sp else 14.sp, fontWeight = if (st != KeyboardController.Sticky.OFF) FontWeight.Bold else FontWeight.Normal)
     }
 }
 

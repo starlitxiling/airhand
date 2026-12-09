@@ -12,6 +12,8 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 被控端：有人在看的时候保持屏幕亮着 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 游戏让手柄震动：接着的手柄自己的马达（InputDevice 的 Vibrator） -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- 电视没有触摸屏和麦克风也能安装 -->
@@ -71,6 +73,14 @@
             android:windowSoftInputMode="adjustResize|stateHidden"
             android:theme="@style/Theme.Airhand.Session"
             tools:ignore="DiscouragedApi" />
+
+        <!-- 远程终端（不传画面，见 TerminalActivity）：旋转、弹出键盘时不重建，终端跟着改大小 -->
+        <activity
+            android:name=".ui.terminal.TerminalActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:windowSoftInputMode="adjustResize|stateHidden" />
 
         <!-- 剪贴板里的文件：系统分享菜单里的"发给对方"（见 core/ClipFiles.kt） -->
         <activity

@@ -94,6 +94,43 @@ const KEEP_CHECK: Duration = if cfg!(test) {
     Duration::from_secs(3)
 };
 
+/// Linux 硬件编码器选择（`hw_encoder`，`config.toml` 可选，也可用环境变量 `AIRHAND_HW_ENCODER` 覆盖）。
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HwEncoderPref {
+    /// 自动：优先选正在驱动已连接显示器的那一侧显卡（VA-API / NVENC），缺失时按策略回退
+    #[default]
+    Auto,
+    /// 只使用 VA-API（Intel / AMD）
+    Vaapi,
+    /// 只使用 NVIDIA NVENC
+    Nvenc,
+    /// 禁用硬件编码，只使用 OpenH264 软件编码
+    Software,
+}
+
+#[cfg(target_os = "linux")]
+impl HwEncoderPref {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "vaapi" => Some(Self::Vaapi),
+            "nvenc" => Some(Self::Nvenc),
+            "software" | "cpu" | "off" => Some(Self::Software),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vaapi => "vaapi",
+            Self::Nvenc => "nvenc",
+            Self::Software => "software",
+        }
+    }
+}
+
 /// 进程启动时读到的配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -105,10 +142,18 @@ pub struct Settings {
     pub autostart: bool,
     /// 界面语言（`language`）：托盘菜单、控制台里选过的。`None`：没选过，跟随系统语言
     pub language: Option<Lang>,
+    /// 主窗口的外观（`theme`）：默认跟随系统（见 [`crate::theme`]）
+    pub theme: crate::theme::Theme,
     /// 隐私屏自定义壁纸路径（`privacy_wallpaper`）：`None` 表示纯黑屏
     pub privacy_wallpaper: Option<String>,
     /// macOS 被控端自动接收文件的目标目录（`auto_receive_dir`）：`None` 表示手动点击托盘接收
     pub auto_receive_dir: Option<String>,
+    /// Linux 硬件编码后端偏好（`hw_encoder`，模板里没有它：默认 `"auto"`）
+    #[cfg(target_os = "linux")]
+    pub hw_encoder: HwEncoderPref,
+    /// Linux VA-API 指定渲染节点路径（`vaapi_device`，例如 `"/dev/dri/renderD128"`，模板里没有它）
+    #[cfg(target_os = "linux")]
+    pub vaapi_device: Option<String>,
     /// 服务器分配的控制码和加密过的密钥（`[code]`），用 [`Settings::code`] 解开
     saved_code: Option<(i64, String)>,
 }
@@ -120,8 +165,13 @@ impl Default for Settings {
             server_fp: DEFAULT_SERVER_FP.to_string(),
             autostart: true,
             language: None,
+            theme: crate::theme::Theme::System,
             privacy_wallpaper: None,
             auto_receive_dir: None,
+            #[cfg(target_os = "linux")]
+            hw_encoder: HwEncoderPref::Auto,
+            #[cfg(target_os = "linux")]
+            vaapi_device: None,
             saved_code: None,
         }
     }
@@ -239,6 +289,12 @@ fn parse(text: &str) -> Result<Settings> {
             warn!("config.toml: unknown language {v:?}, following the system language");
         }
     }
+    if let Some(v) = doc.get("theme").and_then(|v| v.as_str()) {
+        match crate::theme::Theme::from_code(v) {
+            Some(t) => s.theme = t,
+            None => warn!("config.toml: unknown theme {v:?}, following the system appearance"),
+        }
+    }
     if let Some(v) = doc.get("privacy_wallpaper").and_then(|v| v.as_str()) {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
@@ -249,6 +305,20 @@ fn parse(text: &str) -> Result<Settings> {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             s.auto_receive_dir = Some(trimmed.to_string());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(v) = doc.get("hw_encoder").and_then(|v| v.as_str()) {
+            match HwEncoderPref::parse(v) {
+                Some(p) => s.hw_encoder = p,
+                None => warn!("config.toml: unknown hw_encoder {v:?}, using auto"),
+            }
+        }
+        if let Some(v) = doc.get("vaapi_device").and_then(|v| v.as_str())
+            && !v.trim().is_empty()
+        {
+            s.vaapi_device = Some(v.trim().to_string());
         }
     }
     if let Some(t) = doc.get("code").and_then(|v| v.as_table_like()) {
@@ -567,6 +637,14 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     {
         put_language(&mut doc, lang);
     }
+    if let Some(theme) = old
+        .get("theme")
+        .and_then(Item::as_str)
+        .and_then(crate::theme::Theme::from_code)
+        && theme != crate::theme::Theme::System
+    {
+        put_theme(&mut doc, theme);
+    }
     if let Some(wp) = old
         .get("privacy_wallpaper")
         .and_then(Item::as_str)
@@ -582,6 +660,31 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
         .filter(|s| !s.is_empty())
     {
         put_auto_receive_dir(&mut doc, dir);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(v) = old
+            .get("hw_encoder")
+            .and_then(Item::as_str)
+            .and_then(HwEncoderPref::parse)
+        {
+            put_setting(
+                &mut doc,
+                "hw_encoder",
+                toml_edit::value(v.as_str()),
+                hw_encoder_note,
+            );
+        }
+        if let Some(v) = old.get("vaapi_device").and_then(Item::as_str)
+            && !v.trim().is_empty()
+        {
+            put_setting(
+                &mut doc,
+                "vaapi_device",
+                toml_edit::value(v.trim()),
+                vaapi_device_note,
+            );
+        }
     }
     if let (Some(from), Some(to)) = (
         old.get("code").and_then(Item::as_table_like),
@@ -828,8 +931,38 @@ fn put_language(doc: &mut DocumentMut, lang: Lang) {
 /// `language` 前面的说明
 fn language_note() -> String {
     tr!(
-        "# 界面语言：\"zh\"（简体中文）或 \"en\"（English），在托盘菜单或控制台里切换时记下。删掉这一项就跟随系统语言\n",
-        "# UI language: \"zh\" (Simplified Chinese) or \"en\" (English), saved when you switch it in the tray menu or the console. Delete this line to follow the system language\n"
+        "# 界面语言：\"zh\"（简体中文）或 \"en\"（English），在设置里切换时记下。删掉这一项就跟随系统语言\n",
+        "# UI language: \"zh\" (Simplified Chinese) or \"en\" (English), saved when you switch it in Settings. Delete this line to follow the system language\n"
+    )
+}
+
+/// 保存主窗口选的外观（跟随系统时从配置文件移除，保持默认整洁）
+pub fn save_theme(theme: crate::theme::Theme) -> Result<()> {
+    edit(|doc| {
+        if theme == crate::theme::Theme::System {
+            doc.remove("theme");
+        } else {
+            put_theme(doc, theme);
+        }
+        Ok(())
+    })
+}
+
+/// 写入 `theme`（模板里没有：默认跟随系统。加上时带一段说明）
+fn put_theme(doc: &mut DocumentMut, theme: crate::theme::Theme) {
+    put_setting(
+        doc,
+        "theme",
+        toml_edit::value(theme.code()),
+        theme_note,
+    );
+}
+
+/// `theme` 前面的说明
+fn theme_note() -> String {
+    tr!(
+        "# 外观：\"light\"（浅色）、\"dark\"（深色）或 \"system\"（跟随系统），在设置里切换时记下\n",
+        "# Appearance: \"light\", \"dark\" or \"system\", saved when you switch it in Settings\n"
     )
 }
 
@@ -902,6 +1035,22 @@ fn auto_receive_dir_note() -> String {
     tr!(
         "# macOS 自动接收远程剪贴板文件的保存目录：在托盘菜单里设置；删掉这一项恢复手动选择保存目录\n",
         "# Folder for automatically receiving remote clipboard files on macOS, set from the tray menu. Delete this line to pick a folder manually\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn hw_encoder_note() -> String {
+    tr!(
+        "# Linux 硬件编码后端：\"auto\"（默认）、\"vaapi\"、\"nvenc\" 或 \"software\"，修改后需重启 Airhand\n",
+        "# Linux hardware encoder backend: \"auto\" (default), \"vaapi\", \"nvenc\" or \"software\" (restart Airhand after changing)\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn vaapi_device_note() -> String {
+    tr!(
+        "# Linux VA-API 指定渲染节点（如 \"/dev/dri/renderD128\"），修改后需重启 Airhand\n",
+        "# Linux VA-API render node override (e.g. \"/dev/dri/renderD128\"; restart Airhand after changing)\n"
     )
 }
 

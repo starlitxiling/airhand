@@ -222,6 +222,47 @@ fn session_messages_layout() {
         HostMsg::Notice(Some(Notice::PrivacyLocalExit)),
         "820581820780",
     );
+    golden(
+        HostMsg::Gamepad {
+            state: GamepadSupport::Ready,
+            detail: None,
+        },
+        "82181a8103",
+    );
+    golden(
+        HostMsg::Gamepad {
+            state: GamepadSupport::Failed,
+            detail: Some("x".into()),
+        },
+        "82181a82046178",
+    );
+    golden(
+        HostMsg::Rumble {
+            pad: 1,
+            large: 200,
+            small: 0,
+        },
+        "82181b830118c800",
+    );
+    golden(
+        ControllerMsg::Input {
+            t: 5,
+            events: vec![
+                InputEvent::Gamepad {
+                    pad: 0,
+                    buttons: gamepad_buttons::A,
+                    left_trigger: 255,
+                    right_trigger: 0,
+                    left_x: -1,
+                    left_y: 1,
+                    right_x: 0,
+                    right_y: 0,
+                },
+                InputEvent::GamepadRemoved { pad: 2 },
+            ],
+        },
+        "82018205828209880019100018ff0020010000820a8102",
+    );
 }
 
 #[test]

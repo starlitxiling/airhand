@@ -1,47 +1,77 @@
-// 关闭控制台 / 切换为被控端之前的确认：这两个操作会断开所有会话。
-import { useEffect } from "react";
-import { quit } from "../lib/actions";
+// 要用户确认的操作（收不回来的）：关闭窗口（断开所有会话）、更换控制码、忘掉配对过的设备、退出 Airhand。
+//
+// 原生的 <dialog>（showModal）：页面其余部分不能点、焦点留在对话框里、Esc 和点外面关掉、关掉后焦点回到原来的地方，
+// 都是浏览器做的。默认焦点在"取消"上：手滑按了回车也不会做收不回来的事。
+import { useEffect, useRef } from "react";
+import { closeWindow, hostAction, quitApp } from "../lib/actions";
 import { useT } from "../lib/i18n";
-import { store, useStore } from "../lib/store";
-import { IconPower } from "./Icons";
+import { store, useStore, type Confirm } from "../lib/store";
+import { IconKey, IconLogOut, IconPower, IconRefresh } from "./Icons";
+
+const ICONS = { close: IconPower, newCode: IconRefresh, forgetPaired: IconKey, quit: IconLogOut };
+
+function run(c: NonNullable<Confirm>) {
+  switch (c.kind) {
+    case "close":
+      return void closeWindow();
+    case "quit":
+      return void quitApp();
+    case "newCode":
+      store.setConfirm(null);
+      return hostAction({ cmd: "newCode" });
+    case "forgetPaired":
+      store.setConfirm(null);
+      return hostAction({ cmd: "forgetPaired" });
+  }
+}
 
 export function ConfirmDialog() {
   const t = useT();
   const c = useStore((s) => s.confirm);
+  const ref = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
-    if (!c) return;
-    const esc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") store.setConfirm(null);
-    };
-    window.addEventListener("keydown", esc);
-    return () => window.removeEventListener("keydown", esc);
+    const d = ref.current;
+    if (!d) return;
+    if (c && !d.open) d.showModal();
+    else if (!c && d.open) d.close();
   }, [c]);
 
-  if (!c) return null;
-  const cancel = () => store.setConfirm(null);
+  const n = c && "sessions" in c ? c.sessions : c && "n" in c ? c.n : 0;
+  const Icon = c ? ICONS[c.kind] : IconPower;
   return (
-    <div
-      className="modal-backdrop"
+    <dialog
+      ref={ref}
+      className="dialog"
+      aria-labelledby="confirm-title"
+      aria-describedby="confirm-body"
+      {...({ closedby: "any" } as object)}
+      onClose={() => {
+        if (store.get().confirm) store.setConfirm(null);
+      }}
       data-tauri-drag-region="false"
-      onPointerDown={(e) => e.target === e.currentTarget && cancel()}
     >
-      <div className="modal" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
-        <div className="modal-icon">
-          <IconPower size={20} />
-        </div>
-        <h3 id="confirm-title">{t(`confirm.${c.kind}.title`)}</h3>
-        <p>{t(`confirm.${c.kind}.body`, { n: c.sessions })}</p>
-        <div className="modal-actions">
-          <button className="ghost-btn" onClick={cancel}>
-            {t("confirm.cancel")}
-          </button>
-          {/* 默认焦点在这里：Enter 确认，Esc 取消 */}
-          <button className="danger-btn" autoFocus onClick={() => void quit(c.kind)}>
-            {t(`confirm.${c.kind}.ok`)}
-          </button>
-        </div>
-      </div>
-    </div>
+      {c && (
+        <>
+          <div className={`dialog-icon ${c.kind === "newCode" ? "" : "danger"}`}>
+            <Icon size={20} />
+          </div>
+          <h1 id="confirm-title" className="dialog-title">
+            {t(`confirm.${c.kind}.title`)}
+          </h1>
+          <p id="confirm-body" className="dialog-body">
+            {t(`confirm.${c.kind}.body`, { n })}
+          </p>
+          <div className="dialog-actions">
+            <button className="ghost-btn" autoFocus onClick={() => store.setConfirm(null)}>
+              {t("confirm.cancel")}
+            </button>
+            <button className={c.kind === "newCode" ? "primary-btn" : "danger-btn"} onClick={() => run(c)}>
+              {t(`confirm.${c.kind}.ok`)}
+            </button>
+          </div>
+        </>
+      )}
+    </dialog>
   );
 }

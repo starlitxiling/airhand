@@ -1,11 +1,13 @@
 package app.airhand.android.controller
 
 import app.airhand.android.core.Codec
+import app.airhand.android.core.GamepadSupport
 import app.airhand.android.core.Quality
 import app.airhand.android.core.SystemAction
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -95,6 +97,8 @@ class ProtocolTest {
             Input.releaseAll(),
             Input.touch(1, Input.DOWN, 0.25f, 0.75f),
             Input.system(SystemAction.BACK),
+            Input.gamepad(1, PadState(buttons = XInput.A or XInput.DPAD_UP, rightTrigger = 255, leftX = -32768, leftY = 32767, rightY = -1)),
+            Input.gamepadRemoved(1),
         )
         assertEquals(want.length(), have.size)
         for (i in have.indices) assertSame(want.get(i), have[i])
@@ -160,5 +164,76 @@ class ProtocolTest {
         assertEquals(JSONObject.NULL, Resume.toJson(null))
         assertEquals(JSONObject.NULL, Resume.toJson("12"))
         assertNull(Resume.fromJson(JSONArray().put(1)))
+    }
+
+    /** 会话事件 `gamepad` 的状态（Rust 的 `GamepadSupport`，camelCase）；不认识的当作不支持 */
+    @Test
+    fun gamepadStatesMatchRust() {
+        assertEquals(
+            listOf("unsupported", "noDriver", "noPermission", "ready", "failed"),
+            GamepadSupport.entries.map { it.wire },
+        )
+        for (s in GamepadSupport.entries) assertEquals(s, GamepadSupport.fromWire(s.wire))
+        assertEquals(GamepadSupport.UNSUPPORTED, GamepadSupport.fromWire("somethingNew"))
+        assertEquals(listOf(GamepadSupport.READY, GamepadSupport.FAILED), GamepadSupport.entries.filter { it.usable })
+    }
+
+    /** 手柄：-1..1 换成 XInput 的范围，摇杆的小抖动不算变了，按钮变了的不和前面的合并 */
+    @Test
+    fun gamepadStatesConvertAndCoalesce() {
+        assertEquals(-32768, PadState.stick(-1f))
+        assertEquals(32767, PadState.stick(1f))
+        assertEquals(16384, PadState.stick(0.5f))
+        assertEquals(255, PadState.trigger(2f))
+        val rest = PadState()
+        assertTrue(rest.differs(null))
+        assertTrue(PadState(leftX = 1).differs(rest))
+        assertFalse(PadState(leftX = 1000 + PadState.STICK_STEP - 1).differs(PadState(leftX = 1000)))
+        assertTrue(PadState(buttons = XInput.B).differs(rest))
+        val pending = ArrayList<Any>()
+        for (e in listOf(
+            Input.gamepad(0, PadState(leftX = 1)), Input.gamepad(0, PadState(leftX = 2)),
+            Input.gamepad(0, PadState(buttons = XInput.A, leftX = 3)), Input.gamepad(1, PadState(buttons = XInput.A)),
+        )) {
+            Input.append(pending, e)
+        }
+        assertSame(
+            JSONArray().put(Input.gamepad(0, PadState(leftX = 2))).put(Input.gamepad(0, PadState(buttons = XInput.A, leftX = 3)))
+                .put(Input.gamepad(1, PadState(buttons = XInput.A))),
+            JSONArray(pending),
+        )
+    }
+
+    /** 远程终端：流式 UTF-8 跨块解码、长粘贴代理对切分与会话命令形状 */
+    @Test
+    fun terminalProtocolAndUtf8Stream() {
+        assertSame(
+            JSONObject().put("cmd", "videoEnabled").put("sid", 3).put("enabled", false),
+            Commands.videoEnabled(3, false),
+        )
+        assertSame(
+            JSONObject().put("cmd", "termOpen").put("sid", 3).put("termId", 1).put("cols", 80).put("rows", 24),
+            Commands.termOpen(3, 1, 80, 24),
+        )
+        assertSame(
+            JSONObject().put("cmd", "termInput").put("sid", 3).put("termId", 1).put("dataB64", "aGk="),
+            Commands.termInput(3, 1, "aGk="),
+        )
+        assertSame(
+            JSONObject().put("cmd", "termResize").put("sid", 3).put("termId", 1).put("cols", 120).put("rows", 40),
+            Commands.termResize(3, 1, 120, 40),
+        )
+        assertSame(
+            JSONObject().put("cmd", "termClose").put("sid", 3).put("termId", 1),
+            Commands.termClose(3, 1),
+        )
+        val emoji = "a\uD83D\uDE00b"
+        assertEquals(1, TerminalSession.cut(emoji, 2))
+        assertEquals(listOf("a", "\uD83D\uDE00", "b"), TerminalSession.chunks(emoji, 2))
+        val raw = "你好🚀世界".toByteArray(Charsets.UTF_8)
+        val dec = Utf8StreamDecoder()
+        val sb = StringBuilder()
+        for (b in raw) sb.append(dec.decode(byteArrayOf(b)))
+        assertEquals("你好🚀世界", sb.toString())
     }
 }

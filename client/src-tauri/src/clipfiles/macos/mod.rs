@@ -90,6 +90,7 @@ fn is_writable_dir(path: &Path) -> bool {
 }
 
 /// 提取自动接收目录的末级目录名，便于在托盘菜单中紧凑展示。
+#[allow(dead_code)]
 pub fn folder_display_name(dir: &str) -> &str {
     Path::new(dir)
         .file_name()

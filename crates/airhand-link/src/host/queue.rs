@@ -2,7 +2,7 @@
 //!
 //! * **走哪条通道由消息决定**（[`HostMsg::lane`]）：发的一方只管 [`Outbox::send`]，不用自己挑控制通道还是大块通道。
 //!   大的消息（剪贴板、光标形状）在大块通道上排队，挡不住控制消息；
-//! * **只关心最新值的状态不排队**：显示器列表、光标状态（控制通道）各占一个槽位、只留最新的一个，
+//! * **只关心最新值的状态不排队**：显示器列表、光标状态、每个手柄的震动（控制通道）各占一个槽位、只留最新的一个，
 //!   写任务先发它们，再按顺序发排着队的；
 //! * 其它消息按顺序排队，有上限。满了怎么办由发的一方决定（[`SendError::Full`]）：控制消息排满了说明对方早就不收了，
 //!   会话结束；剪贴板丢掉这一次；光标图像下一轮再发那时最新的。
@@ -15,7 +15,7 @@ use std::sync::Arc;
 use airhand_proto::SessionLane;
 use airhand_proto::framing;
 use airhand_proto::handshake::SEAL_OVERHEAD;
-use airhand_proto::session::HostMsg;
+use airhand_proto::session::{HostMsg, MAX_GAMEPADS};
 use bytes::Bytes;
 
 use crate::queue::{Item, Limit, Mailbox};
@@ -41,10 +41,11 @@ const LIMITS: [Limit; 2] = [
         bytes: BULK_BYTES,
     },
 ];
-/// 控制通道上只留最新值的槽位（写任务按这个先后发）
+/// 控制通道上只留最新值的槽位（写任务按这个先后发）：显示器列表、光标状态、第 `i` 个手柄的震动是 `RUMBLE + i`
 const DISPLAYS: usize = 0;
 const CURSOR: usize = 1;
-const SLOTS: usize = 2;
+const RUMBLE: usize = 2;
+const SLOTS: usize = RUMBLE + MAX_GAMEPADS as usize;
 
 /// 一条消息在队列里怎么放
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,16 +68,22 @@ impl Place {
             HostMsg::Displays { .. } => Place::Latest(DISPLAYS),
             HostMsg::Hello(_) => queued(Some(DISPLAYS)),
             HostMsg::Cursor { .. } => Place::Latest(CURSOR),
+            // 震动：游戏一秒钟可能改几十次，控制端只要照着最新的震
+            HostMsg::Rumble { pad, .. } if *pad < MAX_GAMEPADS => {
+                Place::Latest(RUMBLE + *pad as usize)
+            }
+            HostMsg::Rumble { .. } => queued(None),
             HostMsg::Notice(_)
             | HostMsg::Encoder(_)
             | HostMsg::CursorImage { .. }
             | HostMsg::Clipboard { .. }
             | HostMsg::Bye(_)
             | HostMsg::Direct(_)
-            // 麦克风、隐私屏与外放静音的状态很少变，跟在 Hello 后面按顺序发
+            // 麦克风、隐私屏、外放静音与手柄的状态很少变，跟在 Hello 后面按顺序发
             | HostMsg::Mic { .. }
             | HostMsg::Privacy { .. }
             | HostMsg::HostMute { .. }
+            | HostMsg::Gamepad { .. }
             | HostMsg::McpReady { .. }
             | HostMsg::Screenshot(_)
             | HostMsg::SystemStatus(_)
@@ -456,6 +463,50 @@ mod tests {
         let out = drain(&mut control);
         assert_eq!(out.len(), 1);
         assert_eq!(shown(&out[0]), "fresh");
+    }
+
+    /// 震动每个手柄只留最新的一条，手柄之间互不覆盖；控制通道排满了也放得进
+    #[test]
+    fn rumble_keeps_the_latest_per_pad() {
+        let (tx, mut control, _bulk) = channel();
+        let rumble = |pad, large| HostMsg::Rumble {
+            pad,
+            large,
+            small: 0,
+        };
+        for _ in 0..CONTROL_MESSAGES {
+            tx.send(&notice()).unwrap();
+        }
+        for large in 0..100 {
+            tx.send(&rumble(0, large)).unwrap();
+            tx.send(&rumble(3, large + 1)).unwrap();
+        }
+        let out = drain(&mut control);
+        assert!(matches!(
+            out[0],
+            HostMsg::Rumble {
+                pad: 0,
+                large: 99,
+                ..
+            }
+        ));
+        assert!(matches!(
+            out[1],
+            HostMsg::Rumble {
+                pad: 3,
+                large: 100,
+                ..
+            }
+        ));
+        assert_eq!(out.len(), CONTROL_MESSAGES + 2);
+        // 序号不对的（不会有）按顺序排队，不占别的槽位
+        assert_eq!(
+            Place::of(&rumble(MAX_GAMEPADS, 1)),
+            Place::Queued {
+                lane: CONTROL,
+                before: None
+            }
+        );
     }
 
     /// 光标状态只留最新的，走控制通道：大块通道排满了（剪贴板、光标图像）也挡不住它

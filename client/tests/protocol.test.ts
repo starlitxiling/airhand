@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import fs from "node:fs";
 import * as media from "../src/lib/media.ts";
+import { padEvent } from "../src/lib/gamepad.ts";
 import { contract } from "./protocol-contract.ts";
 
 const fixture = JSON.parse(
@@ -63,7 +64,14 @@ test("输入事件、命令和连接选项的 JSON 形状与 Rust 一致", () =>
   const events = contract.input;
   const commands = contract.commands;
   const kinds = events.map((e) => e.type);
-  assert.deepEqual(kinds, ["mouseMove", "mouseDelta", "mouseButton", "wheel", "key", "text", "releaseAll", "touch", "system"]);
+  assert.deepEqual(kinds, [
+    "mouseMove", "mouseDelta", "mouseButton", "wheel", "key", "text", "releaseAll", "touch", "system", "gamepad", "gamepadRemoved",
+  ]);
+  // 手柄：gamepad.ts 拼出来的（是 0 的字段不写）补上 0 之后和 Rust 的一样
+  const pad = events.find((e) => e.type === "gamepad");
+  const sent = padEvent(1, { buttons: 0x1001, leftTrigger: 0, rightTrigger: 255, leftX: -32768, leftY: 32767, rightX: 0, rightY: -1 });
+  assert.deepEqual({ buttons: 0, leftTrigger: 0, rightTrigger: 0, leftX: 0, leftY: 0, rightX: 0, rightY: 0, ...sent }, pad);
+  assert.deepEqual(events.find((e) => e.type === "gamepadRemoved"), { type: "gamepadRemoved", pad: 1 });
   const delta = { type: "mouseDelta", dx: -3, dy: 7 };
   assert.deepEqual(events[1], delta);
   const button = { type: "mouseButton", button: "right", down: true };

@@ -15,6 +15,8 @@ import java.util.UUID
 /*
  * 游戏按键：控制电脑时叠在画面上的按钮和摇杆（见 app.airhand.android.ui.session.GameControls）。
  * 只在控制端，发的是协议里已有的按键、鼠标键、滚轮和相对移动，被控端不用改。
+ * 按钮、摇杆也可以是画面上的手柄（Xbox 360 手柄）的按钮、摇杆：和接着的手柄一样插到对方电脑上（见
+ * app.airhand.android.controller.Gamepads），对方要能接手柄。
  *
  * 位置是按钮中心在可用区域（视图去掉刘海、留一点边）里的比例，大小是 dp：
  * 换一台屏幕比例不同的手机，按钮还在相对的位置，按起来一样大。
@@ -22,28 +24,44 @@ import java.util.UUID
 
 /**
  * 按钮按下去发什么（一个"键"）：键盘键是 W3C `KeyboardEvent.code`（`KeyW`、`ShiftLeft`），
- * 鼠标键是 `mouse:left` 这样，滚轮是 `wheel:up` / `wheel:down`
+ * 鼠标键是 `mouse:left` 这样，滚轮是 `wheel:up` / `wheel:down`，画面上的手柄的按钮是 `pad:a` 这样
  */
 object GameBind {
     const val MOUSE = "mouse:"
     const val WHEEL_UP = "wheel:up"
     const val WHEEL_DOWN = "wheel:down"
+    const val PAD = "pad:"
 
     /** 和协议的 `MouseButton` 一样 */
     val MOUSE_BUTTONS = listOf("left", "right", "middle", "back", "forward")
 
+    /**
+     * 画面上的手柄（Xbox 360 手柄）的按钮：A B X Y、肩键 LB RB、扳机 LT RT（按着就是按到底）、Back Start、西瓜键、
+     * 按下摇杆 LS RS、方向键。XInput 的按钮位见 [app.airhand.android.controller.XInput.NAMES]
+     */
+    val PAD_BUTTONS = listOf("a", "b", "x", "y", "lb", "rb", "lt", "rt", "back", "start", "guide", "ls", "rs", "up", "down", "left", "right")
+
     /** 摇杆的四个方向：上、左、下、右 */
     val WASD = listOf("KeyW", "KeyA", "KeyS", "KeyD")
     val ARROWS = listOf("ArrowUp", "ArrowLeft", "ArrowDown", "ArrowRight")
+
+    /** 手柄的方向键（摇杆按方向键，8 个方向） */
+    val DPAD = listOf(pad("up"), pad("left"), pad("down"), pad("right"))
 
     /** 一个按钮最多同时按几个键（组合键） */
     const val MAX_BINDS = 3
 
     fun mouse(button: String) = MOUSE + button
 
+    fun pad(button: String) = PAD + button
+
     /** 鼠标键的名字（`left`…）；不是鼠标键时为 null */
     fun mouseButton(token: String): String? =
         if (token.startsWith(MOUSE)) token.removePrefix(MOUSE).takeIf { it in MOUSE_BUTTONS } else null
+
+    /** 手柄按钮的名字（`a`、`lt`…）；不是手柄的按钮时为 null */
+    fun padButton(token: String): String? =
+        if (token.startsWith(PAD)) token.removePrefix(PAD).takeIf { it in PAD_BUTTONS } else null
 
     /** 滚轮转一格（120 = 向上，和协议一样）；不是滚轮时为 0 */
     fun wheel(token: String): Int = when (token) {
@@ -52,9 +70,9 @@ object GameBind {
         else -> 0
     }
 
-    /** 认得的键：鼠标键、滚轮，或者像 W3C code 那样只有字母数字的键名（不认识的键被控端自己会跳过） */
+    /** 认得的键：鼠标键、滚轮、手柄的按钮，或者像 W3C code 那样只有字母数字的键名（不认识的键被控端自己会跳过） */
     fun valid(token: String): Boolean =
-        mouseButton(token) != null || wheel(token) != 0 ||
+        mouseButton(token) != null || wheel(token) != 0 || padButton(token) != null ||
             (token.length in 1..32 && token.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' })
 }
 
@@ -86,6 +104,19 @@ sealed interface GameControl {
     fun sized(size: Float): GameControl
     fun withId(id: Int): GameControl
     fun toJson(): JSONObject
+
+    /** 用到了画面上的手柄（手柄的按钮、方向键、摇杆） */
+    val usesPad: Boolean
+}
+
+/** 摇杆是画面上的手柄的哪一个摇杆：推多远发多远（模拟量），不按键 */
+enum class PadStick(val id: String) {
+    LEFT("left"),
+    RIGHT("right");
+
+    companion object {
+        fun of(id: String?) = entries.firstOrNull { it.id == id }
+    }
 }
 
 /**
@@ -106,6 +137,7 @@ data class GameKey(
     override fun at(x: Float, y: Float) = copy(x = x.coerceIn(0f, 1f), y = y.coerceIn(0f, 1f))
     override fun sized(size: Float) = copy(size = size.coerceIn(MIN, MAX))
     override fun withId(id: Int) = copy(id = id)
+    override val usesPad: Boolean get() = binds.any { GameBind.padButton(it) != null }
 
     override fun toJson(): JSONObject = JSONObject()
         .put("type", "key")
@@ -129,8 +161,9 @@ data class GameKey(
 }
 
 /**
- * 摇杆：推向哪边就按着哪个方向的键，斜着推按两个（8 个方向）。[keys] 是上、左、下、右。
- * [sprint]：推出边缘再往外时加按的键（例如 Shift 奔跑），null 表示不加。
+ * 摇杆：推向哪边就按着哪个方向的键，斜着推按两个（8 个方向）。[keys] 是上、左、下、右（也可以是手柄的方向键 [GameBind.DPAD]）。
+ * [analog] 不为 null 时是画面上的手柄的左 / 右摇杆：推多远发多远，不按 [keys]（还是存着：旧版本读到时当作 WASD 摇杆）。
+ * [sprint]：推出边缘再往外时加按的键（例如 Shift 奔跑、按下摇杆），null 表示不加。
  * [floating]：中心落在手指按下的地方（不用正好按在中间）
  */
 data class GameStick(
@@ -141,10 +174,22 @@ data class GameStick(
     val keys: List<String> = GameBind.WASD,
     val sprint: String? = null,
     val floating: Boolean = true,
+    val analog: PadStick? = null,
 ) : GameControl {
     override fun at(x: Float, y: Float) = copy(x = x.coerceIn(0f, 1f), y = y.coerceIn(0f, 1f))
     override fun sized(size: Float) = copy(size = size.coerceIn(MIN, MAX))
     override fun withId(id: Int) = copy(id = id)
+    override val usesPad: Boolean
+        get() = analog != null || keys.any { GameBind.padButton(it) != null } || sprint?.let(GameBind::padButton) != null
+
+    /** 推出边缘时可以加按的键：手柄的摇杆是按下摇杆（LS / RS），别的是 Shift、Ctrl、Alt */
+    val sprintKeys: List<String> get() = if (analog != null) PAD_SPRINT_KEYS else SPRINT_KEYS
+
+    /** 换成按 [keys] 的摇杆，或者手柄的摇杆（[analog]）；加按的键换了一种摇杆就不合适了，去掉 */
+    fun kind(keys: List<String>, analog: PadStick?): GameStick {
+        val s = copy(keys = keys, analog = analog)
+        return if (sprint == null || sprint in s.sprintKeys) s else s.copy(sprint = null)
+    }
 
     override fun toJson(): JSONObject = JSONObject()
         .put("type", "stick")
@@ -155,6 +200,7 @@ data class GameStick(
         .put("keys", JSONArray(keys))
         .put("sprint", sprint ?: JSONObject.NULL)
         .put("floating", floating)
+        .put("analog", analog?.id ?: JSONObject.NULL)
 
     companion object {
         const val MIN = 100f
@@ -163,6 +209,9 @@ data class GameStick(
 
         /** 摇杆推出边缘时可以加按的键 */
         val SPRINT_KEYS = listOf("ShiftLeft", "ControlLeft", "AltLeft")
+
+        /** 手柄的摇杆推出边缘时可以加按的：按下左 / 右摇杆（很多游戏是奔跑） */
+        val PAD_SPRINT_KEYS = listOf(GameBind.pad("ls"), GameBind.pad("rs"))
     }
 }
 
@@ -180,6 +229,9 @@ data class GameLayout(
 ) {
     fun control(id: Int): GameControl? = controls.firstOrNull { it.id == id }
     fun nextId(): Int = (controls.maxOfOrNull { it.id } ?: 0) + 1
+
+    /** 有画面上的手柄的按钮、摇杆（没有了的话拔掉画面上的手柄） */
+    val usesPad: Boolean get() = controls.any { it.usesPad }
     fun with(c: GameControl) = copy(controls = controls.map { if (it.id == c.id) c else it })
     fun without(id: Int) = copy(controls = controls.filter { it.id != id })
     fun plus(c: GameControl) = copy(controls = controls + c)
@@ -244,6 +296,7 @@ data class GameLayout(
                         keys = if (keys.size == 4 && keys.all(GameBind::valid)) keys else GameBind.WASD,
                         sprint = o.optStringOrNull("sprint")?.takeIf(GameBind::valid),
                         floating = o.optBoolean("floating", true),
+                        analog = PadStick.of(o.optStringOrNull("analog")),
                     )
                 }
                 else -> null
@@ -266,6 +319,7 @@ enum class GameTemplate(@StringRes val title: Int, @StringRes val desc: Int) {
     SHOOTER(R.string.game_tpl_shooter, R.string.game_tpl_shooter_desc),
     SKILLS(R.string.game_tpl_skills, R.string.game_tpl_skills_desc),
     ARROWS(R.string.game_tpl_arrows, R.string.game_tpl_arrows_desc),
+    GAMEPAD(R.string.game_tpl_gamepad, R.string.game_tpl_gamepad_desc),
     BLANK(R.string.game_tpl_blank, R.string.game_tpl_blank_desc);
 
     fun controls(): List<GameControl> {
@@ -276,6 +330,12 @@ enum class GameTemplate(@StringRes val title: Int, @StringRes val desc: Int) {
 
         fun stick(x: Float, y: Float, keys: List<String>, sprint: String?) {
             out += GameStick(out.size + 1, x, y, GameStick.DEFAULT, keys, sprint)
+        }
+
+        fun pad(x: Float, y: Float, size: Float, button: String) = key(x, y, size, GameBind.pad(button))
+
+        fun analog(x: Float, y: Float, size: Float, which: PadStick) {
+            out += GameStick(out.size + 1, x, y, size, analog = which)
         }
         when (this) {
             SHOOTER -> {
@@ -314,6 +374,25 @@ enum class GameTemplate(@StringRes val title: Int, @StringRes val desc: Int) {
                 key(0.80f, 0.44f, 56f, "Space")
                 key(0.44f, 0.10f, 48f, "Escape")
                 key(0.56f, 0.10f, 48f, "Enter")
+            }
+            GAMEPAD -> {
+                // 和 Xbox 手柄一样：左手左摇杆、方向键，右手 A B X Y、右摇杆，肩键扳机在上面两角，Back / 西瓜键 / Start 在中间
+                analog(0.12f, 0.58f, 140f, PadStick.LEFT)
+                out += GameStick(out.size + 1, 0.30f, 0.80f, 110f, GameBind.DPAD, floating = false)
+                analog(0.64f, 0.80f, 110f, PadStick.RIGHT)
+                pad(0.875f, 0.76f, 54f, "a")
+                pad(0.949f, 0.60f, 54f, "b")
+                pad(0.801f, 0.60f, 54f, "x")
+                pad(0.875f, 0.44f, 54f, "y")
+                pad(0.06f, 0.11f, 50f, "lt")
+                pad(0.15f, 0.11f, 50f, "lb")
+                pad(0.82f, 0.11f, 50f, "rb")
+                pad(0.91f, 0.11f, 50f, "rt")
+                pad(0.42f, 0.11f, 40f, "back")
+                pad(0.50f, 0.11f, 40f, "guide")
+                pad(0.58f, 0.11f, 40f, "start")
+                pad(0.27f, 0.45f, 42f, "ls")
+                pad(0.52f, 0.66f, 42f, "rs")
             }
             BLANK -> {}
         }

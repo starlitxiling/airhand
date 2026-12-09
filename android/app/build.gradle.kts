@@ -5,8 +5,8 @@ plugins {
 }
 
 // 产品版本与桌面客户端一致（client/src-tauri/tauri.conf.json）
-val appVersion = "0.4.0"
-val appVersionCode = 15
+val appVersion = "0.4.1"
+val appVersionCode = 16
 
 /** 构建参数：先找 Gradle 属性（-Pairhand.server=...），再找环境变量（AIRHAND_SERVER） */
 fun setting(prop: String, env: String): String? =
@@ -85,6 +85,8 @@ android {
         buildConfig = true
     }
     sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("rustJniLibs"))
+    // 远程终端的页面（见下面的 terminalAssets）
+    sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/terminalAssets"))
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }
@@ -139,6 +141,34 @@ val cargoBuild by tasks.registering(Exec::class) {
     commandLine(args)
 }
 tasks.named("preBuild") { dependsOn(cargoBuild) }
+
+// ───────────── 远程终端的页面：client/mobile-terminal 加上 xterm.js，拷到 build/generated/terminalAssets/terminal/ ─────────────
+// xterm.js 从 client/node_modules 拷（和桌面控制台同一个版本）：先在 client 里 npm ci
+val terminalAssets by tasks.registering(Sync::class) {
+    description = "Copies the remote terminal page (client/mobile-terminal) and xterm.js into the app's assets"
+    group = "build"
+    val client = rootProject.file("../client")
+    val xterm = client.resolve("node_modules/@xterm")
+    val required = listOf(
+        xterm.resolve("xterm/lib/xterm.js"),
+        xterm.resolve("xterm/css/xterm.css"),
+        xterm.resolve("addon-unicode11/lib/addon-unicode11.js"),
+    )
+    from(client.resolve("mobile-terminal")) { include("*.html", "*.js") }
+    from(required)
+    // 没有拷 .map：去掉指向它的注释
+    filesMatching("*.js") { filter { line -> if (line.startsWith("//# sourceMappingURL=")) "" else line } }
+    into(layout.buildDirectory.dir("generated/terminalAssets/terminal"))
+    doFirst {
+        val missing = required.filter { !it.isFile }
+        if (missing.isNotEmpty()) {
+            throw GradleException(
+                "The remote terminal page needs xterm.js from client/node_modules: run `npm ci` in client/ first (missing ${missing.joinToString()})",
+            )
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(terminalAssets) }
 
 dependencies {
     implementation(libs.androidx.core.ktx)

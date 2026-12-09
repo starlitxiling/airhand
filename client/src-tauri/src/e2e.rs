@@ -18,8 +18,8 @@ use airhand_link::wire::{read_msg, write_msg};
 use airhand_proto::handshake::SEAL_OVERHEAD;
 use airhand_proto::media::{self, AudioHeader, VideoHeader};
 use airhand_proto::session::{
-    ByeReason, Codec, ControllerDatagram, ControllerMsg, HostMsg, InputEvent, MicState, Notice,
-    QualitySettings,
+    ByeReason, Codec, ControllerDatagram, ControllerMsg, GamepadSupport, HostMsg, InputEvent,
+    MicState, Notice, QualitySettings,
 };
 use airhand_proto::signal::{ClientMsg, ConnectError, ServerMsg, connect_outcome};
 use airhand_proto::{MAX_SIGNAL_MSG, Role};
@@ -91,6 +91,8 @@ struct Report {
     audio_failed: u32,
     /// 被控端说的麦克风状态（同一个版本：都懂麦克风）
     mic: Option<MicState>,
+    /// 被控端说的手柄状态（桌面被控端都会说，macOS 是不支持）
+    gamepad: Option<GamepadSupport>,
 }
 
 /// 用配对码连上被控端 `code`（请求编号 `req_id`），做完端到端握手。和真正的控制端一样：开始时的画质和声音在握手里
@@ -264,6 +266,7 @@ async fn e2e_roundtrip() {
         capture_failed: 0,
         audio_failed: 0,
         mic: None,
+        gamepad: None,
     };
     // 被控端在同一进程里，可以直接读它的时钟：画面和声音的采集时间戳都应落在"刚刚"
     let age_ms = |capture_us: u64| {
@@ -432,6 +435,12 @@ async fn e2e_roundtrip() {
                 println!("麦克风: {state:?} {detail:?}");
                 rep.mic = Some(state);
             }
+            HostMsg::Gamepad { state, detail } => {
+                println!("手柄: {state:?} {detail:?}");
+                rep.gamepad = Some(state);
+            }
+            // 这个测试不插手柄，不会有震动
+            HostMsg::Rumble { .. } => panic!("rumble without a gamepad"),
             HostMsg::Privacy { .. }
             | HostMsg::HostMute { .. }
             | HostMsg::McpReady { .. }
@@ -532,6 +541,9 @@ async fn e2e_roundtrip() {
     // 同一个版本的两端都懂麦克风：被控端会说它能不能接（Windows 看有没有 Steam Streaming Microphone）
     let mic = rep.mic.expect("被控端没有说麦克风的状态");
     assert_eq!(mic, crate::host::mic::probe(0).await.0);
+    // 手柄也是：被控端会说它能不能接（Windows 看有没有 usbip-win2，Linux 看 vhci-hcd / uinput）
+    let gamepad = rep.gamepad.expect("被控端没有说手柄的状态");
+    assert_eq!(gamepad, crate::host::gamepad::probe().0);
     if capture {
         assert!(rep.frames >= 2, "收到的视频帧太少");
         assert!(rep.keyframes >= 1);

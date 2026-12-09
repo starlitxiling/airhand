@@ -23,7 +23,15 @@ const MAX_TABS = 4;
 const CHAR_W = 8.4;
 const LINE_H = 18;
 
-export function TerminalModal({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
+export function TerminalModal({
+  s,
+  onClose,
+  fullPage = false,
+}: {
+  s: RemoteSession;
+  onClose: () => void;
+  fullPage?: boolean;
+}) {
   useT();
   useSession(s);
   const nextTermId = useRef(1);
@@ -176,9 +184,12 @@ export function TerminalModal({ s, onClose }: { s: RemoteSession; onClose: () =>
 
   const lines = active ? active.buf.renderLines(true) : [];
 
-  return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="tool-modal term-modal" role="dialog" aria-label={t("term.title")}>
+  const panel = (
+      <div
+        className={`tool-modal term-modal ${fullPage ? "term-fullpage" : ""}`}
+        role={fullPage ? undefined : "dialog"}
+        aria-label={t("term.title")}
+      >
         <header className="tool-modal-head term-head">
           <div className="term-tabs">
             <span className="term-brand">
@@ -355,6 +366,11 @@ export function TerminalModal({ s, onClose }: { s: RemoteSession; onClose: () =>
           </form>
         </footer>
       </div>
+  );
+  if (fullPage) return panel;
+  return (
+    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      {panel}
     </div>
   );
 }

@@ -6,6 +6,7 @@
 import type { AppInfo, Backend, Command, ConnectOptions, Problem, SessionEvent, SessionInfo } from "../api";
 import { ConsoleLink, type MediaView } from "../console";
 import { getLang } from "../i18n";
+import { THEME_KEY, type ThemePref } from "../theme";
 
 /** 一个会话的剪贴板同步 */
 interface Clip {
@@ -199,9 +200,17 @@ class WebConsole extends ConsoleLink implements Backend {
     return text;
   }
 
-  // 网页版没有被控端模式、托盘和窗口
-  async switchToHost() {}
+  // 网页版没有托盘和窗口
   async setLanguage() {}
+  /** 外观记在浏览器里（跟随系统时不记） */
+  async setTheme(theme: ThemePref) {
+    try {
+      if (theme === "system") localStorage.removeItem(THEME_KEY);
+      else localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // 浏览器不让用存储：只在这次有效
+    }
+  }
   onLangChanged() {
     return () => {};
   }

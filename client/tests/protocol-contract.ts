@@ -172,6 +172,21 @@ export const contract = {
     {
       "action": "back",
       "type": "system"
+    },
+    {
+      "buttons": 4097,
+      "leftTrigger": 0,
+      "leftX": -32768,
+      "leftY": 32767,
+      "pad": 1,
+      "rightTrigger": 255,
+      "rightX": 0,
+      "rightY": -1,
+      "type": "gamepad"
+    },
+    {
+      "pad": 1,
+      "type": "gamepadRemoved"
     }
   ]
 } satisfies { input: InputEvent[]; commands: Command[]; connectOptions: ConnectOptions };

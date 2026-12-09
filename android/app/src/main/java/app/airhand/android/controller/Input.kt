@@ -43,8 +43,18 @@ object Input {
     /** 系统操作（被控端在 Hello 里列出的） */
     fun system(action: SystemAction): JSONObject = event("system").put("action", action.wire)
 
-    /** 松开所有按着的键和鼠标按钮 */
+    /** 松开所有按着的键和鼠标按钮（对方也把手柄放回原位） */
     fun releaseAll(): JSONObject = event("releaseAll")
+
+    /**
+     * 第 `pad` 个手柄现在的样子（XInput 的格式：按钮位、扳机 0-255、摇杆 -32768..32767 且 Y 向上为正，见 [Gamepads]）
+     */
+    fun gamepad(pad: Int, s: PadState): JSONObject = event("gamepad").put("pad", pad)
+        .put("buttons", s.buttons).put("leftTrigger", s.leftTrigger).put("rightTrigger", s.rightTrigger)
+        .put("leftX", s.leftX).put("leftY", s.leftY).put("rightX", s.rightX).put("rightY", s.rightY)
+
+    /** 第 `pad` 个手柄拔掉了：对方拔掉对应的虚拟手柄 */
+    fun gamepadRemoved(pad: Int): JSONObject = event("gamepadRemoved").put("pad", pad)
 
     const val DOWN = "down"
     const val MOVE = "move"
@@ -58,14 +68,19 @@ object Input {
     const val FORWARD = "forward"
 
     /**
-     * 把一个事件加到待发的一批里：紧挨着的绝对移动只留最后一个，相对移动加起来（不越过点击、按键）。
-     * 和 Rust 的 `InputEvent::coalesce` 一样
+     * 把一个事件加到待发的一批里：紧挨着的绝对移动只留最后一个，相对移动加起来（不越过点击、按键）；
+     * 同一个手柄紧挨着的、按钮没变的状态只留最后一个。和 Rust 的 `InputEvent::coalesce` 一样
      */
     fun append(pending: MutableList<Any>, e: Any) {
         val last = pending.lastOrNull()
         val type = (e as? JSONObject)?.optString("type")
         val lastType = (last as? JSONObject)?.optString("type")
         if (type == "mouseMove" && lastType == "mouseMove") {
+            pending[pending.size - 1] = e
+        } else if (type == "gamepad" && lastType == "gamepad" &&
+            (last as JSONObject).optInt("pad") == (e as JSONObject).optInt("pad") &&
+            last.optInt("buttons") == e.optInt("buttons")
+        ) {
             pending[pending.size - 1] = e
         } else if (type == "mouseDelta" && lastType == "mouseDelta") {
             val a = last as JSONObject

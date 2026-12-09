@@ -1,10 +1,13 @@
 package app.airhand.android.ui.session
 
+import app.airhand.android.controller.PadState
+import app.airhand.android.controller.XInput
 import app.airhand.android.data.GameBind
 import app.airhand.android.data.GameKey
 import app.airhand.android.data.GameLayout
 import app.airhand.android.data.GameStick
 import app.airhand.android.data.KeyMode
+import app.airhand.android.data.PadStick
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -35,6 +38,10 @@ class GameControlsTest {
 
         override fun look(dx: Float, dy: Float) {
             log += "look %.0f %.0f".format(dx, dy)
+        }
+
+        override fun pad(state: PadState) {
+            log += with(state) { "pad b=$buttons lt=$leftTrigger rt=$rightTrigger l=$leftX,$leftY r=$rightX,$rightY" }
         }
 
         override fun haptic() {
@@ -318,6 +325,96 @@ class GameControlsTest {
         g.move(1, x, y)
         assertEquals(listOf("KeyW↓", "ShiftLeft↓"), log)
         assertEquals(0, haptics)
+    }
+
+    // ───────────── 画面上的手柄 ─────────────
+
+    // 左摇杆 (126, 265.2) 半径 75（不浮动，推出边缘按 LS）；A (705.6, 280.8)；LT (252, 117)；方向键 (420, 312) 半径 55；W (420, 195)
+    private val leftStick = GameStick(1, 0.15f, 0.68f, 150f, sprint = GameBind.pad("ls"), floating = false, analog = PadStick.LEFT)
+    private val padA = GameKey(2, 0.84f, 0.72f, 54f, listOf(GameBind.pad("a")))
+    private val padLt = GameKey(3, 0.3f, 0.3f, 50f, listOf(GameBind.pad("lt")))
+    private val dpad = GameStick(4, 0.5f, 0.8f, 110f, GameBind.DPAD, floating = false)
+    private val padLayout = GameLayout("p", "pad", listOf(leftStick, padA, padLt, dpad, w))
+
+    private fun padLog(buttons: Int = 0, lt: Int = 0, lx: Int = 0, ly: Int = 0) = "pad b=$buttons lt=$lt rt=0 l=$lx,$ly r=0,0"
+
+    @Test
+    fun padButtonsAndTriggersMakeUpTheWholePad() {
+        g.layout = padLayout
+        log.clear()
+        assertTrue(g.down(0, 705.6f, 280.8f))
+        assertEquals(listOf(padLog(XInput.A)), log)
+        // 扳机按着是按到底；每次都是整个手柄的样子
+        g.down(1, 252f, 117f)
+        assertEquals(padLog(XInput.A, lt = 255), log.last())
+        g.up(0)
+        assertEquals(padLog(lt = 255), log.last())
+        g.up(1)
+        assertEquals(listOf(padLog(XInput.A), padLog(XInput.A, lt = 255), padLog(lt = 255), padLog()), log)
+        // 键盘的键照常发
+        g.down(2, 420f, 195f)
+        assertEquals("KeyW↓", log.last())
+    }
+
+    @Test
+    fun padStickSendsHowFarItIsPushed() {
+        g.layout = padLayout
+        log.clear()
+        assertTrue(g.down(0, sx, sy))
+        assertTrue("中心不发: $log", log.isEmpty())
+        g.move(0, sx + 3f, sy) // 0.04 r：死区里
+        assertTrue(log.isEmpty())
+        // 推到边缘是推到底，Y 向上为正
+        g.move(0, sx, sy - 75f)
+        assertEquals(listOf(padLog(ly = 32767)), log)
+        // 一半：死区以外按比例
+        g.move(0, sx + 37.5f, sy)
+        val half = PadState.stick((0.5f - GameControls.ANALOG_DEAD) / (1f - GameControls.ANALOG_DEAD))
+        assertEquals(padLog(lx = half), log.last())
+        // 推出边缘再往外：还是推到底，再加按 LS
+        g.move(0, sx, sy + 200f)
+        assertEquals(padLog(XInput.LEFT_THUMB, ly = -32768), log.last())
+        g.up(0)
+        assertEquals(padLog(), log.last())
+        assertNull(g.stickState(leftStick.id))
+    }
+
+    @Test
+    fun dpadStickPressesPadDirections() {
+        g.layout = padLayout
+        log.clear()
+        g.down(0, 420f, 312f)
+        g.move(0, 420f, 272f)
+        assertEquals(listOf(padLog(XInput.DPAD_UP)), log)
+        g.move(0, 448f, 284f) // 右上 45°
+        assertEquals(padLog(XInput.DPAD_UP or XInput.DPAD_RIGHT), log.last())
+        g.up(0)
+        assertEquals(padLog(), log.last())
+    }
+
+    @Test
+    fun releaseAllPutsThePadAtRest() {
+        g.layout = padLayout
+        g.down(0, sx, sy)
+        g.move(0, sx, sy - 75f)
+        g.down(1, 705.6f, 280.8f)
+        log.clear()
+        g.releaseAll()
+        assertEquals(padLog(), log.last())
+        assertFalse(g.owns(0))
+        // 已经在原位：不再发
+        log.clear()
+        g.layout = null
+        assertTrue(log.isEmpty())
+    }
+
+    @Test
+    fun keyboardLayoutsNeverTouchThePad() {
+        g.down(0, sx, sy)
+        moveStick(90f, 45.0)
+        g.down(1, 705.6f, 280.8f)
+        g.releaseAll()
+        assertTrue(log.none { it.startsWith("pad") })
     }
 
     @Test

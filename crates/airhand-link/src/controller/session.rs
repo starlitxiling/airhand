@@ -17,9 +17,9 @@ use crate::secure::Sealer;
 use crate::transport::write_lane;
 use airhand_proto::media::{self, VideoHeader};
 use airhand_proto::session::{
-    ByeReason, Codec, ControllerDatagram, ControllerMsg, DirectOffer, DisplayInfo, HostMsg,
-    HostMuteState, MicState, Notice, Platform, PrivacyState, REPORT_EVERY, SystemAction,
-    VideoReport,
+    ByeReason, Codec, ControllerDatagram, ControllerMsg, DirectOffer, DisplayInfo, GamepadSupport,
+    HostMsg, HostMuteState, MAX_GAMEPADS, MicState, Notice, Platform, PrivacyState, REPORT_EVERY,
+    SystemAction, VideoReport,
 };
 use airhand_proto::tools::{FsHostMsg, TermHostMsg, VirtualDisplayState};
 use airhand_proto::{MAX_STREAMS, datagram};
@@ -351,6 +351,14 @@ pub enum SessionEvent {
         term_id: u32,
         exit_code: Option<i32>,
     },
+    /// 被控端能不能接手柄（见 `airhand_proto::session` 的"手柄"）：会话开始时一次，之后有变化再来。
+    /// 被控端不能接（手机）时不会有，界面也就不发手柄的输入。`detail`：出错时给排查问题用的技术信息（英文）
+    Gamepad {
+        state: GamepadSupport,
+        detail: Option<String>,
+    },
+    /// 第 `pad` 个手柄该怎么震（大马达、小马达，0-255），直到下一次；都是 0 是停下
+    Rumble { pad: u8, large: u8, small: u8 },
     /// `retry=false` 表示对方主动断开，不应自动重连
     Closed { reason: Problem, retry: bool },
 }
@@ -591,6 +599,17 @@ pub(super) async fn run(
     let st = stats.clone();
     let clip_in = local_clip.clone();
     let keyframe_tx = tx.clone();
+    // 按着的手柄隔一会儿再告诉被控端一次：它丢掉了晚到的输入、把手柄放回原位的话，这样就又按上了（见 queue 的 Pads）
+    let pads_tx = tx.clone();
+    let pads = async move {
+        let mut tick = tokio::time::interval(super::queue::PAD_REFRESH);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            // 队列失败了、会话结束了：写任务会结束会话
+            let _ = pads_tx.refresh_pads();
+        }
+    };
     let acker = feedback.clone();
     let on_direct = video_direct.clone();
     let video_stats = recv.video_stats();
@@ -827,6 +846,21 @@ pub(super) async fn run(
                     };
                     let _ = out.event(SessionEvent::HostMute { state, detail });
                 }
+                HostMsg::Gamepad { state, detail } => {
+                    // 对方版本新增的状态：不知道能不能接，当作不支持（界面不发手柄的输入）
+                    let state = if state.is_known() {
+                        state
+                    } else {
+                        GamepadSupport::Unsupported
+                    };
+                    let _ = out.event(SessionEvent::Gamepad { state, detail });
+                }
+                HostMsg::Rumble { pad, large, small } if pad < MAX_GAMEPADS => {
+                    let _ = out.event(SessionEvent::Rumble { pad, large, small });
+                }
+                HostMsg::Rumble { pad, .. } => {
+                    debug!(sid, pad, "ignoring rumble for an unknown pad")
+                }
                 HostMsg::VirtualDisplay(rep) => {
                     let state = if rep.state.is_known() {
                         rep.state
@@ -1028,6 +1062,7 @@ pub(super) async fn run(
         () = direct => Ok(()),
         () = mic => Ok(()),
         () = notices => Ok(()),
+        () = pads => Ok(()),
         r = writer => r.and(Err(Problem::SessionEnded.into())),
         r = bulk_writer => r.and(Err(Problem::SessionEnded.into())),
     };

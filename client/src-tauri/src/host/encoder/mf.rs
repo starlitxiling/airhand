@@ -284,7 +284,7 @@ impl GpuInput {
                 };
                 video_ctx.VideoProcessorSetStreamRotation(vp, 0, true, r);
             }
-            // 桌面是全范围的 sRGB；输出 BT.709 全范围（0-255，避免 16-235 灰阶压缩导致细字发灰）
+            // 桌面是全范围的 sRGB；NV12 输出 BT.709 有限范围（16-235，和内存那条路、控制端的解码器一致），AYUV 4:4:4 保持全范围
             match video_ctx.cast::<ID3D11VideoContext1>() {
                 Ok(c1) => {
                     c1.VideoProcessorSetStreamColorSpace1(
@@ -294,17 +294,21 @@ impl GpuInput {
                     );
                     c1.VideoProcessorSetOutputColorSpace1(
                         vp,
-                        DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+                        if ayuv {
+                            DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+                        } else {
+                            DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                        },
                     );
                 }
                 Err(_) => {
                     // 位域：Usage(1) RGB_Range(1) YCbCr_Matrix(1) YCbCr_xvYCC(1) Nominal_Range(2)
                     let rgb_full = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
-                    let bt709_full = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                        _bitfield: (1 << 2) | (2 << 4),
+                    let bt709_out = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                        _bitfield: (1 << 2) | ((if ayuv { 2 } else { 1 }) << 4),
                     };
                     video_ctx.VideoProcessorSetStreamColorSpace(vp, 0, &rgb_full);
-                    video_ctx.VideoProcessorSetOutputColorSpace(vp, &bt709_full);
+                    video_ctx.VideoProcessorSetOutputColorSpace(vp, &bt709_out);
                 }
             }
 
@@ -624,8 +628,15 @@ impl MfEncoder {
             out.SetUINT64(&MF_MT_FRAME_RATE, pack(fps as u32, 1))?;
             out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            let _ = out.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32);
+            let nominal_range = if chroma_444 {
+                MFNominalRange_0_255.0 as u32
+            } else {
+                MFNominalRange_16_235.0 as u32
+            };
+            let _ = out.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, nominal_range);
             let _ = out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = out.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = out.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
             match codec {
                 Codec::H264 => {
                     out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?
@@ -658,8 +669,10 @@ impl MfEncoder {
             inp.SetUINT64(&MF_MT_FRAME_RATE, pack(fps as u32, 1))?;
             inp.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             inp.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            let _ = inp.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32);
+            let _ = inp.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, nominal_range);
             let _ = inp.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = inp.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = inp.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
             inp.SetUINT32(&MF_MT_DEFAULT_STRIDE, if chroma_444 { w * 4 } else { w })?;
             transform
                 .SetInputType(0, &inp, 0)
@@ -876,7 +889,7 @@ impl MfEncoder {
                 &mut img,
                 bgra,
                 w * 4,
-                YuvRange::Full,
+                YuvRange::Limited,
                 YuvStandardMatrix::Bt709,
                 YuvConversionMode::Balanced,
             );
@@ -1216,13 +1229,13 @@ mod tests {
         }
     }
 
-    /// 视频处理器缩放、旋转、转换颜色：BT.709 全范围（0-255，和内存那条路的 yuvutils 一样），
+    /// 视频处理器缩放、旋转、转换颜色：BT.709 有限范围（和内存那条路的 yuvutils 一样），
     /// 旋转方向和读回内存时转的（`capture/dxgi.rs` 的 copy_rotated）一致
     #[test]
     fn video_processor_scales_rotates_and_converts() {
-        // BT.709 全范围：红 Y=54 U=99 V=255；蓝 Y=18 U=255 V=116
-        const RED: [u8; 3] = [54, 99, 255];
-        const BLUE: [u8; 3] = [18, 255, 116];
+        // BT.709 有限范围：红 Y=63 U=102 V=240；蓝 Y=32 U=240 V=118
+        const RED: [u8; 3] = [63, 102, 240];
+        const BLUE: [u8; 3] = [32, 240, 118];
         for (name, src) in sources() {
             for (rotation, (w, h)) in [
                 (Rotation::None, (128u32, 64u32)),

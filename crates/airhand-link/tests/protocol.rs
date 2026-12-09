@@ -56,6 +56,18 @@ fn inputs() -> Vec<InputEvent> {
         InputEvent::System {
             action: SystemAction::Back,
         },
+        // 手柄的状态：按钮是 XInput 的位（A = 0x1000），Y 轴向上为正
+        InputEvent::Gamepad {
+            pad: 1,
+            buttons: 0x1000 | 0x0001,
+            left_trigger: 0,
+            right_trigger: 255,
+            left_x: -32768,
+            left_y: 32767,
+            right_x: 0,
+            right_y: -1,
+        },
+        InputEvent::GamepadRemoved { pad: 1 },
     ]
 }
 

@@ -8,6 +8,7 @@ import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.view.View
+import app.airhand.android.data.GameBind
 import app.airhand.android.data.GameControl
 import app.airhand.android.data.GameKey
 import app.airhand.android.data.GameLayout
@@ -21,6 +22,7 @@ import kotlin.math.max
  * * 平时：半透明的圆按钮，按下时变成主题色、稍微缩一点；切换着的按钮外面一圈主题色；
  *   能转视角的按钮下面有个小准星，点一下切换的按钮上面有个小圆点；
  *   摇杆是一个大圆加四个方向的键名，按着时圆心跟着手指落下的地方，按着的方向亮起来，推出边缘时外圈亮起来；
+ *   手柄的摇杆没有键名，里面一圈虚线，摇杆头上写着 L / R；手柄的 A B X Y 用 Xbox 手柄上的颜色；
  * * 编辑时：画面压暗、铺一层点阵，按钮都有虚线框，选中的是主题色的框，拖动时画出对齐的辅助线
  */
 @SuppressLint("ViewConstructor")
@@ -160,8 +162,11 @@ class GameLayer(context: Context, private val view: RemoteView) : View(context) 
         val w = text.measureText(label)
         val maxW = r0 * 1.5f
         if (w > maxW) text.textSize *= maxW / w
+        // 手柄的 A B X Y：和 Xbox 手柄上一样的颜色（按下时底是主题色，字还是白的）
+        text.color = if (pressed || k.label.isNotBlank()) Color.WHITE else padColor(k.binds) ?: Color.WHITE
         text.alpha = (255 * max(a, 0.45f)).toInt()
         canvas.drawText(label, cx, cy - (text.descent() + text.ascent()) / 2, text)
+        text.color = Color.WHITE
         // 能转视角：下面一个小准星
         if (k.look) {
             val y = cy + r0 * 0.62f
@@ -214,6 +219,10 @@ class GameLayer(context: Context, private val view: RemoteView) : View(context) 
         line.color = Color.WHITE
         line.alpha = (255 * a * 0.6f).toInt()
         canvas.drawCircle(bx, by, r, line)
+        if (s.analog != null) {
+            drawAnalog(canvas, s, a, st, bx, by, r)
+            return
+        }
         // 四个方向的键名，按着的亮起来
         val labels = GameKeys.stickLabels(s, str)
         val offs = arrayOf(0f to -1f, -1f to 0f, 0f to 1f, 1f to 0f)
@@ -238,8 +247,37 @@ class GameLayer(context: Context, private val view: RemoteView) : View(context) 
         canvas.drawCircle(kx, ky, r * 0.36f, fill)
     }
 
+    /** 手柄的摇杆：里面一圈虚线（推多远发多远，没有方向键），摇杆头上写着 L / R */
+    private fun drawAnalog(canvas: Canvas, s: GameStick, a: Float, st: GameControls.StickState?, bx: Float, by: Float, r: Float) {
+        line.pathEffect = dash
+        line.strokeWidth = 1.2f * d
+        line.alpha = (255 * a * 0.45f).toInt()
+        canvas.drawCircle(bx, by, r * 0.62f, line)
+        line.pathEffect = null
+        val kx = st?.kx ?: bx
+        val ky = st?.ky ?: by
+        val kr = r * 0.36f
+        fill.color = Color.WHITE
+        fill.alpha = (255 * max(a, 0.4f) * (if (st != null) 0.85f else 0.55f)).toInt()
+        canvas.drawCircle(kx, ky, kr, fill)
+        text.color = Color.BLACK
+        text.alpha = (255 * max(a, 0.5f) * 0.8f).toInt()
+        text.textSize = kr * 0.9f
+        canvas.drawText(GameKeys.analogLabel(s), kx, ky - (text.descent() + text.ascent()) / 2, text)
+        text.color = Color.WHITE
+    }
+
     companion object {
         /** 主题色（[app.airhand.android.ui.theme.Brand.accent]） */
         private val ACCENT = Color.rgb(0x5B, 0x7C, 0xFF)
+
+        /** Xbox 手柄上 A B X Y 的颜色（按钮只按其中一个时） */
+        private fun padColor(binds: List<String>): Int? = when (binds.singleOrNull()?.let(GameBind::padButton)) {
+            "a" -> Color.rgb(0x7E, 0xD3, 0x21)
+            "b" -> Color.rgb(0xFF, 0x5A, 0x4E)
+            "x" -> Color.rgb(0x4A, 0xA8, 0xFF)
+            "y" -> Color.rgb(0xFF, 0xD0, 0x2E)
+            else -> null
+        }
     }
 }

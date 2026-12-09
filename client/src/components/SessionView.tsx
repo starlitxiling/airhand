@@ -1,18 +1,30 @@
-import { type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { closeTab, fmtCode, toggleFullscreen, wakeDeviceWithRelay } from "../lib/actions";
 import { api, MOUSE_MODES, type MouseMode, type Platform, type PowerAction } from "../lib/api";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { fmtBytes, fmtSpeed, LocalFiles } from "../lib/files";
-import { errorText, noticeText, problemText, sessionStateText } from "../lib/messages";
+import { gamepads } from "../lib/gamepad";
+import { errorText, gamepadHint, noticeText, problemText, sessionStateText } from "../lib/messages";
 import { CODEC_LABEL } from "../lib/presets";
 import { findAdjacentDisplay, type DisplayEdge } from "../lib/screens";
-import type { RemoteSession } from "../lib/session";
+import { SCROLL_STYLES } from "../lib/scroll-style";
+import { SCALE_MODES, ZOOM_LEVELS, type RemoteSession } from "../lib/session";
 import { store, useSession, useSessionTitle, useStore } from "../lib/store";
 import {
   IconBolt,
   IconChevron,
   IconClipboard,
   IconClose,
+  IconController,
   IconCpu,
   IconDualScreen,
   IconExpand,
@@ -65,6 +77,7 @@ export function CanvasHost({
 }) {
   const localHostRef = useRef<HTMLDivElement | null>(null);
   const mountRef = useRef<HTMLDivElement>(null);
+  const scrollStyle = useStore((st) => st.scrollStyle);
   const setHostEl = useCallback(
     (el: HTMLDivElement | null) => {
       localHostRef.current = el;
@@ -83,10 +96,11 @@ export function CanvasHost({
       s.detach();
     };
   }, [s, interactive]);
+  const native = interactive && s.scaleMode === "native";
   return (
     <div
       ref={setHostEl}
-      className={`canvas-host ${interactive && s.scaleMode === "native" ? "native" : ""} ${interactive && s.panHeightActive ? "pan-height" : ""}`}
+      className={`canvas-host ${native ? "native" : ""} ${native && s.zoom === 1 && scrollStyle !== "bar" ? "auto-scroll" : ""} ${interactive && s.panHeightActive ? "pan-height" : ""}`}
     >
       <div
         ref={mountRef}
@@ -149,12 +163,14 @@ type Menu =
   | null
   | "quality"
   | "mouse"
+  | "scale"
   | "keys"
   | "display"
   | "clipboard"
   | "audio"
   | "mic"
   | "privacy"
+  | "gamepad"
   | "power"
   | "tools"
   | "sessions";
@@ -245,6 +261,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
     typeof window !== "undefined" &&
     (window.matchMedia?.("(pointer: coarse)")?.matches || navigator.maxTouchPoints > 0);
   const [toast, setToast] = useState<string | null>(null);
+  // 这里接着的手柄（接上、拔掉时刷新）
+  useSyncExternalStore(gamepads.subscribe, gamepads.getVersion);
+  const pads = gamepads.pads;
   const [waking, setWaking] = useState(false);
   /** 正在往画面上拖文件 */
   const [dropping, setDropping] = useState(false);
@@ -1076,6 +1095,51 @@ export function SessionView({ s }: { s: RemoteSession }) {
               )}
             </div>
           )}
+          {s.gamepadState !== null && pads.length > 0 && (
+            // 手柄：对方说了它能不能接、这里也接着手柄（浏览器在手柄上按过键之后才说）时才显示
+            <div className="menu-anchor">
+              <button
+                className={`tb-btn icon ${menu === "gamepad" ? "on" : ""}`}
+                title={s.gamepadSendable ? t("session.gamepadOn") : t("session.gamepad")}
+                onClick={() => toggleMenu("gamepad")}
+              >
+                <IconController size={17} />
+                {s.gamepadEnabled && s.gamepadState !== "ready" ? (
+                  <span className="tb-dot warn" />
+                ) : (
+                  s.gamepadSendable && <span className="tb-dot" />
+                )}
+              </button>
+              {menu === "gamepad" && (
+                <Dropdown onClose={closeMenu} className="audio-menu">
+                  <label className="dd-item toggle">
+                    <span>
+                      {t("gamepad.send")}
+                      <span className="muted small block">
+                        {gamepadHint(s.gamepadState, s.hostPlatform, s.gamepadDetail)}
+                      </span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      checked={s.gamepadEnabled}
+                      onChange={(e) => s.setGamepadEnabled(e.target.checked)}
+                    />
+                  </label>
+                  <div className="dd-sep" />
+                  <div className="dd-foot muted small">{t("gamepad.pads")}</div>
+                  {pads.map((p) => (
+                    <div key={p.pad} className="dd-foot small">
+                      {t("gamepad.pad", { n: p.pad + 1, name: p.name })}
+                      {!p.rumble && <span className="muted"> {t("gamepad.noRumble")}</span>}
+                    </div>
+                  ))}
+                  <div className="dd-sep" />
+                  <div className="dd-foot muted small">{t("gamepad.note")}</div>
+                </Dropdown>
+              )}
+            </div>
+          )}
           {s.hostPlatform !== "android" && (
             // 远程电源操作（锁屏 / 睡眠 / 重启 / 关机）与断开后自动锁屏；手机端不显示
             <div className="menu-anchor">
@@ -1136,16 +1200,16 @@ export function SessionView({ s }: { s: RemoteSession }) {
               />
             )}
           </div>
-          <button
-            className={`tb-btn icon ${s.scaleMode === "native" ? "on" : ""}`}
-            title={s.scaleMode === "fit" ? t("session.toNative") : t("session.toFit")}
-            onClick={() => {
-              s.setScaleMode(s.scaleMode === "fit" ? "native" : "fit");
-              s.focus();
-            }}
-          >
-            <IconFit size={17} />
-          </button>
+          <div className="menu-anchor">
+            <button
+              className={`tb-btn icon ${menu === "scale" || s.scaleMode === "native" ? "on" : ""}`}
+              title={t("scale.title")}
+              onClick={() => toggleMenu("scale")}
+            >
+              <IconFit size={17} />
+            </button>
+            {menu === "scale" && <ScaleMenu s={s} onClose={closeMenu} />}
+          </div>
           <button
             className={`tb-btn icon ${immersive ? "on" : ""}`}
             title={immersive ? t("session.exitFullscreen") : t("session.fullscreen")}
@@ -1684,5 +1748,58 @@ function Dropdown({ children, onClose, className = "" }: { children: ReactNode; 
     <Popover className={`dropdown ${className}`} onClose={onClose}>
       {children}
     </Popover>
+  );
+}
+
+/** 显示方式：适应窗口 / 原始大小 / 本地放大，以及原始大小时的滚屏方式（见 scroll-style.ts） */
+function ScaleMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
+  const scrollStyle = useStore((st) => st.scrollStyle);
+  const zoomed = s.scaleMode === "native" && s.zoom !== 1;
+  return (
+    <Dropdown onClose={onClose} className="scale-menu">
+      {SCALE_MODES.map((m) => (
+        <button
+          key={m}
+          className={`dd-item ${s.scaleMode === m && (m === "fit" || s.zoom === 1) ? "active" : ""}`}
+          aria-pressed={s.scaleMode === m && (m === "fit" || s.zoom === 1)}
+          onClick={() => {
+            s.setScaleMode(m);
+            onClose();
+          }}
+        >
+          {t(`scale.${m}`)}
+        </button>
+      ))}
+      <div className="dd-sep" />
+      {ZOOM_LEVELS.map((zoom) => (
+        <button
+          key={zoom}
+          className={`dd-item ${s.scaleMode === "native" && s.zoom === zoom ? "active" : ""}`}
+          aria-pressed={s.scaleMode === "native" && s.zoom === zoom}
+          onClick={() => {
+            s.setScaleMode("native", zoom);
+            onClose();
+          }}
+        >
+          {t("scale.zoomPercent", { percent: zoom * 100 })}
+        </button>
+      ))}
+      <div className="dd-sep" />
+      <div className="dd-title pop-title">{t("scale.scrollStyle")}</div>
+      {SCROLL_STYLES.map((m) => (
+        <button
+          key={m}
+          className={`dd-item ${scrollStyle === m ? "active" : ""}`}
+          disabled={zoomed}
+          title={zoomed ? t("scale.zoomScrollbar") : undefined}
+          onClick={() => {
+            store.setScrollStyle(m);
+            onClose();
+          }}
+        >
+          {t(`scroll.${m}`)}
+        </button>
+      ))}
+    </Dropdown>
   );
 }

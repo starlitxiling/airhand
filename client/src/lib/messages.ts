@@ -2,7 +2,14 @@
 //
 // 只在显示时调用（组件渲染时），所以切换语言后已经显示的问题和提示也会跟着变。
 // 词条在 i18n.ts 的 problem.* / notice.*；每种 kind 都必须有词条（下面的 `as const` 让 TypeScript 检查）。
-import { toProblem, type FileError, type Problem, type RemoteNotice } from "./api";
+import {
+  toProblem,
+  type FileError,
+  type GamepadSupport,
+  type Platform,
+  type Problem,
+  type RemoteNotice,
+} from "./api";
 import { t } from "./i18n";
 import type { RemoteSession } from "./session";
 
@@ -16,7 +23,9 @@ export type LocalNotice =
   /** 剪贴板里的文件传不了（对方那边的、这边的，见 files.ts） */
   | { kind: "fileError"; name: string; error: FileError }
   /** 对方的版本旧，不支持剪贴板里的文件 */
-  | { kind: "filesUnsupported" };
+  | { kind: "filesUnsupported" }
+  /** 在这里的手柄上按了按钮，对方却接不了手柄（为什么见 gamepadHint） */
+  | { kind: "gamepadUnavailable"; state: GamepadSupport; platform: Platform | null; detail: string | null };
 
 /** 被控端发来的"已恢复"：只用来撤下之前的提示，本身不显示 */
 export type RecoveredNotice = Extract<RemoteNotice, { kind: "captureRecovered" | "audioRecovered" }>;
@@ -35,8 +44,27 @@ export function problemText(p: Problem): string {
   return t(`problem.${kind}` as const, params);
 }
 
+/** 对方能不能接手柄、为什么不能（手柄菜单、提示）。怎么装驱动、给权限按对方的平台说 */
+export function gamepadHint(state: GamepadSupport, platform: Platform | null, detail: string | null): string {
+  switch (state) {
+    case "ready":
+      return t("gamepad.ready");
+    case "noDriver":
+      return t(platform === "linux" ? "gamepad.noDriverLinux" : "gamepad.noDriverWindows");
+    case "noPermission":
+      return t("gamepad.noPermission");
+    case "failed":
+      return t("gamepad.failed", { detail: detail ?? "—" });
+    case "unsupported":
+      return t(platform === "mac" ? "gamepad.unsupportedMac" : "gamepad.unsupported");
+  }
+}
+
 export function noticeText(n: SessionNotice): string {
   if (n.kind === "fileError") return t("notice.fileError", { name: n.name, reason: t(`fileError.${n.error}` as const) });
+  if (n.kind === "gamepadUnavailable") {
+    return t("notice.gamepadUnavailable", { reason: gamepadHint(n.state, n.platform, n.detail) });
+  }
   const { kind, ...params } = n;
   return t(`notice.${kind}` as const, params);
 }

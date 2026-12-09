@@ -155,8 +155,11 @@ impl X11Injector {
                     }
                     self.wheel = (0, 0);
                 }
-                // 桌面被控端不声明触摸和系统操作（HostHello），控制端不会发
-                InputEvent::Touch { .. } | InputEvent::System { .. } => {}
+                // 桌面被控端不声明触摸和系统操作（HostHello），控制端不会发；手柄由会话交给虚拟手柄（见 gamepad），不到这里
+                InputEvent::Touch { .. }
+                | InputEvent::System { .. }
+                | InputEvent::Gamepad { .. }
+                | InputEvent::GamepadRemoved { .. } => {}
             }
         }
         c.x.conn.flush()?;

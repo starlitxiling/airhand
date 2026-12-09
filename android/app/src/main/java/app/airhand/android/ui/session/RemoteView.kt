@@ -5,12 +5,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -20,7 +18,8 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
-import android.view.TextureView
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.inputmethod.EditorInfo
@@ -32,6 +31,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import app.airhand.android.controller.CursorState
 import app.airhand.android.controller.Input
+import app.airhand.android.controller.PadState
 import app.airhand.android.data.GameLayout
 import app.airhand.android.data.GameStick
 import app.airhand.android.data.ScaleMode
@@ -40,7 +40,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * 远程画面：TextureView 显示解码出来的画面，上面一层画指针和点按反馈。
+ * 远程画面：SurfaceView 显示解码出来的画面，上面一层画指针和点按反馈。
  *
  * * 画面按比例缩放到视图里（[content] 是画面在视图里的位置），可以双指放大 / 移动；
  * * 触摸交给 [Gestures]；外接鼠标、键盘直接对应远端的鼠标、键盘；
@@ -53,7 +53,7 @@ import kotlin.math.min
  *   触摸都交给 [LayoutEditor]，不发给对方。
  */
 @SuppressLint("ViewConstructor")
-class RemoteView(context: Context, private val host: Host) : FrameLayout(context), TextureView.SurfaceTextureListener {
+class RemoteView(context: Context, private val host: Host) : FrameLayout(context), SurfaceHolder.Callback {
 
     interface Host {
         fun onSurface(surface: Surface?)
@@ -62,13 +62,18 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         fun onZoom(zoomed: Boolean, shownW: Float, shownH: Float)
         fun onInput(events: List<Any>, now: Boolean)
         fun onToggleKeyboard()
+
+        /**
+         * 游戏按键里画面上的手柄现在的样子（交给 Gamepads，和接着的手柄一样插到对方电脑上）；null：方案里没有手柄了，拔掉。
+         * [rumble]：游戏让它震动时手机跟着震（方案里的"按下时振动"）
+         */
+        fun onScreenPad(state: PadState?, rumble: Boolean)
         val keyboard: KeyboardController
     }
 
-    private val texture = TextureView(context)
+    private val surfaceView = SurfaceView(context)
     private val overlay = Overlay(context)
     private val gameLayer = GameLayer(context, this)
-    private var surface: Surface? = null
 
     private var videoW = 0
     private var videoH = 0
@@ -140,6 +145,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         override fun button(button: String, down: Boolean) = host.onInput(listOf(Input.button(button, down)), true)
         override fun wheel(dy: Int) = host.onInput(listOf(Input.wheel(0, dy)), true)
         override fun look(dx: Float, dy: Float) = lookBy(dx, dy)
+        override fun pad(state: PadState) = host.onScreenPad(state, game.layout?.haptics != false)
         override fun haptic() {
             performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         }
@@ -175,31 +181,30 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
 
     init {
         setBackgroundColor(Color.BLACK)
-        texture.surfaceTextureListener = this
-        addView(texture, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        surfaceView.holder.addCallback(this)
+        surfaceView.pivotX = 0f
+        surfaceView.pivotY = 0f
+        addView(surfaceView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(overlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(gameLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         isFocusable = true
         isFocusableInTouchMode = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            defaultFocusHighlightEnabled = false
+        }
     }
 
     // ───────────────────────────── 画面 ─────────────────────────────
 
-    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-        surface = Surface(st)
-        host.onSurface(surface)
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        host.onSurface(holder.surface)
     }
 
-    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {}
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
 
-    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
         host.onSurface(null)
-        surface?.release()
-        surface = null
-        return true
     }
-
-    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
 
     fun setVideoSize(w: Int, h: Int) {
         if (w == videoW && h == videoH) return
@@ -331,10 +336,12 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun apply() {
         if (width == 0 || height == 0) return
-        val m = Matrix()
-        m.setScale(content.width() / width, content.height() / height)
-        m.postTranslate(content.left, content.top)
-        texture.setTransform(m)
+        surfaceView.pivotX = 0f
+        surfaceView.pivotY = 0f
+        surfaceView.scaleX = content.width() / width
+        surfaceView.scaleY = content.height() / height
+        surfaceView.translationX = content.left
+        surfaceView.translationY = content.top
         overlay.invalidate()
         host.onZoom(zoomed, content.width(), content.height())
     }
@@ -635,6 +642,9 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         gestures.lookGain = layout?.look
         updateGestureExclusion()
     }
+
+    /** 画面上的手柄不用了（关掉了游戏按键、换了没有手柄的方案）：对方拔掉它。只是收起（打开键盘、编辑）时不拔 */
+    fun screenPadGone() = host.onScreenPad(null, false)
 
     /**
      * 摇杆、贴着屏幕边的按钮不让系统的返回手势抢走（Android 10+ 的手势导航：从左右边缘滑入是返回，

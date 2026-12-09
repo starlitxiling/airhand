@@ -134,6 +134,9 @@ export class Popout {
     html.lang = document.documentElement.lang;
     // 系统的 class（样式里有区分）；主窗口别的状态（最大化等）和这里无关
     for (const c of document.documentElement.classList) if (c.startsWith("os-")) html.classList.add(c);
+    // 只是看画面的窗口：不管主窗口是浅色还是深色，都用深色（窗口本身也是深色的，见 src-tauri/src/popout.rs）
+    html.dataset.theme = "dark";
+    html.style.colorScheme = "dark";
     // 样式表：开发时是 <style>，打包后是 <link>（相对地址：换成绝对的，空白页的基准地址不一定是主窗口的）
     for (const el of document.head.querySelectorAll('style, link[rel="stylesheet"]')) {
       const copy = doc.importNode(el, true);

@@ -219,6 +219,7 @@ static WALLPAPER: LazyLock<Mutex<Option<String>>> =
     LazyLock::new(|| Mutex::new(crate::config::settings().privacy_wallpaper.clone()));
 
 /// 本平台是否支持隐私屏（macOS / Windows 支持）
+#[allow(dead_code)]
 pub fn supported() -> bool {
     platform_supported()
 }

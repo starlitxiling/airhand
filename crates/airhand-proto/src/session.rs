@@ -101,6 +101,28 @@
 //!   被控端只在打开着的时候接（同一时刻只给一个控制端，后来的是 [`MicState::Busy`]）；
 //! * 被控端没有声音放进去的时候虚拟麦克风里是静音。
 //!
+//! # 手柄
+//!
+//! 控制端接着的手柄（游戏手柄、手机的外接手柄）可以插到被控端上：被控端为每个手柄插上一个虚拟的有线
+//! Xbox 360 手柄（Windows 经 usbip-win2，Linux 经 vhci-hcd 或 uinput，见 airhand-dock），游戏看到的就是一个真手柄
+//! （XInput、DirectInput、SDL、Steam、evdev……）；游戏让它震动，控制端的手柄跟着震。
+//!
+//! * 被控端在 [`HostMsg::Hello`] 之后发 [`HostMsg::Gamepad`]，说明它现在能不能接（[`GamepadSupport`]：平台不支持、
+//!   缺驱动、没有权限、能接、出错了），之后有变化再发。不发的被控端（手机）不能接，控制端也就不发手柄的输入；
+//! * 手柄的状态是输入（[`InputEvent::Gamepad`]）：和键盘鼠标一样走控制通道、成批发，过时了换成"释放所有按键"
+//!   （被控端把每个虚拟手柄放回原位，不拔掉）。每次发的是这个手柄所有按钮、扳机、摇杆现在的样子（同 XInput 的
+//!   `XINPUT_GAMEPAD`），不是变化：中间的合并掉了，被控端照样知道现在怎么样；
+//! * 状态只在变了的时候发，被控端放回原位之后按着不动的就没人再说了。所以控制端（`airhand_link` 的命令队列）把不在原位的
+//!   手柄每隔一会儿（500 ms）再发一次，自己丢掉了排着的输入时紧接着补上每个手柄现在的样子：网络卡过之后，按着的扳机、
+//!   按钮不会一直是松开的。过时的 [`InputEvent::GamepadRemoved`] 被控端照样执行（晚点拔掉不会做错什么，丢掉的话那个虚拟
+//!   手柄会一直插着）。界面不再把手柄交给一个会话之前，先让它把手柄放回原位；
+//! * 被控端第一次收到第 `pad` 个手柄时插上虚拟手柄；控制端的手柄拔掉了发 [`InputEvent::GamepadRemoved`]，
+//!   被控端随之拔掉。会话结束时全部拔掉；会话是断掉的（不是控制端断开的）就等一会儿，同一个控制端重连上来接着用：
+//!   网络抖一下，游戏不会弹出"手柄已断开"；
+//! * 合并：只有摇杆、扳机变了的相邻几条只留最后一条；按钮变了的不合并（按下又松开不会被合并掉）；
+//! * 震动（[`HostMsg::Rumble`]）是被控端发给控制端的状态，每个手柄只留最新的一条，控制端照着震，直到下一条；
+//! * 每个控制端插的是自己的虚拟手柄：几个控制端同时连着时各是各的。
+//!
 //! # 多屏
 //!
 //! 被控端有好几个显示器时，控制端可以同时看、同时操作其中几个（默认只看一个）。每个显示器是一**路**画面：
@@ -289,6 +311,65 @@ pub enum HostMsg {
     /// 独立双栏远程文件管理器回复
     #[n(25)]
     Fs(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<FsHostMsg>),
+    /// 被控端现在能不能接手柄（见模块说明的"手柄"）。Hello 之后发一次，之后有变化再发；不发的被控端不能接。
+    /// `detail`：出错时给排查问题用的技术信息（英文，同 [`Notice::CaptureFailed`]）
+    #[n(26)]
+    Gamepad {
+        #[n(0)]
+        state: GamepadSupport,
+        #[n(1)]
+        detail: Option<String>,
+    },
+    /// 第 `pad` 个手柄的震动：大马达（左，低频）、小马达（右，高频），0-255。照着震，直到下一条；都是 0 是停下。
+    /// 走控制通道，每个手柄只留最新值
+    #[n(27)]
+    Rumble {
+        #[n(0)]
+        pad: u8,
+        #[n(1)]
+        large: u8,
+        #[n(2)]
+        small: u8,
+    },
+}
+
+open_enum! {
+    /// 被控端能不能接手柄（见模块说明的"手柄"）。不认识的值（对方版本新增的）控制端当作不支持
+    pub enum GamepadSupport {
+        /// 这台被控端的平台不支持（例如 macOS）
+        Unsupported = 0 => "unsupported",
+        /// 缺驱动：Windows 没有装 usbip-win2；Linux 既没有 vhci-hcd 也没有 uinput
+        NoDriver = 1 => "noDriver",
+        /// 没有权限：Linux 上 Airhand 不能用 `/dev/uinput`（也不是 root，用不了 vhci-hcd）
+        NoPermission = 2 => "noPermission",
+        /// 能接
+        Ready = 3 => "ready",
+        /// 插不上（detail 给出原因），下次用到手柄时被控端再试
+        Failed = 4 => "failed",
+    }
+}
+
+/// 控制端最多同时插这么多个手柄（XInput 只有 4 个位置）
+pub const MAX_GAMEPADS: u8 = 4;
+
+/// 手柄的按钮：XInput 的 `XINPUT_GAMEPAD_*` 位（[`InputEvent::Gamepad::buttons`]）
+pub mod gamepad_buttons {
+    pub const DPAD_UP: u16 = 0x0001;
+    pub const DPAD_DOWN: u16 = 0x0002;
+    pub const DPAD_LEFT: u16 = 0x0004;
+    pub const DPAD_RIGHT: u16 = 0x0008;
+    pub const START: u16 = 0x0010;
+    pub const BACK: u16 = 0x0020;
+    pub const LEFT_THUMB: u16 = 0x0040;
+    pub const RIGHT_THUMB: u16 = 0x0080;
+    pub const LEFT_SHOULDER: u16 = 0x0100;
+    pub const RIGHT_SHOULDER: u16 = 0x0200;
+    /// 西瓜键（Xbox 键、PS 键、主页键）
+    pub const GUIDE: u16 = 0x0400;
+    pub const A: u16 = 0x1000;
+    pub const B: u16 = 0x2000;
+    pub const X: u16 = 0x4000;
+    pub const Y: u16 = 0x8000;
 }
 
 open_enum! {
@@ -404,7 +485,9 @@ impl HostMsg {
             | HostMsg::McpReady { .. }
             | HostMsg::SystemStatus(_)
             | HostMsg::FocusWindowResult { .. }
-            | HostMsg::VirtualDisplay(_) => SessionLane::Control,
+            | HostMsg::VirtualDisplay(_)
+            | HostMsg::Gamepad { .. }
+            | HostMsg::Rumble { .. } => SessionLane::Control,
         }
     }
 }
@@ -1316,11 +1399,46 @@ pub enum InputEvent {
         #[n(0)]
         action: SystemAction,
     },
+    /// 第 `pad` 个手柄（小于 [`MAX_GAMEPADS`]）现在的样子，同 XInput 的 `XINPUT_GAMEPAD`（见模块说明的"手柄"）：
+    /// 按钮是 [`gamepad_buttons`] 的位，扳机 0-255，摇杆 -32768..=32767、Y 轴向上为正。
+    /// 只发给说了能接手柄（[`HostMsg::Gamepad`]）的被控端。界面的 JSON 里是 0 的可以不写
+    #[n(9)]
+    Gamepad {
+        #[n(0)]
+        pad: u8,
+        #[n(1)]
+        #[serde(default)]
+        buttons: u16,
+        #[n(2)]
+        #[serde(default)]
+        left_trigger: u8,
+        #[n(3)]
+        #[serde(default)]
+        right_trigger: u8,
+        #[n(4)]
+        #[serde(default)]
+        left_x: i16,
+        #[n(5)]
+        #[serde(default)]
+        left_y: i16,
+        #[n(6)]
+        #[serde(default)]
+        right_x: i16,
+        #[n(7)]
+        #[serde(default)]
+        right_y: i16,
+    },
+    /// 第 `pad` 个手柄拔掉了：被控端拔掉对应的虚拟手柄
+    #[n(10)]
+    GamepadRemoved {
+        #[n(0)]
+        pad: u8,
+    },
 }
 
 impl InputEvent {
-    /// 把一批输入里相邻的鼠标移动合并：绝对移动只留最后一个，相对移动相加。
-    /// 按键、点击的先后顺序不变（移动不会越过点击）
+    /// 把一批输入里相邻的鼠标移动合并：绝对移动只留最后一个，相对移动相加；同一个手柄相邻的、按钮没变的状态
+    /// 只留最后一个（见模块说明的"手柄"）。按键、点击、按钮的先后顺序不变（移动不会越过点击）
     pub fn coalesce(events: &mut Vec<InputEvent>) {
         let mut out: Vec<InputEvent> = Vec::with_capacity(events.len());
         for e in events.drain(..) {
@@ -1342,20 +1460,36 @@ impl InputEvent {
                     *dx = dx.saturating_add(ndx);
                     *dy = dy.saturating_add(ndy);
                 }
+                (Some(last), e) if last.same_gamepad_buttons(&e) => *last = e,
                 (_, e) => out.push(e),
             }
         }
         *events = out;
     }
 
-    /// 事件里的枚举值都认识（对方版本新增的按钮、触摸阶段、系统操作不认识）。不认识的事件被控端不执行
+    /// 事件里的枚举值都认识（对方版本新增的按钮、触摸阶段、系统操作不认识），手柄的序号在范围里。
+    /// 不认识的事件被控端不执行
     pub fn understood(&self) -> bool {
         match self {
             InputEvent::MouseButton { button, .. } => button.is_known(),
             InputEvent::Touch { phase, .. } => phase.is_known(),
             InputEvent::System { action } => action.is_known(),
+            InputEvent::Gamepad { pad, .. } | InputEvent::GamepadRemoved { pad } => {
+                *pad < MAX_GAMEPADS
+            }
             _ => true,
         }
+    }
+
+    /// 同一个手柄、按钮一样的两个状态（只有摇杆、扳机不一样）：后一个可以取代前一个
+    pub fn same_gamepad_buttons(&self, next: &InputEvent) -> bool {
+        matches!(
+            (self, next),
+            (
+                InputEvent::Gamepad { pad, buttons, .. },
+                InputEvent::Gamepad { pad: p, buttons: b, .. },
+            ) if pad == p && buttons == b
+        )
     }
 }
 
@@ -1398,6 +1532,115 @@ mod tests {
                 },
                 InputEvent::MouseDelta { dx: 1, dy: 1 },
             ]
+        );
+    }
+
+    /// 手柄：同一个手柄只有摇杆、扳机变了的相邻状态只留最后一个；按钮变了、换了手柄的不合并；序号超出范围的不执行
+    #[test]
+    fn gamepads() {
+        let pad = |pad, buttons, left_x| InputEvent::Gamepad {
+            pad,
+            buttons,
+            left_trigger: 0,
+            right_trigger: 0,
+            left_x,
+            left_y: 0,
+            right_x: 0,
+            right_y: 0,
+        };
+        let mut v = vec![
+            pad(0, 0, 1),
+            pad(0, 0, 2),
+            pad(0, gamepad_buttons::A, 3),
+            pad(0, gamepad_buttons::A, 4),
+            pad(1, gamepad_buttons::A, 5),
+            pad(0, 0, 6),
+            InputEvent::GamepadRemoved { pad: 1 },
+            pad(0, 0, 7),
+        ];
+        InputEvent::coalesce(&mut v);
+        assert_eq!(
+            v,
+            [
+                pad(0, 0, 2),
+                pad(0, gamepad_buttons::A, 4),
+                pad(1, gamepad_buttons::A, 5),
+                pad(0, 0, 6),
+                InputEvent::GamepadRemoved { pad: 1 },
+                pad(0, 0, 7),
+            ]
+        );
+        assert!(pad(MAX_GAMEPADS - 1, 0, 0).understood());
+        assert!(!pad(MAX_GAMEPADS, 0, 0).understood());
+        assert!(!InputEvent::GamepadRemoved { pad: MAX_GAMEPADS }.understood());
+
+        // CBOR：同一个状态进出一样；状态、震动走控制通道
+        let full = InputEvent::Gamepad {
+            pad: 3,
+            buttons: 0xF7FF,
+            left_trigger: 255,
+            right_trigger: 1,
+            left_x: i16::MIN,
+            left_y: i16::MAX,
+            right_x: -2,
+            right_y: 3,
+        };
+        let back: InputEvent = minicbor::decode(&minicbor::to_vec(&full).unwrap()).unwrap();
+        assert_eq!(back, full);
+        let state = HostMsg::Gamepad {
+            state: GamepadSupport::Unknown(9),
+            detail: None,
+        };
+        let back: HostMsg = minicbor::decode(&minicbor::to_vec(&state).unwrap()).unwrap();
+        assert!(matches!(
+            back,
+            HostMsg::Gamepad {
+                state: GamepadSupport::Unknown(9),
+                detail: None
+            }
+        ));
+        let rumble = HostMsg::Rumble {
+            pad: 1,
+            large: 200,
+            small: 0,
+        };
+        let back: HostMsg = minicbor::decode(&minicbor::to_vec(&rumble).unwrap()).unwrap();
+        assert!(matches!(
+            back,
+            HostMsg::Rumble {
+                pad: 1,
+                large: 200,
+                small: 0
+            }
+        ));
+        for m in [state, rumble] {
+            assert_eq!(m.lane(), SessionLane::Control);
+        }
+
+        // 界面的 JSON：是 0 的可以不写
+        assert_eq!(
+            serde_json::from_value::<InputEvent>(
+                serde_json::json!({ "type": "gamepad", "pad": 1, "buttons": 4096, "leftX": -5 })
+            )
+            .unwrap(),
+            InputEvent::Gamepad {
+                pad: 1,
+                buttons: gamepad_buttons::A,
+                left_trigger: 0,
+                right_trigger: 0,
+                left_x: -5,
+                left_y: 0,
+                right_x: 0,
+                right_y: 0,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(InputEvent::GamepadRemoved { pad: 2 }).unwrap(),
+            serde_json::json!({ "type": "gamepadRemoved", "pad": 2 })
+        );
+        assert_eq!(
+            serde_json::to_value([GamepadSupport::NoDriver, GamepadSupport::NoPermission]).unwrap(),
+            serde_json::json!(["noDriver", "noPermission"])
         );
     }
 

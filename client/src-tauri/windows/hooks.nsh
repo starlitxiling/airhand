@@ -13,6 +13,44 @@
 ; 删除配置文件时服务已经停了（PREUNINSTALL），服务里"配置文件被删掉就重新生成"的检查不会再把它写回来。
 
 ; 安装程序的界面初始化时（在"已安装旧版本"页面之前）调用
+!include WinVer.nsh
+!include x64.nsh
+
+; usbip-win2 的安装程序（打包前由 scripts/fetch-usbip-win2.mjs 下载到 windows/usbip/）：下载好了才带上
+!if /FileExists "${__FILEDIR__}\usbip\usbip-win2-setup.exe"
+  !if /FileExists "${__FILEDIR__}\usbip\usbip-win2.nsh"
+    !include "${__FILEDIR__}\usbip\usbip-win2.nsh"
+    !define AIRHAND_USBIP_SETUP "${__FILEDIR__}\usbip\usbip-win2-setup.exe"
+  !endif
+!endif
+!define AIRHAND_USBIP_UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\{199505b0-b93d-4521-a8c7-897818e0205a}_is1"
+
+LangString AirhandAskUsbip 2052 "要安装手柄驱动 usbip-win2 吗？$\r$\n$\r$\n装上之后，控制端接着的手柄（电脑、手机、平板上的）和手机屏幕上的虚拟手柄可以作为 Xbox 360 手柄插到这台电脑上玩游戏，游戏也能让手柄震动。$\r$\n$\r$\nusbip-win2 是免费的开源 USB/IP 驱动（BSD 许可，有微软的签名），随安装包带着，作为单独的程序装上，以后可以在$\"设置 → 应用$\"里卸载。安装时这台电脑的 USB 设备（键盘、鼠标等）会断开一两秒再恢复；usbip-win2 建议装好后重新启动一次电脑。$\r$\n$\r$\n现在不装的话，以后重新运行 Airhand 的安装程序会再问。"
+LangString AirhandAskUsbip 1033 "Install the gamepad driver usbip-win2?$\r$\n$\r$\nWith it, gamepads on the controller's side (on a computer, phone or tablet) and the on-screen gamepad of the phone app are plugged into this computer as Xbox 360 controllers for games, and games can make them vibrate.$\r$\n$\r$\nusbip-win2 is a free, open-source USB/IP driver (BSD license, signed by Microsoft). It's shipped with this installer and installed as a separate program, which you can remove under Settings → Apps. While it installs, this computer's USB devices (keyboard, mouse…) disconnect for a second or two; usbip-win2 recommends restarting the computer afterwards.$\r$\n$\r$\nIf you skip it now, running the Airhand installer again asks again."
+LangString AirhandUsbipFailed 2052 "没能安装 usbip-win2（$0），这台电脑暂时不能接控制端的手柄。$\r$\n$\r$\n以后可以重新运行 Airhand 的安装程序再装，或者从 github.com/vadimgrn/usbip-win2/releases 下载安装。"
+LangString AirhandUsbipFailed 1033 "Couldn't install usbip-win2 ($0), so this computer can't take the controller's gamepads for now.$\r$\n$\r$\nYou can run the Airhand installer again later, or install it from github.com/vadimgrn/usbip-win2/releases."
+
+!ifdef AIRHAND_USBIP_VERSION
+Function AirhandUsbipMissing
+  Push $1
+  StrCpy $0 0
+  ${If} ${IsNativeAMD64}
+  ${AndIf} ${AtLeastBuild} 18362
+    SetRegView 64
+    ReadRegStr $1 HKLM "${AIRHAND_USBIP_UNINSTKEY}" "UninstallString"
+    SetRegView 32
+    ${If} $1 == ""
+      ReadRegStr $1 HKLM "${AIRHAND_USBIP_UNINSTKEY}" "UninstallString"
+    ${EndIf}
+    SetRegView default
+    ${If} $1 == ""
+      StrCpy $0 1
+    ${EndIf}
+  ${EndIf}
+  Pop $1
+FunctionEnd
+!endif
+
 !define MUI_CUSTOMFUNCTION_GUIINIT AirhandGuiInit
 Function AirhandGuiInit
   System::Call 'kernel32::SetEnvironmentVariableW(w "AIRHAND_UPGRADE", w "1")'
@@ -76,6 +114,45 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  !ifdef AIRHAND_USBIP_VERSION
+    Call AirhandUsbipMissing
+    ${If} $0 == 1
+      StrCpy $1 0
+      ClearErrors
+      ${GetOptions} $CMDLINE "/USBIP" $2
+      ${IfNot} ${Errors}
+        StrCpy $1 1
+      ${ElseIfNot} ${Silent}
+        ClearErrors
+        ${GetOptions} $CMDLINE "/P" $2
+        ${If} ${Errors}
+          MessageBox MB_YESNO|MB_ICONQUESTION "$(AirhandAskUsbip)" IDNO airhand_usbip_asked
+          StrCpy $1 1
+          airhand_usbip_asked:
+        ${EndIf}
+      ${EndIf}
+      ${If} $1 == 1
+        DetailPrint "Installing usbip-win2 ${AIRHAND_USBIP_VERSION} (the gamepad driver)…"
+        InitPluginsDir
+        File "/oname=$PLUGINSDIR\usbip-win2-setup.exe" "${AIRHAND_USBIP_SETUP}"
+        ClearErrors
+        ExecWait '"$PLUGINSDIR\usbip-win2-setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /COMPONENTS=main,client' $0
+        ${If} ${Errors}
+          StrCpy $0 "can't run it"
+        ${EndIf}
+        Delete "$PLUGINSDIR\usbip-win2-setup.exe"
+        ${If} $0 == 0
+          DetailPrint "usbip-win2 is installed"
+        ${ElseIf} $0 == 2
+        ${OrIf} $0 == 5
+          DetailPrint "usbip-win2 wasn't installed (cancelled)"
+        ${Else}
+          DetailPrint "usbip-win2 couldn't be installed ($0)"
+          MessageBox MB_ICONEXCLAMATION "$(AirhandUsbipFailed)" /SD IDOK
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  !endif
   DetailPrint "Installing the Airhand service…"
   nsExec::ExecToLog '"$INSTDIR\${MAINBINARYNAME}.exe" --install'
   Pop $0

@@ -1,0 +1,11 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBundleCommand": "node scripts/fetch-usbip-win2.mjs"
+  },
+  "bundle": {
+    "resources": {
+      "windows/usbip/LICENSE.txt": "usbip/LICENSE.txt"
+    }
+  }
+}

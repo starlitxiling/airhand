@@ -16,6 +16,7 @@
 // * 画面增强（可选）：要放大时在 Worker 里用显卡放大、锐化，canvas 就是显示的大小（见 enhance.ts）；
 // * 只有当前正在查看的会话播放声音，其余会话通知被控端停止采集声音；
 // * 本机麦克风（可选，默认关）：也只发给当前正在查看的会话，被控端放进它的虚拟麦克风（见 mic.ts）；
+// * 本机的手柄（对方说了能接时，默认开）：只交给正在操作的会话，对方插成虚拟的 Xbox 360 手柄，游戏让它震动时这里跟着震（见 gamepad.ts）；
 // * 音画同步（可选）：按采集时间把画面推迟到与声音对齐后再解码显示，见 avsync.ts（也在 Worker 里）。
 import {
   api,
@@ -36,6 +37,7 @@ import {
   type Platform,
   type PowerAction,
   type PrivacyState,
+  type GamepadSupport,
   type StreamView,
   type SystemAction,
   type FileEntry,
@@ -50,6 +52,7 @@ import { MicCapture, type MicError } from "./mic";
 import { ConnectionAttempt } from "./connection-attempt";
 import { isUnicastMac, normalizeMac } from "./devices";
 import { RemoteInput, type DisplayShortcutAction } from "./input";
+import { gamepads, MAX_PADS, type GamepadTarget } from "./gamepad";
 import type { AvSyncStats } from "./avsync";
 import { bestCodec, codecUsable } from "./codec";
 import type { MediaView } from "./console";
@@ -61,10 +64,15 @@ import { fitSize, viewMaxShort } from "./fit";
 import { renderPlan, type Area, type EnhanceLevel } from "./enhance";
 import { hitTest, layoutTiles, placeDisplays, type LayoutTileMode, type Rect } from "./screens";
 import { Popout } from "./popout";
+import { ViewScroll } from "./scroll-style";
 
 /** waiting = 对方掉线了，等它重新上线（服务器会通知，见 hostOnline） */
 export type SessionState = "connecting" | "live" | "reconnecting" | "waiting" | "closed";
 export type ScaleMode = "fit" | "native";
+export const SCALE_MODES: ScaleMode[] = ["fit", "native"];
+/** 本地放大的倍率（原始大小的几倍，显示方式菜单里列的几档）：只放大控制端已收到的画面，不改变被控端的分辨率 */
+export const ZOOM_LEVELS = [1.5, 2, 2.5, 3, 3.5, 4] as const;
+const MAX_ZOOM = ZOOM_LEVELS[ZOOM_LEVELS.length - 1];
 export type AllDisplaysFit = "fit" | "panHeight";
 export interface TileRect {
   /** 对方显示器的序号（DisplayInfo.index） */
@@ -148,8 +156,9 @@ export function isCrossPlatformMac(hostPlatform: Platform | null, localOs: Os = 
   return (localOs === "mac") !== (hostPlatform === "mac");
 }
 
-export class RemoteSession {
+export class RemoteSession implements GamepadTarget {
   readonly id = `s${nextId++}`;
+  readonly kind: "desktop" | "terminal";
   readonly code: string;
   /** 画面：包着每一路画面的 canvas（只看一个显示器时只有一个）。键盘焦点、鼠标事件、锁定指针都在它上面 */
   readonly screen: HTMLDivElement;
@@ -185,6 +194,8 @@ export class RemoteSession {
   audioError: string | null = null;
   settings: QualitySettings;
   scaleMode: ScaleMode = "fit";
+  /** 本地放大收到的画面；不改变被控端的编码分辨率 */
+  zoom = 1;
   /** 双向同步剪贴板文本 */
   clipboardSync = true;
   /** 播放远程声音（用户开关；实际只在当前查看的会话上播放） */
@@ -207,6 +218,12 @@ export class RemoteSession {
   hostMuteState: HostMuteState | null = null;
   /** 对方外放静音失败的原因（英文技术信息） */
   hostMuteDetail: string | null = null;
+  /** 对方能不能接本机的手柄（hello 之后对方会说）；对方不能接（手机、版本旧）、还没说时为 null：不发手柄 */
+  gamepadState: GamepadSupport | null = null;
+  /** 对方插不上虚拟手柄的原因（英文技术信息） */
+  gamepadDetail: string | null = null;
+  /** 把本机的手柄插到对方电脑上（用户开关，默认开；实际只在正在操作的会话上） */
+  gamepadEnabled = true;
   /** 观看模式（旁观防误触：拦截键鼠、触摸与剪贴板写入） */
   viewOnly = false;
   /** 主窗口沉浸全屏且无浮层时允许鼠标滑入自动聚焦 */
@@ -317,6 +334,10 @@ export class RemoteSession {
   private micOn = false;
   /** 在采集本机的麦克风（打开中也算） */
   private micCapturing = false;
+  /** 本机的手柄现在交给这个会话（GamepadHub 认它） */
+  private gamepadClaimed = false;
+  /** 这次连接里已经提示过对方接不了手柄 */
+  private gamepadTold = false;
   /** 音画同步是否生效 */
   private syncOn = false;
 
@@ -349,6 +370,12 @@ export class RemoteSession {
   private interactive = false;
   private visible = true;
   private readonly input: RemoteInput;
+  /** 原始大小显示时画面跟着指针移动（只在主窗口：弹出窗口总是按窗口大小显示） */
+  private readonly scroller = new ViewScroll(
+    () => (this.nativeScale && this.zoom === 1 && !this.input.relative && !this.input.gamePaused ? store.get().scrollStyle : "bar"),
+    (at) => this.input.repoint(at),
+    api.warpPointer,
+  );
 
   // 光标
   private cursorRaw: CursorImage | null = null;
@@ -372,10 +399,15 @@ export class RemoteSession {
       "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand" | "invertScroll" | "autoPrivacy" | "lockOnDisconnect" | "muteHostAudio"
     >,
     pairing?: string | null,
+    kind: "desktop" | "terminal" = "desktop",
   ) {
+    this.kind = kind;
     this.code = code;
     this.codeNum = Number(code.replace(/\D/g, ""));
     this.settings = settings;
+    if (kind === "terminal") {
+      this.audioEnabled = false;
+    }
     if (saved) {
       this.resume = saved.resume;
       this.hostName = saved.name;
@@ -446,6 +478,10 @@ export class RemoteSession {
     input.shouldSwapCtrlCommand = () => this.canSwapCtrlCommand && this.swapCtrlCommand;
     input.shouldExemptCtrlArrowSwap = () => OS !== "mac" && this.hostPlatform === "mac" && this.swapCtrlCommand;
     input.shouldInvertScroll = () => this.invertScroll;
+    // 让对方"释放所有按键"时它也把手柄放回了原位：之后重新发一遍手柄现在的样子（按着不动的也得告诉它）
+    input.onReleaseAll = () => {
+      if (this.gamepadClaimed) gamepads.resync(this);
+    };
     input.onMouseMode = (mode) => {
       for (const other of this.inputs) if (other !== input && other.mode !== mode) other.setMode(mode, false);
       this.pushSettings();
@@ -518,6 +554,10 @@ export class RemoteSession {
     this.hostMuteDetail = null;
     this.hostMuteApplied = false;
     this.privacyLinkedHostMute = false;
+    this.gamepadState = null;
+    this.gamepadDetail = null;
+    this.gamepadTold = false;
+    this.syncGamepads();
     this.attemptAt = performance.now();
     let info;
     // 开始时的画质、要不要声音、看哪几个显示器在端到端握手里就告诉对方：它一开始就按这个建编码器，
@@ -557,6 +597,10 @@ export class RemoteSession {
     this.sid = info.sid;
     this.hostName = info.hostName;
     this.hostOs = info.hostOs;
+    if (this.kind === "terminal") {
+      this.command({ cmd: "videoEnabled", sid: info.sid, enabled: false });
+      this.videoReady = true;
+    }
     // 收到对方的 hello 才算开始；
     // hello 也可能比这里先到，那时已经是 live 了
     this.retries = 0;
@@ -640,6 +684,7 @@ export class RemoteSession {
     this.cancelFileTransfer();
     this.syncAudio();
     this.syncMic();
+    this.syncGamepads();
     this.closedReason = reason;
     clearTimeout(this.retryTimer);
     const kind = reason?.kind;
@@ -749,6 +794,7 @@ export class RemoteSession {
     this.state = "closed";
     this.audio.disable();
     this.syncMic();
+    this.syncGamepads();
     this.detach();
     for (const name of [...this.popouts.keys()]) this.dropPopout(name);
     for (const p of this.opening.values()) p.close();
@@ -761,7 +807,17 @@ export class RemoteSession {
   private onEvent(ev: SessionEvent) {
     switch (ev.type) {
       case "hello":
+        if (this.kind === "terminal" && ev.platform === "android") {
+          if (this.sid !== null) this.command({ cmd: "disconnect", sid: this.sid });
+          this.sid = null;
+          this.state = "closed";
+          this.closedReason = { kind: "terminalUnavailable" };
+          break;
+        }
         this.state = "live";
+        if (this.kind === "terminal") {
+          this.videoReady = true;
+        }
         this.hostName = ev.hostname;
         this.hostOs = ev.os;
         this.hostPlatform = ev.platform;
@@ -792,7 +848,7 @@ export class RemoteSession {
         if (this.viewOnly && this.sid !== null) {
           this.command({ cmd: "viewOnly", sid: this.sid, enabled: true });
         }
-        if (this.kvmMode?.pauseVideo && this.sid !== null) {
+        if ((this.kind === "terminal" || this.kvmMode?.pauseVideo) && this.sid !== null) {
           this.command({ cmd: "videoEnabled", sid: this.sid, enabled: false });
         }
         this.armRevealFallback();
@@ -874,6 +930,21 @@ export class RemoteSession {
           detail: ev.detail,
         };
         break;
+      case "gamepad": {
+        const could = this.gamepadSendable;
+        this.gamepadState = ev.state;
+        this.gamepadDetail = ev.detail;
+        // 刚能接（例如对方刚装好驱动）：把手柄现在的样子完整地发一遍，之前没发出去的也在里面
+        if (!could && this.gamepadSendable) {
+          if (this.notice?.kind === "gamepadUnavailable") this.notice = null;
+          if (this.gamepadClaimed) gamepads.resync(this);
+        }
+        this.syncGamepads();
+        break;
+      }
+      case "rumble":
+        gamepads.rumble(this, ev.pad, ev.large, ev.small);
+        return;
       case "termOpened":
       case "termOutput":
       case "termExited":
@@ -924,6 +995,7 @@ export class RemoteSession {
           this.sid = null;
           this.syncAudio();
           this.syncMic();
+          this.syncGamepads();
           this.closedReason = ev.reason;
           // 对方换了控制码 / 断开了所有控制端：凭证作废了（断开所有控制端时对方换了密钥），
           // 之后手动重连就是普通的连接请求
@@ -1075,6 +1147,7 @@ export class RemoteSession {
     this.hostEl = host;
     this.mountEl = mount;
     mount.appendChild(this.screen);
+    this.scroller.attach(host);
     this.resizeObs = new ResizeObserver(() => this.layout());
     this.resizeObs.observe(host);
     this.layout();
@@ -1083,14 +1156,37 @@ export class RemoteSession {
   detach() {
     this.resizeObs?.disconnect();
     this.resizeObs = null;
+    this.scroller.detach();
     if (this.mountEl && this.screen.parentElement === this.mountEl) this.mountEl.removeChild(this.screen);
     this.mountEl = null;
     this.hostEl = null;
   }
 
-  setScaleMode(m: ScaleMode) {
+  setScaleMode(m: ScaleMode, zoom = 1) {
+    const nextZoom = m === "native" && Number.isFinite(zoom) ? Math.max(1, Math.min(MAX_ZOOM, zoom)) : 1;
+    if (this.scaleMode === m && this.zoom === nextZoom) return;
+    const host = this.hostEl;
+    const beforeHost = host?.getBoundingClientRect();
+    const before = host && this.screen.getBoundingClientRect();
+    // 切换倍率时保持窗口中心指向同一处画面，避免每次放大都跳回左上角。
+    const clamp = (v: number) => Math.min(1, Math.max(0, v));
+    const focus = beforeHost && before && before.width > 0 && before.height > 0
+      ? {
+          x: clamp((beforeHost.left + beforeHost.width / 2 - before.left) / before.width),
+          y: clamp((beforeHost.top + beforeHost.height / 2 - before.top) / before.height),
+        }
+      : null;
     this.scaleMode = m;
+    this.zoom = nextZoom;
+    host?.classList.toggle("native", this.nativeScale);
     this.layout();
+    if (host && m === "fit") {
+      host.scrollLeft = host.scrollTop = 0;
+    } else if (host && beforeHost && focus) {
+      const after = this.screen.getBoundingClientRect();
+      host.scrollLeft += after.left + focus.x * after.width - (beforeHost.left + beforeHost.width / 2);
+      host.scrollTop += after.top + focus.y * after.height - (beforeHost.top + beforeHost.height / 2);
+    }
     this.emit();
   }
 
@@ -1166,8 +1262,9 @@ export class RemoteSession {
     const dpr = devicePixelRatio || 1;
     const r = host.getBoundingClientRect();
     if (r.width > 0 && r.height > 0) this.viewport = { w: Math.round(r.width * dpr), h: Math.round(r.height * dpr) };
-    // 画面的显示区域（设备像素；原始大小显示时不按窗口缩放）
+    // 画面的显示区域（设备像素；原始大小和本地放大时不按窗口缩小）
     const area = this.nativeScale ? null : this.viewport;
+    const zoom = this.nativeScale ? this.zoom : 1;
     const enhance = this.enhanceLevel;
     // 在主窗口里的是第几路；每一路占的那一块（设备像素，相对整个画面的左上角）、整个画面的大小，以及要不要对齐到设备像素
     const main = this.mainStreams;
@@ -1181,14 +1278,14 @@ export class RemoteSession {
     if (main.length === 1) {
       const m = main[0];
       const { w: fw, h: fh } = this.frameSize(m);
-      const size = area ? fitSize(fw, fh, area.w, area.h) : { w: fw, h: fh, exact: true };
+      const size = area ? fitSize(fw, fh, area.w, area.h) : { w: Math.round(fw * zoom), h: Math.round(fh * zoom), exact: zoom === 1 };
       tiles = [{ x: 0, y: 0, w: size.w, h: size.h }];
       box = size;
       // 1:1 显示，或者画面增强时 canvas 就是显示的大小（Worker 按同样的算法放大好了）：不能再让浏览器插值
       snap = size.exact || renderPlan(fw, fh, area, enhance).enhance;
       this.sendLayout(m, area, enhance);
     } else if (main.length > 1) {
-      const placed = layoutTiles(placeDisplays(main.map((i) => this.displays[this.shown[i]])), area, tileMode);
+      const placed = layoutTiles(placeDisplays(main.map((i) => this.displays[this.shown[i]])), area, tileMode, zoom);
       tiles = placed.tiles;
       box = placed;
     }
@@ -1481,6 +1578,54 @@ export class RemoteSession {
     this.foreground = v;
     this.syncAudio();
     this.syncMic();
+    this.syncGamepads();
+  }
+
+  /** 把本机的手柄插到对方电脑上（开关）。关掉时对方拔掉它们，打开时重新发一遍手柄现在的样子 */
+  setGamepadEnabled(v: boolean) {
+    if (this.gamepadEnabled === v) return;
+    this.gamepadEnabled = v;
+    if (!v && this.gamepadState !== null) {
+      this.enqueue(Array.from({ length: MAX_PADS }, (_, pad) => ({ type: "gamepadRemoved", pad }) as const), true);
+    }
+    if (v && this.gamepadClaimed) gamepads.resync(this);
+    this.emit();
+  }
+
+  /** 本机的手柄发得过去：开关打开着，对方能接（插不上的也发：对方在用到时再试） */
+  get gamepadSendable(): boolean {
+    return this.gamepadEnabled && (this.gamepadState === "ready" || this.gamepadState === "failed");
+  }
+
+  /**
+   * 手柄：正在查看、画面可以操作、非观看模式、连着、对方说了它能不能接时，本机的手柄交给这个会话（接不了的也要：按下按钮时说一声为什么）。
+   * 不再交给它时，GamepadHub 先让对方把按着的手柄放回原位
+   */
+  private syncGamepads() {
+    const want =
+      this.foreground && this.interactive && !this.viewOnly
+      && this.sid !== null && !this.disposed && this.gamepadState !== null;
+    if (want === this.gamepadClaimed) return;
+    this.gamepadClaimed = want;
+    if (want) gamepads.claim(this);
+    else gamepads.release(this);
+  }
+
+  /** 本机手柄的输入（GamepadHub 只在这个会话是正在操作的那个时交过来） */
+  gamepadInput(events: InputEvent[], urgent: boolean) {
+    if (this.gamepadSendable) {
+      this.enqueue(events, urgent);
+      return;
+    }
+    // 对方接不了：第一次按下按钮时说一声为什么（不盖住别的提示）
+    const pressed = events.some((e) => e.type === "gamepad" && (e.buttons ?? 0) !== 0);
+    if (pressed && this.gamepadEnabled && this.gamepadState !== null && !this.gamepadTold) {
+      this.gamepadTold = true;
+      if (!this.notice) {
+        this.notice = { kind: "gamepadUnavailable", state: this.gamepadState, platform: this.hostPlatform, detail: this.gamepadDetail };
+        this.emit();
+      }
+    }
   }
 
   /** 把本机麦克风发给对方（第一次打开时浏览器会问能不能用麦克风） */
@@ -1715,6 +1860,7 @@ export class RemoteSession {
     this.interactive = v;
     this.input.interactive = v;
     if (!v) this.releaseAll();
+    this.syncGamepads();
     syncShortcutCapture();
     this.layout();
   }
@@ -2220,9 +2366,16 @@ export class RemoteSession {
   /** 切换观看模式（旁观防误触：前端与被控端双重拦截所有键鼠、剪贴板与变更请求） */
   setViewOnly(enabled: boolean) {
     if (this.viewOnly === enabled) return;
-    if (enabled && this.kvmMode) this.stopEdgeKvm();
+    if (enabled) {
+      if (this.kvmMode) this.stopEdgeKvm();
+      if (this.gamepadClaimed) {
+        this.gamepadClaimed = false;
+        gamepads.release(this);
+      }
+      this.releaseAll();
+    }
     this.viewOnly = enabled;
-    if (enabled) this.releaseAll();
+    this.syncGamepads();
     if (this.sid !== null) {
       this.command({ cmd: "viewOnly", sid: this.sid, enabled });
     }

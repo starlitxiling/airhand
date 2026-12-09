@@ -3,3 +3,8 @@
 -keepclasseswithmembernames class * {
     native <methods>;
 }
+
+# 远程终端的页面按名字调用原生的方法（AirhandAndroid.post，见 ui/terminal/TerminalWebView.kt）
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}

@@ -62,6 +62,13 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
       setDecoders: (d: any) => { storeState.decoders = d; },
       setChroma444Decoder: (ok: boolean) => { storeState.chroma444Decoder = ok; },
     },
+    MAX_PADS: 4,
+    gamepads: {
+      claim: () => calls.push(["claim"]),
+      release: () => calls.push(["release"]),
+      resync: () => calls.push(["resync"]),
+      rumble: (_s: any, pad: number, large: number, small: number) => calls.push(["rumble", pad, large, small]),
+    },
     toProblem: (e: any) => e,
     api: {
       connect: (c: any, o: any, _view: any, onEvent: any) => {
@@ -534,6 +541,63 @@ test("光标画在画面里（对方拖动、缩放窗口）：默认照样显�
   push(1 | 8);
   assert.equal(style.cursor, "none");
   assert.deepEqual(hidden, [false, false, false, false], "一直没有改发相对移动");
+});
+
+test("手柄：对方说了能不能接、正在查看并可以操作时才交给这个会话；能接时发，接不了时按下按钮说一声为什么；震动交给手柄", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  const sent: any[] = [];
+  Object.assign(s, {
+    sid: 7, foreground: false, interactive: false, viewOnly: false, gamepadState: null, gamepadDetail: null, gamepadEnabled: true,
+    gamepadClaimed: false, gamepadTold: false, notice: null, hostPlatform: "windows",
+    input: { enqueue: (events: any[], urgent: boolean) => sent.push([plain(events), urgent]), releaseAll() {}, interactive: false },
+    scroller: { sync() {} },
+    layout() {},
+  });
+  const hub = () => h.calls.filter((c) => Array.isArray(c) && ["claim", "release", "resync"].includes(c[0])).map((c) => c[0]);
+  const press = [{ type: "gamepad", pad: 0, buttons: 0x1000 }];
+
+  // 对方还没说（手机、版本旧的不会说）：就算在前台也不要手柄
+  s.setForeground(true);
+  s.setInteractive(true);
+  assert.deepEqual(hub(), []);
+  // 对方缺驱动：交给这个会话（按下按钮时要说一声），但不发
+  s.onEvent({ type: "gamepad", state: "noDriver", detail: null });
+  assert.deepEqual(hub(), ["claim"]);
+  s.gamepadInput([{ type: "gamepad", pad: 0, leftX: 900 }], false);
+  assert.equal(s.notice, null, "只动了摇杆：不说");
+  s.gamepadInput(press, true);
+  assert.deepEqual(plain(s.notice), { kind: "gamepadUnavailable", state: "noDriver", platform: "windows", detail: null });
+  s.notice = null;
+  s.gamepadInput(press, true);
+  assert.equal(s.notice, null, "一次连接只说一次");
+  assert.deepEqual(sent, []);
+  // 对方装好了驱动：重发手柄现在的样子，之后照常发（按钮马上发）
+  s.onEvent({ type: "gamepad", state: "ready", detail: null });
+  assert.deepEqual(hub(), ["claim", "resync"]);
+  s.gamepadInput(press, true);
+  assert.deepEqual(sent, [[press, true]]);
+  // 插不上：照样发（对方在用到时重试）
+  s.onEvent({ type: "gamepad", state: "failed", detail: "timeout" });
+  s.gamepadInput(press, true);
+  assert.equal(sent.length, 2);
+  // 震动交给手柄
+  s.onEvent({ type: "rumble", pad: 1, large: 200, small: 10 });
+  assert.deepEqual(h.calls.at(-1), ["rumble", 1, 200, 10]);
+  // 关掉开关：对方拔掉所有手柄，之后不发；打开时重发现在的样子
+  s.setGamepadEnabled(false);
+  assert.deepEqual(sent.at(-1), [[0, 1, 2, 3].map((pad) => ({ type: "gamepadRemoved", pad })), true]);
+  s.gamepadInput(press, true);
+  assert.equal(sent.length, 3);
+  s.setGamepadEnabled(true);
+  assert.deepEqual(hub(), ["claim", "resync", "resync"]);
+  // 切走、断开：不再交给它
+  s.setInteractive(false);
+  assert.deepEqual(hub(), ["claim", "resync", "resync", "release"]);
+  s.setInteractive(true);
+  s.sid = null;
+  s.syncGamepads();
+  assert.deepEqual(hub(), ["claim", "resync", "resync", "release", "claim", "release"]);
 });
 
 test("麦克风：对方说了能接、开关打开、正在查看时才告诉对方打开；对方 ready 才采集；切走、断开、本机不允许时关掉", async () => {

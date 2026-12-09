@@ -239,6 +239,42 @@
     <string name="session_waiting_host_detail">It connects again automatically when the device is back online</string>
     <string name="session_ended">The connection ended</string>
     <string name="session_active">Connected · tap to return to the remote screen</string>
+
+    <!-- Remote terminal (no screen, see TerminalSession / TerminalActivity) -->
+    <string name="terminal">Terminal</string>
+    <string name="terminal_open">Open a terminal (no screen)</string>
+    <string name="terminal_connect_hint">Terminal: run command-line programs (claude, codex, pi…) on the computer without streaming its screen</string>
+    <string name="terminal_active">Terminal · tap to return</string>
+    <string name="terminal_opening">Opening the terminal…</string>
+    <string name="terminal_exited">The program in the terminal exited</string>
+    <string name="terminal_exited_code">The program in the terminal exited (exit code %1$d)</string>
+    <string name="terminal_failed">Can\'t open the terminal</string>
+    <string name="terminal_restart">Open the terminal again</string>
+    <string name="terminal_gap">… some output while disconnected was too much to keep …</string>
+    <string name="terminal_new_shell">(The previous terminal is gone, this is a new one)</string>
+    <string name="terminal_expired">The previous terminal is gone (disconnected for too long, or the remote computer restarted), opening a new one…</string>
+    <string name="terminal_redrawn">(The display restarted, earlier output isn\'t shown)</string>
+    <string name="terminal_font_smaller">Smaller text</string>
+    <string name="terminal_font_larger">Larger text</string>
+    <string name="terminal_font_size">Text size %1$d</string>
+    <string name="terminal_copy">Copy text</string>
+    <string name="terminal_copy_hint">Select the part you want, or copy it all</string>
+    <string name="terminal_copy_all">Copy all</string>
+    <string name="terminal_copy_empty">Nothing to copy yet</string>
+    <string name="terminal_paste">Paste</string>
+    <string name="terminal_bottom">Jump to the latest output</string>
+    <string name="terminal_minimize">Back (the terminal stays open)</string>
+    <string name="terminal_close">Close terminal</string>
+    <string name="terminal_close_title">Close the terminal?</string>
+    <string name="terminal_close_text">Programs running in the terminal on “%1$s” will end.</string>
+    <string name="terminal_replace_title">Close the open terminal?</string>
+    <string name="terminal_replace_text">Only one terminal can be open at a time. Programs running in the terminal on “%1$s” will end.</string>
+    <string name="terminal_help">Swipe to scroll back, pinch to change the text size, long-press to copy text. Ctrl and Alt on the key bar apply to the next key (tap twice to lock). If the connection drops it reconnects by itself</string>
+    <string name="terminal_error_unavailable">The remote computer can\'t open a terminal (%1$s)</string>
+    <string name="terminal_error_no_user">Nobody is signed in on the remote computer (it\'s at the sign-in screen): the terminal runs as the signed-in user</string>
+    <string name="terminal_error_too_many">Too many terminals are open on the remote computer, close some first</string>
+    <string name="terminal_error_expired">The terminal to resume is gone</string>
+    <string name="terminal_error_spawn_failed">Couldn\'t start the shell: %1$s</string>
     <string name="disconnect_title">Disconnect?</string>
     <string name="disconnect_text">Disconnect from “%1$s”.</string>
     <string name="latency_ms">%1$d ms</string>
@@ -286,6 +322,25 @@
     <string name="lock_on_disconnect">Lock on disconnect</string>
     <string name="lock_on_disconnect_desc">Automatically lock the remote screen when disconnecting</string>
 
+    <!-- Gamepads: gamepads connected to this device are plugged into the remote computer as Xbox 360 controllers -->
+    <string name="gamepads">Gamepads</string>
+    <string name="gamepad_toggle">Plug gamepads into the remote computer</string>
+    <string name="gamepad_ready">Each gamepad connected here shows up on the remote computer as an Xbox 360 controller. Games can make it vibrate</string>
+    <string name="gamepad_no_driver_windows">The remote computer needs the gamepad driver usbip-win2: run the Airhand installer there again and choose to install it (or get it from github.com/vadimgrn/usbip-win2/releases). No need to restart Airhand</string>
+    <string name="gamepad_no_driver_linux">The remote computer has neither uinput nor vhci-hcd: run sudo modprobe uinput there</string>
+    <string name="gamepad_no_permission">Airhand on the remote computer can\'t use /dev/uinput: install Steam\'s controller rules (steam-devices) or add the udev rule from the Airhand docs</string>
+    <string name="gamepad_failed">The remote computer couldn\'t plug in a virtual gamepad (%1$s). It tries again when you use the gamepad</string>
+    <string name="gamepad_unsupported">The remote computer can\'t take gamepads</string>
+    <string name="gamepad_unsupported_mac">The remote is a Mac: macOS doesn\'t allow virtual gamepads</string>
+    <string name="gamepad_none">Press a button on a gamepad connected to this device to use it</string>
+    <string name="gamepad_item">%1$d. %2$s</string>
+    <string name="gamepad_no_rumble">%1$d. %2$s (can\'t vibrate)</string>
+    <string name="gamepad_refused">The gamepad isn\'t sent to the remote computer: %1$s</string>
+    <string name="gamepad_tv_hint">Select + Start on the gamepad opens this menu</string>
+    <string name="gamepad_screen">On-screen gamepad (game keys)</string>
+    <string name="gamepad_screen_off">The on-screen gamepad isn\'t sent: Gamepads is turned off in the menu</string>
+    <string name="gamepad_screen_unknown">The on-screen gamepad isn\'t sent: Airhand on the remote computer is too old for gamepads, update it there</string>
+
     <!-- Game keys: buttons and a joystick over the picture when controlling a computer -->
     <string name="menu_game">Game keys</string>
     <string name="game_show">Show on the screen</string>
@@ -308,6 +363,8 @@
     <string name="game_tpl_skills_desc">Q W E R, D F, items 1–4, B, Space; tap the picture to click</string>
     <string name="game_tpl_arrows">Arrow keys (platformer / emulator)</string>
     <string name="game_tpl_arrows_desc">Arrow-key joystick, Z X C, Space, Enter, Esc</string>
+    <string name="game_tpl_gamepad">Gamepad (Xbox)</string>
+    <string name="game_tpl_gamepad_desc">An on-screen Xbox 360 controller: both sticks, D-pad, A B X Y, LB RB LT RT, Back, Start. The remote computer needs to take gamepads</string>
     <string name="game_tpl_blank">Blank</string>
     <string name="game_tpl_blank_desc">Add your own buttons</string>
     <string name="game_add">Add</string>
@@ -336,6 +393,10 @@
     <string name="game_sprint_none">Nothing</string>
     <string name="game_floating">Center where you touch</string>
     <string name="game_floating_desc">Your thumb doesn\'t need to land in the middle</string>
+    <string name="game_pad_dpad">D-pad</string>
+    <string name="game_pad_left_stick">Left stick</string>
+    <string name="game_pad_right_stick">Right stick</string>
+    <string name="game_pad_note">Gamepad controls go to a virtual Xbox 360 controller on the remote computer (like a gamepad connected here), so it needs to take gamepads (Windows: usbip-win2)</string>
     <string name="game_opacity">Opacity</string>
     <string name="game_look_speed">View turning speed</string>
     <string name="game_look_speed_desc">For dragging on empty space and on buttons that turn the view</string>
@@ -353,6 +414,7 @@
     <string name="game_group_nav">Arrows and editing</string>
     <string name="game_group_symbols">Symbols</string>
     <string name="game_group_numpad">Numpad</string>
+    <string name="game_group_pad">Gamepad (Xbox)</string>
     <string name="game_mouse_left">L-click</string>
     <string name="game_mouse_right">R-click</string>
     <string name="game_mouse_middle">M-click</string>
@@ -369,9 +431,18 @@
     <string name="game_tip_look_desc">Turns the view when the game hides the cursor; otherwise works as usual</string>
     <string name="game_tip_aim">Hold fire and drag</string>
     <string name="game_tip_aim_desc">Fire and aim at the same time</string>
+    <string name="game_tip_pad">Gamepad buttons</string>
+    <string name="game_tip_pad_desc">A B X Y, sticks, D-pad: an on-screen Xbox controller plugged into the remote computer</string>
     <string name="game_tip_edit">Menu → Game keys → Edit layout: move buttons, change keys and sizes, add your own.</string>
 
     <!-- Shortcuts -->
+    <string name="shortcut_add">Add shortcut</string>
+    <string name="shortcut_edit">Edit</string>
+    <string name="shortcut_name">Name</string>
+    <string name="shortcut_pick">Choose keys</string>
+    <string name="shortcut_move_up">Move up</string>
+    <string name="shortcut_move_down">Move down</string>
+    <string name="shortcut_done">Done</string>
     <string name="combo_ctrl_alt_del">Ctrl + Alt + Del</string>
     <string name="combo_alt_tab">Alt + Tab switch windows</string>
     <string name="combo_win">Win Start menu</string>
@@ -472,6 +543,7 @@
     <string name="problem_pairing_unavailable">The other device paused pairing after too many wrong codes: ask its user to pick a new pairing code</string>
     <string name="problem_peer_incompatible_update_app">Incompatible with the other device: it\'s newer, please update Airhand on this phone</string>
     <string name="problem_peer_incompatible_update_peer">Incompatible with the other device: it\'s older, ask its user to update Airhand</string>
+    <string name="problem_terminal_unavailable">The other device doesn\'t offer a remote terminal, or it can\'t (phones)</string>
     <string name="problem_host_ended">The other side ended the session</string>
     <string name="problem_host_unresponsive">The other device stopped responding</string>
     <string name="problem_kicked">The other side disconnected you</string>

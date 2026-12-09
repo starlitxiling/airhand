@@ -39,6 +39,7 @@ import app.airhand.android.ui.phone.ConnectTab
 import app.airhand.android.ui.phone.SettingsTab
 import app.airhand.android.ui.phone.ShareTab
 import app.airhand.android.ui.session.SessionActivity
+import app.airhand.android.ui.terminal.TerminalActivity
 import app.airhand.android.ui.theme.AirhandTheme
 import app.airhand.android.ui.tv.TvActivity
 
@@ -90,6 +91,7 @@ private fun PhoneHome(tab: Int, onTab: (Int) -> Unit) {
     val snackbar = remember { SnackbarHostState() }
     val host by HostState.flow.collectAsState()
     val session by app.session.collectAsState()
+    val terminal by app.terminal.collectAsState()
 
     // 连上了（或者在等对方上线时对方上线了）：打开远程画面
     LaunchedEffect(session) {
@@ -99,6 +101,18 @@ private fun PhoneHome(tab: Int, onTab: (Int) -> Unit) {
             if (p is RemoteSession.Phase.Live && !opened) {
                 opened = true
                 ctx.startActivity(Intent(ctx, SessionActivity::class.java))
+            }
+        }
+    }
+
+    // 远程终端也一样：连上了（或者等的电脑上线了）打开终端界面
+    LaunchedEffect(terminal) {
+        val s = terminal ?: return@LaunchedEffect
+        var opened = false
+        s.phase.collect { p ->
+            if (p is RemoteSession.Phase.Live && !opened) {
+                opened = true
+                ctx.startActivity(Intent(ctx, TerminalActivity::class.java))
             }
         }
     }

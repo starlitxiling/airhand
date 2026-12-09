@@ -4,6 +4,7 @@ import android.content.Context
 import android.text.format.DateUtils
 import androidx.annotation.StringRes
 import app.airhand.android.R
+import app.airhand.android.core.GamepadSupport
 import app.airhand.android.core.Notice
 import app.airhand.android.core.OsKind
 import app.airhand.android.core.Problem
@@ -18,6 +19,19 @@ import app.airhand.android.core.ServerState
  * Rust 端新增变体时要在这里补上，否则测试失败。
  */
 object Messages {
+    /** 对方能不能接手柄、为什么不能（和控制台的 gamepadHint 一样）：怎么装驱动、给权限按对方的平台说 */
+    fun gamepadHint(ctx: Context, state: GamepadSupport, os: OsKind, detail: String?): String = when (state) {
+        GamepadSupport.READY -> ctx.getString(R.string.gamepad_ready)
+        GamepadSupport.NO_DRIVER -> ctx.getString(
+            if (os == OsKind.LINUX) R.string.gamepad_no_driver_linux else R.string.gamepad_no_driver_windows,
+        )
+        GamepadSupport.NO_PERMISSION -> ctx.getString(R.string.gamepad_no_permission)
+        GamepadSupport.FAILED -> ctx.getString(R.string.gamepad_failed, detail ?: "—")
+        GamepadSupport.UNSUPPORTED -> ctx.getString(
+            if (os == OsKind.MAC) R.string.gamepad_unsupported_mac else R.string.gamepad_unsupported,
+        )
+    }
+
     /**
      * 问题对应的文案。带 `detail` 的问题，文案里用 `%1$s` 显示它（不带的文案会忽略这个参数）。
      * 不认识的类型返回 null（显示成通用的"出错了"）
@@ -42,6 +56,7 @@ object Messages {
         "pairingUnavailable" -> R.string.problem_pairing_unavailable
         "peerIncompatible" -> if ((p.peer ?: 0) > (p.ours ?: 0)) R.string.problem_peer_incompatible_update_app
         else R.string.problem_peer_incompatible_update_peer
+        "terminalUnavailable" -> R.string.problem_terminal_unavailable
         "hostEnded" -> R.string.problem_host_ended
         "hostUnresponsive" -> R.string.problem_host_unresponsive
         "kicked" -> R.string.problem_kicked
@@ -52,6 +67,18 @@ object Messages {
         "failed" -> R.string.problem_failed
         else -> null
     }
+
+    /** 远程终端开不了的原因（unavailable / noUser / tooMany / expired / spawnFailed），带 `detail` 的用 `%1$s` 显示它 */
+    @StringRes
+    fun termErrorRes(error: String): Int = when (error) {
+        "noUser" -> R.string.terminal_error_no_user
+        "tooMany" -> R.string.terminal_error_too_many
+        "expired" -> R.string.terminal_error_expired
+        "spawnFailed" -> R.string.terminal_error_spawn_failed
+        else -> R.string.terminal_error_unavailable
+    }
+
+    fun termError(ctx: Context, error: String, detail: String?): String = ctx.getString(termErrorRes(error), detail ?: "—")
 
     fun problem(ctx: Context, p: Problem): String {
         val res = problemRes(p) ?: return ctx.getString(R.string.problem_failed, p.detail ?: p.kind)

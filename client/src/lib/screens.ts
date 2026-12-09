@@ -53,11 +53,12 @@ export function layoutTiles(
   placed: Rect[],
   area: { w: number; h: number } | null,
   mode: LayoutTileMode = "fit",
+  zoom = 1,
 ): { tiles: Rect[]; w: number; h: number; scale: number } {
   if (placed.length === 0) return { tiles: [], w: 0, h: 0, scale: 1 };
   const bw = Math.max(...placed.map((r) => r.x + r.w));
   const bh = Math.max(...placed.map((r) => r.y + r.h));
-  let scale = 1;
+  let scale = zoom;
   if (area && area.w > 0 && area.h > 0) {
     const fit = Math.min(area.w / bw, area.h / bh);
     scale = mode === "fitHeight" ? Math.max(fit, area.h / bh) : fit;

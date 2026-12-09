@@ -137,7 +137,22 @@ object Commands {
     fun privacy(sid: Int, enabled: Boolean): JSONObject = cmd("privacy", sid).put("enabled", enabled)
     fun lockOnDisconnect(sid: Int, enabled: Boolean): JSONObject = cmd("lockOnDisconnect", sid).put("enabled", enabled)
     fun clipboard(sid: Int, text: String): JSONObject = cmd("clipboard", sid).put("text", text)
+    fun videoEnabled(sid: Int, enabled: Boolean): JSONObject = cmd("videoEnabled", sid).put("enabled", enabled)
     fun disconnect(sid: Int): JSONObject = cmd("disconnect", sid)
+
+    // ── 远程终端（见 [TerminalSession] 和 Rust 的 airhand_link::controller::Command）──
+
+    fun termOpen(sid: Int, termId: Int, cols: Int, rows: Int): JSONObject =
+        cmd("termOpen", sid).put("termId", termId).put("cols", cols).put("rows", rows)
+
+    fun termInput(sid: Int, termId: Int, dataB64: String): JSONObject =
+        cmd("termInput", sid).put("termId", termId).put("dataB64", dataB64)
+
+    fun termResize(sid: Int, termId: Int, cols: Int, rows: Int): JSONObject =
+        cmd("termResize", sid).put("termId", termId).put("cols", cols).put("rows", rows)
+
+    fun termClose(sid: Int, termId: Int): JSONObject =
+        cmd("termClose", sid).put("termId", termId)
 }
 
 /** 重连凭证：Rust 那边是 16 个字节（JSON 数组），这里存成十六进制字符串（"我的设备"里） */

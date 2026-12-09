@@ -1,0 +1,58 @@
+<!doctype html>
+<!-- 手机上的远程终端（Android 的 WebView、iOS 的 WKWebView 打开它，见 terminal.js）。
+     xterm.js 和它的插件在构建时从 client/node_modules 拷到这个页面旁边（Android 的 build.gradle.kts、
+     iOS 的 scripts/terminal-page.sh），和桌面控制台用的是同一个版本 -->
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
+    />
+    <link rel="stylesheet" href="xterm.css" />
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #0b0d14;
+        /* 手势都由 terminal.js 处理：不让网页自己滚动、缩放、选字、弹出菜单 */
+        touch-action: none;
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-touch-callout: none;
+        -webkit-tap-highlight-color: transparent;
+        -webkit-text-size-adjust: 100%;
+        text-size-adjust: 100%;
+      }
+      /* 左右 4px、上下 2px 的边（terminal.js 的 PAD_X / PAD_Y 按这个算放得下几列几行）。
+         fixed 而不是 absolute：Android 的 WebView 在页面打开时还没放进界面（高度是 0），之后页面的初始包含块
+         （百分比、vh 按它算）一直是 0 高，只有按视口算的 fixed 跟着 WebView 的大小变 */
+      #term {
+        position: fixed;
+        inset: 0;
+        padding: 2px 4px;
+        box-sizing: border-box;
+      }
+      #term .xterm {
+        height: 100%;
+      }
+      /* 放不下一整行的那几个像素：和终端一样的底色（xterm.css 里是黑的） */
+      .xterm .xterm-viewport {
+        background-color: #0b0d14 !important;
+      }
+      /* 手机上不要滚动条：占地方又点不准，用手指滑 */
+      .xterm .xterm-scrollable-element > .scrollbar {
+        display: none !important;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="term"></div>
+    <script src="xterm.js"></script>
+    <script src="addon-unicode11.js"></script>
+    <script src="keys.js"></script>
+    <script src="terminal.js"></script>
+  </body>
+</html>

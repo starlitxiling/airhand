@@ -234,6 +234,23 @@ impl Express {
     }
 }
 
+/// 晚到太久的一批输入（见 `airhand_proto::session` 的"过时的输入"）还做什么：不在网络恢复后重放过时的操作。
+/// 这一串里的第一批（`released` 为假）换成"释放所有按键"（丢掉的里面可能有松开按键），之后的都不要。
+///
+/// 拔掉手柄（`GamepadRemoved`）照样做：晚一点拔掉不会做错什么，丢掉的话那个虚拟手柄会一直插着——控制端只说一次。
+/// 按着的手柄不用管：控制端每隔一会儿会再说一次（`crate::controller` 的队列）。没什么可做的是 `None`
+fn late_input(events: Vec<InputEvent>, released: bool) -> Option<Vec<InputEvent>> {
+    let removed = events
+        .into_iter()
+        .filter(|e| matches!(e, InputEvent::GamepadRemoved { .. }));
+    let out: Vec<InputEvent> = (!released)
+        .then_some(InputEvent::ReleaseAll)
+        .into_iter()
+        .chain(removed)
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
 /// 控制端的一条消息交给会话时是什么请求（直连的回答不在这里）。没什么可做的是 `None`
 pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
     Some(match m {
@@ -699,16 +716,14 @@ async fn read_all(r: Readers) -> Result<()> {
                     if !stale {
                         released = false;
                         ControllerMsg::Input { t, events }
-                    } else if released {
-                        continue;
                     } else {
-                        // 不在网络恢复后重放过时的操作；丢掉的里面可能有松开按键，所以松开所有按键
-                        warn!(session_id, "dropping input that arrived too late");
-                        released = true;
-                        ControllerMsg::Input {
-                            t,
-                            events: vec![InputEvent::ReleaseAll],
+                        if !released {
+                            warn!(session_id, "dropping input that arrived too late");
                         }
+                        let late = late_input(events, released);
+                        released = true;
+                        let Some(events) = late else { continue };
+                        ControllerMsg::Input { t, events }
                     }
                 }
                 m => m,
@@ -847,6 +862,39 @@ mod tests {
         assert_eq!(
             request(ControllerMsg::Settings(wild)),
             Some(Request::Settings(wild.sanitized()))
+        );
+    }
+
+    /// 晚到太久的输入：一串里的第一批换成"释放所有按键"，之后的不要；拔掉手柄照样做（控制端不会再说）
+    #[test]
+    fn late_input_only_releases_and_unplugs() {
+        let key = InputEvent::Key {
+            code: "KeyA".into(),
+            down: true,
+        };
+        let pad = InputEvent::Gamepad {
+            pad: 1,
+            buttons: 0x1000,
+            left_trigger: 0,
+            right_trigger: 0,
+            left_x: 0,
+            left_y: 0,
+            right_x: 0,
+            right_y: 0,
+        };
+        let removed = InputEvent::GamepadRemoved { pad: 0 };
+        assert_eq!(
+            late_input(vec![key.clone(), pad.clone()], false),
+            Some(vec![InputEvent::ReleaseAll])
+        );
+        assert_eq!(late_input(vec![key.clone(), pad.clone()], true), None);
+        assert_eq!(
+            late_input(vec![pad.clone(), removed.clone()], false),
+            Some(vec![InputEvent::ReleaseAll, removed.clone()])
+        );
+        assert_eq!(
+            late_input(vec![key, removed.clone(), pad], true),
+            Some(vec![removed])
         );
     }
 
