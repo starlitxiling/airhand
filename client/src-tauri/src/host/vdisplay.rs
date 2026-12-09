@@ -932,7 +932,7 @@ mod win {
                 return Err(format!("Windows PnP failed to start virtual display (HRESULT 0x{hr:08x})"));
             }
 
-            let screen = Self {
+            let mut screen = Self {
                 hsw,
                 prev_vdd_path,
                 width: target_w,
@@ -981,14 +981,9 @@ mod win {
                 std::thread::sleep(Duration::from_millis(110));
             }
 
-            Ok((
-                Self {
-                    width: actual_w,
-                    height: actual_h,
-                    ..screen
-                },
-                found_idx,
-            ))
+            screen.width = actual_w;
+            screen.height = actual_h;
+            Ok((screen, found_idx))
         }
     }
 }

@@ -583,16 +583,12 @@ mod win_topo {
         if orig_pos.x == 0 && orig_pos.y == 0 {
             return;
         }
-        unsafe {
-            ext.modes[orig_src_idx].Anonymous.sourceMode.position = POINTL { x: 0, y: 0 };
-        }
+        ext.modes[orig_src_idx].Anonymous.sourceMode.position = POINTL { x: 0, y: 0 };
         let mut next_x = orig_w;
         for (idx, mode) in ext.modes.iter_mut().enumerate() {
             if idx != orig_src_idx && mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
                 let w = (unsafe { mode.Anonymous.sourceMode.width } as i32).max(640);
-                unsafe {
-                    mode.Anonymous.sourceMode.position = POINTL { x: next_x, y: 0 };
-                }
+                mode.Anonymous.sourceMode.position = POINTL { x: next_x, y: 0 };
                 next_x += w;
             }
         }
