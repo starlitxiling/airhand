@@ -89,10 +89,18 @@ jobs:
 
   build-macos-arm64:
     name: Build macOS arm64
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          if [[ -d "/Applications/Xcode_27.2.app" ]]; then
+            sudo xcode-select -s "/Applications/Xcode_27.2.app"
+          fi
+          xcodebuild -version
 
       - name: Ensure CMake is installed
         run: |

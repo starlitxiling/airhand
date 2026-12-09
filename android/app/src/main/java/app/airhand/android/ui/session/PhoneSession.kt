@@ -422,10 +422,13 @@ fun PhoneSession(
                                 menu = false
                             }
                         } else {
-                            Shortcuts(os) { codes ->
-                                kb.chord(codes)
-                                menu = false
-                            }
+                            Shortcuts(
+                                os,
+                                onSend = { codes ->
+                                    kb.chord(codes)
+                                    menu = false
+                                },
+                            )
                         }
                     }
                     Page.DISPLAYS -> SubPage(stringResource(R.string.menu_displays), { page = Page.MAIN }) {
