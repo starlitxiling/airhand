@@ -21,6 +21,7 @@ use airhand_proto::session::{
     HostMuteState, MicState, Notice, Platform, PrivacyState, REPORT_EVERY, SystemAction,
     VideoReport,
 };
+use airhand_proto::tools::{FsHostMsg, TermHostMsg, VirtualDisplayState};
 use airhand_proto::{MAX_STREAMS, datagram};
 use anyhow::Result;
 use bytes::Bytes;
@@ -324,6 +325,32 @@ pub enum SessionEvent {
         state: HostMuteState,
         detail: Option<String>,
     },
+    /// 被控端按需虚拟扩展副屏状态
+    VirtualDisplay {
+        state: VirtualDisplayState,
+        display_index: Option<u8>,
+        width: u32,
+        height: u32,
+        hi_dpi: bool,
+        detail: Option<String>,
+    },
+    /// 免亮屏加密伪终端已打开（或打开失败）
+    TermOpened {
+        term_id: u32,
+        ok: bool,
+        shell: String,
+        detail: Option<String>,
+    },
+    /// 免亮屏加密伪终端输出块（Base64）
+    TermOutput {
+        term_id: u32,
+        data_b64: String,
+    },
+    /// 免亮屏加密伪终端进程已退出
+    TermExited {
+        term_id: u32,
+        exit_code: Option<i32>,
+    },
     /// `retry=false` 表示对方主动断开，不应自动重连
     Closed { reason: Problem, retry: bool },
 }
@@ -467,6 +494,13 @@ pub(super) struct SessionIo {
     pub files: (Files, OwnedTask<()>),
     /// 被控端剪贴板里最新的文件（网页版、Android 从这里取）
     pub remote: Arc<std::sync::Mutex<Option<RemoteOffer>>>,
+    pub view_only: Arc<AtomicBool>,
+    pub tunnels: Arc<crate::tunnel::ControllerTunnels>,
+    pub fs_pending: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<u32, tokio::sync::oneshot::Sender<FsHostMsg>>,
+        >,
+    >,
 }
 
 /// 会话的直连任务（[`crate::direct::controller`]）：被控端发来的候选地址交给它
@@ -509,6 +543,9 @@ pub(super) async fn run(
         mic: (session_id, mut mic_rx, mut mic_sealer),
         files: (files, _files_task),
         remote,
+        view_only,
+        tunnels,
+        fs_pending,
     } = io;
     let mut file_notices = files.notices();
     let notices_ui = ui.clone();
@@ -558,6 +595,9 @@ pub(super) async fn run(
     let on_direct = video_direct.clone();
     let video_stats = recv.video_stats();
     let reporter_feedback = feedback.clone();
+    let tunnels_in = tunnels.clone();
+    let fs_pending_in = fs_pending.clone();
+    let view_only_clip = view_only.clone();
     let reader = async move {
         let mut cursor = super::cursor::CursorReceiver::default();
         loop {
@@ -787,6 +827,62 @@ pub(super) async fn run(
                     };
                     let _ = out.event(SessionEvent::HostMute { state, detail });
                 }
+                HostMsg::VirtualDisplay(rep) => {
+                    let state = if rep.state.is_known() {
+                        rep.state
+                    } else {
+                        VirtualDisplayState::Unsupported
+                    };
+                    let _ = out.event(SessionEvent::VirtualDisplay {
+                        state,
+                        display_index: rep.display_index,
+                        width: rep.width,
+                        height: rep.height,
+                        hi_dpi: rep.hi_dpi,
+                        detail: rep.detail,
+                    });
+                }
+                HostMsg::Term(Some(m)) => match m {
+                    TermHostMsg::Opened {
+                        term_id,
+                        ok,
+                        shell,
+                        detail,
+                    } => {
+                        let _ = out.event(SessionEvent::TermOpened {
+                            term_id,
+                            ok,
+                            shell,
+                            detail,
+                        });
+                    }
+                    TermHostMsg::Output { term_id, data } => {
+                        if !data.is_empty() {
+                            let _ = out.event(SessionEvent::TermOutput {
+                                term_id,
+                                data_b64: crate::b64::encode(&data),
+                            });
+                        }
+                    }
+                    TermHostMsg::Exited { term_id, exit_code } => {
+                        let _ = out.event(SessionEvent::TermExited { term_id, exit_code });
+                    }
+                },
+                HostMsg::Tunnel(Some(m)) => {
+                    tunnels_in.handle_host_msg(m);
+                }
+                HostMsg::Fs(Some(m)) => {
+                    let req_id = match &m {
+                        FsHostMsg::Roots { req_id, .. }
+                        | FsHostMsg::Dir { req_id, .. }
+                        | FsHostMsg::OpResult { req_id, .. }
+                        | FsHostMsg::ReadResult { req_id, .. } => *req_id,
+                    };
+                    if let Some(tx) = fs_pending_in.lock().unwrap().remove(&req_id) {
+                        let _ = tx.send(m);
+                    }
+                }
+                HostMsg::Term(None) | HostMsg::Tunnel(None) | HostMsg::Fs(None) => {}
                 HostMsg::McpReady { .. }
                 | HostMsg::Screenshot(_)
                 | HostMsg::SystemStatus(_)
@@ -864,9 +960,9 @@ pub(super) async fn run(
             tick.tick().await;
             // poll 只取后台读任务已完成的结果，锁内不执行或等待剪贴板 IO。
             let got = clip.lock().unwrap().poll();
-            // 关闭同步时也要消费变化，否则重新打开时会把旧内容发过去
+            // 关闭同步或处于观看模式时也要消费变化，否则重新打开时会把旧内容发过去
             let Some(got) = got else { continue };
-            if !enabled.load(Ordering::Relaxed) {
+            if !enabled.load(Ordering::Relaxed) || view_only_clip.load(Ordering::Relaxed) {
                 continue;
             }
             match got {
@@ -935,8 +1031,10 @@ pub(super) async fn run(
         r = writer => r.and(Err(Problem::SessionEnded.into())),
         r = bulk_writer => r.and(Err(Problem::SessionEnded.into())),
     };
-    // 停下给到一半的、取到一半的（本机剪贴板里留着的公告之后再读也只是失败）
+    // 停下给到一半的、取到一半的（本机剪贴板里留着的公告之后再读也只是失败）及端口映射与挂起文件请求
     files.close();
+    tunnels.close();
+    fs_pending.lock().unwrap().clear();
     let reason = match result {
         Ok(()) => Problem::SessionEnded,
         Err(e) => Problem::from_error(e, Problem::failed),

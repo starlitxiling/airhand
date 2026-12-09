@@ -131,6 +131,17 @@ export class RemoteInput {
    */
   shouldExemptCtrlArrowSwap: (() => boolean) | null = null;
   shouldInvertScroll: (() => boolean) | null = null;
+  /** 鼠标滑入画面区域时自动夺取键盘焦点（副屏全屏借用 / 沉浸全屏模式下免点击即可打字） */
+  hoverToFocus: (() => boolean) | null = null;
+  onHoverFocus: (() => void) | null = null;
+
+  // ── iPad Safari / 触屏手势状态（单指点击/拖拽/长按右键，双指轻点右键/双指滚动） ──
+  private touches = new Map<number, { x: number; y: number; startX: number; startY: number }>();
+  private touchMode: "idle" | "pending" | "dragging" | "twoFinger" | "done" = "idle";
+  private touchStartedAt = 0;
+  private touchPanDist = 0;
+  private touchMid = { x: 0, y: 0 };
+  private touchLongTimer: ReturnType<typeof setTimeout> | undefined;
   /** 一组按键全部松开前沿用按下时的映射，避免切换开关后松开了另一个键 */
   private swapForChord = false;
   /** 当前组合键期间是否已按下过非修饰、非方向键（避免 Ctrl+A 后紧接方向键时中途翻转修饰键） */
@@ -201,6 +212,7 @@ export class RemoteInput {
     this._interactive = v;
     if (!v) {
       this.cancelEscHold();
+      this.clearTouchState();
       this.unlock();
       this.swallowing = false;
     }
@@ -515,9 +527,21 @@ export class RemoteInput {
         this.onModeChange?.();
       }, { signal });
     }
-    on("pointermove", e => { if (this._interactive) this.pointer(e, false, true); });
+    on("pointerenter", () => {
+      if (!this._interactive) return;
+      if (this.hoverToFocus?.()) {
+        this.onHoverFocus?.();
+        this.focus();
+      }
+    });
+    on("pointermove", e => {
+      if (!this._interactive) return;
+      if (e.pointerType === "touch") return this.handleTouchMove(e);
+      this.pointer(e, false, true);
+    });
     on("pointerdown", e => {
       if (!this._interactive) return;
+      if (e.pointerType === "touch") return this.handleTouchDown(e);
       e.preventDefault(); this.focus();
       // 游戏模式没锁定：这一下只是锁定，从按下到松开都不发给对方（游戏里点一下可能就是开枪、选中东西）
       if (this.gamePaused) {
@@ -534,6 +558,7 @@ export class RemoteInput {
     });
     on("pointerup", e => {
       if (!this._interactive) return;
+      if (e.pointerType === "touch") return this.handleTouchUp(e);
       e.preventDefault();
       // 重新锁定的那一下松开了（按下时一起按着的键都松开）：之后的照常发
       if (this.swallowing) {
@@ -542,7 +567,10 @@ export class RemoteInput {
       }
       this.pointer(e, true);
     });
-    on("pointercancel", () => this.releaseAll());
+    on("pointercancel", e => {
+      if (e.pointerType === "touch") this.clearTouchState();
+      this.releaseAll();
+    });
     on("contextmenu", e => e.preventDefault());
     on("auxclick", e => e.preventDefault());
     on("wheel", e => {
@@ -701,6 +729,145 @@ export class RemoteInput {
 
   private tapCaps() {
     this.enqueue([{ type: "key", code: "CapsLock", down: true }, { type: "key", code: "CapsLock", down: false }], true);
+  }
+
+  private clearTouchState() {
+    clearTimeout(this.touchLongTimer);
+    this.touchLongTimer = undefined;
+    if (this.touchMode === "dragging") {
+      this.enqueue([{ type: "mouseButton", button: "left", down: false }], true);
+    }
+    this.touches.clear();
+    this.touchMode = "idle";
+    this.touchPanDist = 0;
+  }
+
+  private handleTouchDown(e: PointerEvent) {
+    e.preventDefault();
+    try { this.canvas.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    this.touches.set(e.pointerId, {
+      x: e.clientX,
+      y: e.clientY,
+      startX: e.clientX,
+      startY: e.clientY,
+    });
+
+    if (this.touches.size === 1) {
+      this.touchMode = "pending";
+      this.touchStartedAt = performance.now();
+      this.touchPanDist = 0;
+      const p = this.pos(e);
+      this.enqueue([{ type: "mouseMove", ...p }], true);
+      clearTimeout(this.touchLongTimer);
+      this.touchLongTimer = setTimeout(() => {
+        this.touchLongTimer = undefined;
+        if (this._interactive && this.touchMode === "pending" && this.touches.size === 1) {
+          this.touchMode = "done";
+          this.enqueue([
+            { type: "mouseButton", button: "right", down: true },
+            { type: "mouseButton", button: "right", down: false },
+          ], true);
+        }
+      }, 480);
+    } else if (this.touches.size === 2) {
+      clearTimeout(this.touchLongTimer);
+      this.touchLongTimer = undefined;
+      if (this.touchMode === "dragging") {
+        this.enqueue([{ type: "mouseButton", button: "left", down: false }], true);
+      }
+      this.touchMode = "twoFinger";
+      this.touchPanDist = 0;
+      const pts = [...this.touches.values()];
+      this.touchMid = {
+        x: (pts[0].x + pts[1].x) * 0.5,
+        y: (pts[0].y + pts[1].y) * 0.5,
+      };
+    }
+  }
+
+  private handleTouchMove(e: PointerEvent) {
+    const t = this.touches.get(e.pointerId);
+    if (!t) return;
+    e.preventDefault();
+    t.x = e.clientX;
+    t.y = e.clientY;
+
+    if (this.touches.size >= 2 && this.touchMode === "twoFinger") {
+      const pts = [...this.touches.values()];
+      const mx = (pts[0].x + pts[1].x) * 0.5;
+      const my = (pts[0].y + pts[1].y) * 0.5;
+      const dxPx = mx - this.touchMid.x;
+      const dyPx = my - this.touchMid.y;
+      this.touchMid = { x: mx, y: my };
+      this.touchPanDist += Math.hypot(dxPx, dyPx);
+      const sign = this.shouldInvertScroll?.() ? -1 : 1;
+      const wx = Math.trunc(-dxPx * sign * 2.2);
+      const wy = Math.trunc(dyPx * sign * 2.2);
+      if (wx || wy) {
+        const clamp = (n: number) => Math.max(-32000, Math.min(32000, n)) || 0;
+        this.enqueue([{ type: "wheel", dx: clamp(wx), dy: clamp(wy) }], true);
+      }
+      return;
+    }
+
+    if (this.touches.size === 1) {
+      const dist = Math.hypot(t.x - t.startX, t.y - t.startY);
+      if (this.touchMode === "pending" && dist >= 10) {
+        clearTimeout(this.touchLongTimer);
+        this.touchLongTimer = undefined;
+        this.touchMode = "dragging";
+        this.enqueue([{ type: "mouseButton", button: "left", down: true }], true);
+      }
+      if (this.touchMode === "dragging") {
+        this.enqueue([{ type: "mouseMove", ...this.pos(e) }], false);
+      }
+    }
+  }
+
+  private handleTouchUp(e: PointerEvent) {
+    const had = this.touches.get(e.pointerId);
+    if (!had) return;
+    e.preventDefault();
+    this.touches.delete(e.pointerId);
+    clearTimeout(this.touchLongTimer);
+    this.touchLongTimer = undefined;
+
+    if (this.touchMode === "pending" && this.touches.size === 0) {
+      const p = this.pos(e);
+      this.enqueue([
+        { type: "mouseMove", ...p },
+        { type: "mouseButton", button: "left", down: true },
+        { type: "mouseButton", button: "left", down: false },
+      ], true);
+      this.touchMode = "idle";
+      return;
+    }
+
+    if (this.touchMode === "dragging" && this.touches.size === 0) {
+      const p = this.pos(e);
+      this.enqueue([
+        { type: "mouseMove", ...p },
+        { type: "mouseButton", button: "left", down: false },
+      ], true);
+      this.touchMode = "idle";
+      return;
+    }
+
+    if (this.touchMode === "twoFinger" && this.touches.size === 0) {
+      const elapsed = performance.now() - this.touchStartedAt;
+      if (elapsed < 320 && this.touchPanDist < 16) {
+        this.enqueue([
+          { type: "mouseButton", button: "right", down: true },
+          { type: "mouseButton", button: "right", down: false },
+        ], true);
+      }
+      this.touchMode = "idle";
+      return;
+    }
+
+    if (this.touches.size === 0) {
+      this.touchMode = "idle";
+    }
   }
 
   /**

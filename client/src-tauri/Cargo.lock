@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "airhand"
-version = "0.3.10"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "airhand-link",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "airhand-link"
-version = "0.3.10"
+version = "0.4.0"
 dependencies = [
  "airhand-proto",
  "anyhow",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "airhand-proto"
-version = "0.3.10"
+version = "0.4.0"
 dependencies = [
  "minicbor",
  "serde",

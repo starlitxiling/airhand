@@ -19,6 +19,7 @@ mod clipfiles;
 mod config;
 mod console;
 mod devices;
+mod display_topo;
 #[cfg(test)]
 mod e2e;
 mod ephemeral;
@@ -341,6 +342,7 @@ fn on_console_destroyed(app: &AppHandle) {
     }
     // 弹出窗口里的画面是控制台画的，控制台没了它们也就没用了
     popout::close_all(app);
+    display_topo::restore_on_exit();
     #[cfg(target_os = "macos")]
     {
         // 全屏中被关掉时菜单栏和程序坞还藏着
@@ -790,6 +792,11 @@ pub fn run() {
             send_wol,
             devices_load,
             devices_save,
+            display_topo::prepare_secondary_display,
+            display_topo::restore_secondary_display,
+            display_topo::place_popout_on_secondary,
+            display_topo::kvm_poll_cursor,
+            display_topo::kvm_release_cursor,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -887,6 +894,7 @@ pub fn run() {
                 sv.controller = None;
             }
             popout::close_all(app);
+            display_topo::restore_on_exit();
             if let Some(w) = app.get_webview_window(CONSOLE) {
                 let _ = w.destroy();
             }

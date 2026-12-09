@@ -28,6 +28,8 @@
 #[cfg(feature = "client")]
 mod audio;
 #[cfg(feature = "client")]
+pub mod b64;
+#[cfg(feature = "client")]
 mod clock;
 #[cfg(feature = "console")]
 pub mod console;
@@ -61,6 +63,8 @@ pub mod secure;
 pub mod tasks;
 #[cfg(feature = "client")]
 pub mod transport;
+#[cfg(feature = "client")]
+pub mod tunnel;
 pub mod udp;
 pub mod wire;
 

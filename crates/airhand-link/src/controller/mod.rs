@@ -80,6 +80,9 @@ use airhand_proto::session::{
 use airhand_proto::signal::{
     ClientMsg, ResumeToken, ServerMsg, SessionGrant, WolRelayPeer, connect_outcome,
 };
+use airhand_proto::tools::{
+    FS_CHUNK, FsCtrlMsg, FsHostMsg, MAX_TERM_CHUNK, TermCtrlMsg, VirtualDisplayReq,
+};
 use airhand_proto::{MAX_SIGNAL_MSG, Role};
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
@@ -91,6 +94,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, info, warn};
 
 use crate::net::{self, LinkConfig, Reconnect, Report};
+use crate::tunnel::{ControllerTunnels, PortForwardInfo};
 use crate::{Problem, ServerState};
 pub use link::{Established, establish};
 pub use receiver::{FromHost, HostReceiver};
@@ -99,8 +103,8 @@ pub use session::{NoticeView, SessionEvent, SessionUi, UiClosed};
 /// 桌面版检查本机剪贴板变化的间隔
 pub const CLIPBOARD_POLL: Duration = Duration::from_millis(300);
 
-/// 大块通道（剪贴板）最多排着这么多条：网络慢的时候再复制，丢掉的是这一次（之前排着的发完了就轮到下一次）
-const BULK_QUEUE: usize = 4;
+/// 大块通道（剪贴板、终端输出、端口映射数据块）队列容量
+const BULK_QUEUE: usize = 64;
 /// 麦克风的声音包最多排着这么多个没发出去（约 320 ms），再多就丢：本来就是数据报
 const MIC_QUEUE: usize = 16;
 /// 本机刚公告了文件时，输入最多扣住这么久等被控端放好（见 [`ControllerService::command`] 的输入）
@@ -266,6 +270,56 @@ pub enum Command {
         #[serde(default)]
         stream: u8,
     },
+    /// 开启 / 关闭观看模式（旁观防误触：拦截一切鼠标键盘输入与剪贴板写入）
+    ViewOnly {
+        sid: u32,
+        enabled: bool,
+    },
+    /// 请求被控端开启、调整或关闭按需虚拟扩展副屏
+    VirtualDisplay {
+        sid: u32,
+        enabled: bool,
+        #[serde(default)]
+        width: u32,
+        #[serde(default)]
+        height: u32,
+        #[serde(default)]
+        hi_dpi: bool,
+        #[serde(default)]
+        refresh_hz: u16,
+    },
+    /// 打开或重连一个免亮屏加密伪终端
+    TermOpen {
+        sid: u32,
+        term_id: u32,
+        cols: u16,
+        rows: u16,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// 向伪终端发送输入字节（Base64）
+    TermInput {
+        sid: u32,
+        term_id: u32,
+        data_b64: String,
+    },
+    /// 调整伪终端行列尺寸
+    TermResize {
+        sid: u32,
+        term_id: u32,
+        cols: u16,
+        rows: u16,
+    },
+    /// 关闭伪终端
+    TermClose {
+        sid: u32,
+        term_id: u32,
+    },
+    /// 启停连续视频流编码（供跨屏键鼠直控 KVM 模式暂停视频以节省带宽与算力）
+    VideoEnabled {
+        sid: u32,
+        enabled: bool,
+    },
     /// 断开会话（先松开所有按着的键）
     Disconnect {
         sid: u32,
@@ -291,6 +345,13 @@ impl Command {
             | Command::ClipboardSync { sid, .. }
             | Command::ClipboardCleared { sid }
             | Command::Ack { sid, .. }
+            | Command::ViewOnly { sid, .. }
+            | Command::VirtualDisplay { sid, .. }
+            | Command::TermOpen { sid, .. }
+            | Command::TermInput { sid, .. }
+            | Command::TermResize { sid, .. }
+            | Command::TermClose { sid, .. }
+            | Command::VideoEnabled { sid, .. }
             | Command::Disconnect { sid } => *sid,
         }
     }
@@ -356,6 +417,13 @@ struct SessionHandle {
     held: Arc<Mutex<Option<VecDeque<ControllerMsg>>>>,
     /// 被控端剪贴板里最新的文件（网页版、Android 从这里取，见 [`ControllerService::remote_files`]）
     remote: Arc<Mutex<Option<RemoteOffer>>>,
+    /// 观看模式（旁观防误触）开关
+    view_only: Arc<AtomicBool>,
+    /// 本机端口映射实例集合
+    tunnels: Arc<ControllerTunnels>,
+    /// 远程文件管理器挂起请求表
+    fs_pending: Arc<Mutex<HashMap<u32, oneshot::Sender<FsHostMsg>>>>,
+    next_fs_req: Arc<AtomicU32>,
 }
 
 /// 一个会话的麦克风
@@ -527,6 +595,29 @@ impl ControllerService {
             file_streams,
         );
         let remote: Arc<Mutex<Option<RemoteOffer>>> = Arc::default();
+        let view_only = Arc::new(AtomicBool::new(false));
+        let fs_pending: Arc<Mutex<HashMap<u32, oneshot::Sender<FsHostMsg>>>> = Arc::default();
+        let next_fs_req = Arc::new(AtomicU32::new(1));
+        let tun_ctrl_tx = tx.clone();
+        let tun_bulk_tx = bulk_tx.clone();
+        let tunnels = ControllerTunnels::new(
+            self.inner.rt.clone(),
+            Arc::new(move |m| {
+                let ctrl = tun_ctrl_tx.clone();
+                let bulk = tun_bulk_tx.clone();
+                Box::pin(async move {
+                    let msg = ControllerMsg::Tunnel(Some(m));
+                    match msg.lane() {
+                        airhand_proto::SessionLane::Bulk => {
+                            let b = framing::encode_with_spare(&msg, SEAL_OVERHEAD);
+                            b.len() <= airhand_proto::MAX_BULK_MSG
+                                && bulk.send(Bytes::from(b)).await.is_ok()
+                        }
+                        _ => ctrl.send(msg).is_ok(),
+                    }
+                })
+            }),
+        );
         // Ping、画面确认：控制数据报，中转上发、直连通着时直连上也发
         let feedback = Arc::new(session::Feedback::new(link.datagrams));
         // 直连：等被控端发来候选地址
@@ -571,17 +662,24 @@ impl ControllerService {
             mic: (grant.session_id, mic_rx, link.mic),
             files: (files.clone(), files_task),
             remote: remote.clone(),
+            view_only: view_only.clone(),
+            tunnels: tunnels.clone(),
+            fs_pending: fs_pending.clone(),
         };
         let registration = link.registration;
         let inner = self.inner.clone();
         let tx2 = tx.clone();
+        let fs_cleanup = fs_pending.clone();
+        let tun_cleanup = tunnels.clone();
         // Hold the registry lock until insertion; a fast EOF must not remove a
         // not-yet-inserted entry and leave a dead handle behind.
         let mut sessions = self.inner.sessions.lock().unwrap();
         let handle = self.inner.rt.spawn(async move {
-            // 会话结束或者被中止时随之注销
+            // 会话结束或者被中止时随之注销，并立即唤醒挂起的文件请求与端口转发连接
             let _registration = registration;
             session::run(sid, io, tx2, rx).await;
+            fs_cleanup.lock().unwrap().clear();
+            tun_cleanup.close();
             inner.sessions.lock().unwrap().remove(&sid);
         });
         sessions.insert(
@@ -597,6 +695,10 @@ impl ControllerService {
                 files,
                 held: Arc::default(),
                 remote,
+                view_only,
+                tunnels,
+                fs_pending,
+                next_fs_req,
             },
         );
         info!(sid, code, host = %grant.host_name, %safety, "session established");
@@ -614,7 +716,19 @@ impl ControllerService {
     /// 执行界面的命令
     pub fn command(&self, cmd: Command) -> Result<(), Problem> {
         let msg = match cmd {
-            Command::Input { sid, events } => return self.input(sid, queue::input(events)),
+            Command::Input { sid, events } => {
+                let is_vo = self
+                    .inner
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(&sid)
+                    .is_some_and(|s| s.view_only.load(Ordering::Relaxed));
+                if is_vo {
+                    return Ok(());
+                }
+                return self.input(sid, queue::input(events));
+            }
             Command::Settings { sid, settings } => {
                 (sid, ControllerMsg::Settings(settings.sanitized()))
             }
@@ -654,6 +768,9 @@ impl ControllerService {
             Command::Clipboard { sid, text } => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+                if s.view_only.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 // 文字取代之前公告的文件
                 s.files.withdraw();
                 send_clipboard(&s.bulk, text);
@@ -675,12 +792,108 @@ impl ControllerService {
                 return Ok(());
             }
             Command::Ack { sid, seq, stream } => return self.ack(sid, stream, seq),
+            Command::ViewOnly { sid, enabled } => {
+                let sessions = self.inner.sessions.lock().unwrap();
+                let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+                s.view_only.store(enabled, Ordering::Relaxed);
+                return s.tx.send(ControllerMsg::SetViewOnly { view_only: enabled });
+            }
+            Command::VirtualDisplay {
+                sid,
+                enabled,
+                width,
+                height,
+                hi_dpi,
+                refresh_hz,
+            } => (
+                sid,
+                ControllerMsg::VirtualDisplay(VirtualDisplayReq {
+                    enabled,
+                    width: width.clamp(640, 7680),
+                    height: height.clamp(480, 4320),
+                    hi_dpi,
+                    refresh_hz: if refresh_hz == 0 {
+                        60
+                    } else {
+                        refresh_hz.clamp(24, 120)
+                    },
+                }),
+            ),
+            Command::TermOpen {
+                sid,
+                term_id,
+                cols,
+                rows,
+                cwd,
+            } => (
+                sid,
+                ControllerMsg::Term(Some(TermCtrlMsg::Open {
+                    term_id,
+                    cols: cols.clamp(20, 500),
+                    rows: rows.clamp(5, 250),
+                    cwd,
+                })),
+            ),
+            Command::TermInput {
+                sid,
+                term_id,
+                data_b64,
+            } => {
+                let data = crate::b64::decode(&data_b64)?;
+                if data.is_empty() {
+                    return Ok(());
+                }
+                if data.len() > MAX_TERM_CHUNK {
+                    return Err(Problem::failed("terminal input chunk exceeds 64 KiB"));
+                }
+                let msg = ControllerMsg::Term(Some(TermCtrlMsg::Input { term_id, data }));
+                return self.send_any_lane(sid, msg);
+            }
+            Command::TermResize {
+                sid,
+                term_id,
+                cols,
+                rows,
+            } => (
+                sid,
+                ControllerMsg::Term(Some(TermCtrlMsg::Resize {
+                    term_id,
+                    cols: cols.clamp(20, 500),
+                    rows: rows.clamp(5, 250),
+                })),
+            ),
+            Command::TermClose { sid, term_id } => {
+                (sid, ControllerMsg::Term(Some(TermCtrlMsg::Close { term_id })))
+            }
+            Command::VideoEnabled { sid, enabled } => {
+                (sid, ControllerMsg::SetVideoEnabled { enabled })
+            }
             Command::Disconnect { sid } => {
                 self.disconnect(sid);
                 return Ok(());
             }
         };
         self.send(msg.0, msg.1)
+    }
+
+    fn send_any_lane(&self, sid: u32, msg: ControllerMsg) -> Result<(), Problem> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        match msg.lane() {
+            airhand_proto::SessionLane::Bulk => {
+                let b = framing::encode_with_spare(&msg, SEAL_OVERHEAD);
+                if b.len() > airhand_proto::MAX_BULK_MSG {
+                    return Err(Problem::failed("bulk message too large"));
+                }
+                let bulk = s.bulk.clone();
+                drop(sessions);
+                self.inner.rt.spawn(async move {
+                    let _ = bulk.send(Bytes::from(b)).await;
+                });
+                Ok(())
+            }
+            _ => s.tx.send(msg),
+        }
     }
 
     fn send(&self, sid: u32, msg: ControllerMsg) -> Result<(), Problem> {
@@ -737,6 +950,9 @@ impl ControllerService {
     pub fn offer_files(&self, sid: u32, provider: Arc<dyn Provider>) -> Result<(), Problem> {
         let sessions = self.inner.sessions.lock().unwrap();
         let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        if s.view_only.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         s.files.offer(provider);
         Ok(())
     }
@@ -758,6 +974,80 @@ impl ControllerService {
         let sessions = self.inner.sessions.lock().unwrap();
         let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
         s.tx.send(msg)
+    }
+
+    pub async fn tunnel_add(
+        &self,
+        sid: u32,
+        local_port: u16,
+        remote_host: Option<String>,
+        remote_port: u16,
+    ) -> Result<PortForwardInfo, Problem> {
+        let tunnels = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            sessions.get(&sid).ok_or(Problem::NoSession)?.tunnels.clone()
+        };
+        tunnels.add(local_port, remote_host, remote_port).await
+    }
+
+    pub fn tunnel_list(&self, sid: u32) -> Result<Vec<PortForwardInfo>, Problem> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        Ok(s.tunnels.list())
+    }
+
+    pub fn tunnel_remove(&self, sid: u32, id: u32) -> Result<(), Problem> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        let _ = s.tunnels.remove(id);
+        Ok(())
+    }
+
+    pub async fn fs_request(
+        &self,
+        sid: u32,
+        build: impl FnOnce(u32) -> FsCtrlMsg,
+    ) -> Result<FsHostMsg, Problem> {
+        let (req_id, rx, pending_map, tx_ctrl, tx_bulk, msg) = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+            let req_id = s.next_fs_req.fetch_add(1, Ordering::Relaxed);
+            let msg = ControllerMsg::Fs(Some(build(req_id)));
+            if let ControllerMsg::Fs(Some(FsCtrlMsg::WriteChunk { ref data, .. })) = msg
+                && data.len() > FS_CHUNK * 2
+            {
+                return Err(Problem::failed("file chunk exceeds maximum size"));
+            }
+            let (tx, rx) = oneshot::channel();
+            s.fs_pending.lock().unwrap().insert(req_id, tx);
+            (
+                req_id,
+                rx,
+                s.fs_pending.clone(),
+                s.tx.clone(),
+                s.bulk.clone(),
+                msg,
+            )
+        };
+        let send_ok = match msg.lane() {
+            airhand_proto::SessionLane::Bulk => {
+                let b = framing::encode_with_spare(&msg, SEAL_OVERHEAD);
+                b.len() <= airhand_proto::MAX_BULK_MSG && tx_bulk.send(Bytes::from(b)).await.is_ok()
+            }
+            _ => tx_ctrl.send(msg).is_ok(),
+        };
+        if !send_ok {
+            pending_map.lock().unwrap().remove(&req_id);
+            return Err(Problem::SessionEnded);
+        }
+        match tokio::time::timeout(Duration::from_secs(30), rx).await {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(_)) => Err(Problem::SessionEnded),
+            Err(_) => {
+                pending_map.lock().unwrap().remove(&req_id);
+                Err(Problem::failed("remote file operation timed out"))
+            }
+        }
     }
 
     /// 被控端剪贴板里最新的文件（网页版、Android：界面收到 [`SessionEvent::ClipboardFiles`] 之后从这里取）。

@@ -222,7 +222,12 @@ impl Platform for Phone {
             | Request::ReadClipboard(_)
             | Request::SetMcpSession { .. }
             | Request::TransientClipboard(_)
-            | Request::ClipboardImage(_) => {}
+            | Request::ClipboardImage(_)
+            | Request::SetViewOnly(_)
+            | Request::VirtualDisplay(_)
+            | Request::Term(_)
+            | Request::Tunnel(_)
+            | Request::Fs(_) => {}
         }
         Ok(())
     }

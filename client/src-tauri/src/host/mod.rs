@@ -8,6 +8,7 @@ mod cursor;
 #[cfg(windows)]
 pub(crate) mod desktop;
 pub mod encoder;
+pub(crate) mod fs_mgr;
 pub mod gate;
 mod input;
 #[cfg(target_os = "macos")]
@@ -20,6 +21,8 @@ pub(crate) mod privacy;
 #[cfg(target_os = "macos")]
 pub(crate) mod sck;
 mod session;
+pub(crate) mod term;
+pub(crate) mod vdisplay;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11;
 

@@ -6,7 +6,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { Backend, NativeKeyEvent, PopoutFrames, SavedDevice, WindowFrame } from "../api";
+import type {
+  Backend,
+  KvmEdge,
+  KvmEdgePoll,
+  NativeKeyEvent,
+  PopoutFrames,
+  SavedDevice,
+  SecondaryDisplayPrep,
+  WindowFrame,
+} from "../api";
 import { ConsoleLink } from "../console";
 import type { Lang } from "../i18n";
 
@@ -101,6 +110,26 @@ class DesktopConsole extends ConsoleLink implements Backend {
 
   onNativeKey(cb: (ev: NativeKeyEvent) => void) {
     return unlistenLater(listen<NativeKeyEvent>("mac-native-key", (e) => cb(e.payload)));
+  }
+
+  prepareSecondaryDisplay() {
+    return invoke<SecondaryDisplayPrep>("prepare_secondary_display");
+  }
+
+  restoreSecondaryDisplay() {
+    return invoke<boolean>("restore_secondary_display");
+  }
+
+  placePopoutOnSecondary(label: string, fullscreen: boolean) {
+    return invoke<boolean>("place_popout_on_secondary", { label, fullscreen });
+  }
+
+  kvmPollCursor(edge: KvmEdge, captured: boolean) {
+    return invoke<KvmEdgePoll | null>("kvm_poll_cursor", { edge, captured });
+  }
+
+  kvmReleaseCursor(edge: KvmEdge) {
+    return invoke<boolean>("kvm_release_cursor", { edge });
   }
 }
 

@@ -10,12 +10,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use airhand_link::host::{
-    Acks, Flows, Incoming, MicSink, Outbox, Platform, Request, Senders, Start, resolve_view, serve,
+    Acks, Flows, Incoming, MicSink, Outbox, Platform, Request, SendError, Senders, Start,
+    resolve_view, serve,
 };
+use airhand_link::tunnel::HostTunnels;
 use airhand_proto::MAX_STREAMS;
 use airhand_proto::session::{
     DisplayInfo, HostHello, HostMsg, HostMuteState, MicState, Notice, PowerAction, PrivacyState,
     QualitySettings, StreamView, stricter_short,
+};
+use airhand_proto::tools::{
+    TunnelCtrlMsg, TunnelHostMsg, VirtualDisplayReply, VirtualDisplayState,
 };
 use anyhow::Result;
 use bytes::Bytes;
@@ -157,6 +162,8 @@ struct Desktop {
     identity: Option<(std::net::IpAddr, airhand_link::host::Admitted)>,
     is_mcp: bool,
     mcp_read_only: bool,
+    /// 控制端开启了观看模式（旁观防误触只读锁）
+    view_only: bool,
     out: Outbox,
     /// 每一路画面的发送队列（第 `i` 项是第 `i` 路）
     video: Vec<mpsc::Sender<Bytes>>,
@@ -198,6 +205,12 @@ struct Desktop {
     video_enabled: bool,
     /// 按需高清静态抓图工作线程（懒启动）
     shots: Option<super::automation::ScreenshotWorker>,
+    /// 按需虚拟扩展副屏（macOS CGVirtualDisplay）
+    vdisplay: Arc<Mutex<super::vdisplay::SessionVirtualDisplay>>,
+    /// 免亮屏交互式加密终端
+    terms: super::term::SessionTerms,
+    /// 端到端加密本地端口映射（回环连接代理）
+    tunnels: HostTunnels,
 }
 
 /// 把需要 `spawn_blocking` 的开关请求（隐私屏 / 被控端外放静音）放到会话独立的串行后台任务里执行：
@@ -344,12 +357,34 @@ enum Tick {
 
 impl Desktop {
     fn new(session_id: u64, gate: Arc<DesktopGate>, is_mcp: bool, senders: Senders) -> Self {
+        let out_for_terms = senders.out.clone();
+        let out_for_tunnels = senders.out.clone();
+        let tunnels = HostTunnels::new(
+            tokio::runtime::Handle::current(),
+            Arc::new(move |m| {
+                let out = out_for_tunnels.clone();
+                Box::pin(async move {
+                    let wrapped = HostMsg::Tunnel(Some(m));
+                    for _ in 0..250 {
+                        match out.send(&wrapped) {
+                            Ok(()) => return true,
+                            Err(SendError::Closed | SendError::TooLarge) => return false,
+                            Err(SendError::Full) => {
+                                tokio::time::sleep(Duration::from_millis(16)).await;
+                            }
+                        }
+                    }
+                    false
+                })
+            }),
+        );
         Self {
             session_id,
             gate,
             identity: None,
             is_mcp,
             mcp_read_only: false,
+            view_only: false,
             out: senders.out,
             video: senders.video,
             audio: senders.audio,
@@ -401,7 +436,16 @@ impl Desktop {
             lock_on_disconnect: false,
             video_enabled: true,
             shots: None,
+            vdisplay: Arc::new(Mutex::new(super::vdisplay::SessionVirtualDisplay::new(
+                session_id,
+            ))),
+            terms: super::term::SessionTerms::new(session_id, out_for_terms),
+            tunnels,
         }
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.mcp_read_only || self.view_only
     }
 
     /// 告诉控制端隐私屏当前状态，并在本机用户紧急退出时附带提示
@@ -670,6 +714,8 @@ impl Platform for Desktop {
             chroma_444,
         }))?;
         self.out.send(&HostMsg::McpReady { version: 3 })?;
+        let vd_init = self.vdisplay.lock().unwrap().initial_reply();
+        self.out.send(&HostMsg::VirtualDisplay(vd_init))?;
         if self.displays.is_empty() {
             self.out.send(&notice(Notice::NoDisplays))?;
         }
@@ -709,7 +755,7 @@ impl Platform for Desktop {
             // 晚到太久的输入已经换成了"释放所有按键"。交给注入线程就返回：在这里等它注入完的话，
             // 这期间 Pong、画面的确认、本机用户的断开都处理不了（见 input::thread）
             Request::Input(events) => {
-                if self.mcp_read_only {
+                if self.is_read_only() {
                     return Ok(());
                 }
                 if !self.is_mcp
@@ -748,20 +794,20 @@ impl Platform for Desktop {
                 }
             }
             Request::Clipboard(text) => {
-                if !self.mcp_read_only {
+                if !self.is_read_only() {
                     self.clip.apply(text);
                 }
             }
             // 控制端复制了文件：放进本机剪贴板，粘贴时才取（见 crate::clipfiles）
             Request::ClipboardFiles(offer) => {
-                if self.mcp_read_only {
+                if self.is_read_only() {
                     offer.ready();
                 } else {
                     self.clip.apply_files(offer);
                 }
             }
             Request::ClipboardImage(offer) => {
-                if !self.mcp_read_only {
+                if !self.is_read_only() {
                     self.clip.apply_image(offer);
                 }
             }
@@ -773,7 +819,7 @@ impl Platform for Desktop {
                 }
             }
             Request::Mic(enabled) => {
-                if enabled && self.mcp_read_only {
+                if enabled && self.is_read_only() {
                     return Ok(());
                 }
                 self.mic.wanted = enabled;
@@ -787,7 +833,7 @@ impl Platform for Desktop {
                 }
             }
             Request::Privacy(enabled) => {
-                if enabled && self.mcp_read_only {
+                if enabled && self.is_read_only() {
                     return Ok(());
                 }
                 // 不在会话串行请求循环里等系统黑屏/SCK 过滤器操作，确保键鼠输入零阻塞；
@@ -798,7 +844,7 @@ impl Platform for Desktop {
                 self.privacy.worker.set(enabled);
             }
             Request::Power(action) => {
-                if self.mcp_read_only {
+                if self.is_read_only() {
                     return Ok(());
                 }
                 if let Err(e) = std::thread::Builder::new()
@@ -813,7 +859,7 @@ impl Platform for Desktop {
                 }
             }
             Request::LockOnDisconnect(enabled) => {
-                if enabled && self.mcp_read_only {
+                if enabled && self.is_read_only() {
                     return Ok(());
                 }
                 info!(
@@ -823,7 +869,7 @@ impl Platform for Desktop {
                 self.lock_on_disconnect = enabled;
             }
             Request::HostMute(enabled) => {
-                if enabled && self.mcp_read_only {
+                if enabled && self.is_read_only() {
                     return Ok(());
                 }
                 // 不阻塞请求循环：即便 CoreAudio / 虚拟声卡驱动耗时或弹系统授权框，键鼠输入仍可正常操作
@@ -883,7 +929,7 @@ impl Platform for Desktop {
                 });
             }
             Request::FocusWindow { req_id, hwnd } => {
-                if self.mcp_read_only {
+                if self.is_read_only() {
                     let _ = self.out.send(&HostMsg::FocusWindowResult {
                         req_id,
                         ok: false,
@@ -960,9 +1006,90 @@ impl Platform for Desktop {
                 }
             }
             Request::TransientClipboard(text) => {
-                if !self.mcp_read_only {
+                if !self.is_read_only() {
                     clipboard::apply_transient_mcp(text);
                 }
+            }
+            Request::SetViewOnly(view_only) => {
+                self.view_only = view_only;
+                if view_only {
+                    self.injector.release_all();
+                    self.terms.clear();
+                    self.tunnels.close();
+                    if self.mic.wanted || self.mic.lease.is_some() {
+                        self.mic.wanted = false;
+                        self.mic.lease = None;
+                        let status = mic::probe(self.session_id).await;
+                        self.send_mic(status)?;
+                    }
+                }
+            }
+            Request::VirtualDisplay(req) => {
+                if self.is_read_only() && req.enabled {
+                    self.out.send(&HostMsg::VirtualDisplay(VirtualDisplayReply {
+                        state: VirtualDisplayState::Failed,
+                        display_index: None,
+                        width: req.width,
+                        height: req.height,
+                        hi_dpi: req.hi_dpi,
+                        detail: Some("session is in view-only / read-only mode".into()),
+                    }))?;
+                    return Ok(());
+                }
+                let vd = self.vdisplay.clone();
+                let (reply, now) = tokio::task::spawn_blocking(move || {
+                    let reply = vd.lock().unwrap().configure(&req);
+                    let now = capture::displays();
+                    (reply, now)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    (
+                        VirtualDisplayReply {
+                            state: VirtualDisplayState::Failed,
+                            display_index: None,
+                            width: 0,
+                            height: 0,
+                            hi_dpi: false,
+                            detail: Some("virtual display worker panicked".into()),
+                        },
+                        Vec::new(),
+                    )
+                });
+                if !now.is_empty() && now != self.displays {
+                    let next = follow_view(&self.displays, &self.view, &now);
+                    self.displays = now;
+                    self.apply_view(next).await;
+                    self.out.send(&self.displays_msg())?;
+                    let _ = tokio::task::spawn_blocking(privacy::sync_displays).await;
+                }
+                self.out.send(&HostMsg::VirtualDisplay(reply))?;
+            }
+            Request::Term(msg) => {
+                let ro = self.is_read_only();
+                self.terms.handle(msg, ro);
+            }
+            Request::Tunnel(msg) => {
+                if self.is_read_only() {
+                    if let TunnelCtrlMsg::Open { conn_id, .. } = msg {
+                        let _ = self.out.send(&HostMsg::Tunnel(Some(TunnelHostMsg::Opened {
+                            conn_id,
+                            ok: false,
+                            detail: Some("session is in view-only / read-only mode".into()),
+                        })));
+                    }
+                    return Ok(());
+                }
+                self.tunnels.handle(msg);
+            }
+            Request::Fs(msg) => {
+                let ro = self.is_read_only();
+                let out = self.out.clone();
+                tokio::task::spawn_blocking(move || {
+                    let reply = super::fs_mgr::execute(msg, ro);
+                    let stop = std::sync::atomic::AtomicBool::new(false);
+                    let _ = super::automation::send_reply(&out, &stop, &HostMsg::Fs(Some(reply)));
+                });
             }
         }
         Ok(())
@@ -1143,6 +1270,9 @@ impl Platform for Desktop {
 
     async fn stop(mut self) {
         self.injector.cancel();
+        self.terms.clear();
+        self.tunnels.close();
+        self.vdisplay.lock().unwrap().clear();
         self.privacy.worker.cancel();
         self.host_mute.worker.cancel();
         // 先停掉还拿着画面 / 声音发送端的东西，写任务才能把排着队的（例如 Bye）发完

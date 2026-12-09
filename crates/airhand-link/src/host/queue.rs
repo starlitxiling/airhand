@@ -83,7 +83,11 @@ impl Place {
             | HostMsg::WindowsList { .. }
             | HostMsg::FocusWindowResult { .. }
             | HostMsg::ClipboardContent { .. }
-            | HostMsg::Files(_) => queued(None),
+            | HostMsg::Files(_)
+            | HostMsg::VirtualDisplay(_)
+            | HostMsg::Term(_)
+            | HostMsg::Tunnel(_)
+            | HostMsg::Fs(_) => queued(None),
         }
     }
 

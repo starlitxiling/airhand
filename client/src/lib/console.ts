@@ -15,6 +15,11 @@ import type {
   ConnectOptions,
   FileEntry,
   FileError,
+  FsChunkReply,
+  FsDirReply,
+  FsOpReply,
+  FsRootsReply,
+  PortForwardInfo,
   Problem,
   ServerState,
   SessionEvent,
@@ -487,11 +492,55 @@ export class ConsoleLink {
     if (this.connected) this.post({ t: "send", text: JSON.stringify({ cmd: "remoteClose", sid, file }) });
   }
 
+  // ───────────────────────── 0.4.0 端口映射与独立文件管理器 ─────────────────────────
+
+  tunnelAdd(sid: number, localPort: number, remotePort: number, remoteHost?: string): Promise<PortForwardInfo> {
+    return this.call<PortForwardInfo>("tunnelAdd", { sid, localPort, remotePort, remoteHost });
+  }
+
+  tunnelList(sid: number): Promise<PortForwardInfo[]> {
+    return this.call<PortForwardInfo[]>("tunnelList", { sid });
+  }
+
+  tunnelRemove(sid: number, id: number): Promise<void> {
+    return this.call<void>("tunnelRemove", { sid, id });
+  }
+
+  fsListRoots(sid: number): Promise<FsRootsReply> {
+    return this.call<FsRootsReply>("fsListRoots", { sid });
+  }
+
+  fsListDir(sid: number, path: string): Promise<FsDirReply> {
+    return this.call<FsDirReply>("fsListDir", { sid, path });
+  }
+
+  fsMkdir(sid: number, path: string): Promise<FsOpReply> {
+    return this.call<FsOpReply>("fsMkdir", { sid, path });
+  }
+
+  fsRename(sid: number, from: string, to: string): Promise<FsOpReply> {
+    return this.call<FsOpReply>("fsRename", { sid, from, to });
+  }
+
+  fsDelete(sid: number, path: string): Promise<FsOpReply> {
+    return this.call<FsOpReply>("fsDelete", { sid, path });
+  }
+
+  fsReadChunk(sid: number, path: string, offset: number, len: number): Promise<FsChunkReply> {
+    return this.call<FsChunkReply>("fsReadChunk", { sid, path, offset, len });
+  }
+
+  fsWriteChunk(sid: number, path: string, offset: number, truncate: boolean, dataB64: string): Promise<FsOpReply> {
+    return this.call<FsOpReply>("fsWriteChunk", { sid, path, offset, truncate, dataB64 });
+  }
+
   /** 对会话的操作。输入这类高频消息不等回复 */
   command(c: Command): Promise<void> {
     switch (c.cmd) {
       case "input":
       case "ack":
+      case "termInput":
+      case "termResize":
         return this.notify(c);
       case "disconnect":
         for (const [ch, chan] of this.chans) if (chan.sid === c.sid) this.unbind(ch);

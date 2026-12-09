@@ -40,6 +40,8 @@ import {
   type SystemAction,
   type FileEntry,
   type FileError,
+  type KvmEdge,
+  type VirtualDisplayReply,
 } from "./api";
 import { download as downloadFiles, LocalFiles, type TransferProgress } from "./files";
 import * as media from "./media";
@@ -73,6 +75,7 @@ export interface TileRect {
   height: number;
 }
 export type DisplayToastEvent = { kind: "display"; index: number } | { kind: "all"; on: boolean };
+export type TermSessionEvent = Extract<SessionEvent, { type: "termOpened" | "termOutput" | "termExited" }>;
 
 export interface Stats {
   fps: number;
@@ -204,6 +207,19 @@ export class RemoteSession {
   hostMuteState: HostMuteState | null = null;
   /** 对方外放静音失败的原因（英文技术信息） */
   hostMuteDetail: string | null = null;
+  /** 观看模式（旁观防误触：拦截键鼠、触摸与剪贴板写入） */
+  viewOnly = false;
+  /** 主窗口沉浸全屏且无浮层时允许鼠标滑入自动聚焦 */
+  hoverFocusMain = false;
+  /** 被控端按需虚拟扩展副屏状态（macOS CGVirtualDisplay） */
+  virtualDisplay: VirtualDisplayReply | null = null;
+  /** 当前通过"在副屏全屏借用"弹出的显示器名称（允许单显示器被控端整屏借出到副屏） */
+  borrowedDisplayName: string | null = null;
+  borrowCreatedVirtual = false;
+  borrowWokeSecondary = false;
+  /** 键鼠跨屏直控（Edge KVM：对方亮着自己的物理小屏，共用本机键鼠与剪贴板） */
+  kvmMode: { edge: KvmEdge; captured: boolean; pauseVideo: boolean } | null = null;
+  private termListeners = new Set<(ev: TermSessionEvent) => void>();
   /** 对方复制的文件（网页版：等用户点下载，见 files.ts）；没有时为 null */
   remoteFiles: { clip: number; items: FileEntry[] } | null = null;
   /** 正在把对方复制的文件取下来：已经取了多少、一共多少（字节） */
@@ -415,12 +431,13 @@ export class RemoteSession {
   private newInput(screen: HTMLElement, locate: (x: number, y: number) => { x: number; y: number; stream: number }) {
     const input = new RemoteInput(
       screen,
-      () => this.sid !== null && !this.disposed,
+      () => this.sid !== null && !this.disposed && !this.viewOnly,
       (events) => {
-        if (this.sid !== null) this.command({ cmd: "input", sid: this.sid, events });
+        if (this.sid !== null && !this.viewOnly) this.command({ cmd: "input", sid: this.sid, events });
       },
       locate,
     );
+    input.hoverToFocus = () => screen !== this.screen || this.hoverFocusMain;
     // 鼠标切换了绝对 / 相对、锁定了 / 解除了：本机指针显示与否、工具栏的状态跟着变
     input.onModeChange = () => {
       this.applyCursor();
@@ -461,8 +478,8 @@ export class RemoteSession {
   getVersion = () => this.version;
 
   private emit() {
-    // 弹出窗口里的画面：连着的时候就能操作（主窗口的由 CanvasHost 管，见 setInteractive）
-    const live = this.state === "live" && !this.disposed;
+    // 弹出窗口里的画面：连着且未开观看模式的时候就能操作（主窗口的由 CanvasHost 管，见 setInteractive）
+    const live = this.state === "live" && !this.disposed && !this.viewOnly;
     for (const d of this.popouts.values()) if (d.input.interactive !== live) d.input.interactive = live;
     syncShortcutCapture();
     this.version++;
@@ -706,6 +723,18 @@ export class RemoteSession {
     this.videoReady = false;
     this.renegotiating = false;
     this.lastSentSettings = null;
+    if (this.kvmMode) {
+      void api.kvmReleaseCursor?.(this.kvmMode.edge);
+      this.kvmMode = null;
+    }
+    if (this.borrowWokeSecondary) {
+      this.borrowWokeSecondary = false;
+      void api.restoreSecondaryDisplay?.();
+    }
+    this.borrowedDisplayName = null;
+    this.borrowCreatedVirtual = false;
+    this.virtualDisplay = null;
+    this.termListeners?.clear();
     if (this.sid !== null) this.command({ cmd: "disconnect", sid: this.sid });
     this.sid = null;
     this.privacyState = null;
@@ -760,6 +789,12 @@ export class RemoteSession {
         this.layout();
         this.updateView();
         this.syncLockOnDisconnect();
+        if (this.viewOnly && this.sid !== null) {
+          this.command({ cmd: "viewOnly", sid: this.sid, enabled: true });
+        }
+        if (this.kvmMode?.pauseVideo && this.sid !== null) {
+          this.command({ cmd: "videoEnabled", sid: this.sid, enabled: false });
+        }
         this.armRevealFallback();
         break;
       case "displays":
@@ -829,6 +864,23 @@ export class RemoteSession {
       case "fileError":
         this.notice = { kind: "fileError", name: ev.name, error: ev.error };
         break;
+      case "virtualDisplay":
+        this.virtualDisplay = {
+          state: ev.state,
+          displayIndex: ev.displayIndex,
+          width: ev.width,
+          height: ev.height,
+          hiDpi: ev.hiDpi,
+          detail: ev.detail,
+        };
+        break;
+      case "termOpened":
+      case "termOutput":
+      case "termExited":
+        if (this.termListeners) {
+          for (const cb of this.termListeners) cb(ev);
+        }
+        return;
       case "notice": {
         const n = ev.notice;
         if (n.kind === "captureRecovered" || n.kind === "audioRecovered") {
@@ -857,6 +909,11 @@ export class RemoteSession {
         for (const input of this.inputs) input.reset();
         this.privacyState = null;
         this.privacyDetail = null;
+        this.virtualDisplay = null;
+        if (this.kvmMode?.captured) {
+          void api.kvmReleaseCursor?.(this.kvmMode.edge);
+          this.kvmMode = { ...this.kvmMode, captured: false };
+        }
         this.autoPrivacyApplied = false;
         this.lockOnDisconnectSynced = false;
         this.cancelFileTransfer();
@@ -1277,7 +1334,12 @@ export class RemoteSession {
    */
   private placeCanvases(displays: number[]) {
     const n = Math.min(displays.length, MAX_STREAMS);
-    if (n > 0 && displays.slice(0, n).every((d) => this.homeOf(d))) this.dropPopout(this.displays[displays[0]].name);
+    const allowAllPopped =
+      this.borrowedDisplayName !== null &&
+      (this.popouts.has(this.borrowedDisplayName) || this.opening.has(this.borrowedDisplayName));
+    if (!allowAllPopped && n > 0 && displays.slice(0, n).every((d) => this.homeOf(d))) {
+      this.dropPopout(this.displays[displays[0]].name);
+    }
     for (let i = 0; i < n; i++) {
       const home = this.homeOf(displays[i]);
       if (this.canvases[i] && this.canvasHome[i] === home) continue;
@@ -1528,9 +1590,9 @@ export class RemoteSession {
     }
   }
 
-  /** 发送远程电源操作（锁屏 / 睡眠 / 重启 / 关机；仅桌面端有效） */
+  /** 发送远程电源操作（锁屏 / 睡眠 / 重启 / 关机；仅桌面端且非观看模式有效） */
   sendPower(action: PowerAction) {
-    if (this.sid === null || this.disposed || this.hostPlatform === "android") return;
+    if (this.sid === null || this.disposed || this.viewOnly || this.hostPlatform === "android") return;
     this.command({ cmd: "power", sid: this.sid, action });
   }
 
@@ -1893,14 +1955,18 @@ export class RemoteSession {
   /** 弹出窗口准备好了：这个显示器的画面换过去，挂上鼠标键盘 */
   private attachPopout(name: string, popout: Popout) {
     const input = this.newInput(popout.screen, (x, y) => this.locatePopout(popout, x, y));
+    input.onHoverFocus = () => popout.focus();
     input.setMode(this.input.mode, false);
     input.setRemoteCursorHidden(!this.cursorVisible);
     const d: Detached = { name, popout, input };
     this.popouts.set(name, d);
-    // 用户关掉了窗口：放回主窗口
+    // 用户关掉了窗口：放回主窗口；若是副屏全屏借用窗口，同步恢复虚拟显示器与 Windows 副屏拓扑
     popout.onClosed = () => {
       if (this.popouts.get(name) !== d) return;
       this.dropPopout(name);
+      if (this.borrowedDisplayName === name) {
+        this.cleanupBorrowState();
+      }
       this.popoutsChanged();
     };
     popout.onResize = () => this.layout();
@@ -1943,6 +2009,9 @@ export class RemoteSession {
     }
     if (!this.popouts.has(name)) return this.emit();
     this.dropPopout(name);
+    if (this.borrowedDisplayName === name) {
+      this.cleanupBorrowState();
+    }
     this.popoutsChanged();
   }
 
@@ -1965,7 +2034,7 @@ export class RemoteSession {
    * 返回公告了没有
    */
   offerFiles(files: LocalFiles): boolean {
-    if (this.sid === null || !this.clipboardSync) return false;
+    if (this.sid === null || !this.clipboardSync || this.viewOnly) return false;
     api.offerFiles(this.sid, files).catch((e) => {
       // 对方的版本旧，不支持剪贴板里的文件
       this.notice = { kind: "filesUnsupported" };
@@ -2044,6 +2113,7 @@ export class RemoteSession {
 
   /** 发送一组按键（例如 Win、Alt+Tab 等无法在本地直接按下的组合键） */
   sendCombo(codes: string[]) {
+    if (this.viewOnly) return;
     const evs: InputEvent[] = [];
     for (const code of codes) evs.push({ type: "key", code, down: true });
     for (const code of [...codes].reverse()) evs.push({ type: "key", code, down: false });
@@ -2052,11 +2122,12 @@ export class RemoteSession {
 
   /** 系统操作（对方是手机时的返回、主页……；只发对方在 hello 里列出的） */
   sendSystem(action: SystemAction) {
+    if (this.viewOnly) return;
     if (this.hostActions.includes(action)) this.enqueue([{ type: "system", action }], true);
   }
 
   sendText(text: string) {
-    if (!text) return;
+    if (!text || this.viewOnly) return;
     // 统一换行，按 Unicode 码点分块，不能把 UTF-16 代理对切成两条无效的 JSON 字符串。
     const t = text.replace(/\r\n/g, "\n").replace(/\n/g, "\r");
     let piece = "", count = 0;
@@ -2136,7 +2207,200 @@ export class RemoteSession {
 
   focus() { this.input.focus(); }
   private releaseAll() { this.input.releaseAll(); }
-  private enqueue(events: InputEvent[], urgent: boolean) { this.input.enqueue(events, urgent); }
+  private enqueue(events: InputEvent[], urgent: boolean) {
+    if (!this.viewOnly) this.input.enqueue(events, urgent);
+  }
+
+  // ───────────────────────── 0.4.0 观看模式、按需虚拟屏、副屏借用、边缘 KVM 与免亮屏终端 ─────────────────────────
+
+  setHoverFocusMain(on: boolean) {
+    this.hoverFocusMain = on;
+  }
+
+  /** 切换观看模式（旁观防误触：前端与被控端双重拦截所有键鼠、剪贴板与变更请求） */
+  setViewOnly(enabled: boolean) {
+    if (this.viewOnly === enabled) return;
+    if (enabled && this.kvmMode) this.stopEdgeKvm();
+    this.viewOnly = enabled;
+    if (enabled) this.releaseAll();
+    if (this.sid !== null) {
+      this.command({ cmd: "viewOnly", sid: this.sid, enabled });
+    }
+    this.emit();
+  }
+
+  /** 请求被控端开启、调整或卸载按需虚拟扩展副屏（macOS CGVirtualDisplay） */
+  configureVirtualDisplay(enabled: boolean, width = 1920, height = 1080, hiDpi = true, refreshHz = 60) {
+    if (this.sid === null || (enabled && this.viewOnly)) return;
+    this.command({
+      cmd: "virtualDisplay",
+      sid: this.sid,
+      enabled,
+      width: Math.max(640, Math.round(width)),
+      height: Math.max(480, Math.round(height)),
+      hiDpi,
+      refreshHz,
+    });
+  }
+
+  get isBorrowingSecondary(): boolean {
+    return (
+      this.borrowedDisplayName !== null &&
+      (this.popouts.has(this.borrowedDisplayName) || this.opening.has(this.borrowedDisplayName))
+    );
+  }
+
+  /**
+   * 将指定远端显示器弹出并全屏铺到本机副屏（单屏被控端也支持整屏借出）。
+   * 若传入预先在用户点击手势内打开的 `existingPopout` 则直接复用，避免异步唤醒副屏后被浏览器弹窗拦截。
+   */
+  borrowDisplayToSecondary(
+    index: number,
+    opts?: { createdVirtual?: boolean; wokeSecondary?: boolean; existingPopout?: Popout | null },
+  ): Popout | null {
+    const disp = this.displays[index];
+    if (!disp || this.state !== "live") {
+      opts?.existingPopout?.close();
+      return null;
+    }
+    if (this.borrowedDisplayName && this.borrowedDisplayName !== disp.name) {
+      const prevIdx = this.displays.findIndex((d) => d.name === this.borrowedDisplayName);
+      if (prevIdx >= 0) this.dockDisplay(prevIdx);
+      else this.cleanupBorrowState();
+    }
+    const name = disp.name;
+    this.borrowedDisplayName = name;
+    this.borrowCreatedVirtual = Boolean(opts?.createdVirtual);
+    this.borrowWokeSecondary = Boolean(opts?.wokeSecondary);
+
+    const existing = this.popouts.get(name)?.popout;
+    if (existing) {
+      opts?.existingPopout?.close();
+      void (api.placePopoutOnSecondary
+        ? api.placePopoutOnSecondary(existing.label, true)
+        : existing.setFullscreen(true));
+      this.emit();
+      return existing;
+    }
+
+    const popout = opts?.existingPopout ?? Popout.open(this.hostName || this.code);
+    if (!popout) {
+      this.cleanupBorrowState();
+      return null;
+    }
+    this.opening.set(name, popout);
+    popout.onClosed = () => {
+      if (this.opening.get(name) === popout) this.opening.delete(name);
+      if (this.borrowedDisplayName === name) this.cleanupBorrowState();
+      this.emit();
+    };
+    const onReady = () => {
+      this.opening.delete(name);
+      if (this.disposed || this.popouts.has(name) || !this.displays.some((d) => d.name === name)) {
+        popout.close();
+        if (this.borrowedDisplayName === name) this.cleanupBorrowState();
+        return;
+      }
+      this.attachPopout(name, popout);
+      if (api.placePopoutOnSecondary) {
+        void api.placePopoutOnSecondary(popout.label, true);
+      } else {
+        void popout.setFullscreen(true);
+      }
+    };
+    if (popout.ready) onReady();
+    else popout.onReady = onReady;
+    this.emit();
+    return popout;
+  }
+
+  stopBorrowSecondary() {
+    if (!this.borrowedDisplayName) return;
+    const idx = this.displays.findIndex((d) => d.name === this.borrowedDisplayName);
+    if (idx >= 0 && (this.popouts.has(this.borrowedDisplayName) || this.opening.has(this.borrowedDisplayName))) {
+      this.dockDisplay(idx);
+    } else {
+      this.cleanupBorrowState();
+      this.emit();
+    }
+  }
+
+  private cleanupBorrowState() {
+    const createdVirtual = this.borrowCreatedVirtual;
+    const wokeSecondary = this.borrowWokeSecondary;
+    this.borrowedDisplayName = null;
+    this.borrowCreatedVirtual = false;
+    this.borrowWokeSecondary = false;
+    if (createdVirtual && this.sid !== null) {
+      this.configureVirtualDisplay(false);
+    }
+    if (wokeSecondary) {
+      void api.restoreSecondaryDisplay?.();
+    }
+  }
+
+  /** 开启键鼠跨屏直控（对方使用自身物理屏幕，可选暂停连续视频流以实现零画面带宽开销） */
+  startEdgeKvm(edge: KvmEdge, pauseVideo = true) {
+    if (this.viewOnly || this.state !== "live") return;
+    if (this.isBorrowingSecondary) this.stopBorrowSecondary();
+    this.releaseAll();
+    this.kvmMode = { edge, captured: false, pauseVideo };
+    if (this.sid !== null) {
+      this.command({ cmd: "videoEnabled", sid: this.sid, enabled: !pauseVideo });
+    }
+    this.emit();
+  }
+
+  setEdgeKvmCaptured(captured: boolean) {
+    if (!this.kvmMode || this.kvmMode.captured === captured) return;
+    if (!captured) this.releaseAll();
+    this.kvmMode = { ...this.kvmMode, captured };
+    this.emit();
+  }
+
+  stopEdgeKvm() {
+    if (!this.kvmMode) return;
+    const prev = this.kvmMode;
+    this.kvmMode = null;
+    this.releaseAll();
+    void api.kvmReleaseCursor?.(prev.edge);
+    if (prev.pauseVideo && this.sid !== null) {
+      this.command({ cmd: "videoEnabled", sid: this.sid, enabled: true });
+      this.view.requestKeyframe();
+    }
+    this.emit();
+  }
+
+  /** 直接发送原始输入事件（供跨屏直控 KVM 画布转发归一化光标与按键滚轮） */
+  sendRawInput(events: InputEvent[], urgent = true) {
+    if (this.viewOnly || this.sid === null || events.length === 0) return;
+    this.enqueue(events, urgent);
+  }
+
+  onTermEvent(cb: (ev: TermSessionEvent) => void): () => void {
+    this.termListeners.add(cb);
+    return () => void this.termListeners.delete(cb);
+  }
+
+  termOpen(termId: number, cols: number, rows: number, cwd?: string | null) {
+    if (this.sid === null || this.viewOnly) return;
+    this.command({ cmd: "termOpen", sid: this.sid, termId, cols, rows, cwd: cwd ?? null });
+  }
+
+  termInput(termId: number, dataB64: string) {
+    if (this.sid === null || this.viewOnly || !dataB64) return;
+    this.command({ cmd: "termInput", sid: this.sid, termId, dataB64 });
+  }
+
+  termResize(termId: number, cols: number, rows: number) {
+    if (this.sid === null || this.viewOnly) return;
+    this.command({ cmd: "termResize", sid: this.sid, termId, cols, rows });
+  }
+
+  termClose(termId: number) {
+    if (this.sid === null) return;
+    this.command({ cmd: "termClose", sid: this.sid, termId });
+  }
 }
 
 /** 放在单独窗口里的一个显示器（见 popout.ts） */

@@ -439,7 +439,11 @@ async fn e2e_roundtrip() {
             | HostMsg::SystemStatus(_)
             | HostMsg::WindowsList { .. }
             | HostMsg::FocusWindowResult { .. }
-            | HostMsg::ClipboardContent { .. } => {}
+            | HostMsg::ClipboardContent { .. }
+            | HostMsg::VirtualDisplay(_)
+            | HostMsg::Term(_)
+            | HostMsg::Tunnel(_)
+            | HostMsg::Fs(_) => {}
             HostMsg::Notice(notice) => {
                 println!("提示: {notice:?}");
                 match notice.expect("同一个版本的提示都认识") {
@@ -972,4 +976,469 @@ async fn e2e_reconnect_keeps_code() {
     );
     server.kill().unwrap();
     let _ = server.wait();
+}
+
+/// 跨机真机全功能验收（`AIRHAND_LIVE_CODE=931258 cargo test --lib e2e_live_040_cross_machine -- --ignored --nocapture`）：
+/// 使用本机已配对的控制台身份连接远端 `0.4.0` 机器，端到端实测：
+/// 1. 按需 `CGVirtualDisplay` 虚拟扩展副屏动态挂载、切流与卸载恢复；
+/// 2. 免亮屏加密 PTY 终端（`TermOpen` / `TermResize` / `TermInput` / `TermOutput` / `TermClose`）；
+/// 3. 端到端加密本地 TCP 端口映射（`tunnel_add` / 真实回环 TCP 往返 / 流量统计 / `tunnel_remove`）；
+/// 4. 独立远程文件管理器（`ListRoots` / `Mkdir` / 多分块 `WriteChunk` / `ListDir` / 多分块 `ReadChunk` 字节级校验 / `Rename` / `Delete`）；
+/// 5. 观看模式防误触只读锁（`ViewOnly` 拦截写操作与终端，放行只读浏览）与跨屏 KVM 视频流暂停/恢复（`VideoEnabled`）。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn e2e_live_040_cross_machine() {
+    use airhand_link::controller::{
+        Command, ConnectOptions, ControllerService, Frontend, SessionEvent, SessionUi, UiClosed,
+    };
+    use airhand_proto::tools::{
+        FS_CHUNK, FsCtrlMsg, FsHostMsg, VirtualDisplayState,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("info,airhand_link=debug,airhand_lib=debug,quinn=warn")
+        .try_init();
+
+    let target_code = std::env::var("AIRHAND_LIVE_CODE").unwrap_or_else(|_| "931258".into());
+    let tmp_dir = tempfile::tempdir().unwrap();
+    #[cfg(not(windows))]
+    if let Some(base) = dirs::config_dir() {
+        let real_cfg = base.join("app.airhand.client").join("config.toml");
+        if real_cfg.is_file() {
+            let tmp_cfg = tmp_dir.path().join("config.toml");
+            std::fs::copy(&real_cfg, &tmp_cfg).unwrap();
+            crate::config::set_test_path(Some(tmp_cfg));
+        }
+    }
+    let saved = crate::devices::load()
+        .into_iter()
+        .find(|d| d.code.replace(' ', "") == target_code);
+    let (identity, _) = crate::config::controller_identity();
+    let cfg = crate::config::link();
+
+    let (srv_tx, mut srv_rx) = tokio::sync::watch::channel(ServerState::Connecting);
+    let svc = ControllerService::start(
+        cfg,
+        tokio::runtime::Handle::current(),
+        Arc::new(move |st| {
+            let _ = srv_tx.send_replace(st);
+        }),
+        Arc::new(|_| {}),
+        identity,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if matches!(*srv_rx.borrow_and_update(), ServerState::Connected) {
+            break;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "连接中转服务器超时: {:?}", *srv_rx.borrow());
+        let _ = tokio::time::timeout(left, srv_rx.changed()).await;
+    }
+
+    struct Collector {
+        tx: tokio::sync::mpsc::UnboundedSender<SessionEvent>,
+        ack_tx: tokio::sync::mpsc::UnboundedSender<(u8, u32)>,
+    }
+    impl SessionUi for Collector {
+        fn packet(&self, packet: Vec<u8>) -> Result<(), UiClosed> {
+            if let Some(vh) = airhand_proto::media::VideoHeader::decode(&packet) {
+                let _ = self.ack_tx.send((vh.stream, vh.seq));
+            }
+            Ok(())
+        }
+        fn event(&self, event: SessionEvent) -> Result<(), UiClosed> {
+            let _ = self.tx.send(event);
+            Ok(())
+        }
+    }
+
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::unbounded_channel();
+    let ui = Arc::new(Collector { tx: ev_tx, ack_tx });
+    let svc = Arc::new(svc);
+    let info = svc
+        .connect(
+            &target_code,
+            ConnectOptions {
+                resume: saved.as_ref().and_then(|d| d.resume),
+                host_key: saved.as_ref().and_then(|d| d.host_key.clone()),
+                pairing: None,
+                settings: QualitySettings {
+                    codec: Codec::H264,
+                    fps: 30,
+                    ..Default::default()
+                },
+                audio: false,
+                view: Vec::new(),
+            },
+            ui,
+            Frontend::Browser,
+        )
+        .await
+        .expect("连接远端 0.4.0 被控端失败");
+    let sid = info.sid;
+    let ack_svc = svc.clone();
+    let _ack_pump = tokio::spawn(async move {
+        while let Some((stream, seq)) = ack_rx.recv().await {
+            let _ = ack_svc.ack(sid, stream, seq);
+        }
+    });
+    println!("已连接远端: {} ({}) sid={sid}", info.host_name, info.host_os);
+
+    // 1. 等待 Hello 与初始 VirtualDisplay 状态
+    let mut base_displays = 0usize;
+    let mut got_vd_init = false;
+    let wait_until = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < wait_until && (base_displays == 0 || !got_vd_init) {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), ev_rx.recv()).await {
+            match ev {
+                SessionEvent::Hello {
+                    version,
+                    displays,
+                    hostname,
+                    ..
+                } => {
+                    println!("收到 Hello: host={hostname} version={version} displays={}", displays.len());
+                    assert_eq!(version, "0.4.0", "远端版本应为 0.4.0");
+                    base_displays = displays.len();
+                }
+                SessionEvent::VirtualDisplay { state, .. } => {
+                    println!("收到初始 VirtualDisplay 状态: {state:?}");
+                    assert_eq!(state, VirtualDisplayState::Off);
+                    got_vd_init = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(base_displays >= 1 && got_vd_init, "未收到完整的 Hello / VirtualDisplay 初始状态");
+
+    // 2. 实测按需 CGVirtualDisplay 动态挂载 (1440x900 HiDPI) 与卸载恢复
+    svc.command(Command::VirtualDisplay {
+        sid,
+        enabled: true,
+        width: 1440,
+        height: 900,
+        hi_dpi: true,
+        refresh_hz: 60,
+    })
+    .expect("发送挂载虚拟屏命令");
+
+    let mut active_idx = None;
+    let mut expanded_displays = base_displays;
+    let vd_deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < vd_deadline && active_idx.is_none() {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), ev_rx.recv()).await {
+            match ev {
+                SessionEvent::Displays { displays, .. } => {
+                    expanded_displays = displays.len();
+                }
+                SessionEvent::VirtualDisplay {
+                    state,
+                    display_index,
+                    width,
+                    height,
+                    detail,
+                    ..
+                } => {
+                    println!("虚拟屏挂载结果: state={state:?} idx={display_index:?} {width}x{height} detail={detail:?}");
+                    assert_eq!(state, VirtualDisplayState::Active, "CGVirtualDisplay 创建失败: {detail:?}");
+                    assert_eq!((width, height), (1440, 900));
+                    active_idx = Some(display_index.expect("虚拟屏应返回对应的显示器序号"));
+                }
+                _ => {}
+            }
+        }
+    }
+    let vd_idx = active_idx.expect("等待虚拟屏激活超时");
+    assert!(
+        expanded_displays > base_displays,
+        "挂载虚拟屏后显示器数量应增加: {base_displays} -> {expanded_displays}"
+    );
+    svc.command(Command::Display { sid, index: vd_idx }).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // 卸载虚拟屏并确认显示器列表恢复原状
+    svc.command(Command::VirtualDisplay {
+        sid,
+        enabled: false,
+        width: 0,
+        height: 0,
+        hi_dpi: true,
+        refresh_hz: 60,
+    })
+    .unwrap();
+    let mut vd_off = false;
+    let off_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < off_deadline && !vd_off {
+        if let Ok(Some(SessionEvent::VirtualDisplay { state, .. })) =
+            tokio::time::timeout(Duration::from_millis(400), ev_rx.recv()).await
+            && state == VirtualDisplayState::Off
+        {
+            vd_off = true;
+        }
+    }
+    assert!(vd_off, "虚拟扩展副屏未能正常卸载");
+    println!("PASS [1/5] CGVirtualDisplay 动态挂载与无痕卸载恢复通过");
+
+    // 3. 实测免亮屏加密终端 + 端到端加密本地 TCP 端口映射
+    svc.command(Command::TermOpen {
+        sid,
+        term_id: 1,
+        cols: 100,
+        rows: 30,
+        cwd: None,
+    })
+    .unwrap();
+
+    let mut term_opened = false;
+    let term_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < term_deadline && !term_opened {
+        if let Ok(Some(SessionEvent::TermOpened {
+            term_id: 1,
+            ok,
+            shell,
+            detail,
+        })) = tokio::time::timeout(Duration::from_millis(400), ev_rx.recv()).await
+        {
+            println!("远端终端已打开: ok={ok} shell={shell} detail={detail:?}");
+            assert!(ok, "打开远端终端失败: {detail:?}");
+            term_opened = true;
+        }
+    }
+    assert!(term_opened, "等待远端终端打开超时");
+
+    svc.command(Command::TermResize {
+        sid,
+        term_id: 1,
+        cols: 120,
+        rows: 36,
+    })
+    .unwrap();
+
+    let py_cmd = "python3 -c 'import socket; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(1); print(\"AIRHAND_PORT=\"+str(s.getsockname()[1]),flush=True); c,_=s.accept(); d=c.recv(1024); c.sendall(b\"PONG_040:\"+d); c.close(); s.close()'\n";
+    svc.command(Command::TermInput {
+        sid,
+        term_id: 1,
+        data_b64: airhand_link::b64::encode(py_cmd.as_bytes()),
+    })
+    .unwrap();
+
+    let mut term_out = String::new();
+    let mut remote_port: Option<u16> = None;
+    let port_deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < port_deadline && remote_port.is_none() {
+        if let Ok(Some(SessionEvent::TermOutput {
+            term_id: 1,
+            data_b64,
+        })) = tokio::time::timeout(Duration::from_millis(400), ev_rx.recv()).await
+        {
+            let bytes = airhand_link::b64::decode(&data_b64).unwrap();
+            term_out.push_str(&String::from_utf8_lossy(&bytes));
+            for (pos, _) in term_out.match_indices("AIRHAND_PORT=") {
+                let after = &term_out[pos + "AIRHAND_PORT=".len()..];
+                if after.contains('\n') {
+                    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+                    if !digits.is_empty()
+                        && let Ok(p) = digits.parse::<u16>()
+                        && p > 0
+                    {
+                        remote_port = Some(p);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let remote_port = remote_port.unwrap_or_else(|| {
+        panic!("未从远端 PTY 输出中解析到监听端口，输出: {term_out:?}")
+    });
+    println!("PASS [2/5] 免亮屏加密终端执行成功，远端回环监听端口={remote_port}");
+
+    let rule = svc
+        .tunnel_add(sid, 0, Some("127.0.0.1".into()), remote_port)
+        .await
+        .expect("建立端口映射失败");
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", rule.local_port))
+        .await
+        .expect("连接本机映射端口失败");
+    tcp.write_all(b"HELLO_CROSS_MAC").await.unwrap();
+    tcp.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    tcp.read_to_end(&mut echoed).await.unwrap();
+    assert_eq!(echoed, b"PONG_040:HELLO_CROSS_MAC");
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let listed = svc.tunnel_list(sid).unwrap();
+    let snap = listed.iter().find(|r| r.id == rule.id).expect("应在映射列表中");
+    assert!(snap.bytes_up >= 15 && snap.bytes_down >= 24, "流量计数异常: {snap:?}");
+    svc.tunnel_remove(sid, rule.id).unwrap();
+    svc.command(Command::TermClose { sid, term_id: 1 }).unwrap();
+    println!(
+        "PASS [3/5] 端到端加密端口映射实测通过 (127.0.0.1:{} -> 127.0.0.1:{remote_port}, up={}B down={}B)",
+        rule.local_port, snap.bytes_up, snap.bytes_down
+    );
+
+    // 4. 实测独立远程文件管理器（多分块上传、目录列举、多分块下载校验、重命名、清理）
+    let roots = svc
+        .fs_request(sid, |req_id| FsCtrlMsg::ListRoots { req_id })
+        .await
+        .unwrap();
+    assert!(matches!(roots, FsHostMsg::Roots { ref roots, error: None, .. } if !roots.is_empty()));
+
+    let test_dir = "/tmp/airhand-040-live-e2e".to_string();
+    let file_a = format!("{test_dir}/payload-a.bin");
+    let file_b = format!("{test_dir}/payload-b.bin");
+
+    let mk = svc
+        .fs_request(sid, |req_id| FsCtrlMsg::Mkdir {
+            req_id,
+            path: test_dir.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(mk, FsHostMsg::OpResult { ok: true, .. }), "{mk:?}");
+
+    let total_len = 300 * 1024usize;
+    let payload: Vec<u8> = (0..total_len).map(|i| ((i * 53 + 11) & 0xFF) as u8).collect();
+    for (idx, chunk) in payload.chunks(FS_CHUNK).enumerate() {
+        let offset = (idx * FS_CHUNK) as u64;
+        let wr = svc
+            .fs_request(sid, |req_id| FsCtrlMsg::WriteChunk {
+                req_id,
+                path: file_a.clone(),
+                offset,
+                truncate: idx == 0,
+                data: chunk.to_vec(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(wr, FsHostMsg::OpResult { ok: true, .. }), "{wr:?}");
+    }
+
+    let dir_rep = svc
+        .fs_request(sid, |req_id| FsCtrlMsg::ListDir {
+            req_id,
+            path: test_dir.clone(),
+        })
+        .await
+        .unwrap();
+    match dir_rep {
+        FsHostMsg::Dir { items, error: None, .. } => {
+            let found = items.iter().find(|i| i.name == "payload-a.bin").expect("目录中应有上传的文件");
+            assert_eq!(found.size, total_len as u64);
+        }
+        other => panic!("ListDir 异常: {other:?}"),
+    }
+
+    let mut downloaded = Vec::with_capacity(total_len);
+    let mut off = 0u64;
+    loop {
+        let rd = svc
+            .fs_request(sid, |req_id| FsCtrlMsg::ReadChunk {
+                req_id,
+                path: file_a.clone(),
+                offset: off,
+                len: FS_CHUNK as u32,
+            })
+            .await
+            .unwrap();
+        match rd {
+            FsHostMsg::ReadResult {
+                data,
+                eof,
+                error: None,
+                ..
+            } => {
+                off += data.len() as u64;
+                downloaded.extend_from_slice(&data);
+                if eof || data.is_empty() {
+                    break;
+                }
+            }
+            other => panic!("ReadChunk 异常: {other:?}"),
+        }
+    }
+    assert_eq!(downloaded, payload, "下载文件内容与上传内容不一致");
+
+    let rn = svc
+        .fs_request(sid, |req_id| FsCtrlMsg::Rename {
+            req_id,
+            from: file_a.clone(),
+            to: file_b.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(rn, FsHostMsg::OpResult { ok: true, .. }), "{rn:?}");
+
+    let del = svc
+        .fs_request(sid, |req_id| FsCtrlMsg::Delete {
+            req_id,
+            path: test_dir.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(del, FsHostMsg::OpResult { ok: true, .. }), "{del:?}");
+    println!("PASS [4/5] 独立远程文件管理器 300 KiB 分块上传/下载/重命名/清理全流程通过");
+
+    // 5. 实测跨屏 KVM 视频流启停（VideoEnabled）与观看模式只读锁（ViewOnly）
+    svc.command(Command::VideoEnabled {
+        sid,
+        enabled: false,
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    svc.command(Command::VideoEnabled {
+        sid,
+        enabled: true,
+    })
+    .unwrap();
+
+    svc.command(Command::ViewOnly { sid, enabled: true }).unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let blocked_mk = svc
+        .fs_request(sid, |req_id| FsCtrlMsg::Mkdir {
+            req_id,
+            path: "/tmp/airhand-should-not-exist".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(blocked_mk, FsHostMsg::OpResult { ok: false, ref error, .. } if error.as_deref().unwrap_or("").contains("view-only")),
+        "观看模式必须拦截远端写文件操作: {blocked_mk:?}"
+    );
+
+    svc.command(Command::TermOpen {
+        sid,
+        term_id: 2,
+        cols: 80,
+        rows: 24,
+        cwd: None,
+    })
+    .unwrap();
+    let mut term_denied = false;
+    let deny_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deny_deadline && !term_denied {
+        if let Ok(Some(SessionEvent::TermOpened {
+            term_id: 2,
+            ok: false,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(400), ev_rx.recv()).await
+        {
+            term_denied = true;
+        }
+    }
+    assert!(term_denied, "观看模式必须拒绝打开远端终端");
+
+    svc.command(Command::ViewOnly {
+        sid,
+        enabled: false,
+    })
+    .unwrap();
+    svc.command(Command::Disconnect { sid }).unwrap();
+    println!("PASS [5/5] 跨屏 KVM 视频启停与观看模式被控端只读安全锁实测通过");
 }

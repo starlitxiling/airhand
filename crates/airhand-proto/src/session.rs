@@ -138,6 +138,10 @@ use serde::{Deserialize, Serialize};
 use crate::SessionLane;
 use crate::cbor::open_enum;
 use crate::files::FileMsg;
+use crate::tools::{
+    FsCtrlMsg, FsHostMsg, TermCtrlMsg, TermHostMsg, TunnelCtrlMsg, TunnelHostMsg,
+    VirtualDisplayReply, VirtualDisplayReq,
+};
 
 /// 被控端 → 控制端。变体的编号是线上的类型，不能改、不能复用。走哪条通道见模块说明
 #[derive(Encode, Decode, Debug, Clone)]
@@ -273,6 +277,18 @@ pub enum HostMsg {
         #[cbor(n(4), default, skip_if = "Option::is_none")]
         image_dims: Option<(u32, u32)>,
     },
+    /// 被控端虚拟扩展副屏状态（`Hello` 之后发一次，之后开启/关闭/失败时再发）
+    #[n(22)]
+    VirtualDisplay(#[n(0)] VirtualDisplayReply),
+    /// 免亮屏加密终端消息（不认识的子变体由 `cbor::opt` 解码为 `None` 跳过）
+    #[n(23)]
+    Term(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TermHostMsg>),
+    /// 端到端加密端口映射消息
+    #[n(24)]
+    Tunnel(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TunnelHostMsg>),
+    /// 独立双栏远程文件管理器回复
+    #[n(25)]
+    Fs(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<FsHostMsg>),
 }
 
 open_enum! {
@@ -363,12 +379,18 @@ impl HostMsg {
     pub fn lane(&self) -> SessionLane {
         match self {
             HostMsg::Files(Some(m)) => m.lane(),
+            HostMsg::Term(Some(m)) => m.lane(),
+            HostMsg::Tunnel(Some(m)) => m.lane(),
+            HostMsg::Fs(Some(m)) => m.lane(),
             HostMsg::CursorImage { .. }
             | HostMsg::Clipboard { .. }
             | HostMsg::Screenshot(_)
             | HostMsg::WindowsList { .. }
             | HostMsg::ClipboardContent { .. } => SessionLane::Bulk,
-            HostMsg::Files(None) => SessionLane::Control,
+            HostMsg::Files(None)
+            | HostMsg::Term(None)
+            | HostMsg::Tunnel(None)
+            | HostMsg::Fs(None) => SessionLane::Control,
             HostMsg::Hello(_)
             | HostMsg::Displays { .. }
             | HostMsg::Notice(_)
@@ -381,7 +403,8 @@ impl HostMsg {
             | HostMsg::HostMute { .. }
             | HostMsg::McpReady { .. }
             | HostMsg::SystemStatus(_)
-            | HostMsg::FocusWindowResult { .. } => SessionLane::Control,
+            | HostMsg::FocusWindowResult { .. }
+            | HostMsg::VirtualDisplay(_) => SessionLane::Control,
         }
     }
 }
@@ -827,13 +850,36 @@ pub enum ControllerMsg {
         #[n(0)]
         text: Option<String>,
     },
+    /// 控制端切换观看模式（旁观防误触：开启时被控端释放已按下按键并拒绝一切输入与写操作）
+    #[n(25)]
+    SetViewOnly {
+        #[n(0)]
+        view_only: bool,
+    },
+    /// 请求开启、调整或关闭被控端的按需虚拟扩展副屏
+    #[n(26)]
+    VirtualDisplay(#[n(0)] VirtualDisplayReq),
+    /// 免亮屏加密终端控制与输入
+    #[n(27)]
+    Term(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TermCtrlMsg>),
+    /// 端到端加密端口映射控制与数据帧
+    #[n(28)]
+    Tunnel(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TunnelCtrlMsg>),
+    /// 独立双栏远程文件管理器请求
+    #[n(29)]
+    Fs(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<FsCtrlMsg>),
 }
 
 impl ControllerMsg {
     pub fn lane(&self) -> SessionLane {
         match self {
             Self::Files(Some(m)) => m.lane(),
-            Self::Files(None) => SessionLane::Control,
+            Self::Term(Some(m)) => m.lane(),
+            Self::Tunnel(Some(m)) => m.lane(),
+            Self::Fs(Some(m)) => m.lane(),
+            Self::Files(None) | Self::Term(None) | Self::Tunnel(None) | Self::Fs(None) => {
+                SessionLane::Control
+            }
             Self::Clipboard { .. } | Self::TransientClipboard { .. } => SessionLane::Bulk,
             Self::Input { .. }
             | Self::Settings(_)
@@ -853,7 +899,9 @@ impl ControllerMsg {
             | Self::ListWindows { .. }
             | Self::FocusWindow { .. }
             | Self::ReadClipboard { .. }
-            | Self::SetMcpSession { .. } => SessionLane::Control,
+            | Self::SetMcpSession { .. }
+            | Self::SetViewOnly { .. }
+            | Self::VirtualDisplay(_) => SessionLane::Control,
         }
     }
 }

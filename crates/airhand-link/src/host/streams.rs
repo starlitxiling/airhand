@@ -290,6 +290,14 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
             return None;
         }
         ControllerMsg::TransientClipboard { text } => Request::TransientClipboard(text),
+        ControllerMsg::SetViewOnly { view_only } => Request::SetViewOnly(view_only),
+        ControllerMsg::VirtualDisplay(req) => Request::VirtualDisplay(req),
+        ControllerMsg::Term(Some(m)) => Request::Term(m),
+        ControllerMsg::Tunnel(Some(m)) => Request::Tunnel(m),
+        ControllerMsg::Fs(Some(m)) => Request::Fs(m),
+        ControllerMsg::Term(None) | ControllerMsg::Tunnel(None) | ControllerMsg::Fs(None) => {
+            return None;
+        }
         // 直连的回答交给直连任务，剪贴板里的文件交给 Files（都在读任务里）
         ControllerMsg::Direct(_) | ControllerMsg::Files(_) => return None,
     })

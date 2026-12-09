@@ -179,6 +179,16 @@ pub enum Request {
     SetMcpSession { read_only: bool },
     /// MCP 拟人化粘贴专用的瞬态剪贴板写/清操作
     TransientClipboard(Option<String>),
+    /// 控制端开启 / 关闭观看模式（旁观防误触只读锁）
+    SetViewOnly(bool),
+    /// 控制端请求配置按需虚拟扩展副屏
+    VirtualDisplay(airhand_proto::tools::VirtualDisplayReq),
+    /// 免亮屏加密终端操作
+    Term(airhand_proto::tools::TermCtrlMsg),
+    /// 端到端加密端口映射操作
+    Tunnel(airhand_proto::tools::TunnelCtrlMsg),
+    /// 独立双栏远程文件管理器操作
+    Fs(airhand_proto::tools::FsCtrlMsg),
 }
 
 /// 控制端要看的显示器（[`Request::View`]）落到这台被控端上（`displays` 个显示器，最多同时发 `max` 路）：

@@ -37,6 +37,7 @@ pub mod media;
 pub mod session;
 pub mod signal;
 mod stream;
+pub mod tools;
 
 pub use minicbor;
 pub use stream::{MAX_FILE_STREAMS, MAX_FRAME_STREAMS, MAX_STREAMS, SessionHeader, SessionLane};

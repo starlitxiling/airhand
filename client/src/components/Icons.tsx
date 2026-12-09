@@ -237,6 +237,72 @@ export const IconSearch = (p: P) =>
       <path d="M16 16l4.5 4.5" />
     </>,
   );
+export const IconToolbox = (p: P) =>
+  base(
+    p,
+    <>
+      <rect x="3" y="7" width="18" height="13" rx="2.5" />
+      <path d="M9 7V5.2A1.7 1.7 0 0 1 10.7 3.5h2.6A1.7 1.7 0 0 1 15 5.2V7M3 12h18" />
+    </>,
+  );
+export const IconFolder = (p: P) =>
+  base(
+    p,
+    <path d="M3.5 6.5A2 2 0 0 1 5.5 4.5h4l2 2.2h7a2 2 0 0 1 2 2v8.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-11z" />,
+  );
+export const IconFile = (p: P) =>
+  base(
+    p,
+    <>
+      <path d="M6 3.5h8l4.5 4.5v11a1.8 1.8 0 0 1-1.8 1.8H6.3A1.8 1.8 0 0 1 4.5 19V5.3A1.8 1.8 0 0 1 6.3 3.5z" />
+      <path d="M13.5 3.5V8.2h4.7" />
+    </>,
+  );
+export const IconEye = (p: P) =>
+  base(
+    p,
+    <>
+      <path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z" />
+      <circle cx="12" cy="12" r="2.8" />
+    </>,
+  );
+export const IconTerminal = (p: P) =>
+  base(
+    p,
+    <>
+      <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
+      <path d="M7 9.5l3 2.5-3 2.5M12 14.5h4.5" />
+    </>,
+  );
+export const IconPort = (p: P) =>
+  base(
+    p,
+    <>
+      <circle cx="6.5" cy="12" r="2.5" />
+      <circle cx="17.5" cy="7" r="2.5" />
+      <circle cx="17.5" cy="17" r="2.5" />
+      <path d="M9 11l6-3M9 13l6 3" />
+    </>,
+  );
+export const IconDualScreen = (p: P) =>
+  base(
+    p,
+    <>
+      <rect x="2.5" y="4.5" width="11.5" height="9" rx="1.8" />
+      <rect x="10" y="10.5" width="11.5" height="9" rx="1.8" />
+    </>,
+  );
+export const IconUpload = (p: P) =>
+  base(p, <path d="M12 16V4.5M7.5 9L12 4.5 16.5 9M4.5 19.5h15" />);
+export const IconDownload = (p: P) =>
+  base(p, <path d="M12 4.5V16M7.5 11.5L12 16l4.5-4.5M4.5 19.5h15" />);
+export const IconTrash = (p: P) =>
+  base(
+    p,
+    <path d="M4.5 6.5h15M9.5 6.5V4.8a1.3 1.3 0 0 1 1.3-1.3h2.4a1.3 1.3 0 0 1 1.3 1.3v1.7M6.8 6.5l.8 12.2a1.8 1.8 0 0 0 1.8 1.7h5.2a1.8 1.8 0 0 0 1.8-1.7l.8-12.2" />,
+  );
+export const IconArrowUp = (p: P) =>
+  base(p, <path d="M12 19V5M6 11l6-6 6 6" />);
 
 // 窗口按钮：细线图标（10×10），与 Windows 11 的标题栏按钮一致
 function win(children: React.ReactNode) {

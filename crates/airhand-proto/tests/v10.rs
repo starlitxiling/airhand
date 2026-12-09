@@ -603,3 +603,119 @@ fn clipboard_image_offer_and_kind_preserve_039_wire_compat() {
         other => panic!("unexpected 0.3.9 decode: {other:?}"),
     }
 }
+
+#[test]
+fn v040_tools_virtual_display_term_tunnel_fs_roundtrip_and_lane_routing() {
+    use airhand_proto::tools::{
+        FsCtrlMsg, FsHostMsg, FsItem, TermCtrlMsg, TermHostMsg, TunnelCtrlMsg, TunnelHostMsg,
+        VirtualDisplayReply, VirtualDisplayReq, VirtualDisplayState,
+    };
+
+    // 1. ViewOnly + VirtualDisplay roundtrip on Control lane
+    let vo = ControllerMsg::SetViewOnly { view_only: true };
+    assert_eq!(vo.lane(), SessionLane::Control);
+    let vd_req = ControllerMsg::VirtualDisplay(VirtualDisplayReq {
+        enabled: true,
+        width: 2360,
+        height: 1640,
+        hi_dpi: true,
+        refresh_hz: 60,
+    });
+    assert_eq!(vd_req.lane(), SessionLane::Control);
+    let vd_wire = framing::to_vec(&vd_req);
+    assert!(matches!(
+        framing::decode_known::<ControllerMsg>(&vd_wire).unwrap(),
+        ControllerMsg::VirtualDisplay(VirtualDisplayReq {
+            enabled: true,
+            width: 2360,
+            height: 1640,
+            hi_dpi: true,
+            refresh_hz: 60,
+        })
+    ));
+
+    let vd_rep = HostMsg::VirtualDisplay(VirtualDisplayReply {
+        state: VirtualDisplayState::Active,
+        display_index: Some(1),
+        width: 2360,
+        height: 1640,
+        hi_dpi: true,
+        detail: None,
+    });
+    assert_eq!(vd_rep.lane(), SessionLane::Control);
+    assert!(matches!(
+        framing::decode_known::<HostMsg>(&framing::to_vec(&vd_rep)).unwrap(),
+        HostMsg::VirtualDisplay(VirtualDisplayReply {
+            state: VirtualDisplayState::Active,
+            display_index: Some(1),
+            ..
+        })
+    ));
+
+    // 2. Terminal small keystroke on Control, large paste & output on Bulk
+    let fast_key = ControllerMsg::Term(Some(TermCtrlMsg::Input {
+        term_id: 1,
+        data: b"ls -la\n".to_vec(),
+    }));
+    assert_eq!(fast_key.lane(), SessionLane::Control);
+    let big_paste = ControllerMsg::Term(Some(TermCtrlMsg::Input {
+        term_id: 1,
+        data: vec![b'x'; 8192],
+    }));
+    assert_eq!(big_paste.lane(), SessionLane::Bulk);
+    let term_out = HostMsg::Term(Some(TermHostMsg::Output {
+        term_id: 1,
+        data: b"\x1b[32mok\x1b[0m\r\n".to_vec(),
+    }));
+    assert_eq!(term_out.lane(), SessionLane::Bulk);
+    assert!(matches!(
+        framing::decode_known::<HostMsg>(&framing::to_vec(&term_out)).unwrap(),
+        HostMsg::Term(Some(TermHostMsg::Output { term_id: 1, .. }))
+    ));
+
+    // 3. Tunnel Open/Credit on Control; Data/Eof/Close ordered together on Bulk
+    let tun_open = ControllerMsg::Tunnel(Some(TunnelCtrlMsg::Open {
+        conn_id: 9,
+        target_host: "127.0.0.1".into(),
+        target_port: 3000,
+    }));
+    assert_eq!(tun_open.lane(), SessionLane::Control);
+    let tun_eof = ControllerMsg::Tunnel(Some(TunnelCtrlMsg::Eof { conn_id: 9 }));
+    assert_eq!(tun_eof.lane(), SessionLane::Bulk);
+    let tun_data = HostMsg::Tunnel(Some(TunnelHostMsg::Data {
+        conn_id: 9,
+        data: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
+    }));
+    assert_eq!(tun_data.lane(), SessionLane::Bulk);
+    let tun_host_close = HostMsg::Tunnel(Some(TunnelHostMsg::Close {
+        conn_id: 9,
+        detail: None,
+    }));
+    assert_eq!(tun_host_close.lane(), SessionLane::Bulk);
+
+    // 4. File manager request/response roundtrip
+    let fs_list = ControllerMsg::Fs(Some(FsCtrlMsg::ListDir {
+        req_id: 42,
+        path: "/Users/wujie".into(),
+    }));
+    assert_eq!(fs_list.lane(), SessionLane::Control);
+    let fs_dir = HostMsg::Fs(Some(FsHostMsg::Dir {
+        req_id: 42,
+        path: "/Users/wujie".into(),
+        parent: Some("/Users".into()),
+        items: vec![FsItem {
+            name: "Work".into(),
+            path: "/Users/wujie/Work".into(),
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+            mtime_ms: Some(1_700_000_000_000),
+        }],
+        error: None,
+    }));
+    assert_eq!(fs_dir.lane(), SessionLane::Bulk);
+    assert!(matches!(
+        framing::decode_known::<HostMsg>(&framing::to_vec(&fs_dir)).unwrap(),
+        HostMsg::Fs(Some(FsHostMsg::Dir { req_id: 42, .. }))
+    ));
+}

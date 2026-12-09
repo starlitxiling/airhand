@@ -14,7 +14,9 @@ import {
   IconClipboard,
   IconClose,
   IconCpu,
+  IconDualScreen,
   IconExpand,
+  IconEye,
   IconEyeOff,
   IconFit,
   IconGamepad,
@@ -32,12 +34,18 @@ import {
   IconRefresh,
   IconShrink,
   IconSliders,
+  IconToolbox,
   IconVolume,
   IconVolumeOff,
   IconWarn,
 } from "./Icons";
+import { FileManagerModal } from "./FileManagerModal";
+import { MoreToolsMenu, type ToolDialogKind } from "./MoreToolsMenu";
 import { Popover } from "./Popover";
+import { PortForwardModal } from "./PortForwardModal";
 import { QualityPanel, fmtKbps } from "./QualityPanel";
+import { EdgeKvmStage, ScreenModeModal } from "./ScreenModeModal";
+import { TerminalModal } from "./TerminalModal";
 
 /** 把会话的 canvas 挂到当前位置（同一时刻只会挂在一个地方） */
 export function CanvasHost({
@@ -137,7 +145,19 @@ const combosFor = (platform: Platform | null, os: string) => {
   return os === "" || /windows/i.test(os) ? WINDOWS_COMBOS : /^macos/i.test(os) ? MAC_COMBOS : LINUX_COMBOS;
 };
 
-type Menu = null | "quality" | "mouse" | "keys" | "display" | "clipboard" | "audio" | "mic" | "privacy" | "power" | "sessions";
+type Menu =
+  | null
+  | "quality"
+  | "mouse"
+  | "keys"
+  | "display"
+  | "clipboard"
+  | "audio"
+  | "mic"
+  | "privacy"
+  | "power"
+  | "tools"
+  | "sessions";
 
 /** 鼠标模式的图标（工具栏的鼠标按钮显示现在的） */
 const MOUSE_ICONS: Record<MouseMode, typeof IconMouse> = { auto: IconMouse, desktop: IconPointer, game: IconGamepad };
@@ -218,6 +238,12 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const deviceMac = useStore((st) => st.devices.find((d) => d.code === s.code)?.mac);
   const title = useSessionTitle(s);
   const [menu, setMenu] = useState<Menu>(null);
+  const [toolDialog, setToolDialog] = useState<ToolDialogKind | null>(null);
+  const [softKbOpen, setSoftKbOpen] = useState(false);
+  const [softKbText, setSoftKbText] = useState("");
+  const isTouchDevice =
+    typeof window !== "undefined" &&
+    (window.matchMedia?.("(pointer: coarse)")?.matches || navigator.maxTouchPoints > 0);
   const [toast, setToast] = useState<string | null>(null);
   const [waking, setWaking] = useState(false);
   /** 正在往画面上拖文件 */
@@ -251,6 +277,11 @@ export function SessionView({ s }: { s: RemoteSession }) {
     const t = window.setTimeout(() => setToast(null), 2400);
     return () => clearTimeout(t);
   }, [toast]);
+
+  // 沉浸全屏且无浮层时允许鼠标滑入自动聚焦
+  useEffect(() => {
+    s.setHoverFocusMain(immersive && menu === null && toolDialog === null && !softKbOpen);
+  }, [s, immersive, menu, toolDialog, softKbOpen]);
 
   // 第一次锁定鼠标时（自动模式里被控端隐藏光标、进入游戏模式）提示怎么放开：
   // 全屏时 Esc 发给了对方，指针也碰不到顶端叫出工具栏
@@ -1072,6 +1103,39 @@ export function SessionView({ s }: { s: RemoteSession }) {
               {menu === "mouse" && <MouseMenu s={s} onClose={closeMenu} />}
             </div>
           )}
+          {isTouchDevice && api.kind === "web" && (
+            <button
+              className={`tb-btn icon ${softKbOpen ? "on" : ""}`}
+              title={t("tools.softKeyboard")}
+              disabled={s.viewOnly || !live}
+              onClick={() => setSoftKbOpen((v) => !v)}
+            >
+              <IconKeyboard size={17} />
+            </button>
+          )}
+          <div className="menu-anchor">
+            <button
+              className={`tb-btn icon ${menu === "tools" || s.viewOnly || s.isBorrowingSecondary || Boolean(s.kvmMode) ? "on" : ""}`}
+              title={t("tools.more")}
+              onClick={() => toggleMenu("tools")}
+            >
+              <IconToolbox size={17} />
+              {(s.viewOnly || s.isBorrowingSecondary || Boolean(s.kvmMode) || s.virtualDisplay?.state === "active") && (
+                <span className="tb-dot" />
+              )}
+            </button>
+            {menu === "tools" && (
+              <MoreToolsMenu
+                s={s}
+                live={live}
+                onOpenTool={(kind) => {
+                  setMenu(null);
+                  setToolDialog(kind);
+                }}
+                onClose={closeMenu}
+              />
+            )}
+          </div>
           <button
             className={`tb-btn icon ${s.scaleMode === "native" ? "on" : ""}`}
             title={s.scaleMode === "fit" ? t("session.toNative") : t("session.toFit")}
@@ -1119,12 +1183,86 @@ export function SessionView({ s }: { s: RemoteSession }) {
       >
         <CanvasHost
           s={s}
-          interactive={s.state === "live"}
+          interactive={s.state === "live" && !s.viewOnly && toolDialog === null && !s.kvmMode}
           hostRef={canvasHostRef}
           overlays={tileOverlays}
           onScreensPointerMove={onScreensPointerMove}
           onScreensPointerLeave={onScreensPointerLeave}
         />
+        {live && s.kvmMode && <EdgeKvmStage s={s} />}
+        {live && s.isBorrowingSecondary && s.popoutWindows.length >= s.displays.length && (
+          <div className="borrow-stage-card">
+            <IconDualScreen size={28} />
+            <div className="overlay-title">{t("sm.borrowActiveBanner", { host: title })}</div>
+            <div className="overlay-actions">
+              <button
+                className="ghost-btn small"
+                onClick={() => {
+                  const first = s.popoutWindows[0];
+                  if (first) s.focusPopout(first.display);
+                }}
+              >
+                {t("sm.borrowFocus")}
+              </button>
+              <button className="primary-btn small" onClick={() => s.stopBorrowSecondary()}>
+                <IconPopIn size={15} />
+                {t("sm.borrowStop")}
+              </button>
+            </div>
+          </div>
+        )}
+        {s.viewOnly && (
+          <div className="view-only-pill" role="status">
+            <IconEye size={15} />
+            <span>{t("tools.viewOnlyBanner")}</span>
+            <button className="ghost-btn small" onClick={() => s.setViewOnly(false)}>
+              {t("tools.viewOnlyExit")}
+            </button>
+          </div>
+        )}
+        {softKbOpen && !s.viewOnly && (
+          <form
+            className="soft-kb-bar"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (softKbText) {
+                s.sendText(softKbText);
+                setSoftKbText("");
+              } else {
+                s.sendCombo(["Enter"]);
+              }
+            }}
+          >
+            <input
+              className="tool-input small"
+              autoFocus
+              value={softKbText}
+              placeholder={t("tools.softKeyboardPlaceholder")}
+              onChange={(e) => setSoftKbText(e.target.value)}
+            />
+            {[
+              { label: "⌫", code: ["Backspace"] },
+              { label: "Tab", code: ["Tab"] },
+              { label: "Esc", code: ["Escape"] },
+              { label: "⏎", code: ["Enter"] },
+            ].map((b) => (
+              <button
+                key={b.label}
+                type="button"
+                className="term-key-pill"
+                onClick={() => s.sendCombo(b.code)}
+              >
+                {b.label}
+              </button>
+            ))}
+            <button type="submit" className="primary-btn small">
+              {t("tools.send")}
+            </button>
+            <button type="button" className="icon-btn" onClick={() => setSoftKbOpen(false)}>
+              <IconClose size={14} />
+            </button>
+          </form>
+        )}
         {edgeHint && <div className={`edge-switch-hint ${edgeHint}`} />}
         {dropping && <div className="drop-hint">{t("session.dropFiles")}</div>}
 
@@ -1268,6 +1406,11 @@ export function SessionView({ s }: { s: RemoteSession }) {
         )}
         {toast && <div className="toast">{toast}</div>}
       </div>
+
+      {toolDialog === "files" && <FileManagerModal s={s} onClose={() => { setToolDialog(null); s.focus(); }} />}
+      {toolDialog === "terminal" && <TerminalModal s={s} onClose={() => { setToolDialog(null); s.focus(); }} />}
+      {toolDialog === "portForward" && <PortForwardModal s={s} onClose={() => { setToolDialog(null); s.focus(); }} />}
+      {toolDialog === "screenMode" && <ScreenModeModal s={s} onClose={() => { setToolDialog(null); s.focus(); }} />}
     </div>
   );
 }

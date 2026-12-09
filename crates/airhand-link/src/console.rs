@@ -67,6 +67,7 @@ use crate::net::Report;
 use crate::secure::Identity;
 use crate::{LinkConfig, Problem, ServerState};
 use airhand_proto::files::{FileEntry, FileError};
+use airhand_proto::tools::{FS_CHUNK, FsCtrlMsg, FsHostMsg};
 use std::collections::HashMap;
 
 /// 控制台发来的单条消息上限（剪贴板文本最多 1 MiB，JSON 转义后可能变大）
@@ -239,6 +240,64 @@ pub enum Call {
     RemoteClose {
         sid: u32,
         file: u32,
+    },
+    /// 新增一条端到端加密本地端口映射（`127.0.0.1:localPort -> remoteHost:remotePort`）
+    TunnelAdd {
+        sid: u32,
+        local_port: u16,
+        #[serde(default)]
+        remote_host: Option<String>,
+        remote_port: u16,
+    },
+    /// 查询当前会话所有活跃端口映射
+    TunnelList {
+        sid: u32,
+    },
+    /// 移除一条端口映射
+    TunnelRemove {
+        sid: u32,
+        id: u32,
+    },
+    /// 独立文件管理器：列出远端快捷目录与磁盘根
+    FsListRoots {
+        sid: u32,
+    },
+    /// 独立文件管理器：列出远端目录内容
+    FsListDir {
+        sid: u32,
+        path: String,
+    },
+    /// 独立文件管理器：新建目录
+    FsMkdir {
+        sid: u32,
+        path: String,
+    },
+    /// 独立文件管理器：重命名或移动
+    FsRename {
+        sid: u32,
+        from: String,
+        to: String,
+    },
+    /// 独立文件管理器：删除文件或目录
+    FsDelete {
+        sid: u32,
+        path: String,
+    },
+    /// 独立文件管理器：读取远端文件分块（返回 Base64）
+    FsReadChunk {
+        sid: u32,
+        path: String,
+        offset: u64,
+        len: u32,
+    },
+    /// 独立文件管理器：写入远端文件分块（上传）
+    FsWriteChunk {
+        sid: u32,
+        path: String,
+        offset: u64,
+        #[serde(default)]
+        truncate: bool,
+        data_b64: String,
     },
     /// 对会话的操作（输入、画质……）
     #[serde(untagged)]
@@ -805,9 +864,191 @@ impl Console {
                 self.remote.lock().unwrap().remove(&(sid, file));
                 Ok(Value::Null)
             }
+            Call::TunnelAdd {
+                sid,
+                local_port,
+                remote_host,
+                remote_port,
+            } => {
+                let (svc, out) = (self.svc.clone(), self.out.clone());
+                self.tasks.spawn(async move {
+                    let r = svc
+                        .tunnel_add(sid, local_port, remote_host, remote_port)
+                        .await
+                        .and_then(|info| serde_json::to_value(info).map_err(Problem::failed));
+                    out.reply(req.id, r);
+                });
+                return;
+            }
+            Call::TunnelList { sid } => self
+                .svc
+                .tunnel_list(sid)
+                .and_then(|list| serde_json::to_value(list).map_err(Problem::failed)),
+            Call::TunnelRemove { sid, id } => self.svc.tunnel_remove(sid, id).map(|()| Value::Null),
+            Call::FsListRoots { sid } => {
+                let (svc, out) = (self.svc.clone(), self.out.clone());
+                self.tasks.spawn(async move {
+                    let r = svc
+                        .fs_request(sid, |req_id| FsCtrlMsg::ListRoots { req_id })
+                        .await
+                        .and_then(|rep| match rep {
+                            FsHostMsg::Roots {
+                                roots,
+                                home,
+                                sep,
+                                error,
+                                ..
+                            } => Ok(serde_json::json!({
+                                "roots": roots,
+                                "home": home,
+                                "sep": sep,
+                                "error": error,
+                            })),
+                            _ => Err(Problem::failed("unexpected fs reply")),
+                        });
+                    out.reply(req.id, r);
+                });
+                return;
+            }
+            Call::FsListDir { sid, path } => {
+                let (svc, out) = (self.svc.clone(), self.out.clone());
+                self.tasks.spawn(async move {
+                    let r = svc
+                        .fs_request(sid, |req_id| FsCtrlMsg::ListDir { req_id, path })
+                        .await
+                        .and_then(|rep| match rep {
+                            FsHostMsg::Dir {
+                                path,
+                                parent,
+                                items,
+                                error,
+                                ..
+                            } => Ok(serde_json::json!({
+                                "path": path,
+                                "parent": parent,
+                                "items": items,
+                                "error": error,
+                            })),
+                            _ => Err(Problem::failed("unexpected fs reply")),
+                        });
+                    out.reply(req.id, r);
+                });
+                return;
+            }
+            Call::FsMkdir { sid, path } => {
+                let (svc, out) = (self.svc.clone(), self.out.clone());
+                self.tasks.spawn(async move {
+                    let r = svc
+                        .fs_request(sid, |req_id| FsCtrlMsg::Mkdir { req_id, path })
+                        .await
+                        .and_then(fs_op_json);
+                    out.reply(req.id, r);
+                });
+                return;
+            }
+            Call::FsRename { sid, from, to } => {
+                let (svc, out) = (self.svc.clone(), self.out.clone());
+                self.tasks.spawn(async move {
+                    let r = svc
+                        .fs_request(sid, |req_id| FsCtrlMsg::Rename { req_id, from, to })
+                        .await
+                        .and_then(fs_op_json);
+                    out.reply(req.id, r);
+                });
+                return;
+            }
+            Call::FsDelete { sid, path } => {
+                let (svc, out) = (self.svc.clone(), self.out.clone());
+                self.tasks.spawn(async move {
+                    let r = svc
+                        .fs_request(sid, |req_id| FsCtrlMsg::Delete { req_id, path })
+                        .await
+                        .and_then(fs_op_json);
+                    out.reply(req.id, r);
+                });
+                return;
+            }
+            Call::FsReadChunk {
+                sid,
+                path,
+                offset,
+                len,
+            } => {
+                let clamped = len.clamp(1, FS_CHUNK as u32);
+                let (svc, out) = (self.svc.clone(), self.out.clone());
+                self.tasks.spawn(async move {
+                    let r = svc
+                        .fs_request(sid, |req_id| FsCtrlMsg::ReadChunk {
+                            req_id,
+                            path,
+                            offset,
+                            len: clamped,
+                        })
+                        .await
+                        .and_then(|rep| match rep {
+                            FsHostMsg::ReadResult {
+                                data,
+                                eof,
+                                total_size,
+                                error,
+                                ..
+                            } => Ok(serde_json::json!({
+                                "dataB64": crate::b64::encode(&data),
+                                "eof": eof,
+                                "totalSize": total_size,
+                                "error": error,
+                            })),
+                            _ => Err(Problem::failed("unexpected fs read reply")),
+                        });
+                    out.reply(req.id, r);
+                });
+                return;
+            }
+            Call::FsWriteChunk {
+                sid,
+                path,
+                offset,
+                truncate,
+                data_b64,
+            } => {
+                let data = match crate::b64::decode(&data_b64) {
+                    Ok(d) if d.len() <= FS_CHUNK => d,
+                    Ok(_) => {
+                        return self
+                            .out
+                            .reply(req.id, Err(Problem::failed("write chunk exceeds 256 KiB")));
+                    }
+                    Err(e) => return self.out.reply(req.id, Err(e)),
+                };
+                let (svc, out) = (self.svc.clone(), self.out.clone());
+                self.tasks.spawn(async move {
+                    let r = svc
+                        .fs_request(sid, |req_id| FsCtrlMsg::WriteChunk {
+                            req_id,
+                            path,
+                            offset,
+                            truncate,
+                            data,
+                        })
+                        .await
+                        .and_then(fs_op_json);
+                    out.reply(req.id, r);
+                });
+                return;
+            }
             Call::Session(c) => self.svc.command(c).map(|()| Value::Null),
         };
         self.out.reply(req.id, result);
+    }
+}
+
+fn fs_op_json(rep: FsHostMsg) -> Result<Value, Problem> {
+    match rep {
+        FsHostMsg::OpResult { ok, error, .. } => Ok(serde_json::json!({
+            "ok": ok,
+            "error": error,
+        })),
+        _ => Err(Problem::failed("unexpected fs op reply")),
     }
 }
 

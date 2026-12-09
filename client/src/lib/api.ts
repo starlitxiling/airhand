@@ -259,6 +259,94 @@ export type HostMuteState = "unsupported" | "off" | "on" | "failed" | "needsVirt
 /** 远程电源操作（airhand_proto::session::PowerAction） */
 export type PowerAction = "lock" | "sleep" | "reboot" | "shutdown";
 
+/** 按需虚拟扩展副屏状态（airhand_proto::tools::VirtualDisplayState） */
+export type VirtualDisplayState = "unsupported" | "off" | "active" | "failed";
+
+export interface VirtualDisplayReply {
+  state: VirtualDisplayState;
+  displayIndex: number | null;
+  width: number;
+  height: number;
+  hiDpi: boolean;
+  detail: string | null;
+}
+
+/** 端到端加密本地 TCP 端口映射规则（airhand_link::tunnel::PortForwardInfo） */
+export interface PortForwardInfo {
+  id: number;
+  localPort: number;
+  remoteHost: string;
+  remotePort: number;
+  activeConns: number;
+  bytesUp: number;
+  bytesDown: number;
+}
+
+/** 独立远程文件管理器：快捷目录与磁盘根 */
+export interface FsRoot {
+  name: string;
+  path: string;
+  kind: string;
+}
+
+/** 独立远程文件管理器：目录条目 */
+export interface FsItem {
+  name: string;
+  path: string;
+  isDir: boolean;
+  isSymlink: boolean;
+  size: number;
+  mtimeMs: number | null;
+}
+
+export interface FsRootsReply {
+  roots: FsRoot[];
+  home: string;
+  sep: string;
+  error: string | null;
+}
+
+export interface FsDirReply {
+  path: string;
+  parent: string | null;
+  items: FsItem[];
+  error: string | null;
+}
+
+export interface FsOpReply {
+  ok: boolean;
+  error: string | null;
+}
+
+export interface FsChunkReply {
+  dataB64: string;
+  eof: boolean;
+  totalSize: number;
+  error: string | null;
+}
+
+/** 桌面版副屏拓扑准备结果（src-tauri/src/display_topo.rs） */
+export interface SecondaryDisplayPrep {
+  wokeSecondary: boolean;
+  hasSecondary: boolean;
+  logicalWidth: number;
+  logicalHeight: number;
+  physicalWidth: number;
+  physicalHeight: number;
+  scaleFactor: number;
+  hiDpi: boolean;
+  monitorName: string | null;
+}
+
+export type KvmEdge = "left" | "right" | "top" | "bottom";
+
+export interface KvmEdgePoll {
+  edgeHit: boolean;
+  dx: number;
+  dy: number;
+  focused: boolean;
+}
+
 /** 系统操作（手机的导航键等），与 airhand_proto::session::SystemAction 对应 */
 export type SystemAction =
   | "back"
@@ -323,6 +411,14 @@ export type SessionEvent =
   | { type: "clipboardFiles"; clip: number; items: FileEntry[] }
   /** 剪贴板里的文件传不了（被控端那边的、这边的）：哪个文件、为什么 */
   | { type: "fileError"; name: string; error: FileError }
+  /** 被控端按需虚拟扩展副屏状态 */
+  | ({ type: "virtualDisplay" } & VirtualDisplayReply)
+  /** 免亮屏加密终端已打开（或失败） */
+  | { type: "termOpened"; termId: number; ok: boolean; shell: string; detail: string | null }
+  /** 免亮屏加密终端输出块（Base64） */
+  | { type: "termOutput"; termId: number; dataB64: string }
+  /** 免亮屏加密终端进程退出 */
+  | { type: "termExited"; termId: number; exitCode: number | null }
   | { type: "closed"; reason: Problem; retry: boolean };
 
 export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
@@ -374,6 +470,17 @@ export type Command =
   | { cmd: "clipboardCleared"; sid: number }
   /** 收到了第 seq 帧画面（累积确认；控制台的 Worker 收到画面时自己发，走二进制，见 ack.ts） */
   | { cmd: "ack"; sid: number; seq: number; stream?: number }
+  /** 开启 / 关闭观看模式（旁观防误触只读锁） */
+  | { cmd: "viewOnly"; sid: number; enabled: boolean }
+  /** 请求被控端开启、调整或关闭按需虚拟扩展副屏 */
+  | { cmd: "virtualDisplay"; sid: number; enabled: boolean; width?: number; height?: number; hiDpi?: boolean; refreshHz?: number }
+  /** 免亮屏加密终端操作 */
+  | { cmd: "termOpen"; sid: number; termId: number; cols: number; rows: number; cwd?: string | null }
+  | { cmd: "termInput"; sid: number; termId: number; dataB64: string }
+  | { cmd: "termResize"; sid: number; termId: number; cols: number; rows: number }
+  | { cmd: "termClose"; sid: number; termId: number }
+  /** 启停连续视频流编码（跨屏键鼠直控 KVM 模式下暂停视频编码） */
+  | { cmd: "videoEnabled"; sid: number; enabled: boolean }
   | { cmd: "disconnect"; sid: number };
 
 /** 桌面版的弹出窗口（Tauri 窗口，按 label 找到它，见 src-tauri/src/popout.rs） */
@@ -473,6 +580,24 @@ export interface Backend {
     len: number,
   ): Promise<Uint8Array>;
   remoteClose(sid: number, file: number): void;
+  /** 端到端加密本地端口映射（127.0.0.1:localPort -> remoteHost:remotePort） */
+  tunnelAdd(sid: number, localPort: number, remotePort: number, remoteHost?: string): Promise<PortForwardInfo>;
+  tunnelList(sid: number): Promise<PortForwardInfo[]>;
+  tunnelRemove(sid: number, id: number): Promise<void>;
+  /** 独立远程文件管理器（免剪贴板、免亮屏） */
+  fsListRoots(sid: number): Promise<FsRootsReply>;
+  fsListDir(sid: number, path: string): Promise<FsDirReply>;
+  fsMkdir(sid: number, path: string): Promise<FsOpReply>;
+  fsRename(sid: number, from: string, to: string): Promise<FsOpReply>;
+  fsDelete(sid: number, path: string): Promise<FsOpReply>;
+  fsReadChunk(sid: number, path: string, offset: number, len: number): Promise<FsChunkReply>;
+  fsWriteChunk(sid: number, path: string, offset: number, truncate: boolean, dataB64: string): Promise<FsOpReply>;
+  /** 桌面版副屏拓扑准备、恢复与跨屏边缘 KVM 光标轮询 */
+  prepareSecondaryDisplay?(): Promise<SecondaryDisplayPrep>;
+  restoreSecondaryDisplay?(): Promise<boolean>;
+  placePopoutOnSecondary?(label: string, fullscreen: boolean): Promise<boolean>;
+  kvmPollCursor?(edge: KvmEdge, captured: boolean): Promise<KvmEdgePoll | null>;
+  kvmReleaseCursor?(edge: KvmEdge): Promise<boolean>;
   /** 桌面版的无边框窗口（标题栏和窗口按钮由界面自己画）；网页版在浏览器里，为 null */
   readonly frame: WindowFrame | null;
 }

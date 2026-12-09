@@ -177,6 +177,11 @@ pub fn path() -> Option<PathBuf> {
 thread_local! {
     static TEST_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
+
+#[cfg(test)]
+pub(crate) fn set_test_path(p: Option<PathBuf>) {
+    TEST_PATH.with(|cell| *cell.borrow_mut() = p);
+}
 /// 测试结束时让 [`keep_file`] 的线程退出
 #[cfg(test)]
 static STOP_KEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
