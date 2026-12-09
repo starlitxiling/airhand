@@ -120,7 +120,7 @@ async fn tool_wake(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     let wait_sec = args
         .get("wait_online_sec")
         .and_then(Value::as_u64)
-        .unwrap_or(45)
+        .unwrap_or(90)
         .min(180);
 
     let (dev, all) = McpManager::find_saved_device(target)?;
@@ -174,7 +174,7 @@ async fn tool_wake(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
                         if rem.is_zero() {
                             break;
                         }
-                        let step = rem.min(Duration::from_secs(12));
+                        let step = rem.min(Duration::from_secs(4));
                         let wait_fut = async {
                             loop {
                                 match online_rx.recv().await {

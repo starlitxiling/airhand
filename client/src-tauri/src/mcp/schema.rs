@@ -27,7 +27,7 @@ pub fn tool_definitions() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 180,
-                        "default": 45,
+                        "default": 90,
                         "description": "Seconds to wait for the remote host to come online (0 to return immediately after sending WoL)."
                     }
                 },
