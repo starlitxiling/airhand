@@ -152,6 +152,7 @@ pub fn set_warm_standby(
 
 #[cfg(windows)]
 pub fn stage_windows_driver() {
+    win::purge_vdd_graphics_cache();
     if let Err(e) = win::ensure_driver_staged() {
         tracing::warn!("can't pre-stage Windows IddCx virtual display driver: {e}");
     }
@@ -863,6 +864,32 @@ mod win {
 
     pub fn wait_display_gone() {
         std::thread::sleep(Duration::from_millis(240));
+        purge_vdd_graphics_cache();
+    }
+
+    /// 清理 Windows `GraphicsDrivers\Configuration` 与 `Connectivity` 中包含 `MttVDD` 硬件标识（`MTT1337`）的
+    /// 临时多屏拓扑缓存项，防止按需虚拟副屏污染系统物理显示器（如笔记本合盖/单外接屏）的开机记忆拓扑。
+    pub fn purge_vdd_graphics_cache() {
+        use winreg::{
+            RegKey,
+            enums::{HKEY_LOCAL_MACHINE as HKLM_PREDEF, KEY_ALL_ACCESS},
+        };
+        let hklm = RegKey::predef(HKLM_PREDEF);
+        for sub in [
+            r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration",
+            r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Connectivity",
+        ] {
+            if let Ok(key) = hklm.open_subkey_with_flags(sub, KEY_ALL_ACCESS) {
+                let stale: Vec<String> = key
+                    .enum_keys()
+                    .filter_map(Result::ok)
+                    .filter(|name| name.contains("MTT1337"))
+                    .collect();
+                for name in stale {
+                    let _ = key.delete_subkey_all(&name);
+                }
+            }
+        }
     }
 
     fn runtime_vdd_dir() -> PathBuf {
@@ -873,6 +900,7 @@ mod win {
     }
 
     pub fn cleanup_runtime_config() {
+        purge_vdd_graphics_cache();
         let rt_dir = runtime_vdd_dir();
         if let Some(cur) = read_vdd_reg_path()
             && Path::new(&cur) == rt_dir.as_path()
@@ -1221,15 +1249,19 @@ mod win {
         };
         unsafe {
             dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: right_x, y: 0 };
-            let r = ChangeDisplaySettingsExW(
-                &dev_h,
-                Some(&dm),
-                None,
-                CDS_UPDATEREGISTRY | CDS_NORESET,
-                None,
-            );
-            if r == DISP_CHANGE_SUCCESSFUL {
-                let _ = ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None);
+            // 优先使用纯内存动态模式（CDS_TYPE(0)，不传 CDS_UPDATEREGISTRY），避免把临时虚拟副屏写进持久化开机显示配置表
+            let dyn_rc = ChangeDisplaySettingsExW(&dev_h, Some(&dm), None, CDS_TYPE(0), None);
+            if dyn_rc != DISP_CHANGE_SUCCESSFUL {
+                let r = ChangeDisplaySettingsExW(
+                    &dev_h,
+                    Some(&dm),
+                    None,
+                    CDS_UPDATEREGISTRY | CDS_NORESET,
+                    None,
+                );
+                if r == DISP_CHANGE_SUCCESSFUL {
+                    let _ = ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None);
+                }
             }
         }
     }
@@ -1273,6 +1305,7 @@ mod win {
             if let Some(prev) = self.prev_vdd_path.take() {
                 let _ = write_vdd_reg_path(&prev);
             }
+            purge_vdd_graphics_cache();
         }
     }
 
@@ -1476,7 +1509,7 @@ mod win {
                 ..Default::default()
             };
             let rc = unsafe {
-                ChangeDisplaySettingsExW(&dev_h, Some(&dm), None, CDS_UPDATEREGISTRY, None)
+                ChangeDisplaySettingsExW(&dev_h, Some(&dm), None, CDS_TYPE(0), None)
             };
             if rc != DISP_CHANGE_SUCCESSFUL {
                 return None;
