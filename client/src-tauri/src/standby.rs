@@ -640,7 +640,8 @@ mod win_impl {
     use std::sync::{Mutex, OnceLock, mpsc};
 
     use windows::Win32::Foundation::{
-        ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+        COLORREF, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
+        POINT, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
         BLACK_BRUSH, DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE,
@@ -927,7 +928,7 @@ mod win_impl {
                     )
                 } {
                     unsafe {
-                        let _ = SetLayeredWindowAttributes(hwnd, None, 255, LWA_ALPHA);
+                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
                         let _ = SetWindowPos(
                             hwnd,
                             Some(HWND_TOPMOST),

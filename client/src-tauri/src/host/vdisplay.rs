@@ -1467,7 +1467,7 @@ mod win {
                     .map(|d| d.name)
             })?;
             let dev_h = HSTRING::from(&dev_name);
-            let mut dm = DEVMODEW {
+            let dm = DEVMODEW {
                 dmSize: std::mem::size_of::<DEVMODEW>() as u16,
                 dmFields: DM_PELSWIDTH | DM_PELSHEIGHT,
                 dmPelsWidth: target_w,
