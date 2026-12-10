@@ -36,6 +36,7 @@ pub mod mcp;
 mod pointer;
 mod popout;
 mod single_instance;
+mod standby;
 pub mod status;
 mod sysinfo;
 mod tray;
@@ -344,7 +345,7 @@ fn on_console_destroyed(app: &AppHandle) {
     }
     // 弹出窗口里的画面是控制台画的，控制台没了它们也就没用了
     popout::close_all(app);
-    display_topo::restore_on_exit();
+    display_topo::on_console_closed();
     #[cfg(target_os = "macos")]
     {
         // 全屏中被关掉时菜单栏和程序坞还藏着
@@ -635,7 +636,7 @@ fn window_fullscreen(window: tauri::WebviewWindow) -> Result<bool, Problem> {
 #[tauri::command]
 fn popout_set_fullscreen(app: AppHandle, label: String, on: bool) -> Result<(), Problem> {
     match popout::window(&app, &label) {
-        Some(w) => w.set_fullscreen(on).map_err(Problem::failed),
+        Some(w) => fullscreen::set(&w, on).map_err(Problem::failed),
         None => Ok(()),
     }
 }
@@ -644,7 +645,7 @@ fn popout_set_fullscreen(app: AppHandle, label: String, on: bool) -> Result<(), 
 #[tauri::command]
 fn popout_fullscreen(app: AppHandle, label: String) -> Result<bool, Problem> {
     match popout::window(&app, &label) {
-        Some(w) => w.is_fullscreen().map_err(Problem::failed),
+        Some(w) => fullscreen::is_on(&w).map_err(Problem::failed),
         None => Ok(false),
     }
 }
@@ -662,6 +663,7 @@ fn popout_focus(app: AppHandle, label: String) -> Result<(), Problem> {
 /// 关掉弹出窗口
 #[tauri::command]
 fn popout_close(app: AppHandle, label: String) -> Result<(), Problem> {
+    fullscreen::cleanup_window(&app, &label);
     match popout::window(&app, &label) {
         Some(w) => w.destroy().map_err(Problem::failed),
         None => Ok(()),
@@ -688,6 +690,84 @@ async fn send_wol(mac: String) -> Result<(), Problem> {
         .map_err(Problem::failed)?
         .map(|_| ())
         .map_err(Problem::failed)
+}
+
+#[tauri::command]
+fn standby_status(state: tauri::State<'_, AppState>) -> standby::StandbyStatus {
+    standby::status(state.service_mode)
+}
+
+#[tauri::command]
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn set_secondary_standby(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<standby::StandbyStatus, Problem> {
+    let service_mode = state.service_mode;
+    #[cfg(windows)]
+    if service_mode
+        && let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host
+    {
+        link.send(winsvc::ipc::ToAgent::SetDisplayStandby {
+            secondary_standby: Some(enabled),
+            ipad_warm_standby: None,
+            width: 0,
+            height: 0,
+        });
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if !service_mode
+            && let Err(e) = config::save_secondary_standby(enabled)
+        {
+            warn!("can't save secondary_standby: {e:#}");
+        }
+        standby::set_secondary_standby(enabled);
+    })
+    .await
+    .map_err(Problem::failed)?;
+    Ok(standby::status(service_mode))
+}
+
+#[tauri::command]
+fn set_secondary_borrow_active(state: tauri::State<'_, AppState>, active: bool) -> standby::StandbyStatus {
+    standby::set_borrow_active(active);
+    standby::status(state.service_mode)
+}
+
+#[tauri::command]
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn set_ipad_warm_standby(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<standby::StandbyStatus, Problem> {
+    let service_mode = state.service_mode;
+    let w = width.unwrap_or(0);
+    let h = height.unwrap_or(0);
+    standby::set_cached_ipad_warm_standby(enabled);
+    #[cfg(windows)]
+    if service_mode {
+        if let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host {
+            link.send(winsvc::ipc::ToAgent::SetDisplayStandby {
+                secondary_standby: None,
+                ipad_warm_standby: Some(enabled),
+                width: w,
+                height: h,
+            });
+        }
+        return Ok(standby::status(service_mode));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(e) = config::save_ipad_warm_standby(enabled) {
+            warn!("can't save ipad_warm_standby: {e:#}");
+        }
+        host::vdisplay::set_warm_standby(enabled, w, h, cfg!(target_os = "macos"))
+    })
+    .await
+    .map_err(Problem::failed)?
+    .map_err(Problem::failed)?;
+    Ok(standby::status(service_mode))
 }
 
 /// 控制端系统快捷键拦截：远程画面激活时在 macOS（`CGEventTap`）拦截 Ctrl+方向键 / Cmd+W/Q/H/M，
@@ -808,6 +888,10 @@ pub fn run() {
             ipad_display::ipad_display_status,
             ipad_display::ipad_display_start,
             ipad_display::ipad_display_stop,
+            standby_status,
+            set_secondary_standby,
+            set_secondary_borrow_active,
+            set_ipad_warm_standby,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -828,6 +912,7 @@ pub fn run() {
                 Hosting::InProcess(HostService::start(hub.clone()))
             };
             app.state::<AppState>().services.lock().unwrap().host = Some(hosting);
+            standby::init_from_config(&handle, service_mode);
             // 仅调试构建：方便开发时直接进入控制端
             let dev_controller =
                 cfg!(debug_assertions) && std::env::var_os("AIRHAND_DEV_CONTROLLER").is_some();
@@ -905,6 +990,7 @@ pub fn run() {
                 sv.controller = None;
             }
             popout::close_all(app);
+            host::vdisplay::shutdown_warm_standby();
             display_topo::restore_on_exit();
             if let Some(w) = app.get_webview_window(CONSOLE) {
                 let _ = w.destroy();
@@ -1036,6 +1122,8 @@ fn uninstall_app(app: &AppHandle) {
     info!("uninstalling");
     EXITING.store(true, Ordering::Release);
     host::privacy::shutdown();
+    host::vdisplay::shutdown_warm_standby();
+    display_topo::restore_on_exit();
     let state = app.state::<AppState>();
     {
         // 正在控制本机的连接断开，控制台的会话也断开

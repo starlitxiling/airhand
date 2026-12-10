@@ -16,6 +16,7 @@ import type {
   PopoutFrames,
   SavedDevice,
   SecondaryDisplayPrep,
+  StandbyStatus,
   WindowFrame,
 } from "../api";
 import { ConsoleLink } from "../console";
@@ -158,6 +159,26 @@ class DesktopConsole extends ConsoleLink implements Backend {
 
   ipadDisplayStop() {
     return invoke<IpadDisplayStatus>("ipad_display_stop");
+  }
+
+  standbyStatus() {
+    return invoke<StandbyStatus>("standby_status");
+  }
+
+  setSecondaryStandby(enabled: boolean) {
+    return invoke<StandbyStatus>("set_secondary_standby", { enabled });
+  }
+
+  setSecondaryBorrowActive(active: boolean) {
+    return invoke<StandbyStatus>("set_secondary_borrow_active", { active });
+  }
+
+  setIpadWarmStandby(enabled: boolean, width?: number, height?: number) {
+    return invoke<StandbyStatus>("set_ipad_warm_standby", {
+      enabled,
+      width: width ?? null,
+      height: height ?? null,
+    });
   }
 }
 

@@ -2385,8 +2385,15 @@ export class RemoteSession implements GamepadTarget {
     this.emit();
   }
 
-  /** 请求被控端开启、调整或卸载按需虚拟扩展副屏（macOS CGVirtualDisplay） */
-  configureVirtualDisplay(enabled: boolean, width = 1920, height = 1080, hiDpi = true, refreshHz = 60) {
+  /** 请求被控端开启、调整或卸载按需虚拟扩展副屏（macOS CGVirtualDisplay / Windows IddCx） */
+  configureVirtualDisplay(
+    enabled: boolean,
+    width = 1920,
+    height = 1080,
+    hiDpi = true,
+    refreshHz = 60,
+    keepWarm?: boolean,
+  ) {
     if (this.sid === null || (enabled && this.viewOnly)) return;
     this.command({
       cmd: "virtualDisplay",
@@ -2396,6 +2403,7 @@ export class RemoteSession implements GamepadTarget {
       height: Math.max(480, Math.round(height)),
       hiDpi,
       refreshHz,
+      ...(keepWarm !== undefined ? { keepWarm } : {}),
     });
   }
 
@@ -2428,6 +2436,7 @@ export class RemoteSession implements GamepadTarget {
     this.borrowedDisplayName = name;
     this.borrowCreatedVirtual = Boolean(opts?.createdVirtual);
     this.borrowWokeSecondary = Boolean(opts?.wokeSecondary);
+    void api.setSecondaryBorrowActive?.(true);
 
     const existing = this.popouts.get(name)?.popout;
     if (existing) {
@@ -2482,6 +2491,7 @@ export class RemoteSession implements GamepadTarget {
   }
 
   private cleanupBorrowState() {
+    const wasBorrowing = this.borrowedDisplayName !== null;
     const createdVirtual = this.borrowCreatedVirtual;
     const wokeSecondary = this.borrowWokeSecondary;
     this.borrowedDisplayName = null;
@@ -2492,6 +2502,8 @@ export class RemoteSession implements GamepadTarget {
     }
     if (wokeSecondary) {
       void api.restoreSecondaryDisplay?.();
+    } else if (wasBorrowing) {
+      void api.setSecondaryBorrowActive?.(false);
     }
   }
 

@@ -5,6 +5,7 @@ import { api, type IpadDisplayStatus, type Platform } from "../lib/api";
 import { t, useT } from "../lib/i18n";
 import { errorText } from "../lib/messages";
 import { encodeQrMatrix, qrSvgPath } from "../lib/qr";
+import type { RemoteSession } from "../lib/session";
 import { IconCheck, IconClose, IconCopy, IconDualScreen, IconWarn } from "./Icons";
 
 export function QrCodeSvg({ value, size = 160 }: { value: string; size?: number }) {
@@ -28,17 +29,63 @@ export function QrCodeSvg({ value, size = 160 }: { value: string; size?: number 
 export function IpadDisplayPanel({
   targetCode = null,
   remotePlatform = null,
+  remoteSession = null,
 }: {
   targetCode?: string | null;
   remotePlatform?: Platform | null;
+  remoteSession?: RemoteSession | null;
 }) {
   useT();
   const [status, setStatus] = useState<IpadDisplayStatus | null>(null);
   const [extendDisplay, setExtendDisplay] = useState(true);
+  const [warmStandby, setWarmStandby] = useState(false);
+  const [warmBusy, setWarmBusy] = useState(false);
   const [epIdx, setEpIdx] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    if ((!targetCode || status?.isLocalHost) && api.standbyStatus) {
+      void api
+        .standbyStatus()
+        .then((st) => {
+          if (alive) setWarmStandby(st.ipadWarmStandby);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      alive = false;
+    };
+  }, [targetCode, status?.isLocalHost]);
+
+  const toggleWarmStandby = async (next: boolean) => {
+    setWarmStandby(next);
+    if (status && !status.isLocalHost && remoteSession) {
+      remoteSession.configureVirtualDisplay(
+        next,
+        1194,
+        834,
+        remoteSession.hostPlatform === "mac",
+        60,
+        next,
+      );
+      return;
+    }
+    if (!api.setIpadWarmStandby) return;
+    setWarmBusy(true);
+    setError(null);
+    try {
+      const st = await api.setIpadWarmStandby(next);
+      setWarmStandby(st.ipadWarmStandby);
+    } catch (e) {
+      setWarmStandby(!next);
+      setError(errorText(e));
+    } finally {
+      setWarmBusy(false);
+    }
+  };
 
   const startOrRefresh = useCallback(
     async (ext: boolean) => {
@@ -130,6 +177,22 @@ export function IpadDisplayPanel({
               <span className="muted small">{t("ipad.modeMirrorNote")}</span>
             )}
           </div>
+
+          {status.supportsVirtualDisplay && extendDisplay && (
+            <div className="sm-win-wake-box">
+              <label className="sm-check">
+                <input
+                  type="checkbox"
+                  className="switch"
+                  checked={warmStandby}
+                  disabled={warmBusy || busy}
+                  onChange={(e) => void toggleWarmStandby(e.target.checked)}
+                />
+                <span>{t("ipad.warmStandby")}</span>
+              </label>
+              <div className="muted small sm-sub-hint">{t("ipad.warmStandbyHint")}</div>
+            </div>
+          )}
 
           <div className="ipad-qr-grid">
             <div className="ipad-qr-col">

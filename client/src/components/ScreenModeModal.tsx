@@ -65,8 +65,40 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
 
   // 默认 false：直接复用并展示对方现有的主桌面（保留所有已打开窗口），不再默认新建空白虚拟桌面
   const [matchRes, setMatchRes] = useState(false);
+  const [secondaryStandby, setSecondaryStandby] = useState(false);
+  const [standbyBusy, setStandbyBusy] = useState(false);
   const [borrowingBusy, setBorrowingBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    if (api.standbyStatus) {
+      void api
+        .standbyStatus()
+        .then((st) => {
+          if (alive) setSecondaryStandby(st.secondaryStandby);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const toggleSecondaryStandby = async (next: boolean) => {
+    setSecondaryStandby(next);
+    if (!api.setSecondaryStandby) return;
+    setStandbyBusy(true);
+    try {
+      const st = await api.setSecondaryStandby(next);
+      setSecondaryStandby(st.secondaryStandby);
+    } catch (e) {
+      setSecondaryStandby(!next);
+      setError(errorText(e));
+    } finally {
+      setStandbyBusy(false);
+    }
+  };
 
   const [kvmEdge, setKvmEdge] = useState<KvmEdge>(s.kvmMode?.edge ?? "right");
   const [kvmPauseVideo, setKvmPauseVideo] = useState(s.kvmMode?.pauseVideo ?? true);
@@ -212,6 +244,21 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
                     </div>
                   </div>
                 )}
+                {api.setSecondaryStandby && (
+                  <div className="sm-win-wake-box">
+                    <label className="sm-check">
+                      <input
+                        type="checkbox"
+                        className="switch"
+                        checked={secondaryStandby}
+                        disabled={standbyBusy}
+                        onChange={(e) => void toggleSecondaryStandby(e.target.checked)}
+                      />
+                      <span>{t("sm.borrowStandby")}</span>
+                    </label>
+                    <div className="muted small sm-sub-hint">{t("sm.borrowStandbyHint")}</div>
+                  </div>
+                )}
                 {s.canSwapCtrlCommand && (
                   <label className="sm-check">
                     <input
@@ -350,7 +397,11 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
               </div>
             </div>
             {api.kind === "desktop" ? (
-              <IpadDisplayPanel targetCode={s.code} remotePlatform={s.hostPlatform} />
+              <IpadDisplayPanel
+                targetCode={s.code}
+                remotePlatform={s.hostPlatform}
+                remoteSession={s}
+              />
             ) : canVirtualDisplay ? (
               <>
                 <div className="sm-options">

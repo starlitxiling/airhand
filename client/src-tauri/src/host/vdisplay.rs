@@ -6,7 +6,149 @@
 //!   `SwDeviceCreate` 按需创建与句柄生命周期绑定的虚拟扩展显示器，平时桌面零幽灵屏幕，会话断开或进程退出时自动拔出恢复；
 //! * **其它平台**：按平台能力回报 [`VirtualDisplayState::Unsupported`]，保持协议一致。
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use airhand_proto::tools::{VirtualDisplayReply, VirtualDisplayReq, VirtualDisplayState};
+
+const WARM_SESSION_ID: u64 = 0x5741_524D;
+
+static WARM_ENABLED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_VD_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+static LAST_WARM_MODE: Mutex<(u32, u32, bool)> = Mutex::new((
+    if cfg!(target_os = "macos") { 1194 } else { 1920 },
+    if cfg!(target_os = "macos") { 834 } else { 1344 },
+    cfg!(target_os = "macos"),
+));
+
+#[cfg(target_os = "macos")]
+static WARM_SCREEN: Mutex<Option<macos::VirtualScreen>> = Mutex::new(None);
+#[cfg(windows)]
+static WARM_SCREEN: Mutex<Option<win::VirtualScreen>> = Mutex::new(None);
+
+pub fn is_warm_standby_enabled() -> bool {
+    WARM_ENABLED.load(Ordering::Acquire)
+}
+
+pub fn is_warm_standby_mounted() -> bool {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        WARM_SCREEN.lock().unwrap().is_some()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        false
+    }
+}
+
+/// 虚拟副屏已预挂载在热待命池中，且当前没有任何活动虚拟屏会话正在使用（此时应由鼠标边缘护栏拦截误滑）
+pub fn is_warm_standby_idle() -> bool {
+    WARM_ENABLED.load(Ordering::Acquire)
+        && ACTIVE_VD_SESSIONS.load(Ordering::Acquire) == 0
+        && is_warm_standby_mounted()
+}
+
+pub fn init_from_config() {
+    if !crate::config::settings().ipad_warm_standby {
+        return;
+    }
+    WARM_ENABLED.store(true, Ordering::Release);
+    std::thread::spawn(|| {
+        if let Err(e) = set_warm_standby(true, 0, 0, cfg!(target_os = "macos")) {
+            tracing::warn!("can't initialize warm-standby virtual display: {e}");
+        }
+    });
+}
+
+pub fn shutdown_warm_standby() {
+    WARM_ENABLED.store(false, Ordering::Release);
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let _ = WARM_SCREEN.lock().unwrap().take();
+    }
+    crate::standby::notify_guardrail_changed();
+}
+
+pub fn set_warm_standby(
+    enabled: bool,
+    width: u32,
+    height: u32,
+    hi_dpi: bool,
+) -> Result<(), String> {
+    WARM_ENABLED.store(enabled, Ordering::Release);
+    if width >= 640 && height >= 480 {
+        *LAST_WARM_MODE.lock().unwrap() = (width, height, hi_dpi);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !macos::is_supported() {
+            return Err("CGVirtualDisplay unavailable on this macOS version".into());
+        }
+        if !enabled {
+            if ACTIVE_VD_SESSIONS.load(Ordering::Acquire) == 0
+                && WARM_SCREEN.lock().unwrap().take().is_some()
+            {
+                macos::wait_display_gone();
+            }
+            crate::standby::notify_guardrail_changed();
+            return Ok(());
+        }
+        let (lw, lh, ldpi) = *LAST_WARM_MODE.lock().unwrap();
+        let req = VirtualDisplayReq {
+            enabled: true,
+            width: lw,
+            height: lh,
+            hi_dpi: ldpi,
+            refresh_hz: 60,
+            keep_warm: Some(true),
+        };
+        let mut guard = WARM_SCREEN.lock().unwrap();
+        if guard.is_none() && ACTIVE_VD_SESSIONS.load(Ordering::Acquire) == 0 {
+            let (scr, _) = macos::VirtualScreen::create(WARM_SESSION_ID, &req)?;
+            *guard = Some(scr);
+        }
+        drop(guard);
+        crate::standby::notify_guardrail_changed();
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        if !win::is_supported() {
+            return Err("Windows IddCx virtual display driver unavailable".into());
+        }
+        if !enabled {
+            if ACTIVE_VD_SESSIONS.load(Ordering::Acquire) == 0
+                && WARM_SCREEN.lock().unwrap().take().is_some()
+            {
+                win::wait_display_gone();
+            }
+            crate::standby::notify_guardrail_changed();
+            return Ok(());
+        }
+        let (lw, lh, ldpi) = *LAST_WARM_MODE.lock().unwrap();
+        let req = VirtualDisplayReq {
+            enabled: true,
+            width: lw,
+            height: lh,
+            hi_dpi: ldpi,
+            refresh_hz: 60,
+            keep_warm: Some(true),
+        };
+        let mut guard = WARM_SCREEN.lock().unwrap();
+        if guard.is_none() && ACTIVE_VD_SESSIONS.load(Ordering::Acquire) == 0 {
+            let (scr, _) = win::VirtualScreen::create(WARM_SESSION_ID, &req)?;
+            *guard = Some(scr);
+        }
+        drop(guard);
+        crate::standby::notify_guardrail_changed();
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (width, height, hi_dpi);
+        Err("Virtual display warm standby requires macOS or Windows".into())
+    }
+}
 
 #[cfg(windows)]
 pub fn stage_windows_driver() {
@@ -24,21 +166,108 @@ pub fn cleanup_windows_driver() {
 
 pub struct SessionVirtualDisplay {
     session_id: u64,
+    counted_active: bool,
+    using_warm: bool,
     #[cfg(target_os = "macos")]
     active: Option<macos::VirtualScreen>,
     #[cfg(windows)]
     active: Option<win::VirtualScreen>,
 }
 
+impl Drop for SessionVirtualDisplay {
+    fn drop(&mut self) {
+        let _ = self.clear();
+    }
+}
+
 impl SessionVirtualDisplay {
     pub fn new(session_id: u64) -> Self {
         Self {
             session_id,
+            counted_active: false,
+            using_warm: false,
             #[cfg(target_os = "macos")]
             active: None,
             #[cfg(windows)]
             active: None,
         }
+    }
+
+    fn mark_active(&mut self) {
+        if !self.counted_active {
+            ACTIVE_VD_SESSIONS.fetch_add(1, Ordering::AcqRel);
+            self.counted_active = true;
+            crate::standby::notify_guardrail_changed();
+        }
+    }
+
+    fn release_active(&mut self, wait_gone: bool) -> bool {
+        if self.counted_active {
+            self.counted_active = false;
+            ACTIVE_VD_SESSIONS.fetch_sub(1, Ordering::AcqRel);
+        }
+        let mut unmounted = false;
+        #[cfg(target_os = "macos")]
+        {
+            if WARM_ENABLED.load(Ordering::Acquire) {
+                if self.using_warm {
+                    self.using_warm = false;
+                } else if let Some(scr) = self.active.take() {
+                    let mut warm = WARM_SCREEN.lock().unwrap();
+                    if warm.is_none() {
+                        *warm = Some(scr);
+                    } else {
+                        unmounted = true;
+                    }
+                }
+            } else {
+                self.using_warm = false;
+                if self.active.take().is_some() {
+                    unmounted = true;
+                }
+                if ACTIVE_VD_SESSIONS.load(Ordering::Acquire) == 0
+                    && WARM_SCREEN.lock().unwrap().take().is_some()
+                {
+                    unmounted = true;
+                }
+                if unmounted && wait_gone {
+                    macos::wait_display_gone();
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            if WARM_ENABLED.load(Ordering::Acquire) {
+                if self.using_warm {
+                    self.using_warm = false;
+                } else if let Some(scr) = self.active.take() {
+                    let mut warm = WARM_SCREEN.lock().unwrap();
+                    if warm.is_none() {
+                        *warm = Some(scr);
+                    } else {
+                        unmounted = true;
+                    }
+                }
+            } else {
+                self.using_warm = false;
+                if self.active.take().is_some() {
+                    unmounted = true;
+                }
+                if ACTIVE_VD_SESSIONS.load(Ordering::Acquire) == 0
+                    && WARM_SCREEN.lock().unwrap().take().is_some()
+                {
+                    unmounted = true;
+                }
+                if unmounted && wait_gone {
+                    win::wait_display_gone();
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let _ = wait_gone;
+
+        crate::standby::notify_guardrail_changed();
+        unmounted
     }
 
     pub fn initial_reply(&self) -> VirtualDisplayReply {
@@ -80,14 +309,20 @@ impl SessionVirtualDisplay {
     }
 
     pub fn configure(&mut self, req: &VirtualDisplayReq) -> VirtualDisplayReply {
+        if let Some(kw) = req.keep_warm {
+            WARM_ENABLED.store(kw, Ordering::Release);
+            let _ = crate::config::save_ipad_warm_standby(kw);
+        }
+        if req.enabled && req.width >= 320 && req.height >= 240 {
+            *LAST_WARM_MODE.lock().unwrap() = (req.width, req.height, req.hi_dpi);
+        }
         #[cfg(target_os = "macos")]
         {
             if !macos::is_supported() {
                 return self.initial_reply();
             }
             if !req.enabled {
-                self.active = None;
-                macos::wait_display_gone();
+                self.release_active(true);
                 return VirtualDisplayReply {
                     state: VirtualDisplayState::Off,
                     display_index: None,
@@ -97,7 +332,59 @@ impl SessionVirtualDisplay {
                     detail: None,
                 };
             }
-            // 先卸下旧虚拟屏，再按新尺寸创建，确保窗口系统刷新模式列表
+            self.mark_active();
+            if WARM_ENABLED.load(Ordering::Acquire) {
+                if let Some(scr) = self.active.take() {
+                    let mut warm = WARM_SCREEN.lock().unwrap();
+                    if warm.is_none() {
+                        *warm = Some(scr);
+                    }
+                }
+                let mut warm = WARM_SCREEN.lock().unwrap();
+                if let Some(scr) = warm.as_mut()
+                    && let Some(idx) = scr.reuse_or_apply_mode(req)
+                {
+                    self.using_warm = true;
+                    return VirtualDisplayReply {
+                        state: VirtualDisplayState::Active,
+                        display_index: Some(idx),
+                        width: scr.width,
+                        height: scr.height,
+                        hi_dpi: scr.hi_dpi,
+                        detail: None,
+                    };
+                }
+                *warm = None;
+                match macos::VirtualScreen::create(WARM_SESSION_ID, req) {
+                    Ok((screen, idx)) => {
+                        let reply = VirtualDisplayReply {
+                            state: VirtualDisplayState::Active,
+                            display_index: idx,
+                            width: screen.width,
+                            height: screen.height,
+                            hi_dpi: screen.hi_dpi,
+                            detail: None,
+                        };
+                        *warm = Some(screen);
+                        self.using_warm = true;
+                        return reply;
+                    }
+                    Err(detail) => {
+                        drop(warm);
+                        self.release_active(false);
+                        return VirtualDisplayReply {
+                            state: VirtualDisplayState::Failed,
+                            display_index: None,
+                            width: req.width,
+                            height: req.height,
+                            hi_dpi: req.hi_dpi,
+                            detail: Some(detail),
+                        };
+                    }
+                }
+            }
+            // 非热待命模式：先卸下旧虚拟屏，再按新尺寸创建，确保窗口系统刷新模式列表
+            self.using_warm = false;
             self.active = None;
             match macos::VirtualScreen::create(self.session_id, req) {
                 Ok((screen, idx)) => {
@@ -112,14 +399,17 @@ impl SessionVirtualDisplay {
                     self.active = Some(screen);
                     reply
                 }
-                Err(detail) => VirtualDisplayReply {
-                    state: VirtualDisplayState::Failed,
-                    display_index: None,
-                    width: req.width,
-                    height: req.height,
-                    hi_dpi: req.hi_dpi,
-                    detail: Some(detail),
-                },
+                Err(detail) => {
+                    self.release_active(false);
+                    VirtualDisplayReply {
+                        state: VirtualDisplayState::Failed,
+                        display_index: None,
+                        width: req.width,
+                        height: req.height,
+                        hi_dpi: req.hi_dpi,
+                        detail: Some(detail),
+                    }
+                }
             }
         }
         #[cfg(windows)]
@@ -128,8 +418,7 @@ impl SessionVirtualDisplay {
                 return self.initial_reply();
             }
             if !req.enabled {
-                self.active = None;
-                win::wait_display_gone();
+                self.release_active(true);
                 return VirtualDisplayReply {
                     state: VirtualDisplayState::Off,
                     display_index: None,
@@ -139,6 +428,60 @@ impl SessionVirtualDisplay {
                     detail: None,
                 };
             }
+            self.mark_active();
+            if WARM_ENABLED.load(Ordering::Acquire) {
+                if let Some(scr) = self.active.take() {
+                    let mut warm = WARM_SCREEN.lock().unwrap();
+                    if warm.is_none() {
+                        *warm = Some(scr);
+                    }
+                }
+                let mut warm = WARM_SCREEN.lock().unwrap();
+                if let Some(scr) = warm.as_mut()
+                    && let Some(idx) = scr.reuse_or_apply_mode(req)
+                {
+                    self.using_warm = true;
+                    return VirtualDisplayReply {
+                        state: VirtualDisplayState::Active,
+                        display_index: Some(idx),
+                        width: scr.width,
+                        height: scr.height,
+                        hi_dpi: false,
+                        detail: None,
+                    };
+                }
+                if warm.take().is_some() {
+                    win::wait_display_gone();
+                }
+                match win::VirtualScreen::create(WARM_SESSION_ID, req) {
+                    Ok((screen, idx)) => {
+                        let reply = VirtualDisplayReply {
+                            state: VirtualDisplayState::Active,
+                            display_index: idx,
+                            width: screen.width,
+                            height: screen.height,
+                            hi_dpi: false,
+                            detail: None,
+                        };
+                        *warm = Some(screen);
+                        self.using_warm = true;
+                        return reply;
+                    }
+                    Err(detail) => {
+                        drop(warm);
+                        self.release_active(false);
+                        return VirtualDisplayReply {
+                            state: VirtualDisplayState::Failed,
+                            display_index: None,
+                            width: req.width,
+                            height: req.height,
+                            hi_dpi: false,
+                            detail: Some(detail),
+                        };
+                    }
+                }
+            }
+            self.using_warm = false;
             self.active = None;
             win::wait_display_gone();
             match win::VirtualScreen::create(self.session_id, req) {
@@ -154,14 +497,17 @@ impl SessionVirtualDisplay {
                     self.active = Some(screen);
                     reply
                 }
-                Err(detail) => VirtualDisplayReply {
-                    state: VirtualDisplayState::Failed,
-                    display_index: None,
-                    width: req.width,
-                    height: req.height,
-                    hi_dpi: false,
-                    detail: Some(detail),
-                },
+                Err(detail) => {
+                    self.release_active(false);
+                    VirtualDisplayReply {
+                        state: VirtualDisplayState::Failed,
+                        display_index: None,
+                        width: req.width,
+                        height: req.height,
+                        hi_dpi: false,
+                        detail: Some(detail),
+                    }
+                }
             }
         }
         #[cfg(not(any(target_os = "macos", windows)))]
@@ -179,13 +525,7 @@ impl SessionVirtualDisplay {
     }
 
     pub fn clear(&mut self) -> bool {
-        #[cfg(any(target_os = "macos", windows))]
-        {
-            if self.active.take().is_some() {
-                return true;
-            }
-        }
-        false
+        self.release_active(false)
     }
 }
 
@@ -208,6 +548,8 @@ mod macos {
         pub width: u32,
         pub height: u32,
         pub hi_dpi: bool,
+        max_w: u32,
+        max_h: u32,
     }
 
     // CoreGraphics 虚拟显示器对象由会话独占持有，仅在会话串行请求中创建与释放
@@ -237,8 +579,11 @@ mod macos {
             let logical_h = req.height.clamp(480, 3200) & !1;
             let use_hidpi = req.hi_dpi && logical_w <= 3840 && logical_h <= 2400;
             let scale = if use_hidpi { 2 } else { 1 };
-            let max_w = logical_w * scale;
-            let max_h = logical_h * scale;
+            let mode_max_w = logical_w * scale;
+            let mode_max_h = logical_h * scale;
+            // 预留至 5K 级描述符容量，支持热待命模式下不同尺寸 iPad 扫码时原位切换分辨率而不拔插虚拟屏
+            let max_w = mode_max_w.max(5464);
+            let max_h = mode_max_h.max(4096);
             let hz = f64::from(if req.refresh_hz == 0 {
                 60
             } else {
@@ -294,8 +639,8 @@ mod macos {
                         let m2_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
                         let m2_raw: *mut AnyObject = msg_send![
                             m2_alloc,
-                            initWithWidth: max_w,
-                            height: max_h,
+                            initWithWidth: mode_max_w,
+                            height: mode_max_h,
                             refreshRate: hz
                         ];
                         if let Some(m2) = Retained::from_raw(m2_raw) {
@@ -352,9 +697,104 @@ mod macos {
                     width: logical_w,
                     height: logical_h,
                     hi_dpi: use_hidpi,
+                    max_w,
+                    max_h,
                 },
                 found_idx,
             ))
+        }
+
+        pub fn current_display_index(&self) -> Option<u8> {
+            let list = crate::host::macos::displays();
+            list.iter()
+                .position(|d| d.id == self._display_id)
+                .and_then(|pos| u8::try_from(pos).ok())
+        }
+
+        /// 热待命复用：分辨率相同时 0ms 直接返回序号；分辨率变化但在描述符上限内时尝试原位 `applySettings:`（零拔插）
+        pub fn reuse_or_apply_mode(&mut self, req: &VirtualDisplayReq) -> Option<u8> {
+            let logical_w = req.width.clamp(640, 5120) & !1;
+            let logical_h = req.height.clamp(480, 3200) & !1;
+            let use_hidpi = req.hi_dpi && logical_w <= 3840 && logical_h <= 2400;
+            if self.width == logical_w && self.height == logical_h && self.hi_dpi == use_hidpi {
+                return self.current_display_index();
+            }
+            let scale = if use_hidpi { 2 } else { 1 };
+            let mode_max_w = logical_w * scale;
+            let mode_max_h = logical_h * scale;
+            if mode_max_w > self.max_w || mode_max_h > self.max_h {
+                return None;
+            }
+            let hz = f64::from(if req.refresh_hz == 0 {
+                60
+            } else {
+                req.refresh_hz.clamp(24, 120)
+            });
+            let ok = autoreleasepool(|_| -> bool {
+                let Some(mode_cls) = cls(c"CGVirtualDisplayMode") else {
+                    return false;
+                };
+                let Some(settings_cls) = cls(c"CGVirtualDisplaySettings") else {
+                    return false;
+                };
+                unsafe {
+                    let m1_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
+                    let m1_raw: *mut AnyObject = msg_send![
+                        m1_alloc,
+                        initWithWidth: logical_w,
+                        height: logical_h,
+                        refreshRate: hz
+                    ];
+                    let Some(m1) = Retained::from_raw(m1_raw) else {
+                        return false;
+                    };
+                    let modes_vec: Vec<Retained<AnyObject>> = if use_hidpi {
+                        let m2_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
+                        let m2_raw: *mut AnyObject = msg_send![
+                            m2_alloc,
+                            initWithWidth: mode_max_w,
+                            height: mode_max_h,
+                            refreshRate: hz
+                        ];
+                        if let Some(m2) = Retained::from_raw(m2_raw) {
+                            vec![m1, m2]
+                        } else {
+                            vec![m1]
+                        }
+                    } else {
+                        vec![m1]
+                    };
+                    let refs: Vec<&AnyObject> = modes_vec.iter().map(|r| &**r).collect();
+                    let modes_arr = NSArray::from_slice(&refs);
+                    let settings: Option<Retained<AnyObject>> = msg_send![settings_cls, new];
+                    let Some(settings) = settings else {
+                        return false;
+                    };
+                    let hidpi_flag: u32 = if use_hidpi { 1 } else { 0 };
+                    let _: () = msg_send![&settings, setHiDPI: hidpi_flag];
+                    let _: () = msg_send![&settings, setModes: &*modes_arr];
+                    msg_send![&self._display, applySettings: &*settings]
+                }
+            });
+            if !ok {
+                return None;
+            }
+            let deadline = Instant::now() + Duration::from_millis(320);
+            while Instant::now() < deadline {
+                let list = crate::host::macos::displays();
+                if let Some(pos) = list.iter().position(|d| {
+                    d.id == self._display_id
+                        && (d.points_w.round() as u32) == logical_w
+                        && (d.points_h.round() as u32) == logical_h
+                }) {
+                    self.width = logical_w;
+                    self.height = logical_h;
+                    self.hi_dpi = use_hidpi;
+                    return u8::try_from(pos).ok();
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            None
         }
     }
 }
@@ -639,7 +1079,13 @@ mod win {
         if hi_dpi && w * 2 <= 3840 && h * 2 <= 2400 {
             modes.push((w * 2, h * 2, hz));
         }
-        for fallback in [(1920, 1080, 60), (2560, 1440, 60)] {
+        for fallback in [
+            (1920, 1344, 60),
+            (2048, 1536, 60),
+            (1920, 1280, 60),
+            (1920, 1080, 60),
+            (2560, 1440, 60),
+        ] {
             if !modes.iter().any(|&(mw, mh, _)| mw == fallback.0 && mh == fallback.1) {
                 modes.push(fallback);
             }
@@ -810,6 +1256,7 @@ mod win {
     pub struct VirtualScreen {
         hsw: HSWDEVICE,
         prev_vdd_path: Option<String>,
+        pub gdi_name: Option<String>,
         pub width: u32,
         pub height: u32,
     }
@@ -935,6 +1382,7 @@ mod win {
             let mut screen = Self {
                 hsw,
                 prev_vdd_path,
+                gdi_name: None,
                 width: target_w,
                 height: target_h,
             };
@@ -953,15 +1401,18 @@ mod win {
                         && (d.adapter.contains("Virtual Display")
                             || d.adapter.contains("MttVDD")
                             || d.adapter.contains("IddSample"))
-                }) && (!vdd_dev.attached
-                    || vdd_dev.w != target_w
-                    || vdd_dev.h != target_h
-                    || (vdd_dev.x == 0 && vdd_dev.y == 0 && !before_attached.is_empty()))
-                    && !positioned
-                {
-                    attach_and_position_right(&vdd_dev.name, right_edge, target_w, target_h, hz);
-                    positioned = true;
-                    std::thread::sleep(Duration::from_millis(160));
+                }) {
+                    screen.gdi_name = Some(vdd_dev.name.clone());
+                    if (!vdd_dev.attached
+                        || vdd_dev.w != target_w
+                        || vdd_dev.h != target_h
+                        || (vdd_dev.x == 0 && vdd_dev.y == 0 && !before_attached.is_empty()))
+                        && !positioned
+                    {
+                        attach_and_position_right(&vdd_dev.name, right_edge, target_w, target_h, hz);
+                        positioned = true;
+                        std::thread::sleep(Duration::from_millis(160));
+                    }
                 }
 
                 let dxgi = crate::host::capture::displays();
@@ -984,6 +1435,57 @@ mod win {
             screen.width = actual_w;
             screen.height = actual_h;
             Ok((screen, found_idx))
+        }
+
+        pub fn current_display_index(&self) -> Option<u8> {
+            let dxgi = crate::host::capture::displays();
+            dxgi.iter()
+                .enumerate()
+                .rfind(|(_, d)| {
+                    (!d.primary || dxgi.len() == 1)
+                        && d.width == self.width
+                        && d.height == self.height
+                })
+                .or_else(|| dxgi.iter().enumerate().rfind(|(_, d)| !d.primary))
+                .and_then(|(idx, _)| u8::try_from(idx).ok())
+        }
+
+        pub fn reuse_or_apply_mode(&mut self, req: &VirtualDisplayReq) -> Option<u8> {
+            let (target_w, target_h, hz) = compute_target_mode(req);
+            if self.width == target_w && self.height == target_h {
+                return self.current_display_index();
+            }
+            let dev_name = self.gdi_name.clone().or_else(|| {
+                enum_gdi_displays()
+                    .into_iter()
+                    .find(|d| {
+                        d.attached
+                            && (d.adapter.contains("Virtual Display")
+                                || d.adapter.contains("MttVDD")
+                                || d.adapter.contains("IddSample"))
+                    })
+                    .map(|d| d.name)
+            })?;
+            let dev_h = HSTRING::from(&dev_name);
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                dmFields: DM_PELSWIDTH | DM_PELSHEIGHT,
+                dmPelsWidth: target_w,
+                dmPelsHeight: target_h,
+                dmDisplayFrequency: hz,
+                ..Default::default()
+            };
+            let rc = unsafe {
+                ChangeDisplaySettingsExW(&dev_h, Some(&dm), None, CDS_UPDATEREGISTRY, None)
+            };
+            if rc != DISP_CHANGE_SUCCESSFUL {
+                return None;
+            }
+            self.width = target_w;
+            self.height = target_h;
+            self.gdi_name = Some(dev_name);
+            std::thread::sleep(Duration::from_millis(120));
+            self.current_display_index()
         }
     }
 }

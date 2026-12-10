@@ -19,12 +19,15 @@
 use tauri::WebviewWindow;
 
 #[cfg(target_os = "macos")]
-pub use mac::{reset, set};
+pub use mac::{cleanup_window, reset, set};
+
+#[cfg(not(target_os = "macos"))]
+pub fn cleanup_window(_app: &tauri::AppHandle, _label: &str) {}
 
 /// 窗口是不是全屏（Tauri 的 `is_fullscreen` 不知道 macOS 上自己做的全屏）
 pub fn is_on(window: &WebviewWindow) -> tauri::Result<bool> {
     #[cfg(target_os = "macos")]
-    if mac::ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+    if mac::is_window_active(window.label()) {
         return Ok(true);
     }
     window.is_fullscreen()
@@ -127,7 +130,9 @@ fn pause_edge_resize(window: &WebviewWindow, paused: bool) -> tauri::Result<()> 
 #[cfg(target_os = "macos")]
 mod mac {
     use std::cell::RefCell;
+    use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{LazyLock, Mutex};
 
     use std::ffi::CString;
 
@@ -143,11 +148,18 @@ mod mac {
     use tauri::{AppHandle, WebviewWindow};
     use tracing::warn;
 
-    /// 控制台在从界面进入的全屏里
+    /// 主控制台窗口在从界面进入的全屏里
     pub static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static ACTIVE_LABELS: LazyLock<Mutex<HashSet<String>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
 
-    /// 进入全屏之前的样子
+    pub fn is_window_active(label: &str) -> bool {
+        ACTIVE_LABELS.lock().unwrap().contains(label)
+    }
+
+    /// 进入全屏之前的样子（支持主控制台窗口与副屏弹出窗口同时无动画铺满全屏，彻底消除 macOS 系统新建 Space 的黑屏过渡动画）
     struct Saved {
+        label: String,
         /// 全屏的是哪个窗口（只用来比较）
         window: *const NSWindow,
         frame: NSRect,
@@ -161,7 +173,20 @@ mod mac {
 
     thread_local! {
         /// 只在主线程上用
-        static SAVED: RefCell<Option<Saved>> = const { RefCell::new(None) };
+        static SAVED: RefCell<Vec<Saved>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn sync_active_flags(list: &[Saved]) {
+        let mut labels = ACTIVE_LABELS.lock().unwrap();
+        labels.clear();
+        let mut main_on = false;
+        for s in list {
+            if s.label == crate::CONSOLE {
+                main_on = true;
+            }
+            labels.insert(s.label.clone());
+        }
+        ACTIVE.store(main_on, Ordering::Release);
     }
 
     /// 全屏时窗口比屏幕四周各大出多少（pt），要比窗口的圆角大（macOS 27 上控制台窗口的圆角实测约 16pt）
@@ -195,9 +220,12 @@ mod mac {
     }
 
     fn enter(w: &WebviewWindow, window: &NSWindow, mtm: MainThreadMarker) {
+        let label = w.label().to_string();
         // 已经全屏了（点绿色按钮进入的系统全屏也算）
-        if SAVED.with_borrow(Option::is_some)
-            || window.styleMask().contains(NSWindowStyleMask::FullScreen)
+        if SAVED.with_borrow(|list| {
+            list.iter()
+                .any(|s| s.label == label || std::ptr::eq(s.window, window))
+        }) || window.styleMask().contains(NSWindowStyleMask::FullScreen)
         {
             return;
         }
@@ -215,16 +243,24 @@ mod mac {
             ),
         );
         allow_offscreen();
-        SAVED.set(Some(Saved {
-            window,
-            frame: window.frame(),
-            style: window.styleMask(),
-            movable: window.isMovable(),
-            shadow: window.hasShadow(),
-            options: app.presentationOptions(),
-            backstop: backstop.clone(),
-        }));
-        ACTIVE.store(true, Ordering::Release);
+        let base_options = SAVED.with_borrow(|list| {
+            list.first()
+                .map(|s| s.options)
+                .unwrap_or_else(|| app.presentationOptions())
+        });
+        SAVED.with_borrow_mut(|list| {
+            list.push(Saved {
+                label,
+                window,
+                frame: window.frame(),
+                style: window.styleMask(),
+                movable: window.isMovable(),
+                shadow: window.hasShadow(),
+                options: base_options,
+                backstop: backstop.clone(),
+            });
+            sync_active_flags(list);
+        });
 
         app.setPresentationOptions(Options::HideDock | Options::HideMenuBar);
         for b in BUTTONS {
@@ -246,10 +282,19 @@ mod mac {
     }
 
     fn leave(w: &WebviewWindow, window: &NSWindow, mtm: MainThreadMarker) {
-        let Some(saved) = SAVED.take() else {
+        let label = w.label();
+        let removed = SAVED.with_borrow_mut(|list| {
+            let pos = list
+                .iter()
+                .position(|s| s.label == label || std::ptr::eq(s.window, window))?;
+            let item = list.remove(pos);
+            let empty = list.is_empty();
+            sync_active_flags(list);
+            Some((item, empty))
+        });
+        let Some((saved, all_empty)) = removed else {
             return;
         };
-        ACTIVE.store(false, Ordering::Release);
         window.setStyleMask(saved.style);
         for b in BUTTONS {
             if let Some(b) = window.standardWindowButton(b) {
@@ -261,19 +306,54 @@ mod mac {
         window.setFrame_display(saved.frame, true);
         inset_webview(w, 0.0);
         saved.backstop.close();
-        NSApp(mtm).setPresentationOptions(saved.options);
+        if all_empty {
+            NSApp(mtm).setPresentationOptions(saved.options);
+        }
     }
 
-    /// 控制台在全屏中被关掉时恢复显示选项、收起黑底
+    /// 单个弹出窗口在全屏中被直接销毁前，收起它对应的黑底并在最后一个全屏窗口退出时恢复菜单栏与程序坞
+    pub fn cleanup_window(app: &AppHandle, label: &str) {
+        let owned = label.to_string();
+        let _ = app.run_on_main_thread(move || {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let removed = SAVED.with_borrow_mut(|list| {
+                let pos = list.iter().position(|s| s.label == owned)?;
+                let item = list.remove(pos);
+                let empty = list.is_empty();
+                sync_active_flags(list);
+                Some((item, empty))
+            });
+            if let Some((saved, all_empty)) = removed {
+                saved.backstop.close();
+                if all_empty {
+                    NSApp(mtm).setPresentationOptions(saved.options);
+                }
+            }
+        });
+    }
+
+    /// 控制台在全屏中被关掉时恢复显示选项、收起全部黑底
     pub fn reset(app: &AppHandle) {
         let _ = app.run_on_main_thread(|| {
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
             };
-            if let Some(saved) = SAVED.take() {
-                ACTIVE.store(false, Ordering::Release);
+            let drained = SAVED.with_borrow_mut(|list| {
+                let items: Vec<Saved> = list.drain(..).collect();
+                sync_active_flags(list);
+                items
+            });
+            let mut restore_opts = None;
+            for saved in drained {
+                if restore_opts.is_none() {
+                    restore_opts = Some(saved.options);
+                }
                 saved.backstop.close();
-                NSApp(mtm).setPresentationOptions(saved.options);
+            }
+            if let Some(opts) = restore_opts {
+                NSApp(mtm).setPresentationOptions(opts);
             }
         });
     }
@@ -339,7 +419,7 @@ mod mac {
         frame: NSRect,
         screen: *mut NSScreen,
     ) -> NSRect {
-        if SAVED.with_borrow(|s| s.as_ref().is_some_and(|s| std::ptr::eq(s.window, this))) {
+        if SAVED.with_borrow(|list| list.iter().any(|s| std::ptr::eq(s.window, this))) {
             return frame;
         }
         // SAFETY: 原样交给 NSWindow 的实现

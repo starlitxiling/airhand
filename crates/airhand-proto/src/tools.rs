@@ -66,6 +66,10 @@ pub struct VirtualDisplayReq {
     #[n(4)]
     #[serde(default)]
     pub refresh_hz: u16,
+    /// 会话断开或关闭虚拟屏时是否保留虚拟副屏在热待命池中（避免主屏重新插拔闪烁）
+    #[cbor(n(5), default, skip_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_warm: Option<bool>,
 }
 
 /// 被控端虚拟扩展副屏的当前状态

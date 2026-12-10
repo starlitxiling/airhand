@@ -367,6 +367,15 @@ export interface IpadDisplayStatus {
   endpoints: IpadEndpoint[];
 }
 
+export interface StandbyStatus {
+  secondaryStandby: boolean;
+  borrowActive: boolean;
+  secondaryCurtained: boolean;
+  ipadWarmStandby: boolean;
+  ipadWarmMounted: boolean;
+  guardrailActive: boolean;
+}
+
 /** 系统操作（手机的导航键等），与 airhand_proto::session::SystemAction 对应 */
 export type GamepadSupport = "unsupported" | "noDriver" | "noPermission" | "ready" | "failed";
 
@@ -516,7 +525,16 @@ export type Command =
   /** 开启 / 关闭观看模式（旁观防误触只读锁） */
   | { cmd: "viewOnly"; sid: number; enabled: boolean }
   /** 请求被控端开启、调整或关闭按需虚拟扩展副屏 */
-  | { cmd: "virtualDisplay"; sid: number; enabled: boolean; width?: number; height?: number; hiDpi?: boolean; refreshHz?: number }
+  | {
+      cmd: "virtualDisplay";
+      sid: number;
+      enabled: boolean;
+      width?: number;
+      height?: number;
+      hiDpi?: boolean;
+      refreshHz?: number;
+      keepWarm?: boolean;
+    }
   /** 免亮屏加密终端操作 */
   | {
       cmd: "termOpen";
@@ -665,6 +683,11 @@ export interface Backend {
     extendDisplay: boolean;
   }): Promise<IpadDisplayStatus>;
   ipadDisplayStop?(): Promise<IpadDisplayStatus>;
+  /** 桌面版多屏零黑屏待命（物理副屏息屏待命 + 虚拟副屏热待命 + 鼠标边缘护栏） */
+  standbyStatus?(): Promise<StandbyStatus>;
+  setSecondaryStandby?(enabled: boolean): Promise<StandbyStatus>;
+  setSecondaryBorrowActive?(active: boolean): Promise<StandbyStatus>;
+  setIpadWarmStandby?(enabled: boolean, width?: number, height?: number): Promise<StandbyStatus>;
   /** 桌面版的无边框窗口（标题栏和窗口按钮由界面自己画）；网页版在浏览器里，为 null */
   readonly frame: WindowFrame | null;
 }

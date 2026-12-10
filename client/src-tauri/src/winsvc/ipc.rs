@@ -116,6 +116,13 @@ pub enum ToAgent {
     SetPrivacyWallpaper {
         path: Option<String>,
     },
+    /// 控制台更新多屏待命设置（写进 config.toml，并在被控端热挂载/卸载虚拟副屏）
+    SetDisplayStandby {
+        secondary_standby: Option<bool>,
+        ipad_warm_standby: Option<bool>,
+        width: u32,
+        height: u32,
+    },
 }
 
 async fn send_line<W: AsyncWrite + Unpin>(w: &mut W, msg: &impl Serialize) -> Result<()> {
@@ -345,6 +352,30 @@ async fn handle(msg: ToAgent, agent: &Agent) {
                 Ok(Err(e)) => warn!("can't save the privacy wallpaper: {e:#}"),
                 Err(e) => warn!("can't save the privacy wallpaper: {e}"),
             }
+        }
+        ToAgent::SetDisplayStandby {
+            secondary_standby,
+            ipad_warm_standby,
+            width,
+            height,
+        } => {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(sec) = secondary_standby
+                    && let Err(e) = crate::config::save_secondary_standby(sec)
+                {
+                    warn!("can't save secondary_standby: {e:#}");
+                }
+                if let Some(warm) = ipad_warm_standby {
+                    if let Err(e) = crate::config::save_ipad_warm_standby(warm) {
+                        warn!("can't save ipad_warm_standby: {e:#}");
+                    }
+                    if let Err(e) = crate::host::vdisplay::set_warm_standby(warm, width, height, false)
+                    {
+                        warn!("can't apply Windows warm-standby virtual display: {e}");
+                    }
+                }
+            })
+            .await;
         }
     }
 }

@@ -109,6 +109,10 @@ pub struct Settings {
     pub privacy_wallpaper: Option<String>,
     /// macOS 被控端自动接收文件的目标目录（`auto_receive_dir`）：`None` 表示手动点击托盘接收
     pub auto_receive_dir: Option<String>,
+    /// 物理副屏息屏待命模式（`secondary_standby`）：保持扩展拓扑不拆，闲时黑幕降背光并锁大屏鼠标边缘，借屏时零黑屏秒切
+    pub secondary_standby: bool,
+    /// iPad / 虚拟扩展副屏热待命模式（`ipad_warm_standby`）：后台保持虚拟副屏挂载，闲时锁鼠标边缘，扫码秒连且主屏零闪烁
+    pub ipad_warm_standby: bool,
     /// 服务器分配的控制码和加密过的密钥（`[code]`），用 [`Settings::code`] 解开
     saved_code: Option<(i64, String)>,
 }
@@ -122,6 +126,8 @@ impl Default for Settings {
             language: None,
             privacy_wallpaper: None,
             auto_receive_dir: None,
+            secondary_standby: false,
+            ipad_warm_standby: false,
             saved_code: None,
         }
     }
@@ -250,6 +256,12 @@ fn parse(text: &str) -> Result<Settings> {
         if !trimmed.is_empty() {
             s.auto_receive_dir = Some(trimmed.to_string());
         }
+    }
+    if let Some(v) = doc.get("secondary_standby").and_then(|v| v.as_bool()) {
+        s.secondary_standby = v;
+    }
+    if let Some(v) = doc.get("ipad_warm_standby").and_then(|v| v.as_bool()) {
+        s.ipad_warm_standby = v;
     }
     if let Some(t) = doc.get("code").and_then(|v| v.as_table_like()) {
         let code = t.get("code").and_then(|v| v.as_integer());
@@ -583,6 +595,12 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     {
         put_auto_receive_dir(&mut doc, dir);
     }
+    if old.get("secondary_standby").and_then(Item::as_bool) == Some(true) {
+        put_secondary_standby(&mut doc, true);
+    }
+    if old.get("ipad_warm_standby").and_then(Item::as_bool) == Some(true) {
+        put_ipad_warm_standby(&mut doc, true);
+    }
     if let (Some(from), Some(to)) = (
         old.get("code").and_then(Item::as_table_like),
         doc.get_mut("code").and_then(Item::as_table_like_mut),
@@ -902,6 +920,62 @@ fn auto_receive_dir_note() -> String {
     tr!(
         "# macOS 自动接收远程剪贴板文件的保存目录：在托盘菜单里设置；删掉这一项恢复手动选择保存目录\n",
         "# Folder for automatically receiving remote clipboard files on macOS, set from the tray menu. Delete this line to pick a folder manually\n"
+    )
+}
+
+/// 保存物理副屏息屏待命开关（`false` 时从文件中移除该项，保持默认简洁）
+pub fn save_secondary_standby(enabled: bool) -> Result<()> {
+    edit(|doc| {
+        if enabled {
+            put_secondary_standby(doc, true);
+        } else {
+            doc.remove("secondary_standby");
+        }
+        Ok(())
+    })
+}
+
+fn put_secondary_standby(doc: &mut DocumentMut, enabled: bool) {
+    put_setting(
+        doc,
+        "secondary_standby",
+        toml_edit::value(enabled),
+        secondary_standby_note,
+    );
+}
+
+fn secondary_standby_note() -> String {
+    tr!(
+        "# 副屏息屏待命模式：开启后保持双屏扩展拓扑不拆，闲时为副屏盖黑幕降背光并锁住主屏鼠标边缘，借屏时零黑屏秒切\n",
+        "# Secondary display blank-standby mode: keeps extended topology active, dims/blanks idle secondary screen with a cursor edge barrier for zero-flicker instant switching\n"
+    )
+}
+
+/// 保存 iPad / 虚拟扩展副屏热待命开关（`false` 时从文件中移除该项）
+pub fn save_ipad_warm_standby(enabled: bool) -> Result<()> {
+    edit(|doc| {
+        if enabled {
+            put_ipad_warm_standby(doc, true);
+        } else {
+            doc.remove("ipad_warm_standby");
+        }
+        Ok(())
+    })
+}
+
+fn put_ipad_warm_standby(doc: &mut DocumentMut, enabled: bool) {
+    put_setting(
+        doc,
+        "ipad_warm_standby",
+        toml_edit::value(enabled),
+        ipad_warm_standby_note,
+    );
+}
+
+fn ipad_warm_standby_note() -> String {
+    tr!(
+        "# iPad 无线扩展副屏热待命：后台保持虚拟副屏挂载并在未连接时锁住主屏鼠标边缘，扫码秒连且主屏零闪烁\n",
+        "# iPad virtual display warm-standby: keeps the virtual extended display mounted with an idle cursor barrier for zero-flicker instant QR connection\n"
     )
 }
 

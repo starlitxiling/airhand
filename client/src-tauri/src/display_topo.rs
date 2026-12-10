@@ -158,6 +158,9 @@ pub async fn prepare_secondary_display(app: AppHandle) -> Result<SecondaryDispla
     let Some(target) = target else {
         return Err(Problem::failed("no local monitor detected"));
     };
+    if has_secondary {
+        crate::standby::set_borrow_active(true);
+    }
     let scale = target.scale_factor().max(1.0);
     let pw = target.size().width;
     let ph = target.size().height;
@@ -178,6 +181,11 @@ pub async fn prepare_secondary_display(app: AppHandle) -> Result<SecondaryDispla
 
 #[tauri::command]
 pub async fn restore_secondary_display() -> Result<bool, Problem> {
+    crate::standby::set_borrow_active(false);
+    if crate::standby::is_secondary_standby_enabled() {
+        // 息屏待命模式下保持扩展拓扑不拆，直接回落至纯黑幕布 + 背光关闭 + 鼠标边缘锁（0 黑屏闪烁）
+        return Ok(false);
+    }
     #[cfg(windows)]
     {
         let restored = tauri::async_runtime::spawn_blocking(win_topo::restore_saved)
@@ -191,13 +199,48 @@ pub async fn restore_secondary_display() -> Result<bool, Problem> {
     }
 }
 
-/// 控制台销毁或进程退出时兜底恢复曾自动唤醒的 Windows 副屏拓扑
+/// 控制台窗口关闭（退回托盘后台运行）时结束借屏状态；若开启了副屏息屏待命则保持待命拓扑不闪屏
+pub fn on_console_closed() {
+    crate::standby::set_borrow_active(false);
+    if !crate::standby::is_secondary_standby_enabled() {
+        #[cfg(windows)]
+        {
+            let _ = win_topo::restore_saved();
+        }
+    }
+}
+
+/// 进程真正退出或卸载时彻底恢复背光、撤下黑幕并恢复曾自动唤醒的 Windows 副屏拓扑
 pub fn restore_on_exit() {
+    crate::standby::shutdown_restore();
     #[cfg(windows)]
     {
         let _ = win_topo::restore_saved();
         let _ = win_topo::set_host_internal_only(false);
     }
+}
+
+pub fn wake_secondary_for_standby() -> bool {
+    #[cfg(windows)]
+    {
+        win_topo::ensure_secondary_extended_for_standby()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn restore_if_saved_sync() {
+    #[cfg(windows)]
+    {
+        let _ = win_topo::restore_saved();
+    }
+}
+
+#[cfg(windows)]
+pub fn has_external_primary_and_internal_secondary() -> bool {
+    win_topo::has_external_primary_and_internal_secondary()
 }
 
 /// 被控端（Windows 笔记本）在跨屏键鼠直控期间自动点亮自带内置屏并将桌面切回内置屏，退出或断开时恢复原外接屏拓扑
@@ -234,7 +277,7 @@ pub fn place_popout_on_secondary(
         let h = (f64::from(area.size.height) * 0.86).round() as u32;
         let x = area.position.x + ((area.size.width.saturating_sub(w)) / 2) as i32;
         let y = area.position.y + ((area.size.height.saturating_sub(h)) / 2) as i32;
-        let _ = window.set_fullscreen(false);
+        let _ = crate::fullscreen::set(&window, false);
         let _ = window.set_position(PhysicalPosition::new(x, y));
         let _ = window.set_size(PhysicalSize::new(w, h));
     }
@@ -242,7 +285,7 @@ pub fn place_popout_on_secondary(
     let _ = window.show();
     let _ = window.set_focus();
     if fullscreen {
-        window.set_fullscreen(true).map_err(Problem::failed)?;
+        crate::fullscreen::set(&window, true).map_err(Problem::failed)?;
     }
     Ok(has_secondary)
 }
@@ -444,13 +487,22 @@ mod win_topo {
 
     use tracing::{info, warn};
     use windows::Win32::Devices::Display::{
-        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+        DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_SOURCE_MODE,
+        DISPLAYCONFIG_TARGET_PREFERRED_MODE, DisplayConfigGetDeviceInfo,
         GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
         SDC_ALLOW_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL,
         SDC_TOPOLOGY_INTERNAL, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
     };
     use windows::Win32::Foundation::{POINTL, WIN32_ERROR};
 
+    const PATH_ACTIVE: u32 = 1;
+
+    #[derive(Clone)]
     struct SavedTopology {
         paths: Vec<DISPLAYCONFIG_PATH_INFO>,
         modes: Vec<DISPLAYCONFIG_MODE_INFO>,
@@ -606,6 +658,171 @@ mod win_topo {
         }
     }
 
+    /// 单次原子拓扑扩展：原封不动保留用户当前外接大屏的活跃 `VidPn` 路径、`(0, 0)` 主屏坐标与刷新率时序，
+    /// 直接从 `QDC_ALL_PATHS` 挑选未激活的物理副屏（优先笔记本内置 eDP 面板），查询其原生首选分辨率与时序后
+    /// 一次性放置在当前主桌面右侧并单次 `SetDisplayConfig` 提交，彻底消除主副屏互抢与二次黑屏。
+    fn try_atomic_single_pass_extend(orig_snap: &SavedTopology) -> bool {
+        unsafe {
+            let mut n_paths = 0u32;
+            let mut n_modes = 0u32;
+            if GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut n_paths, &mut n_modes)
+                != WIN32_ERROR(0)
+                || n_paths == 0
+            {
+                return false;
+            }
+            let mut all_paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n_paths as usize];
+            let mut all_modes = vec![DISPLAYCONFIG_MODE_INFO::default(); n_modes as usize];
+            if QueryDisplayConfig(
+                QDC_ALL_PATHS,
+                &mut n_paths,
+                all_paths.as_mut_ptr(),
+                &mut n_modes,
+                all_modes.as_mut_ptr(),
+                None,
+            ) != WIN32_ERROR(0)
+            {
+                return false;
+            }
+            all_paths.truncate(n_paths as usize);
+
+            let active_targets: HashSet<(i32, u32, u32)> = orig_snap
+                .paths
+                .iter()
+                .map(|p| {
+                    (
+                        p.targetInfo.adapterId.HighPart,
+                        p.targetInfo.adapterId.LowPart,
+                        p.targetInfo.id,
+                    )
+                })
+                .collect();
+            let used_sources: HashSet<(i32, u32, u32)> = orig_snap
+                .paths
+                .iter()
+                .map(|p| {
+                    (
+                        p.sourceInfo.adapterId.HighPart,
+                        p.sourceInfo.adapterId.LowPart,
+                        p.sourceInfo.id,
+                    )
+                })
+                .collect();
+
+            let right_edge = orig_snap
+                .modes
+                .iter()
+                .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                .map(|m| {
+                    let sm = m.Anonymous.sourceMode;
+                    sm.position.x + (sm.width as i32).max(640)
+                })
+                .max()
+                .unwrap_or(1920);
+
+            // 在所有未激活但物理已连接的可用目标中，优先选笔记本内置屏（eDP / Internal / LVDS），排除虚拟屏，并选尚未占用的 sourceInfo.id
+            let is_internal_tech = |t| {
+                t == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+                    || t == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+                    || t == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+            };
+
+            let candidate = all_paths
+                .iter()
+                .filter(|p| {
+                    p.targetInfo.targetAvailable.as_bool()
+                        && p.targetInfo.outputTechnology
+                            != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+                        && !active_targets.contains(&(
+                            p.targetInfo.adapterId.HighPart,
+                            p.targetInfo.adapterId.LowPart,
+                            p.targetInfo.id,
+                        ))
+                        && !used_sources.contains(&(
+                            p.sourceInfo.adapterId.HighPart,
+                            p.sourceInfo.adapterId.LowPart,
+                            p.sourceInfo.id,
+                        ))
+                })
+                .max_by_key(|p| u8::from(is_internal_tech(p.targetInfo.outputTechnology)))
+                .copied();
+
+            let Some(mut new_path) = candidate else {
+                return false;
+            };
+
+            // 查询该物理副屏的原生首选分辨率与目标信号时序，避免系统先切低分再二次闪烁
+            let mut pref = DISPLAYCONFIG_TARGET_PREFERRED_MODE {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+                    size: std::mem::size_of::<DISPLAYCONFIG_TARGET_PREFERRED_MODE>() as u32,
+                    adapterId: new_path.targetInfo.adapterId,
+                    id: new_path.targetInfo.id,
+                },
+                ..Default::default()
+            };
+            let got_pref = DisplayConfigGetDeviceInfo(&mut pref.header) == 0
+                && pref.width >= 640
+                && pref.height >= 480;
+            let pref_w = if got_pref { pref.width } else { 1920 };
+            let pref_h = if got_pref { pref.height } else { 1080 };
+
+            let mut paths = orig_snap.paths.clone();
+            let mut modes = orig_snap.modes.clone();
+
+            let src_mode_idx = modes.len() as u32;
+            let mut src_info = DISPLAYCONFIG_MODE_INFO {
+                infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+                id: new_path.sourceInfo.id,
+                adapterId: new_path.sourceInfo.adapterId,
+                ..Default::default()
+            };
+            src_info.Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE {
+                width: pref_w,
+                height: pref_h,
+                pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
+                position: POINTL { x: right_edge, y: 0 },
+            };
+            modes.push(src_info);
+            new_path.sourceInfo.Anonymous.modeInfoIdx = src_mode_idx;
+
+            if got_pref {
+                let tgt_mode_idx = modes.len() as u32;
+                let mut tgt_info = DISPLAYCONFIG_MODE_INFO {
+                    infoType: DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+                    id: new_path.targetInfo.id,
+                    adapterId: new_path.targetInfo.adapterId,
+                    ..Default::default()
+                };
+                tgt_info.Anonymous.targetMode = pref.targetMode;
+                modes.push(tgt_info);
+                new_path.targetInfo.Anonymous.modeInfoIdx = tgt_mode_idx;
+            } else {
+                new_path.targetInfo.Anonymous.modeInfoIdx = u32::MAX;
+            }
+            new_path.flags |= PATH_ACTIVE;
+            paths.push(new_path);
+
+            let rc = SetDisplayConfig(
+                Some(&paths),
+                Some(&modes),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+            );
+            if rc == 0 {
+                info!(
+                    width = pref_w,
+                    height = pref_h,
+                    right_edge,
+                    "woke inactive Windows secondary display in a single atomic SetDisplayConfig pass"
+                );
+                true
+            } else {
+                warn!(rc, "single-pass atomic SetDisplayConfig extend returned non-zero, falling back");
+                false
+            }
+        }
+    }
+
     pub fn wake_secondary_extend() -> bool {
         if count_available_targets() < 2 {
             return false;
@@ -615,21 +832,72 @@ mod win_topo {
         {
             let mut guard = SAVED.lock().unwrap();
             if guard.is_none() {
-                *guard = orig_snap;
+                *guard = orig_snap.clone();
             }
+        }
+        if let Some(ref snap) = orig_snap
+            && try_atomic_single_pass_extend(snap)
+        {
+            return true;
         }
         let rc = unsafe { SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY) };
         if rc == 0 {
             if let Some(key) = orig_primary_key {
                 lock_original_target_as_primary(key);
             }
-            info!("woke inactive Windows secondary display via SDC_TOPOLOGY_EXTEND");
+            info!("woke inactive Windows secondary display via fallback SDC_TOPOLOGY_EXTEND");
             true
         } else {
             warn!(rc, "SetDisplayConfig(SDC_TOPOLOGY_EXTEND) failed");
             SAVED.lock().unwrap().take();
             false
         }
+    }
+
+    pub fn ensure_secondary_extended_for_standby() -> bool {
+        let Some(active) = snapshot_active() else {
+            return false;
+        };
+        if active.paths.len() >= 2 {
+            return false;
+        }
+        wake_secondary_extend()
+    }
+
+    pub fn has_external_primary_and_internal_secondary() -> bool {
+        let Some(active) = snapshot_active() else {
+            return false;
+        };
+        if active.paths.len() < 2 {
+            return false;
+        }
+        let is_internal_tech = |t| {
+            t == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+                || t == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+                || t == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+        };
+        let mut external_primary = false;
+        let mut internal_secondary = false;
+        for p in &active.paths {
+            let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+            let is_origin = active
+                .modes
+                .get(idx)
+                .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                .is_some_and(|m| {
+                    let pos = unsafe { m.Anonymous.sourceMode.position };
+                    pos.x == 0 && pos.y == 0
+                });
+            let internal = is_internal_tech(p.targetInfo.outputTechnology);
+            if is_origin {
+                if !internal {
+                    external_primary = true;
+                }
+            } else if internal {
+                internal_secondary = true;
+            }
+        }
+        external_primary && internal_secondary
     }
 
     pub fn set_host_internal_only(enable: bool) -> bool {

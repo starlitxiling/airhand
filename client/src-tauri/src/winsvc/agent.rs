@@ -63,6 +63,7 @@ pub fn run(args: &[String]) -> i32 {
     config::keep_file();
     let hub = status::new_hub();
     let host = HostService::start(hub.clone());
+    crate::standby::init_agent_warm_standby();
     let agent = super::ipc::Agent {
         cmds: host.commands(),
         autostart: Arc::new(watch::Sender::new(config::settings().autostart)),
@@ -84,8 +85,9 @@ pub fn run(args: &[String]) -> i32 {
     info!("stopping the host");
     // 中止被控端：断开所有会话、关闭到服务器的连接（给 QUIC 一点时间把关闭帧发出去）
     drop(host);
-    // 兜底撤下隐私屏黑幕，避免服务退出时遗留窗口
+    // 兜底撤下隐私屏黑幕与热待命虚拟副屏，避免服务退出时遗留窗口或设备节点
     crate::host::privacy::disable_all_local();
+    crate::host::vdisplay::shutdown_warm_standby();
     std::thread::sleep(Duration::from_millis(300));
     for h in handles {
         unsafe {

@@ -661,6 +661,7 @@ fn v040_tools_virtual_display_term_tunnel_fs_roundtrip_and_lane_routing() {
         height: 1640,
         hi_dpi: true,
         refresh_hz: 60,
+        keep_warm: None,
     });
     assert_eq!(vd_req.lane(), SessionLane::Control);
     let vd_wire = framing::to_vec(&vd_req);
@@ -672,6 +673,22 @@ fn v040_tools_virtual_display_term_tunnel_fs_roundtrip_and_lane_routing() {
             height: 1640,
             hi_dpi: true,
             refresh_hz: 60,
+            keep_warm: None,
+        })
+    ));
+    let vd_warm = ControllerMsg::VirtualDisplay(VirtualDisplayReq {
+        enabled: true,
+        width: 1194,
+        height: 834,
+        hi_dpi: true,
+        refresh_hz: 60,
+        keep_warm: Some(true),
+    });
+    assert!(matches!(
+        framing::decode_known::<ControllerMsg>(&framing::to_vec(&vd_warm)).unwrap(),
+        ControllerMsg::VirtualDisplay(VirtualDisplayReq {
+            keep_warm: Some(true),
+            ..
         })
     ));
 
