@@ -732,9 +732,8 @@ mod win_topo {
         DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE, DISPLAYCONFIG_DEVICE_INFO_HEADER,
         DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
         DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS, DISPLAYCONFIG_PATH_INFO,
-        DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_ROTATION_IDENTITY,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_ROTATION_IDENTITY,
         DISPLAYCONFIG_SCALING_IDENTITY, DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED,
         DISPLAYCONFIG_SOURCE_MODE, DISPLAYCONFIG_TARGET_DEVICE_NAME,
         DISPLAYCONFIG_TARGET_PREFERRED_MODE, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ALL_PATHS,
@@ -897,8 +896,7 @@ mod win_topo {
             };
             let sm = unsafe { m.Anonymous.sourceMode };
             let is_virt = crate::host::vdisplay::is_mtt_vdd_target(p);
-            let is_any_virtual =
-                p.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+            let is_any_virtual = crate::host::vdisplay::is_any_virtual_target(p);
             let is_int = !is_any_virtual && is_internal_tech(p.targetInfo.outputTechnology);
             let is_prim = sm.position.x == 0 && sm.position.y == 0;
             let fallback = if is_virt {
@@ -960,8 +958,7 @@ mod win_topo {
                 .iter()
                 .filter(|p| {
                     p.targetInfo.targetAvailable.as_bool()
-                        && p.targetInfo.outputTechnology
-                            != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+                        && !crate::host::vdisplay::is_any_virtual_target(p)
                         && !active_targets.contains(&target_key(p))
                 })
                 .max_by_key(|p| u8::from(is_internal_tech(p.targetInfo.outputTechnology)))
@@ -1062,7 +1059,7 @@ mod win_topo {
             .paths
             .iter()
             .filter(|p| {
-                p.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+                !crate::host::vdisplay::is_any_virtual_target(p)
                     && (unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize) != primary_src_idx
             })
             .max_by_key(|p| u8::from(is_internal_tech(p.targetInfo.outputTechnology)))
@@ -1253,8 +1250,7 @@ mod win_topo {
             .iter()
             .find(|p| {
                 !before_targets.contains(&target_key(p))
-                    && p.targetInfo.outputTechnology
-                        != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+                    && !crate::host::vdisplay::is_any_virtual_target(p)
             })
             .copied();
         let woken_src_idx = woken_path.map(|p| unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize);
@@ -1414,8 +1410,7 @@ mod win_topo {
                 .iter()
                 .filter(|p| {
                     p.targetInfo.targetAvailable.as_bool()
-                        && p.targetInfo.outputTechnology
-                            != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+                        && !crate::host::vdisplay::is_any_virtual_target(p)
                         && !active_targets.contains(&target_key(p))
                         && !used_sources.contains(&(
                             p.sourceInfo.adapterId.HighPart,
@@ -1551,9 +1546,7 @@ mod win_topo {
         let active_physical = active
             .paths
             .iter()
-            .filter(|p| {
-                p.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
-            })
+            .filter(|p| !crate::host::vdisplay::is_any_virtual_target(p))
             .count();
         if active_physical >= 2 {
             return false;

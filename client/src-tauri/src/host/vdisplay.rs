@@ -33,6 +33,13 @@ pub(crate) fn is_mtt_vdd_target(
     win::is_mtt_vdd_target(p)
 }
 
+#[cfg(windows)]
+pub(crate) fn is_any_virtual_target(
+    p: &windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO,
+) -> bool {
+    win::is_any_virtual_target(p)
+}
+
 pub fn is_supported() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -1484,11 +1491,10 @@ mod win {
         (!trimmed.is_empty()).then_some(trimmed)
     }
 
-    /// 严格识别 Airhand 管理的 MttVDD 虚拟屏目标（排除 GameViewer / 其它第三方常驻虚拟显卡）
+    /// 严格识别 Airhand 管理的 MttVDD 虚拟屏目标（排除 GameViewer / 其它第三方常驻虚拟显卡）。
+    /// 注意：Windows 11 WDDM 3.2 下 MttVDD 的 `outputTechnology` 可能上报为 `HDMI (5)` 而非 `INDIRECT_VIRTUAL (17)`，
+    /// 必须直接通过 `monitorDevicePath` (`MTT1337`) 与友好名 (`VDD by MTT`) 精确判定。
     pub(super) fn is_mtt_vdd_target(p: &DISPLAYCONFIG_PATH_INFO) -> bool {
-        if p.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL {
-            return false;
-        }
         let (friendly, path) = query_target_names(p.targetInfo.adapterId, p.targetInfo.id);
         let path_up = path.to_ascii_uppercase();
         if path_up.contains("MTT1337") || path_up.contains("MTTVDD") || path_up.contains("AIRHAND") {
@@ -1501,9 +1507,16 @@ mod win {
         {
             return false;
         }
-        friendly_low.contains("virtual display")
-            || friendly_low.contains("mttvdd")
-            || friendly_low.contains("idd")
+        if friendly_low.contains("vdd by mtt") || friendly_low.contains("mttvdd") {
+            return true;
+        }
+        p.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+            && (friendly_low.contains("virtual display") || friendly_low.contains("idd"))
+    }
+
+    pub(super) fn is_any_virtual_target(p: &DISPLAYCONFIG_PATH_INFO) -> bool {
+        p.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+            || is_mtt_vdd_target(p)
     }
 
     fn compact_paths_and_modes(
@@ -1540,23 +1553,37 @@ mod win {
         (out_paths, out_modes)
     }
 
-    /// 使用 WDDM CCD `SetDisplayConfig`（纯内存生效，绝不传 `SDC_SAVE_TO_DATABASE`）将 `vdd_key` 强制拆为独立桌面源
-    /// 并按 `placement` 精准摆放到 `(0, 0)` 主大屏指定边与对齐点，彻底根治单外接屏下的“复制屏幕”与开机记忆污染。
+    /// 使用 WDDM CCD `SetDisplayConfig`（纯内存生效，绝不传 `SDC_SAVE_TO_DATABASE`）将 MttVDD 强制拆为独立桌面源
+    /// 并按 `placement` 精准摆放到 `(0, 0)` 主大屏指定边与对齐点。
+    /// 若 Windows 11 已抢先将 MttVDD（甚至休眠笔记本屏）编入跨适配器复制组（共享主屏 `sourceInfo`），
+    /// 自动先剥离复制组释放 MttVDD 原生独立适配器路径，再一次性提交真扩展拓扑。
     fn extend_and_position_vdd_ccd(
-        vdd_key: TargetKey,
+        vdd_key_hint: Option<TargetKey>,
+        allowed_keep_targets: Option<&HashSet<TargetKey>>,
         target_w: u32,
         target_h: u32,
         placement: crate::placement::RelativePlacement,
-    ) -> Option<String> {
+    ) -> Option<(TargetKey, String)> {
         let (active_paths, active_modes) = query_ccd(QDC_ONLY_ACTIVE_PATHS)?;
         let (all_paths, _) = query_ccd(QDC_ALL_PATHS)?;
 
-        // 先剔除 vdd_key 再统计 used_sources，避免 MttVDD 单源 (source_id = 0) 被误判占用
-        let raw_kept: Vec<DISPLAYCONFIG_PATH_INFO> = active_paths
+        // 先剔除 MttVDD 路径；若传入创建前快照 `allowed_keep_targets`，同步剔除被系统误拉入跨卡复制组的额外屏幕（如原本熄灭的笔记本屏）
+        let mut raw_kept: Vec<DISPLAYCONFIG_PATH_INFO> = active_paths
             .iter()
             .copied()
-            .filter(|p| target_key(p) != vdd_key)
+            .filter(|p| {
+                let tk = target_key(p);
+                let is_vdd = Some(tk) == vdd_key_hint || is_mtt_vdd_target(p);
+                !is_vdd && allowed_keep_targets.is_none_or(|allowed| allowed.contains(&tk))
+            })
             .collect();
+        if raw_kept.is_empty() {
+            raw_kept = active_paths
+                .iter()
+                .copied()
+                .filter(|p| Some(target_key(p)) != vdd_key_hint && !is_mtt_vdd_target(p))
+                .collect();
+        }
         if raw_kept.is_empty() {
             return None;
         }
@@ -1626,14 +1653,45 @@ mod win {
             placement,
         );
 
-        let mut vdd_path = all_paths
-            .iter()
-            .copied()
-            .find(|p| {
-                target_key(p) == vdd_key
-                    && p.targetInfo.targetAvailable.as_bool()
-                    && !used_sources.contains(&source_key(p))
-            })?;
+        let pick_free_vdd = |paths: &[DISPLAYCONFIG_PATH_INFO]| -> Option<DISPLAYCONFIG_PATH_INFO> {
+            vdd_key_hint
+                .and_then(|hk| {
+                    paths.iter().copied().find(|p| {
+                        target_key(p) == hk
+                            && p.targetInfo.targetAvailable.as_bool()
+                            && !used_sources.contains(&source_key(p))
+                    })
+                })
+                .or_else(|| {
+                    paths.iter().copied().find(|p| {
+                        p.targetInfo.targetAvailable.as_bool()
+                            && is_mtt_vdd_target(p)
+                            && !used_sources.contains(&source_key(p))
+                    })
+                })
+        };
+
+        let mut vdd_path = match pick_free_vdd(&all_paths) {
+            Some(p) => p,
+            None => {
+                // Windows 11 跨适配器复制组会临时将 MttVDD 虚拟映射到主显卡的已占源上并隐藏独立适配器路径：
+                // 先单次提交 kept_paths 拆掉复制组，等待 220ms 让独立 IddCx 适配器路径重新出现在 QDC_ALL_PATHS 中
+                let break_rc = unsafe {
+                    SetDisplayConfig(
+                        Some(&kept_paths),
+                        Some(&kept_modes),
+                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                    )
+                };
+                if break_rc != 0 {
+                    tracing::warn!(break_rc, "failed to break cross-adapter clone group before extending MttVDD");
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(220));
+                let (refreshed_paths, _) = query_ccd(QDC_ALL_PATHS)?;
+                pick_free_vdd(&refreshed_paths)?
+            }
+        };
 
         let src_mode_idx = kept_modes.len() as u32;
         let mut src_info = DISPLAYCONFIG_MODE_INFO {
@@ -1650,6 +1708,7 @@ mod win {
         };
         kept_modes.push(src_info);
 
+        let actual_key = target_key(&vdd_path);
         vdd_path.sourceInfo.Anonymous.modeInfoIdx = src_mode_idx;
         vdd_path.targetInfo.Anonymous.modeInfoIdx = u32::MAX;
         vdd_path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
@@ -1673,7 +1732,8 @@ mod win {
             tracing::warn!(rc, target_w, target_h, vx, vy, "CCD SetDisplayConfig for MttVDD failed");
             return None;
         }
-        query_source_gdi_name(vdd_path.sourceInfo.adapterId, vdd_path.sourceInfo.id)
+        let gdi_src = query_source_gdi_name(vdd_path.sourceInfo.adapterId, vdd_path.sourceInfo.id)?;
+        Some((actual_key, gdi_src))
     }
 
     pub fn reposition_any_active(placement: crate::placement::RelativePlacement) -> bool {
@@ -1689,7 +1749,8 @@ mod win {
             .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
             .map(|m| unsafe { (m.Anonymous.sourceMode.width, m.Anonymous.sourceMode.height) })
             .unwrap_or((1920, 1344));
-        extend_and_position_vdd_ccd(target_key(vdd_path), cur_w, cur_h, placement).is_some()
+        extend_and_position_vdd_ccd(Some(target_key(vdd_path)), None, cur_w, cur_h, placement)
+            .is_some()
     }
 
     fn match_dxgi_vdd<'a>(
@@ -1774,8 +1835,12 @@ mod win {
             let prev_vdd_path = read_vdd_reg_path().filter(|p| p != &rt_str);
             write_vdd_reg_path(&rt_str)?;
 
-            // 在拉起 SwDevice 前记录 QDC_ALL_PATHS 中的全部已有目标（含第三方闲置虚拟网卡），杜绝误激活 GameViewer 等旧虚拟屏
+            // 在拉起 SwDevice 前记录 QDC_ALL_PATHS 与当前活跃目标，既杜绝误激活第三方虚拟屏，
+            // 又可在 Windows 11 跨卡复制策略误拉起休眠笔记本屏时精准剥离还原
             let before_all_targets: HashSet<TargetKey> = query_ccd(QDC_ALL_PATHS)
+                .map(|(paths, _)| paths.iter().map(target_key).collect())
+                .unwrap_or_default();
+            let before_active_targets: HashSet<TargetKey> = query_ccd(QDC_ONLY_ACTIVE_PATHS)
                 .map(|(paths, _)| paths.iter().map(target_key).collect())
                 .unwrap_or_default();
 
@@ -1897,9 +1962,15 @@ mod win {
                     && need_ccd
                 {
                     last_ccd_try = Some(Instant::now());
-                    if let Some(gdi_src) =
-                        extend_and_position_vdd_ccd(vdd_key, target_w, target_h, placement)
-                    {
+                    let keep_filter = (!before_active_targets.is_empty()).then_some(&before_active_targets);
+                    if let Some((actual_key, gdi_src)) = extend_and_position_vdd_ccd(
+                        Some(vdd_key),
+                        keep_filter,
+                        target_w,
+                        target_h,
+                        placement,
+                    ) {
+                        screen.target_key = Some(actual_key);
                         screen.gdi_source_name = Some(gdi_src);
                         crate::placement::bump_arrangement_generation();
                         crate::standby::refresh_after_topology_change();
@@ -1918,7 +1989,7 @@ mod win {
                         break;
                     }
                 }
-                std::thread::sleep(Duration::from_millis(110));
+                std::thread::sleep(Duration::from_millis(65));
             }
 
             let Some(idx) = found_idx else {
@@ -1945,8 +2016,9 @@ mod win {
                     paths.iter().find(|p| is_mtt_vdd_target(p)).map(target_key)
                 })
             })?;
-            let gdi_src = extend_and_position_vdd_ccd(vdd_key, target_w, target_h, placement)?;
-            self.target_key = Some(vdd_key);
+            let (actual_key, gdi_src) =
+                extend_and_position_vdd_ccd(Some(vdd_key), None, target_w, target_h, placement)?;
+            self.target_key = Some(actual_key);
             self.gdi_source_name = Some(gdi_src.clone());
             crate::placement::bump_arrangement_generation();
             crate::standby::refresh_after_topology_change();

@@ -1463,3 +1463,219 @@ async fn e2e_live_040_cross_machine() {
     svc.command(Command::Disconnect { sid }).unwrap();
     println!("PASS [5/5] 跨屏 KVM 视频启停与观看模式被控端只读安全锁实测通过");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn e2e_live_046_win_vdd_probe() {
+    use airhand_link::ServerState;
+    use airhand_link::controller::{
+        Command, ConnectOptions, ControllerService, Frontend, SessionEvent, SessionUi, UiClosed,
+    };
+    use airhand_proto::tools::VirtualDisplayState;
+
+    let target_code = std::env::var("AIRHAND_E2E_TARGET").unwrap_or_else(|_| "620796".into());
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let real_cfg = dirs::config_dir()
+        .map(|d| d.join("app.airhand.client").join("config.toml"))
+        .unwrap();
+    if real_cfg.is_file() {
+        let tmp_cfg = tmp_dir.path().join("config.toml");
+        std::fs::copy(&real_cfg, &tmp_cfg).unwrap();
+        crate::config::set_test_path(Some(tmp_cfg));
+    }
+    let saved = crate::devices::load()
+        .into_iter()
+        .find(|d| d.code.replace(' ', "") == target_code);
+    let (identity, _) = crate::config::controller_identity();
+    let cfg = crate::config::link();
+
+    let (srv_tx, mut srv_rx) = tokio::sync::watch::channel(ServerState::Connecting);
+    let svc = Arc::new(ControllerService::start(
+        cfg,
+        tokio::runtime::Handle::current(),
+        Arc::new(move |st| {
+            let _ = srv_tx.send_replace(st);
+        }),
+        Arc::new(|_| {}),
+        identity,
+    ));
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !matches!(*srv_rx.borrow_and_update(), ServerState::Connected) {
+        assert!(Instant::now() < deadline, "relay connect timeout");
+        let _ = tokio::time::timeout(Duration::from_secs(1), srv_rx.changed()).await;
+    }
+
+    struct Collector(tokio::sync::mpsc::UnboundedSender<SessionEvent>);
+    impl SessionUi for Collector {
+        fn packet(&self, _: Vec<u8>) -> Result<(), UiClosed> {
+            Ok(())
+        }
+        fn event(&self, event: SessionEvent) -> Result<(), UiClosed> {
+            let _ = self.0.send(event);
+            Ok(())
+        }
+    }
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let info = svc
+        .connect(
+            &target_code,
+            ConnectOptions {
+                resume: saved.as_ref().and_then(|d| d.resume),
+                host_key: saved.as_ref().and_then(|d| d.host_key.clone()),
+                pairing: None,
+                settings: QualitySettings {
+                    codec: Codec::H264,
+                    fps: 30,
+                    ..Default::default()
+                },
+                audio: false,
+                view: Vec::new(),
+            },
+            Arc::new(Collector(ev_tx)),
+            Frontend::Browser,
+        )
+        .await
+        .expect("connect to 620796");
+    let sid = info.sid;
+    println!("CONNECTED: {} ({})", info.host_name, info.host_os);
+
+    let mut cur_displays = Vec::new();
+    let mut got_init_vd = false;
+    let dl = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < dl && (cur_displays.is_empty() || !got_init_vd) {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), ev_rx.recv()).await {
+            match ev {
+                SessionEvent::Hello { version, displays, .. } => {
+                    println!("HELLO: version={version} displays={displays:?}");
+                    cur_displays = displays;
+                }
+                SessionEvent::VirtualDisplay { state, .. } => {
+                    println!("INIT VD: state={state:?}");
+                    got_init_vd = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(cur_displays.len(), 1, "expected single 4K screen before mount");
+
+    // Step 1: Mount 1194x834 at bottom:0.50 -> must be TRUE EXTENDED display at y == 2160, NOT cloned!
+    svc.command(Command::VirtualDisplay {
+        sid,
+        enabled: true,
+        width: 1194,
+        height: 834,
+        hi_dpi: false,
+        refresh_hz: 60,
+        keep_warm: None,
+        placement: Some("bottom:0.50".into()),
+    })
+    .unwrap();
+
+    let mut got_active = false;
+    let dl = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < dl && !got_active {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), ev_rx.recv()).await {
+            match ev {
+                SessionEvent::Displays { displays, .. } => {
+                    println!("DISPLAYS(bottom): {displays:?}");
+                    cur_displays = displays;
+                }
+                SessionEvent::VirtualDisplay {
+                    state,
+                    display_index,
+                    width,
+                    height,
+                    detail,
+                    ..
+                } => {
+                    println!("VD(bottom): state={state:?} idx={display_index:?} {width}x{height} detail={detail:?}");
+                    assert_eq!(state, VirtualDisplayState::Active, "VD mount failed: {detail:?}");
+                    assert!(display_index.is_some());
+                    got_active = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(got_active, "timed out waiting for VD Active");
+    assert_eq!(cur_displays.len(), 2, "must have 2 independent displays (no Clone!): {cur_displays:?}");
+    let prim = cur_displays.iter().find(|d| d.primary).expect("primary");
+    let vdd = cur_displays.iter().find(|d| !d.primary).expect("virtual");
+    assert_eq!((prim.x, prim.y, prim.width, prim.height), (0, 0, 3840, 2160));
+    assert_eq!(vdd.y, 2160, "expected virtual display directly beneath 4K primary: {vdd:?}");
+    assert_eq!(vdd.x, (3840 - vdd.width as i32) / 2, "expected horizontally centered under 4K primary: {vdd:?}");
+    println!("PASS STEP 1: True Extended MttVDD at bottom center ({}, {}) {}x{}", vdd.x, vdd.y, vdd.width, vdd.height);
+
+    // Step 2: Live reposition to left:0.50!
+    svc.command(Command::VirtualDisplay {
+        sid,
+        enabled: true,
+        width: 1194,
+        height: 834,
+        hi_dpi: false,
+        refresh_hz: 60,
+        keep_warm: None,
+        placement: Some("left:0.50".into()),
+    })
+    .unwrap();
+    let dl = Instant::now() + Duration::from_secs(8);
+    let mut moved_left = false;
+    while Instant::now() < dl && !moved_left {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), ev_rx.recv()).await {
+            match ev {
+                SessionEvent::Displays { displays, .. } => {
+                    println!("DISPLAYS(left): {displays:?}");
+                    if let Some(v) = displays.iter().find(|d| !d.primary)
+                        && v.x == -(v.width as i32)
+                        && v.y == (2160 - v.height as i32) / 2
+                    {
+                        println!("PASS STEP 2: Live repositioned to left center ({}, {}) {}x{}", v.x, v.y, v.width, v.height);
+                        moved_left = true;
+                    }
+                }
+                SessionEvent::VirtualDisplay { state, display_index, width, height, detail, .. } => {
+                    println!("VD(left): state={state:?} idx={display_index:?} {width}x{height} detail={detail:?}");
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(moved_left, "live reposition to left:0.50 did not land at expected coordinates");
+
+    // Step 3: Unmount & reset default placement ("right:0.50") so Windows returns to spotless single 4K state
+    svc.command(Command::VirtualDisplay {
+        sid,
+        enabled: false,
+        width: 0,
+        height: 0,
+        hi_dpi: false,
+        refresh_hz: 60,
+        keep_warm: None,
+        placement: Some("right:0.50".into()),
+    })
+    .unwrap();
+    let dl = Instant::now() + Duration::from_secs(8);
+    let mut vd_off = false;
+    let mut back_to_one = false;
+    while Instant::now() < dl && (!vd_off || !back_to_one) {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), ev_rx.recv()).await {
+            match ev {
+                SessionEvent::VirtualDisplay { state, .. } if state == VirtualDisplayState::Off => {
+                    vd_off = true;
+                }
+                SessionEvent::Displays { displays, .. } => {
+                    println!("DISPLAYS(after off): {displays:?}");
+                    if displays.len() == 1 && displays[0].x == 0 && displays[0].y == 0 && displays[0].width == 3840 {
+                        back_to_one = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(vd_off && back_to_one, "failed to cleanly unmount back to single 4K display");
+    println!("PASS STEP 3: Cleanly unmounted back to single 4K (0,0) 3840x2160");
+    svc.command(Command::Disconnect { sid }).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
