@@ -738,6 +738,7 @@ impl Platform for Desktop {
                     match super::vdisplay::acquire_headless(sid, start_max_short) {
                         Ok(l) => {
                             lease = Some(l);
+                            guard.pulse();
                             displays = capture::displays();
                         }
                         Err(e) => {

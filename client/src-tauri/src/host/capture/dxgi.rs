@@ -364,27 +364,29 @@ fn is_primary(desc: &DXGI_OUTPUT_DESC) -> bool {
 }
 
 pub fn displays() -> Result<Vec<DisplayInfo>> {
-    Ok(outputs()?
-        .iter()
-        .enumerate()
-        .map(|(i, o)| {
-            let r = o.desc.DesktopCoordinates;
-            let raw = String::from_utf16_lossy(&o.desc.DeviceName);
-            let name = raw
-                .trim_end_matches('\0')
-                .trim_start_matches(r"\\.\")
-                .to_string();
-            DisplayInfo {
-                index: i as u8,
-                name,
-                x: r.left,
-                y: r.top,
-                width: (r.right - r.left) as u32,
-                height: (r.bottom - r.top) as u32,
-                primary: is_primary(&o.desc),
-            }
-        })
-        .collect())
+    crate::host::desktop::on_input_desktop(|| {
+        Ok(outputs()?
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let r = o.desc.DesktopCoordinates;
+                let raw = String::from_utf16_lossy(&o.desc.DeviceName);
+                let name = raw
+                    .trim_end_matches('\0')
+                    .trim_start_matches(r"\\.\")
+                    .to_string();
+                DisplayInfo {
+                    index: i as u8,
+                    name,
+                    x: r.left,
+                    y: r.top,
+                    width: (r.right - r.left) as u32,
+                    height: (r.bottom - r.top) as u32,
+                    primary: is_primary(&o.desc),
+                }
+            })
+            .collect())
+    })
 }
 
 const DESKTOP_FORMATS: [DXGI_FORMAT; 2] =

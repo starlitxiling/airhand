@@ -33,6 +33,60 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 thread_local! {
     /// 本线程切换过去的桌面（切到下一个桌面之后才能关闭它）
     static ATTACHED: Cell<Option<HDESK>> = const { Cell::new(None) };
+    /// 防止 `on_input_desktop` 内部嵌套调用同一工作线程造成自死锁
+    static IN_DESKTOP_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+type DesktopJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// 专用输入桌面执行线程（Windows 服务态下随时自动切到当前活跃输入桌面——含锁屏 Winlogon / UAC 安全桌面），
+/// 供 `SetDisplayConfig` / `QueryDisplayConfig` / `DXGI` 虚拟屏挂载与拓扑切换在锁屏态下零 `ERROR_ACCESS_DENIED` 执行，
+/// 同时不污染 Tokio 阻塞线程池、不泄漏 `HDESK` 句柄。
+static DESKTOP_WORKER: LazyLock<Option<mpsc::Sender<DesktopJob>>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel::<DesktopJob>();
+    match std::thread::Builder::new()
+        .name("airhand-win-desktop-ops".into())
+        .spawn(move || {
+            IN_DESKTOP_WORKER.with(|c| c.set(true));
+            while let Ok(job) = rx.recv() {
+                follow();
+                job();
+            }
+            IN_DESKTOP_WORKER.with(|c| c.set(false));
+        }) {
+        Ok(_) => Some(tx),
+        Err(e) => {
+            warn!("failed to spawn Windows input-desktop worker thread: {e}");
+            None
+        }
+    }
+});
+
+/// 在当前活跃输入桌面（含锁屏 `Winlogon`）上同步执行闭包 `f` 并返回结果（支持嵌套重入，绝不死锁）。
+pub fn on_input_desktop<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    if IN_DESKTOP_WORKER.with(Cell::get) {
+        follow();
+        return f();
+    }
+    let Some(tx) = DESKTOP_WORKER.as_ref() else {
+        return f();
+    };
+    let (res_tx, res_rx) = mpsc::sync_channel::<T>(1);
+    let job: DesktopJob = Box::new(move || {
+        let out = f();
+        let _ = res_tx.send(out);
+    });
+    match tx.send(job) {
+        Ok(()) => res_rx
+            .recv()
+            .expect("Windows input-desktop worker exited unexpectedly"),
+        Err(mpsc::SendError(job)) => {
+            job();
+            res_rx
+                .recv()
+                .expect("inline input-desktop job did not produce a result")
+        }
+    }
 }
 
 fn name(desk: HDESK) -> Option<String> {

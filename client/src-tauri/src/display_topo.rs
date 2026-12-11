@@ -407,7 +407,7 @@ pub fn has_external_primary_and_internal_secondary() -> bool {
 pub fn set_host_internal_only(enable: bool) -> bool {
     #[cfg(windows)]
     {
-        win_topo::set_host_internal_only(enable)
+        crate::host::desktop::on_input_desktop(move || win_topo::set_host_internal_only(enable))
     }
     #[cfg(not(windows))]
     {

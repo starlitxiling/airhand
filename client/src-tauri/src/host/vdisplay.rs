@@ -1069,22 +1069,40 @@ mod macos {
                 }
             })?;
 
-            // 等待 WindowServer 将新虚拟屏登记进 CGGetActiveDisplayList
-            let deadline = Instant::now() + Duration::from_millis(1800);
+            // 合盖锁屏 DarkWake 下挂载 CGVirtualDisplay 后立即推送一次用户活动声明，促使 WindowServer 将虚拟屏激活并渲染锁屏界面
+            crate::host::macos::pulse_user_activity_once();
+
+            // 等待 WindowServer 将新虚拟屏登记进 CGGetActiveDisplayList（锁屏/DarkWake 唤醒放宽至 3 秒并适时补推）
+            let started = Instant::now();
+            let deadline = started + Duration::from_millis(3000);
             let mut appeared = false;
+            let mut repulsed = 0u8;
             while Instant::now() < deadline {
                 let list = crate::host::macos::displays();
                 if list.iter().any(|d| d.id == display_id) {
                     appeared = true;
                     break;
                 }
+                let elapsed = started.elapsed();
+                if (repulsed == 0 && elapsed >= Duration::from_millis(600))
+                    || (repulsed == 1 && elapsed >= Duration::from_millis(1500))
+                {
+                    repulsed += 1;
+                    crate::host::macos::pulse_user_activity_once();
+                }
                 std::thread::sleep(Duration::from_millis(45));
             }
             if appeared {
-                let placement = crate::placement::ipad_placement();
-                if position_virtual_display(display_id, placement) {
-                    crate::placement::bump_arrangement_generation();
-                    crate::standby::refresh_after_topology_change();
+                let list = crate::host::macos::displays();
+                if list.len() > 1 {
+                    let placement = crate::placement::ipad_placement();
+                    if position_virtual_display(display_id, placement) {
+                        crate::placement::bump_arrangement_generation();
+                        crate::standby::refresh_after_topology_change();
+                    }
+                } else {
+                    // 唯一无头主屏就绪后补推一次活动声明，确保 loginwindow 立即开始输出首帧
+                    crate::host::macos::pulse_user_activity_once();
                 }
             }
             // 移位到左侧/上方会改变 displays() 的从左到右排序下标，必须在定位后重新查询序号
@@ -1664,15 +1682,19 @@ mod win {
     }
 
     pub(super) fn has_active_physical_display() -> bool {
-        query_ccd(QDC_ONLY_ACTIVE_PATHS)
-            .is_some_and(|(paths, _)| paths.iter().any(|p| !is_any_virtual_target(p)))
+        crate::host::desktop::on_input_desktop(|| {
+            query_ccd(QDC_ONLY_ACTIVE_PATHS)
+                .is_some_and(|(paths, _)| paths.iter().any(|p| !is_any_virtual_target(p)))
+        })
     }
 
     pub(super) fn has_any_physical_target() -> bool {
-        query_ccd(QDC_ALL_PATHS).is_some_and(|(paths, _)| {
-            paths
-                .iter()
-                .any(|p| p.targetInfo.targetAvailable.as_bool() && !is_any_virtual_target(p))
+        crate::host::desktop::on_input_desktop(|| {
+            query_ccd(QDC_ALL_PATHS).is_some_and(|(paths, _)| {
+                paths
+                    .iter()
+                    .any(|p| p.targetInfo.targetAvailable.as_bool() && !is_any_virtual_target(p))
+            })
         })
     }
 
@@ -1787,9 +1809,16 @@ mod win {
         target_h: u32,
         placement: crate::placement::RelativePlacement,
         allow_headless_primary: bool,
+        last_err: &mut Option<String>,
     ) -> Option<(TargetKey, String)> {
-        let (active_paths, active_modes) = query_ccd(QDC_ONLY_ACTIVE_PATHS)?;
-        let (all_paths, _) = query_ccd(QDC_ALL_PATHS)?;
+        let Some((active_paths, active_modes)) = query_ccd(QDC_ONLY_ACTIVE_PATHS) else {
+            *last_err = Some("query_ccd(ACTIVE) failed".into());
+            return None;
+        };
+        let Some((all_paths, _)) = query_ccd(QDC_ALL_PATHS) else {
+            *last_err = Some("query_ccd(ALL) failed".into());
+            return None;
+        };
 
         // M2：在无头兜底模式下（HEADLESS_VD 本身也是一块 MttVDD 主屏），当普通扩展副屏挂载（allow_headless_primary == false）
         // 且有明确 `vdd_key_hint` 时，仅剥离本次正在定位的新副屏目标（或非无头主屏的 MttVDD），
@@ -1917,6 +1946,7 @@ mod win {
             Some(p) => p,
             None => {
                 if kept_paths.is_empty() {
+                    *last_err = Some("no available MttVDD path for headless mount".into());
                     return None;
                 }
                 // Windows 11 跨适配器复制组会临时将 MttVDD 虚拟映射到主显卡的已占源上并隐藏独立适配器路径：
@@ -1930,11 +1960,18 @@ mod win {
                 };
                 if break_rc != 0 {
                     tracing::warn!(break_rc, "failed to break cross-adapter clone group before extending MttVDD");
+                    *last_err = Some(format!("break_clone SetDisplayConfig rc={break_rc}"));
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(220));
                 let (refreshed_paths, _) = query_ccd(QDC_ALL_PATHS)?;
-                pick_free_vdd(&refreshed_paths)?
+                match pick_free_vdd(&refreshed_paths) {
+                    Some(p) => p,
+                    None => {
+                        *last_err = Some("no free MttVDD path after breaking clone group".into());
+                        return None;
+                    }
+                }
             }
         };
 
@@ -1975,6 +2012,7 @@ mod win {
         };
         if rc != 0 {
             tracing::warn!(rc, target_w, target_h, vx, vy, "CCD SetDisplayConfig for MttVDD failed");
+            *last_err = Some(format!("SetDisplayConfig({target_w}x{target_h}) rc={rc}"));
             return None;
         }
         let gdi_src = query_source_gdi_name(vdd_path.sourceInfo.adapterId, vdd_path.sourceInfo.id)?;
@@ -1982,42 +2020,46 @@ mod win {
     }
 
     pub fn reposition_any_active(placement: crate::placement::RelativePlacement) -> bool {
-        let Some((active_paths, active_modes)) = query_ccd(QDC_ONLY_ACTIVE_PATHS) else {
-            return false;
-        };
-        let headless_tk = super::headless_target_key();
-        // M2：跳过 (0,0) 主屏与 HEADLESS_VD 无头主屏，仅重排独立的 iPad / 扩展虚拟副屏（与 macOS `!d.primary` 一致）
-        let Some(vdd_path) = active_paths.iter().find(|p| {
-            if !is_mtt_vdd_target(p) || headless_tk == Some(target_key(p)) {
+        crate::host::desktop::on_input_desktop(move || {
+            let Some((active_paths, active_modes)) = query_ccd(QDC_ONLY_ACTIVE_PATHS) else {
                 return false;
-            }
-            let src_idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
-            let is_origin = active_modes
+            };
+            let headless_tk = super::headless_target_key();
+            // M2：跳过 (0,0) 主屏与 HEADLESS_VD 无头主屏，仅重排独立的 iPad / 扩展虚拟副屏（与 macOS `!d.primary` 一致）
+            let Some(vdd_path) = active_paths.iter().find(|p| {
+                if !is_mtt_vdd_target(p) || headless_tk == Some(target_key(p)) {
+                    return false;
+                }
+                let src_idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+                let is_origin = active_modes
+                    .get(src_idx)
+                    .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                    .is_some_and(|m| {
+                        let pos = unsafe { m.Anonymous.sourceMode.position };
+                        pos.x == 0 && pos.y == 0
+                    });
+                !is_origin
+            }) else {
+                return false;
+            };
+            let src_idx = unsafe { vdd_path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+            let (cur_w, cur_h) = active_modes
                 .get(src_idx)
                 .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
-                .is_some_and(|m| {
-                    let pos = unsafe { m.Anonymous.sourceMode.position };
-                    pos.x == 0 && pos.y == 0
-                });
-            !is_origin
-        }) else {
-            return false;
-        };
-        let src_idx = unsafe { vdd_path.sourceInfo.Anonymous.modeInfoIdx } as usize;
-        let (cur_w, cur_h) = active_modes
-            .get(src_idx)
-            .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
-            .map(|m| unsafe { (m.Anonymous.sourceMode.width, m.Anonymous.sourceMode.height) })
-            .unwrap_or((1920, 1344));
-        extend_and_position_vdd_ccd(
-            Some(target_key(vdd_path)),
-            None,
-            cur_w,
-            cur_h,
-            placement,
-            false,
-        )
-        .is_some()
+                .map(|m| unsafe { (m.Anonymous.sourceMode.width, m.Anonymous.sourceMode.height) })
+                .unwrap_or((1920, 1344));
+            let mut last_err = None;
+            extend_and_position_vdd_ccd(
+                Some(target_key(vdd_path)),
+                None,
+                cur_w,
+                cur_h,
+                placement,
+                false,
+                &mut last_err,
+            )
+            .is_some()
+        })
     }
 
     fn is_vdd_source_independent(active_paths: &[DISPLAYCONFIG_PATH_INFO], vdd_path: &DISPLAYCONFIG_PATH_INFO) -> bool {
@@ -2129,6 +2171,19 @@ mod win {
             req: &VirtualDisplayReq,
             allow_headless_primary: bool,
         ) -> Result<(Self, Option<u8>), String> {
+            let req = req.clone();
+            // 全部 CCD 查询、SetDisplayConfig 与 DXGI 探测均在当前活跃输入桌面（含锁屏 Winlogon）专用线程执行，
+            // 解决合盖冷启动 / 锁屏态下 SetDisplayConfig 返回 ERROR_ACCESS_DENIED (5) 的问题。
+            crate::host::desktop::on_input_desktop(move || {
+                Self::create_on_input_desktop(session_id, &req, allow_headless_primary)
+            })
+        }
+
+        fn create_on_input_desktop(
+            session_id: u64,
+            req: &VirtualDisplayReq,
+            allow_headless_primary: bool,
+        ) -> Result<(Self, Option<u8>), String> {
             ensure_driver_staged()?;
             let (target_w, target_h, hz) = compute_target_mode(req, allow_headless_primary);
             let rt_dir = runtime_vdd_dir();
@@ -2236,11 +2291,14 @@ mod win {
             let placement = crate::placement::ipad_placement();
             let poll_deadline = Instant::now() + Duration::from_millis(5500);
             let mut last_ccd_try: Option<Instant> = None;
+            let mut last_ccd_err: Option<String> = None;
             let mut found_idx = None;
             let mut actual_w = target_w;
             let mut actual_h = target_h;
 
             while Instant::now() < poll_deadline {
+                // 每次轮询刷新一次输入桌面附着，防止挂载期间发生锁屏/解锁切换
+                crate::host::desktop::follow();
                 if screen.target_key.is_none()
                     && let Some((all_paths, _)) = query_ccd(QDC_ALL_PATHS)
                     && let Some(p) = all_paths
@@ -2273,6 +2331,7 @@ mod win {
                         target_h,
                         placement,
                         allow_headless_primary,
+                        &mut last_ccd_err,
                     ) {
                         screen.target_key = Some(actual_key);
                         screen.gdi_source_name = Some(gdi_src);
@@ -2300,10 +2359,12 @@ mod win {
             }
 
             let Some(idx) = found_idx else {
-                return Err(
-                    "Windows virtual display did not appear as an independent extended monitor"
-                        .into(),
-                );
+                let diag = last_ccd_err
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "Windows virtual display did not appear as an independent extended monitor{diag}"
+                ));
             };
             screen.width = actual_w;
             screen.height = actual_h;
@@ -2314,45 +2375,56 @@ mod win {
         }
 
         pub fn current_display_index(&self) -> Option<u8> {
-            let dxgi = crate::host::capture::displays();
-            match_dxgi_vdd(&dxgi, self.gdi_source_name.as_deref(), self.target_key, false)
-                .map(|(idx, _)| idx)
+            let gdi = self.gdi_source_name.clone();
+            let tk = self.target_key;
+            crate::host::desktop::on_input_desktop(move || {
+                let dxgi = crate::host::capture::displays();
+                match_dxgi_vdd(&dxgi, gdi.as_deref(), tk, false).map(|(idx, _)| idx)
+            })
         }
 
         pub fn reuse_or_apply_mode(&mut self, req: &VirtualDisplayReq) -> Option<u8> {
-            let (target_w, target_h, _hz) = compute_target_mode(req, false);
-            let placement = crate::placement::ipad_placement();
-            let headless_tk = super::headless_target_key();
-            let vdd_key = self.target_key.or_else(|| {
-                query_ccd(QDC_ONLY_ACTIVE_PATHS).and_then(|(paths, _)| {
-                    paths
-                        .iter()
-                        .find(|p| is_mtt_vdd_target(p) && headless_tk != Some(target_key(p)))
-                        .map(target_key)
-                })
+            let req = req.clone();
+            let prev_key = self.target_key;
+            let res = crate::host::desktop::on_input_desktop(move || {
+                let (target_w, target_h, _hz) = compute_target_mode(&req, false);
+                let placement = crate::placement::ipad_placement();
+                let headless_tk = super::headless_target_key();
+                let vdd_key = prev_key.or_else(|| {
+                    query_ccd(QDC_ONLY_ACTIVE_PATHS).and_then(|(paths, _)| {
+                        paths
+                            .iter()
+                            .find(|p| is_mtt_vdd_target(p) && headless_tk != Some(target_key(p)))
+                            .map(target_key)
+                    })
+                })?;
+                let mut last_err = None;
+                let (actual_key, gdi_src) = extend_and_position_vdd_ccd(
+                    Some(vdd_key),
+                    None,
+                    target_w,
+                    target_h,
+                    placement,
+                    false,
+                    &mut last_err,
+                )?;
+                crate::placement::bump_arrangement_generation();
+                crate::standby::refresh_after_topology_change();
+                std::thread::sleep(Duration::from_millis(120));
+                // 核对 DXGI 实际生效宽高是否与请求模式一致（SDC_ALLOW_CHANGES 下缺失的自定义比例会静默回退旧模式，
+                // 此时返回 None 触发重新生成 vdd_settings.xml 并重建一次即可 100% 匹配 iPad 比例）
+                let dxgi = crate::host::capture::displays();
+                let (idx, d) = match_dxgi_vdd(&dxgi, Some(&gdi_src), Some(actual_key), false)?;
+                if d.width != target_w || d.height != target_h {
+                    return None;
+                }
+                Some((actual_key, gdi_src, idx, d.width, d.height))
             })?;
-            let (actual_key, gdi_src) = extend_and_position_vdd_ccd(
-                Some(vdd_key),
-                None,
-                target_w,
-                target_h,
-                placement,
-                false,
-            )?;
+            let (actual_key, gdi_src, idx, w, h) = res;
             self.target_key = Some(actual_key);
-            self.gdi_source_name = Some(gdi_src.clone());
-            crate::placement::bump_arrangement_generation();
-            crate::standby::refresh_after_topology_change();
-            std::thread::sleep(Duration::from_millis(120));
-            // 核对 DXGI 实际生效宽高是否与请求模式一致（SDC_ALLOW_CHANGES 下缺失的自定义比例会静默回退旧模式，
-            // 此时返回 None 触发重新生成 vdd_settings.xml 并重建一次即可 100% 匹配 iPad 比例）
-            let dxgi = crate::host::capture::displays();
-            let (idx, d) = match_dxgi_vdd(&dxgi, Some(&gdi_src), self.target_key, false)?;
-            if d.width != target_w || d.height != target_h {
-                return None;
-            }
-            self.width = d.width;
-            self.height = d.height;
+            self.gdi_source_name = Some(gdi_src);
+            self.width = w;
+            self.height = h;
             crate::display_topo::trigger_align_virtual_display_dpi();
             Some(idx)
         }

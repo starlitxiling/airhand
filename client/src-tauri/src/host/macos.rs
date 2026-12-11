@@ -23,6 +23,11 @@ unsafe extern "C" {
     fn CGRequestScreenCaptureAccess() -> bool;
     fn CGPreflightPostEventAccess() -> bool;
     fn CGSessionCopyCurrentDictionary() -> *const c_void;
+    fn CGGetOnlineDisplayList(
+        max_displays: u32,
+        online_displays: *mut CGDirectDisplayID,
+        display_count: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -61,7 +66,35 @@ const IOPM_RETURN_SUCCESS: i32 = 0;
 const IOPM_ASSERTION_LEVEL_ON: u32 = 255;
 const IOPM_USER_ACTIVE_LOCAL: u32 = 0;
 const WAKE_DISPLAY_TIMEOUT: Duration = Duration::from_secs(3);
+const WAKE_HEADLESS_TIMEOUT: Duration = Duration::from_millis(450);
 const WAKE_DISPLAY_POLL: Duration = Duration::from_millis(50);
+
+/// 检测当前是否存在任何在线（含息屏休眠中）的物理或虚拟显示器，用于合盖拔线无外接屏时快速退出唤醒等待。
+pub fn has_any_online_display() -> bool {
+    let mut count = 0u32;
+    let mut ids = [0 as CGDirectDisplayID; 16];
+    let rc = unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    rc == 0 && count > 0
+}
+
+/// 独立触发一次用户活动唤醒声明并立即释放句柄，用于合盖锁屏 DarkWake 下挂载 `CGVirtualDisplay` 后促使 WindowServer 立即渲染锁屏画面。
+pub fn pulse_user_activity_once() {
+    let _synth = crate::host::automation::idle::begin_synthetic();
+    let reason = CFString::from_static_str("Airhand virtual display wake");
+    let mut id = 0u32;
+    let kr = unsafe {
+        IOPMAssertionDeclareUserActivity(
+            CFRetained::as_ptr(&reason).as_ptr().cast(),
+            IOPM_USER_ACTIVE_LOCAL,
+            &mut id,
+        )
+    };
+    if kr == IOPM_RETURN_SUCCESS && id != 0 {
+        let _ = unsafe { IOPMAssertionRelease(id) };
+    } else if kr != IOPM_RETURN_SUCCESS {
+        tracing::debug!(kr, "pulse_user_activity_once failed");
+    }
+}
 
 /// 远控会话期间的显示器唤醒与防息屏断言：建立会话时唤醒已息屏的显示器，并在会话结束（Drop）时自动释放。
 pub struct DisplayWakeGuard {
@@ -161,15 +194,24 @@ impl Drop for DisplayWakeGuard {
     }
 }
 
-/// 唤醒后等待显示器变为活跃状态：如果本来就亮着立即返回，否则最多轮询 3 秒等待 WindowServer 点亮显示器。
+/// 唤醒后等待显示器变为活跃状态：
+/// * 已有活跃显示器立即返回；
+/// * 若存在在线但尚未亮起的物理显示器（息屏/外接屏唤醒），最多等 3 秒并在 500ms/1500ms 补推唤醒；
+/// * 若当前没有任何在线显示器（例如 MacBook 合盖拔线），450ms 快速退出让会话立即挂载合盖无头虚拟主屏。
 pub fn wait_for_displays(guard: &mut DisplayWakeGuard) -> Vec<DisplayInfo> {
     let list = display_infos();
     if !list.is_empty() {
         return list;
     }
+    let has_online = has_any_online_display();
+    let timeout = if has_online {
+        WAKE_DISPLAY_TIMEOUT
+    } else {
+        WAKE_HEADLESS_TIMEOUT
+    };
     let started = Instant::now();
     let mut repulsed = 0u8;
-    while started.elapsed() < WAKE_DISPLAY_TIMEOUT {
+    while started.elapsed() < timeout {
         std::thread::sleep(WAKE_DISPLAY_POLL);
         let list = display_infos();
         if !list.is_empty() {
@@ -181,8 +223,9 @@ pub fn wait_for_displays(guard: &mut DisplayWakeGuard) -> Vec<DisplayInfo> {
             return list;
         }
         let elapsed = started.elapsed();
-        if (repulsed == 0 && elapsed >= Duration::from_millis(500))
-            || (repulsed == 1 && elapsed >= Duration::from_millis(1500))
+        if has_online
+            && ((repulsed == 0 && elapsed >= Duration::from_millis(500))
+                || (repulsed == 1 && elapsed >= Duration::from_millis(1500)))
         {
             repulsed += 1;
             guard.pulse();
