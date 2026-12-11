@@ -825,7 +825,7 @@ async fn set_ipad_placement(
     let service_mode = state.service_mode;
     #[cfg(windows)]
     if service_mode {
-        if let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host {
+        let sent = if let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host {
             link.send(winsvc::ipc::ToAgent::SetDisplayStandby {
                 secondary_standby: None,
                 borrow_active: None,
@@ -835,6 +835,11 @@ async fn set_ipad_placement(
                 width: 0,
                 height: 0,
             });
+            true
+        } else {
+            false
+        };
+        if sent {
             // 等待 --agent 经命名管道执行 CCD 移位后再读最新拓扑坐标，避免返回移位前旧坐标
             tokio::time::sleep(Duration::from_millis(140)).await;
         }
