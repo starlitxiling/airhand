@@ -514,11 +514,11 @@ async fn perform_unlock(
         );
     }
 
-    // 1. Lift Windows Spotlight / macOS lock curtain cleanly
-    send_key_tap(svc, sid, "Escape").await?;
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    send_key_tap(svc, sid, "Space").await?;
-    tokio::time::sleep(Duration::from_millis(650)).await;
+    // 1. Lift Windows Spotlight curtain / gently wake macOS lock screen without sleeping display
+    for &(key, wait_ms) in crate::unlock::wake_curtain_steps(platform) {
+        send_key_tap(svc, sid, key).await?;
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    }
 
     // 2. Re-check status: curtain lift alone may unlock passwordless screens, and verify CapsLock
     let st1 = mgr.query_system_status(sess).await?;
@@ -560,15 +560,19 @@ async fn perform_unlock(
         }
     }
 
-    // 5. Windows Hello PIN auto-submits on the final digit without Enter! Check before pressing Enter
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let st2 = mgr.query_system_status(sess).await?;
-    if !st2.locked {
-        return Ok(json!({
-            "status": "unlocked",
-            "method": "pin_auto_submit",
-            "system_status": st2,
-        }));
+    // 5. Windows Hello PIN auto-submits on the final digit without Enter; macOS always submits with Enter
+    if platform == Platform::Windows {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let st2 = mgr.query_system_status(sess).await?;
+        if !st2.locked {
+            return Ok(json!({
+                "status": "unlocked",
+                "method": "pin_auto_submit",
+                "system_status": st2,
+            }));
+        }
+    } else {
+        tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
     // 6. Submit password with Enter and poll up to 10s

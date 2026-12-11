@@ -205,7 +205,7 @@ html.os-linux:not(.maximized) .app:not(.immersive)::after {
 /* 标签是浮在标题栏上的玻璃胶囊：当前标签亮一些、有描边和高光 */
 .tab {
   position: relative;
-  flex: 0 1 216px;
+  flex: 0 1 260px;
   min-width: 46px;
   height: 30px;
   display: flex;

@@ -187,6 +187,16 @@ pub(crate) fn android_swipe_up_points(steps: usize) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// 桌面锁屏唤醒前导键序：
+/// * Windows：`Escape` + `Space` 抬起 Spotlight 锁屏幕布；
+/// * macOS：`Escape` 在锁屏页会直接熄屏并丢失 `loginwindow` 密码框焦点，改用无害修饰键 `ShiftLeft` 唤醒屏幕/屏保且绝不熄屏、不输入字符。
+pub(crate) fn wake_curtain_steps(platform: Platform) -> &'static [(&'static str, u64)] {
+    match platform {
+        Platform::Mac => &[("ShiftLeft", 300)],
+        _ => &[("Escape", 150), ("Space", 650)],
+    }
+}
+
 /// 桌面控制台解锁 Windows / macOS 锁屏（与 MCP 解锁逻辑完全一致并共享熔断策略）
 pub async fn perform_desktop_unlock(
     svc: &ControllerService,
@@ -222,11 +232,11 @@ pub async fn perform_desktop_unlock(
         bail!("unlock_latched: previous unlock attempt failed; update saved password before retrying");
     }
 
-    // 1. Lift Windows Spotlight / macOS lock curtain cleanly
-    send_key_tap(svc, sid, "Escape").await?;
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    send_key_tap(svc, sid, "Space").await?;
-    tokio::time::sleep(Duration::from_millis(650)).await;
+    // 1. Lift Windows Spotlight curtain / gently wake macOS lock screen without sleeping display
+    for &(key, wait_ms) in wake_curtain_steps(platform) {
+        send_key_tap(svc, sid, key).await?;
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    }
 
     // 2. Re-check status (passwordless unlock, UAC switch, CapsLock state)
     ensure_can_inject(svc, sid)?;
@@ -274,19 +284,23 @@ pub async fn perform_desktop_unlock(
         }
     }
 
-    // 5. Windows Hello PIN auto-submits without Enter; check before pressing Enter
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    ensure_can_inject(svc, sid)?;
-    let st2 = svc
-        .query_system_status(sid, Duration::from_secs(5))
-        .await
-        .map_err(|e| anyhow!("failed to verify unlock status: {e}"))?;
-    if !st2.locked {
-        return Ok(json!({
-            "status": "unlocked",
-            "method": "pin_auto_submit",
-            "systemStatus": st2,
-        }));
+    // 5. Windows Hello PIN auto-submits without Enter; macOS always submits with Enter
+    if platform == Platform::Windows {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        ensure_can_inject(svc, sid)?;
+        let st2 = svc
+            .query_system_status(sid, Duration::from_secs(5))
+            .await
+            .map_err(|e| anyhow!("failed to verify unlock status: {e}"))?;
+        if !st2.locked {
+            return Ok(json!({
+                "status": "unlocked",
+                "method": "pin_auto_submit",
+                "systemStatus": st2,
+            }));
+        }
+    } else {
+        tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
     // 6. Submit password with Enter and poll up to 10s
@@ -408,5 +422,18 @@ mod tests {
         for w in pts.windows(2) {
             assert!(w[1].1 < w[0].1);
         }
+    }
+
+    #[test]
+    fn macos_wake_curtain_never_sends_escape_or_space() {
+        let mac_steps = wake_curtain_steps(Platform::Mac);
+        assert!(!mac_steps.is_empty());
+        assert!(mac_steps.iter().all(|(k, _)| *k != "Escape" && *k != "Space"));
+        assert_eq!(mac_steps[0].0, "ShiftLeft");
+
+        let win_steps = wake_curtain_steps(Platform::Windows);
+        assert_eq!(win_steps.len(), 2);
+        assert_eq!(win_steps[0].0, "Escape");
+        assert_eq!(win_steps[1].0, "Space");
     }
 }

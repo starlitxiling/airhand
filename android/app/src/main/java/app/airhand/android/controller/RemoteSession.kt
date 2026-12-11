@@ -1175,13 +1175,19 @@ class RemoteSession(
                         return@launch
                     }
 
-                    // 1. 抬起 Windows Spotlight / macOS 锁屏幕布
-                    if (closed || viewOnly) return@launch
-                    input(listOf(Input.key("Escape", true), Input.key("Escape", false)))
-                    delay(150L)
-                    if (closed || viewOnly) return@launch
-                    input(listOf(Input.key("Space", true), Input.key("Space", false)))
-                    delay(650L)
+                    // 1. 抬起 Windows Spotlight 幕布；macOS 锁屏按 Escape 会直接熄屏丢焦点，改发无害 ShiftLeft 唤醒
+                    if (os == OsKind.MAC) {
+                        if (closed || viewOnly) return@launch
+                        input(listOf(Input.key("ShiftLeft", true), Input.key("ShiftLeft", false)))
+                        delay(300L)
+                    } else {
+                        if (closed || viewOnly) return@launch
+                        input(listOf(Input.key("Escape", true), Input.key("Escape", false)))
+                        delay(150L)
+                        if (closed || viewOnly) return@launch
+                        input(listOf(Input.key("Space", true), Input.key("Space", false)))
+                        delay(650L)
+                    }
 
                     // 2. 复查锁屏状态与 CapsLock
                     val st1 = querySystemStatusOnce(5000L) ?: return@launch
@@ -1216,10 +1222,14 @@ class RemoteSession(
                         delay(70L)
                     }
 
-                    // 5. 检查 Windows Hello PIN 是否已自动提交解锁
-                    delay(450L)
-                    val st2 = querySystemStatusOnce(5000L)
-                    if (st2 != null && !st2.locked) return@launch
+                    // 5. 检查 Windows Hello PIN 是否已自动提交解锁（macOS 始终需要回车）
+                    if (os == OsKind.WINDOWS) {
+                        delay(450L)
+                        val st2 = querySystemStatusOnce(5000L)
+                        if (st2 != null && !st2.locked) return@launch
+                    } else {
+                        delay(120L)
+                    }
 
                     // 6. 发送回车并轮询最长 10 秒验证是否解锁（断线或超时绝不误触发 1 次熔断）
                     if (closed || viewOnly || sid < 0 || _phase.value != Phase.Live) return@launch
