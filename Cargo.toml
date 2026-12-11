@@ -6,7 +6,7 @@ resolver = "3"
 members = ["crates/airhand-proto", "crates/airhand-link", "server"]
 
 [workspace.package]
-version = "0.4.9"
+version = "0.4.10"
 edition = "2024"
 license = "MIT"
 

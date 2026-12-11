@@ -168,6 +168,7 @@ export function rememberSession(s: RemoteSession) {
     ...(s.autoPrivacyPreference !== undefined ? { autoPrivacy: s.autoPrivacyPreference } : {}),
     ...(s.lockOnDisconnectPreference !== undefined ? { lockOnDisconnect: s.lockOnDisconnectPreference } : {}),
     ...(s.muteHostAudioPreference !== undefined ? { muteHostAudio: s.muteHostAudioPreference } : {}),
+    ...(s.autoUnlockPreference !== undefined ? { autoUnlock: s.autoUnlockPreference } : {}),
   };
   setDevices(devices.remember(store.get().devices, seen, Date.now()));
 }
@@ -192,10 +193,14 @@ function rememberInputSettings(s: RemoteSession) {
       ...(s.invertScrollPreference !== undefined ? { invertScroll: s.invertScrollPreference } : {}),
       ...(s.autoPrivacyPreference !== undefined ? { autoPrivacy: s.autoPrivacyPreference } : {}),
       ...(s.lockOnDisconnectPreference !== undefined ? { lockOnDisconnect: s.lockOnDisconnectPreference } : {}),
-    ...(s.muteHostAudioPreference !== undefined ? { muteHostAudio: s.muteHostAudioPreference } : {}),
+      ...(s.muteHostAudioPreference !== undefined ? { muteHostAudio: s.muteHostAudioPreference } : {}),
+      ...(s.autoUnlockPreference !== undefined ? { autoUnlock: s.autoUnlockPreference } : {}),
     }),
   );
 }
+
+export const setDeviceAutoUnlock = (code: string, autoUnlock: boolean) =>
+  setDevices(devices.patchDevice(store.get().devices, code, { autoUnlock }));
 
 export const renameDevice = (code: string, name: string) =>
   setDevices(devices.renameDevice(store.get().devices, code, name));

@@ -562,4 +562,34 @@
     <string name="tv_scale_fit">完整显示</string>
     <string name="tv_scale_fill">铺满（裁掉边缘）</string>
     <string name="tv_scale_stretch">拉伸全屏</string>
+
+    <!-- 加密锁屏自动解锁 -->
+    <string name="unlock_locked_banner">对方已锁屏</string>
+    <string name="unlock_sas_required">需要 Ctrl+Alt+Del 登录</string>
+    <string name="unlock_send_cad">发送 Ctrl+Alt+Del</string>
+    <string name="unlock_fill_now">一键解锁</string>
+    <string name="unlock_filling">正在解锁…</string>
+    <string name="unlock_save_short">保存锁屏密码</string>
+    <string name="unlock_manage">管理</string>
+    <string name="unlock_update">更新密码</string>
+    <string name="unlock_latched_msg">上次解锁未通过，已熔断保护，请更新密码后重试</string>
+    <string name="unlock_menu_title">锁屏加密密码</string>
+    <string name="unlock_menu_saved">AndroidKeyStore 硬件加密 · 支持一键/自动解锁</string>
+    <string name="unlock_menu_unset">本地硬件加密保存，绝不存明文</string>
+    <string name="unlock_dialog_title">锁屏加密密码 · %1$s</string>
+    <string name="unlock_security_note">使用本机硬件隔离的 AndroidKeyStore（AES-256-GCM）加密存储，绝不存明文、绝不回显、绝不上传服务器。</string>
+    <string name="unlock_saved_badge">本机已加密保存该电脑的锁屏密码</string>
+    <string name="unlock_input_label">新的解锁密码 / PIN</string>
+    <string name="unlock_input_placeholder">输入系统密码或 Windows Hello PIN</string>
+    <string name="unlock_save_failed">加密保存失败，请重试</string>
+    <string name="unlock_auto_label">连上锁屏电脑时自动解锁</string>
+    <string name="unlock_auto_hint">仅初始连入锁屏态触发，1 次失败即自动熔断防锁号</string>
+    <string name="unlock_save">加密保存</string>
+    <string name="unlock_delete">清除密码</string>
+    <string name="unlock_saved_toast">已加密保存锁屏密码</string>
+    <string name="unlock_deleted_toast">已清除已存锁屏密码</string>
+    <string name="unlock_err_timeout">验证锁屏状态超时，请重试</string>
+    <string name="unlock_err_uac">对方正在显示 UAC 提权框，已拒绝自动填充密码</string>
+    <string name="unlock_err_no_secret">尚未保存该设备的解锁密码</string>
+    <string name="unlock_err_failed">自动解锁失败，请重试</string>
 </resources>

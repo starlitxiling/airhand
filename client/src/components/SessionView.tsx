@@ -32,6 +32,7 @@ import {
   IconEyeOff,
   IconFit,
   IconGamepad,
+  IconKey,
   IconKeyboard,
   IconLock,
   IconMic,
@@ -39,6 +40,7 @@ import {
   IconMonitor,
   IconMoon,
   IconMouse,
+  IconPhone,
   IconPointer,
   IconPopIn,
   IconPopOut,
@@ -53,11 +55,13 @@ import {
 } from "./Icons";
 import { FileManagerModal } from "./FileManagerModal";
 import { MoreToolsMenu, type ToolDialogKind } from "./MoreToolsMenu";
+import { PhoneControlDeck } from "./PhoneControlDeck";
 import { Popover } from "./Popover";
 import { PortForwardModal } from "./PortForwardModal";
 import { QualityPanel, fmtKbps } from "./QualityPanel";
 import { EdgeKvmStage, ScreenModeModal } from "./ScreenModeModal";
 import { TerminalModal } from "./TerminalModal";
+import { UnlockSecretModal } from "./UnlockSecretModal";
 
 /** 把会话的 canvas 挂到当前位置（同一时刻只会挂在一个地方） */
 export function CanvasHost({
@@ -862,61 +866,62 @@ export function SessionView({ s }: { s: RemoteSession }) {
             {menu === "quality" && <QualityPanel s={s} onClose={closeMenu} />}
           </div>
 
-          <div className="menu-anchor">
-            <button className={`tb-btn icon ${menu === "keys" ? "on" : ""}`} title={t("session.shortcuts")} onClick={() => toggleMenu("keys")}>
-              <IconKeyboard size={17} />
+          {s.hostPlatform !== "android" && (
+            <div className="menu-anchor">
+              <button className={`tb-btn icon ${menu === "keys" ? "on" : ""}`} title={t("session.shortcuts")} onClick={() => toggleMenu("keys")}>
+                <IconKeyboard size={17} />
+              </button>
+              {menu === "keys" && (
+                <Dropdown onClose={closeMenu}>
+                  {combosFor(s.hostPlatform, s.hostOs).map((c) => (
+                    <button
+                      key={c.label}
+                      className="dd-item"
+                      onClick={() => {
+                        s.sendCombo(c.keys);
+                        closeMenu();
+                        s.focus();
+                      }}
+                    >
+                      {t(c.label)}
+                    </button>
+                  ))}
+                  {s.canSwapCtrlCommand && (
+                    <>
+                      <div className="dd-sep" />
+                      <label className="dd-item toggle">
+                        <span>{t("session.swapCtrlCommand")}</span>
+                        <input
+                          type="checkbox"
+                          className="switch"
+                          checked={s.swapCtrlCommand}
+                          onChange={(e) => {
+                            s.setSwapCtrlCommand(e.target.checked);
+                            closeMenu();
+                            s.focus();
+                          }}
+                        />
+                      </label>
+                    </>
+                  )}
+                </Dropdown>
+              )}
+            </div>
+          )}
+          {s.hostPlatform === "android" && api.kind === "desktop" && (
+            <button
+              className={`tb-btn ${s.isPhonePopped ? "on" : ""}`}
+              title={t("phone.pipTitle")}
+              disabled={!live}
+              onClick={() => {
+                if (s.isPhonePopped) s.dockPhone();
+                else s.popOutPhone();
+              }}
+            >
+              <IconPhone size={16} />
+              <span>{t("phone.pip")}</span>
             </button>
-            {menu === "keys" && (
-              <Dropdown onClose={closeMenu}>
-                {s.hostActions.length > 0
-                  ? // 手机：系统操作（返回、主页……），对方列出了哪些就显示哪些
-                    s.hostActions.map((a) => (
-                      <button
-                        key={a}
-                        className="dd-item"
-                        onClick={() => {
-                          s.sendSystem(a);
-                          closeMenu();
-                          s.focus();
-                        }}
-                      >
-                        {t(`action.${a}` as const)}
-                      </button>
-                    ))
-                  : combosFor(s.hostPlatform, s.hostOs).map((c) => (
-                      <button
-                        key={c.label}
-                        className="dd-item"
-                        onClick={() => {
-                          s.sendCombo(c.keys);
-                          closeMenu();
-                          s.focus();
-                        }}
-                      >
-                        {t(c.label)}
-                      </button>
-                    ))}
-                {s.canSwapCtrlCommand && (
-                  <>
-                    <div className="dd-sep" />
-                    <label className="dd-item toggle">
-                      <span>{t("session.swapCtrlCommand")}</span>
-                      <input
-                        type="checkbox"
-                        className="switch"
-                        checked={s.swapCtrlCommand}
-                        onChange={(e) => {
-                          s.setSwapCtrlCommand(e.target.checked);
-                          closeMenu();
-                          s.focus();
-                        }}
-                      />
-                    </label>
-                  </>
-                )}
-              </Dropdown>
-            )}
-          </div>
+          )}
 
           <div className="menu-anchor">
             <button
@@ -1245,15 +1250,143 @@ export function SessionView({ s }: { s: RemoteSession }) {
           if (files && s.offerFiles(files)) setToast(t("session.filesOffered"));
         }}
       >
-        <CanvasHost
-          s={s}
-          interactive={s.state === "live" && !s.viewOnly && toolDialog === null && !s.kvmMode}
-          hostRef={canvasHostRef}
-          overlays={tileOverlays}
-          onScreensPointerMove={onScreensPointerMove}
-          onScreensPointerLeave={onScreensPointerLeave}
-        />
+        {(() => {
+          const stageOverlayNode = (
+            <div className={`stage-overlay ${stageReady ? "revealed" : ""}`} aria-hidden={stageReady}>
+              {s.state === "closed" ? (
+                <div className="overlay-card">
+                  <IconWarn size={28} />
+                  <div className="overlay-title">{s.retries > 0 ? t("session.reconnectFailed") : t("session.lost")}</div>
+                  <div className="muted">{s.closedReason ? problemText(s.closedReason) : t("session.ended")}</div>
+                  {needsPairing && (
+                    <input
+                      className="pairing-input"
+                      value={pairing}
+                      inputMode="numeric"
+                      autoComplete="off"
+                      placeholder="000 000"
+                      aria-label={t("connect.pairing")}
+                      autoFocus
+                      onChange={(e) => setPairing(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && pairing.length === 6) s.pairWith(pairing);
+                      }}
+                    />
+                  )}
+                  <div className="overlay-actions">
+                    {needsPairing ? (
+                      <button className="primary-btn small" disabled={pairing.length !== 6} onClick={() => s.pairWith(pairing)}>
+                        <IconRefresh size={16} />
+                        {t("session.pairAndReconnect")}
+                      </button>
+                    ) : (
+                      <>
+                        <button className="primary-btn small" onClick={() => s.reconnect()}>
+                          <IconRefresh size={16} />
+                          {t("session.reconnect")}
+                        </button>
+                        {(api.sendWol || api.wakeRelay) && deviceMac && (
+                          <button className="ghost-btn" disabled={waking} onClick={() => void wakeRemote()}>
+                            <IconBolt size={15} />
+                            {t("wol.wake")}
+                          </button>
+                        )}
+                      </>
+                    )}
+                    <button className="ghost-btn" onClick={() => closeTab(s.id)}>
+                      {t("session.close")}
+                    </button>
+                  </div>
+                </div>
+              ) : s.state === "waiting" ? (
+                <div className="overlay-card">
+                  <span className="spinner large" />
+                  <div className="overlay-title">{t("session.waiting")}</div>
+                  <div className="muted small">{t("session.waitingHint")}</div>
+                  <div className="overlay-actions">
+                    {(api.sendWol || api.wakeRelay) && deviceMac && (
+                      <button className="primary-btn small" disabled={waking} onClick={() => void wakeRemote()}>
+                        <IconBolt size={15} />
+                        {t("wol.wake")}
+                      </button>
+                    )}
+                    <button className="ghost-btn" onClick={() => closeTab(s.id)}>
+                      {t("session.close")}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="overlay-card">
+                  <span className="spinner large" />
+                  <div className="overlay-title">
+                    {s.state === "reconnecting"
+                      ? t("session.reconnecting")
+                      : live
+                        ? t("session.preparing")
+                        : t("session.connecting")}
+                  </div>
+                  {s.closedReason && <div className="muted small">{problemText(s.closedReason)}</div>}
+                  {s.retries > 0 && <div className="muted small">{t("session.attempt", { n: s.retries })}</div>}
+                </div>
+              )}
+            </div>
+          );
+          const scopeOverlayToPhone = s.hostPlatform === "android" && !s.isPhonePopped && live;
+          return (
+            <>
+              {s.hostPlatform === "android" && !s.isPhonePopped ? (
+                <PhoneControlDeck
+                  s={s}
+                  live={live}
+                  onOpenPinModal={() => setToolDialog("unlockSecret")}
+                  onToast={setToast}
+                  screenOverlay={scopeOverlayToPhone ? stageOverlayNode : undefined}
+                >
+                  <CanvasHost
+                    s={s}
+                    interactive={s.state === "live" && !s.viewOnly && toolDialog === null && !s.kvmMode}
+                    hostRef={canvasHostRef}
+                    overlays={tileOverlays}
+                    onScreensPointerMove={onScreensPointerMove}
+                    onScreensPointerLeave={onScreensPointerLeave}
+                  />
+                </PhoneControlDeck>
+              ) : (
+                <CanvasHost
+                  s={s}
+                  interactive={s.state === "live" && !s.viewOnly && toolDialog === null && !s.kvmMode}
+                  hostRef={canvasHostRef}
+                  overlays={tileOverlays}
+                  onScreensPointerMove={onScreensPointerMove}
+                  onScreensPointerLeave={onScreensPointerLeave}
+                />
+              )}
+              {!scopeOverlayToPhone && stageOverlayNode}
+            </>
+          );
+        })()}
         {live && s.kvmMode && <EdgeKvmStage s={s} />}
+        {live && s.isPhonePopped && (
+          <div className="borrow-stage-card">
+            <IconPhone size={28} />
+            <div className="overlay-title">{t("phone.pipActive")}</div>
+            <div className="overlay-actions">
+              <button
+                className="ghost-btn small"
+                onClick={() => {
+                  const first = s.popoutWindows[0];
+                  if (first) s.focusPopout(first.display);
+                }}
+              >
+                {t("phone.pipFocus")}
+              </button>
+              <button className="primary-btn small" onClick={() => s.dockPhone()}>
+                <IconPopIn size={15} />
+                {t("phone.pipDock")}
+              </button>
+            </div>
+          </div>
+        )}
         {live && s.isBorrowingSecondary && s.popoutWindows.length >= s.displays.length && (
           <div className="borrow-stage-card">
             <IconDualScreen size={28} />
@@ -1284,6 +1417,64 @@ export function SessionView({ s }: { s: RemoteSession }) {
             </button>
           </div>
         )}
+        {!s.viewOnly &&
+          live &&
+          api.unlockSecretHas &&
+          (s.hostPlatform === "windows" || s.hostPlatform === "mac") &&
+          s.systemStatus?.locked &&
+          !s.systemStatus.uacPrompt && (
+            <div className={`lock-capsule ${s.unlockLatched || s.unlockError ? "warn" : ""}`} role="status">
+              <IconLock size={15} />
+              {s.systemStatus.sasRequired ? (
+                <>
+                  <span>{t("unlock.sasRequired")}</span>
+                  <button
+                    className="primary-btn small"
+                    onClick={() => s.sendCombo(["ControlLeft", "AltLeft", "Delete"])}
+                  >
+                    {t("unlock.sendCad")}
+                  </button>
+                </>
+              ) : s.hasUnlockSecret ? (
+                <>
+                  <span>{t("unlock.lockedTitle")}</span>
+                  <button
+                    className="primary-btn small"
+                    disabled={s.unlockBusy || s.unlockLatched}
+                    onClick={() => void s.triggerUnlock()}
+                  >
+                    {s.unlockBusy ? <span className="spinner tiny" /> : <IconKey size={13} />}
+                    {t(s.unlockBusy ? "unlock.filling" : "unlock.fillNow")}
+                  </button>
+                  <label className="lock-capsule-toggle">
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      checked={s.autoUnlock}
+                      onChange={(e) => s.setAutoUnlock(e.target.checked)}
+                    />
+                    <span>{t("unlock.autoToggle")}</span>
+                  </label>
+                  <button className="ghost-btn small" onClick={() => setToolDialog("unlockSecret")}>
+                    {t(s.unlockLatched ? "unlock.update" : "unlock.manage")}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span>{t("unlock.lockedTitle")}</span>
+                  <button className="primary-btn small" onClick={() => setToolDialog("unlockSecret")}>
+                    <IconKey size={13} />
+                    {t("unlock.saveHint")}
+                  </button>
+                </>
+              )}
+              {(s.unlockLatched || s.unlockError) && (
+                <div className="lock-capsule-err">
+                  {s.unlockLatched ? t("unlock.latched") : s.unlockError}
+                </div>
+              )}
+            </div>
+          )}
         {softKbOpen && !s.viewOnly && (
           <form
             className="soft-kb-bar"
@@ -1329,85 +1520,6 @@ export function SessionView({ s }: { s: RemoteSession }) {
         )}
         {edgeHint && <div className={`edge-switch-hint ${edgeHint}`} />}
         {dropping && <div className="drop-hint">{t("session.dropFiles")}</div>}
-
-        <div className={`stage-overlay ${stageReady ? "revealed" : ""}`} aria-hidden={stageReady}>
-          {s.state === "closed" ? (
-            <div className="overlay-card">
-              <IconWarn size={28} />
-              <div className="overlay-title">{s.retries > 0 ? t("session.reconnectFailed") : t("session.lost")}</div>
-              <div className="muted">{s.closedReason ? problemText(s.closedReason) : t("session.ended")}</div>
-              {needsPairing && (
-                <input
-                  className="pairing-input"
-                  value={pairing}
-                  inputMode="numeric"
-                  autoComplete="off"
-                  placeholder="000 000"
-                  aria-label={t("connect.pairing")}
-                  autoFocus
-                  onChange={(e) => setPairing(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && pairing.length === 6) s.pairWith(pairing);
-                  }}
-                />
-              )}
-              <div className="overlay-actions">
-                {needsPairing ? (
-                  <button className="primary-btn small" disabled={pairing.length !== 6} onClick={() => s.pairWith(pairing)}>
-                    <IconRefresh size={16} />
-                    {t("session.pairAndReconnect")}
-                  </button>
-                ) : (
-                  <>
-                    <button className="primary-btn small" onClick={() => s.reconnect()}>
-                      <IconRefresh size={16} />
-                      {t("session.reconnect")}
-                    </button>
-                    {(api.sendWol || api.wakeRelay) && deviceMac && (
-                      <button className="ghost-btn" disabled={waking} onClick={() => void wakeRemote()}>
-                        <IconBolt size={15} />
-                        {t("wol.wake")}
-                      </button>
-                    )}
-                  </>
-                )}
-                <button className="ghost-btn" onClick={() => closeTab(s.id)}>
-                  {t("session.close")}
-                </button>
-              </div>
-            </div>
-          ) : s.state === "waiting" ? (
-            <div className="overlay-card">
-              <span className="spinner large" />
-              <div className="overlay-title">{t("session.waiting")}</div>
-              <div className="muted small">{t("session.waitingHint")}</div>
-              <div className="overlay-actions">
-                {(api.sendWol || api.wakeRelay) && deviceMac && (
-                  <button className="primary-btn small" disabled={waking} onClick={() => void wakeRemote()}>
-                    <IconBolt size={15} />
-                    {t("wol.wake")}
-                  </button>
-                )}
-                <button className="ghost-btn" onClick={() => closeTab(s.id)}>
-                  {t("session.close")}
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="overlay-card">
-              <span className="spinner large" />
-              <div className="overlay-title">
-                {s.state === "reconnecting"
-                  ? t("session.reconnecting")
-                  : live
-                    ? t("session.preparing")
-                    : t("session.connecting")}
-              </div>
-              {s.closedReason && <div className="muted small">{problemText(s.closedReason)}</div>}
-              {s.retries > 0 && <div className="muted small">{t("session.attempt", { n: s.retries })}</div>}
-            </div>
-          )}
-        </div>
 
         {s.notice && (
           <div className="notice" onClick={() => s.dismissNotice()}>
@@ -1475,6 +1587,34 @@ export function SessionView({ s }: { s: RemoteSession }) {
       {toolDialog === "terminal" && <TerminalModal s={s} onClose={() => { setToolDialog(null); s.focus(); }} />}
       {toolDialog === "portForward" && <PortForwardModal s={s} onClose={() => { setToolDialog(null); s.focus(); }} />}
       {toolDialog === "screenMode" && <ScreenModeModal s={s} onClose={() => { setToolDialog(null); s.focus(); }} />}
+      {toolDialog === "unlockSecret" && api.unlockSecretHas && (
+        <UnlockSecretModal
+          code={s.code}
+          hostTitle={title}
+          isAndroid={s.hostPlatform === "android"}
+          hasSecret={s.hasUnlockSecret}
+          autoUnlock={s.autoUnlock}
+          onToggleAutoUnlock={s.hostPlatform === "android" ? undefined : (on) => s.setAutoUnlock(on)}
+          onSaved={() => {
+            s.hasUnlockSecret = true;
+            s.unlockLatched = false;
+            s.unlockError = null;
+            void s.refreshUnlockSecretState();
+            setToast(t("unlock.savedToast"));
+          }}
+          onDeleted={() => {
+            s.hasUnlockSecret = false;
+            s.unlockLatched = false;
+            s.unlockError = null;
+            void s.refreshUnlockSecretState();
+            setToast(t("unlock.deletedToast"));
+          }}
+          onClose={() => {
+            setToolDialog(null);
+            s.focus();
+          }}
+        />
+      )}
     </div>
   );
 }

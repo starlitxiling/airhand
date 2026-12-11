@@ -240,6 +240,8 @@ data class SavedDevice(
     val lockOnDisconnect: Boolean = false,
     /** 远控时是否静音被控端外放声音 */
     val muteHostAudio: Boolean = false,
+    /** 连上锁屏电脑时是否自动使用本机加密凭据解锁 */
+    val autoUnlock: Boolean = false,
 ) {
     fun title(): String = alias?.takeIf { it.isNotBlank() } ?: hostName.takeIf { it.isNotBlank() } ?: ""
 
@@ -255,6 +257,7 @@ data class SavedDevice(
         .put("autoPrivacy", autoPrivacy)
         .put("lockOnDisconnect", lockOnDisconnect)
         .put("muteHostAudio", muteHostAudio)
+        .put("autoUnlock", autoUnlock)
 
     companion object {
         fun parse(o: JSONObject) = SavedDevice(
@@ -269,6 +272,7 @@ data class SavedDevice(
             autoPrivacy = o.optBoolean("autoPrivacy", false),
             lockOnDisconnect = o.optBoolean("lockOnDisconnect", false),
             muteHostAudio = o.optBoolean("muteHostAudio", false),
+            autoUnlock = o.optBoolean("autoUnlock", false),
         )
     }
 }
@@ -346,6 +350,12 @@ class DeviceStore(context: Context) {
     @Synchronized
     fun setMuteHostAudio(code: String, enabled: Boolean) {
         set(_flow.value.map { if (it.code == code) it.copy(muteHostAudio = enabled) else it })
+    }
+
+    /** 记住这台设备的“连上锁屏电脑时自动解锁”偏好 */
+    @Synchronized
+    fun setAutoUnlock(code: String, enabled: Boolean) {
+        set(_flow.value.map { if (it.code == code) it.copy(autoUnlock = enabled) else it })
     }
 
     @Synchronized

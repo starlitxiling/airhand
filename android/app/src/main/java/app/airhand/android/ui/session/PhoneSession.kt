@@ -53,6 +53,7 @@ import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.KeyboardCommandKey
 import androidx.compose.material.icons.outlined.KeyboardHide
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.LinkOff
 import androidx.compose.material.icons.outlined.Monitor
 import androidx.compose.material.icons.outlined.Mouse
@@ -130,6 +131,7 @@ import app.airhand.android.data.SavedShortcut
 import app.airhand.android.data.ShortcutDefaults
 import app.airhand.android.data.TouchMode
 import app.airhand.android.ui.ConfirmDialog
+import app.airhand.android.ui.UnlockSecretDialog
 import app.airhand.android.ui.Messages
 import app.airhand.android.ui.OsAvatar
 import app.airhand.android.ui.phone.presetDesc
@@ -201,7 +203,14 @@ fun PhoneSession(
     LaunchedEffect(keyboardOpen.value) { if (!keyboardOpen.value) shortcutsOpen = false }
     var page by remember { mutableStateOf(Page.MAIN) }
     var confirmExit by remember { mutableStateOf(false) }
+    var unlockDialogOpen by remember { mutableStateOf(false) }
     var dismissed by remember { mutableStateOf(setOf<String>()) }
+    val sysStatus by session.systemStatus.collectAsState()
+    val hasUnlockSecret by session.hasUnlockSecret.collectAsState()
+    val autoUnlock by session.autoUnlock.collectAsState()
+    val unlockBusy by session.unlockBusy.collectAsState()
+    val unlockLatched by session.unlockLatched.collectAsState()
+    val unlockError by session.unlockError.collectAsState()
     val gm = gestureMode(mode, os, touch)
     val tipKey = gm.name.lowercase()
     val showTips = phase == RemoteSession.Phase.Live && video != null && tipKey !in settings.tipsSeen
@@ -304,9 +313,23 @@ fun PhoneSession(
                 Modifier
                     .align(Alignment.TopCenter)
                     .windowInsetsPadding(WindowInsets.safeDrawing)
-                    .padding(top = 8.dp, start = 56.dp, end = 56.dp),
+                    .padding(top = 8.dp, start = 16.dp, end = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
+                val st = sysStatus
+                if (live && !covered && !session.viewOnly && (os == OsKind.WINDOWS || os == OsKind.MAC) && st != null && st.locked && !st.uacPrompt) {
+                    LockScreenUnlockPill(
+                        sasRequired = st.sasRequired,
+                        hasSecret = hasUnlockSecret,
+                        busy = unlockBusy,
+                        latched = unlockLatched,
+                        error = unlockError,
+                        onSendCad = { session.sendCtrlAltDel() },
+                        onUnlock = { session.unlockWithSavedSecret() },
+                        onManage = { unlockDialogOpen = true },
+                    )
+                }
                 messages.forEach { (key, text) ->
                     NoticePill(text) { dismissed = dismissed + key }
                 }
@@ -408,6 +431,10 @@ fun PhoneSession(
                             keyboardOpen.value = true
                         },
                         onPage = { page = it },
+                        onManageUnlock = {
+                            menu = false
+                            unlockDialogOpen = true
+                        },
                         onClose = { menu = false },
                         onDisconnect = {
                             menu = false
@@ -458,6 +485,18 @@ fun PhoneSession(
                 }
             }
         }
+    }
+
+    if (unlockDialogOpen) {
+        UnlockSecretDialog(
+            hostTitle = name.ifBlank { session.code },
+            hasSecret = hasUnlockSecret,
+            autoUnlock = autoUnlock,
+            onToggleAutoUnlock = { session.setAutoUnlock(it) },
+            onSave = { chars -> session.saveUnlockSecret(chars) },
+            onDelete = { session.deleteUnlockSecret() },
+            onDismiss = { unlockDialogOpen = false },
+        )
     }
 
     if (confirmExit) {
@@ -551,6 +590,7 @@ private fun MainMenu(
     onRotate: () -> Unit,
     onKeyboard: () -> Unit,
     onPage: (Page) -> Unit,
+    onManageUnlock: () -> Unit,
     onClose: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
@@ -564,6 +604,7 @@ private fun MainMenu(
     val privacyDetail by session.privacyDetail.collectAsState()
     val autoPrivacy by session.autoPrivacy.collectAsState()
     val lockOnDisconnect by session.lockOnDisconnect.collectAsState()
+    val hasUnlockSecret by session.hasUnlockSecret.collectAsState()
     val hostMuteState by session.hostMuteState.collectAsState()
     val hostMuteDetail by session.hostMuteDetail.collectAsState()
     val hostOs by session.hostOs.collectAsState()
@@ -742,6 +783,109 @@ private fun MainMenu(
                 checked = lockOnDisconnect,
                 onCheckedChange = { session.setLockOnDisconnect(it) },
             )
+            if (os == OsKind.WINDOWS || os == OsKind.MAC) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onManageUnlock)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Outlined.Key, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.unlock_menu_title), style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            stringResource(if (hasUnlockSecret) R.string.unlock_menu_saved else R.string.unlock_menu_unset),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LockScreenUnlockPill(
+    sasRequired: Boolean,
+    hasSecret: Boolean,
+    busy: Boolean,
+    latched: Boolean,
+    error: String?,
+    onSendCad: () -> Unit,
+    onUnlock: () -> Unit,
+    onManage: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = Color(0xE8121622),
+        border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            if (latched || error != null) Color(0x99F5B84A) else Color(0x807C95FF),
+        ),
+    ) {
+        Column(
+            Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(Icons.Outlined.Lock, null, Modifier.size(16.dp), tint = Color(0xFF9FB5FF))
+                Text(
+                    stringResource(if (sasRequired) R.string.unlock_sas_required else R.string.unlock_locked_banner),
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                when {
+                    sasRequired -> TextButton(onClick = onSendCad) {
+                        Text(stringResource(R.string.unlock_send_cad), color = Color(0xFF9FB5FF))
+                    }
+                    hasSecret -> {
+                        TextButton(enabled = !busy && !latched, onClick = onUnlock) {
+                            Text(
+                                stringResource(if (busy) R.string.unlock_filling else R.string.unlock_fill_now),
+                                color = if (latched) Color.Gray else Color(0xFF9FB5FF),
+                            )
+                        }
+                        TextButton(onClick = onManage) {
+                            Text(
+                                stringResource(if (latched) R.string.unlock_update else R.string.unlock_manage),
+                                color = Color.White.copy(alpha = 0.8f),
+                            )
+                        }
+                    }
+                    else -> TextButton(onClick = onManage) {
+                        Text(stringResource(R.string.unlock_save_short), color = Color(0xFF9FB5FF))
+                    }
+                }
+            }
+            if (latched) {
+                Text(
+                    stringResource(R.string.unlock_latched_msg),
+                    color = Color(0xFFF9CF7A),
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            } else if (error != null && error != "latched") {
+                val errText = when (error) {
+                    "status_timeout" -> stringResource(R.string.unlock_err_timeout)
+                    "uac_prompt" -> stringResource(R.string.unlock_err_uac)
+                    "sas_required" -> stringResource(R.string.unlock_sas_required)
+                    "no_secret" -> stringResource(R.string.unlock_err_no_secret)
+                    "failed" -> stringResource(R.string.unlock_err_failed)
+                    else -> error
+                }
+                Text(
+                    errText,
+                    color = Color(0xFFF9CF7A),
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
         }
     }
 }

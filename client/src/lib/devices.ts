@@ -45,6 +45,7 @@ export function remember(
     autoPrivacy?: boolean;
     lockOnDisconnect?: boolean;
     muteHostAudio?: boolean;
+    autoUnlock?: boolean;
     mac?: string;
   },
   now: number,
@@ -55,6 +56,7 @@ export function remember(
   const autoPrivacy = seen.autoPrivacy ?? old?.autoPrivacy;
   const lockOnDisconnect = seen.lockOnDisconnect ?? old?.lockOnDisconnect;
   const muteHostAudio = seen.muteHostAudio ?? old?.muteHostAudio;
+  const autoUnlock = seen.autoUnlock ?? old?.autoUnlock;
   const rawMac = seen.mac !== undefined ? seen.mac : old?.mac;
   const mac = rawMac !== undefined ? (normalizeMac(rawMac) ?? undefined) : undefined;
   const d: SavedDevice = {
@@ -71,6 +73,7 @@ export function remember(
     ...(autoPrivacy !== undefined ? { autoPrivacy } : {}),
     ...(lockOnDisconnect !== undefined ? { lockOnDisconnect } : {}),
     ...(muteHostAudio !== undefined ? { muteHostAudio } : {}),
+    ...(autoUnlock !== undefined ? { autoUnlock } : {}),
     ...(mac !== undefined ? { mac } : {}),
     // 对方的公钥：连上时确认过的（第一次连上、或者用户信任了新的身份）代替旧的
     hostKey: seen.hostKey ?? old?.hostKey ?? null,
@@ -82,7 +85,7 @@ export function remember(
 export function patchDevice(
   list: SavedDevice[],
   code: string,
-  patch: Partial<Pick<SavedDevice, "alias" | "quality" | "mouse" | "swapCtrlCommand" | "invertScroll" | "autoPrivacy" | "lockOnDisconnect" | "muteHostAudio" | "mac">>,
+  patch: Partial<Pick<SavedDevice, "alias" | "quality" | "mouse" | "swapCtrlCommand" | "invertScroll" | "autoPrivacy" | "lockOnDisconnect" | "muteHostAudio" | "autoUnlock" | "mac">>,
 ) {
   if (!list.some((d) => d.code === code)) return list;
   return list.map((d) => (d.code === code ? { ...d, ...patch } : d));

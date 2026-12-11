@@ -1,7 +1,7 @@
 [package]
 name = "airhand"
 description = "Airhand remote desktop client (controller and host in one program)"
-version = "0.4.9"
+version = "0.4.10"
 edition = "2024"
 license = "MIT"
 default-run = "airhand"
@@ -34,6 +34,7 @@ toml_edit = "0.25"
 base64 = "0.23"
 sha2 = "0.10"
 aes-gcm = "0.10"
+zeroize = "1"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = "0.9"
 anyhow = "1"

@@ -44,6 +44,8 @@
 //!
 //! 控制台收到画面后发确认（累积确认，连着到的几帧只确认最后一帧），被控端的在途帧控制因此把这一段也算进去。
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,6 +69,7 @@ use crate::net::Report;
 use crate::secure::Identity;
 use crate::{LinkConfig, Problem, ServerState};
 use airhand_proto::files::{FileEntry, FileError};
+use airhand_proto::session::Platform;
 use airhand_proto::tools::{FS_CHUNK, FsCtrlMsg, FsHostMsg};
 use std::collections::HashMap;
 
@@ -108,6 +111,17 @@ pub enum WsMessage {
     Close,
 }
 
+/// 桌面端本机加密解锁执行器：仅由桌面宿主注入，确保密码绝不经 WebSocket/IPC 暴露给前端界面
+pub trait ConsoleUnlock: Send + Sync + 'static {
+    fn unlock_session(
+        &self,
+        svc: Arc<ControllerService>,
+        sid: u32,
+        code: String,
+        platform: Platform,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, Problem>> + Send>>;
+}
+
 /// 一个控制台用到的、由宿主（桌面版 / 网页版）给的东西
 pub struct Setup {
     pub link: Arc<LinkConfig>,
@@ -122,6 +136,8 @@ pub struct Setup {
     pub clipboard: Option<fn() -> Box<dyn ClipboardSync>>,
     /// 本机作为被控端时的当前控制码（用于拦截控制台自己连本机导致的镜像死循环与误开隐私黑屏）
     pub local_code: Option<Arc<dyn Fn() -> Option<u32> + Send + Sync>>,
+    /// 桌面端本机加密解锁执行器（`None`：网页/iPad 控制台不提供本机凭据库自动解锁）
+    pub unlock: Option<Arc<dyn ConsoleUnlock>>,
 }
 
 /// 控制台发来的二进制画面确认 `1u8 | sid u32 LE | seq u32 LE | 第几路 u8` → `(sid, 第几路, seq)`。
@@ -299,6 +315,12 @@ pub enum Call {
         truncate: bool,
         data_b64: String,
     },
+    /// 桌面端本机加密凭据一键解锁当前会话（Windows / macOS 锁屏或 Android 手动 PIN）
+    UnlockSession {
+        sid: u32,
+        code: String,
+        platform: Platform,
+    },
     /// 对会话的操作（输入、画质……）
     #[serde(untagged)]
     Session(Command),
@@ -423,6 +445,7 @@ where
         info: setup.info,
         clipboard: setup.clipboard,
         local_code: setup.local_code,
+        unlock: setup.unlock,
         tasks: JoinSet::new(),
     };
 
@@ -550,6 +573,7 @@ struct Console {
     info: Value,
     clipboard: Option<fn() -> Box<dyn ClipboardSync>>,
     local_code: Option<Arc<dyn Fn() -> Option<u32> + Send + Sync>>,
+    unlock: Option<Arc<dyn ConsoleUnlock>>,
     /// 进行中的 `connect`；控制台关闭时一起中止
     tasks: JoinSet<()>,
 }
@@ -1036,6 +1060,27 @@ impl Console {
                 });
                 return;
             }
+            Call::UnlockSession {
+                sid,
+                code,
+                platform,
+            } => {
+                let Some(unlock) = self.unlock.clone() else {
+                    self.out.reply(
+                        req.id,
+                        Err(Problem::failed(
+                            "encrypted unlock is only available in the desktop app",
+                        )),
+                    );
+                    return;
+                };
+                let (svc, out) = (self.svc.clone(), self.out.clone());
+                self.tasks.spawn(async move {
+                    let r = unlock.unlock_session(svc, sid, code, platform).await;
+                    out.reply(req.id, r);
+                });
+                return;
+            }
             Call::Session(c) => self.svc.command(c).map(|()| Value::Null),
         };
         self.out.reply(req.id, result);
@@ -1412,6 +1457,7 @@ mod tests {
             report: None,
             clipboard: None,
             local_code: None,
+            unlock: None,
         };
         let served = tokio::spawn(serve(pipe, setup));
         let mut next = async || match from_service.recv().await.unwrap() {

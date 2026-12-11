@@ -41,6 +41,8 @@ if (typeof window !== "undefined") {
 export class Popout {
   /** 窗口的名字（window.open 的 target）；桌面版也是 Tauri 窗口的 label */
   readonly label: string;
+  /** 是否为手机悬浮小窗（PiP） */
+  readonly isPhone: boolean;
   readonly win: Window;
   /** 下面这些在准备好（onReady）之后才有 */
   doc!: Document;
@@ -50,12 +52,15 @@ export class Popout {
   host!: HTMLDivElement;
   /** 包着画面的 canvas：键盘焦点、鼠标事件、锁定指针都在它上面 */
   screen!: HTMLDivElement;
-  /** 工具栏、提示：React 用 portal 渲染到这里 */
+  /** 顶部工具栏、提示：React 用 portal 渲染到这里 */
   ui!: HTMLDivElement;
+  /** 手机小窗底部导航栏容器（与 stage 为兄弟节点，绝不遮挡视频像素或干扰 ResizeObserver） */
+  bottomUi!: HTMLDivElement;
 
   ready = false;
   closed = false;
   fullscreen = false;
+  alwaysOnTop = false;
 
   /** 准备好了：可以往里面放 canvas 了 */
   onReady: (() => void) | null = null;
@@ -74,8 +79,9 @@ export class Popout {
   /** 最近一次量到的显示区域（窗口最小化时量不到） */
   private lastViewport: { w: number; h: number } | null = null;
 
-  private constructor(label: string, win: Window, title: string) {
+  private constructor(label: string, isPhone: boolean, win: Window, title: string) {
     this.label = label;
+    this.isPhone = isPhone;
     this.win = win;
     opened.add(this);
     this.closedTimer = setInterval(() => this.checkClosed(), CLOSED_CHECK_MS);
@@ -86,20 +92,24 @@ export class Popout {
    * 打开一个弹出窗口（要在用户操作里调用：浏览器只在点击这类操作里让开新窗口）。打不开（被拦住了）时为 null。
    * 返回时还没准备好，准备好了调用 onReady
    */
-  static open(title: string): Popout | null {
-    const label = `popout-${Date.now().toString(36)}-${(seq++).toString(36)}`;
-    // 桌面版：位置大小由 Rust 定（放到控制台不在的那个显示器上）；网页版：和主窗口差不多大
+  static open(title: string, opts?: { phone?: boolean; width?: number; height?: number }): Popout | null {
+    const isPhone = Boolean(opts?.phone);
+    const prefix = isPhone ? "popout-phone-" : "popout-";
+    const label = `${prefix}${Date.now().toString(36)}-${(seq++).toString(36)}`;
+    // 桌面版：位置大小由 Rust 定；网页版：按目标或主窗口比例打开
+    const webW = opts?.width ?? Math.round(window.outerWidth * 0.8);
+    const webH = opts?.height ?? Math.round(window.outerHeight * 0.8);
     const features =
       api.kind === "desktop"
         ? "popup"
-        : `popup,width=${Math.round(window.outerWidth * 0.8)},height=${Math.round(window.outerHeight * 0.8)}`;
+        : `popup,width=${webW},height=${webH}`;
     let win: Window | null = null;
     try {
       win = window.open(`about:blank#${label}`, label, features);
     } catch (e) {
       console.warn("can't open a popout window", e);
     }
-    return win ? new Popout(label, win, title) : null;
+    return win ? new Popout(label, isPhone, win, title) : null;
   }
 
   /** 等新窗口的空白页加载完（WebView 新建的窗口可能还要再导航一次到 about:blank#label，在那之前放进去的东西会被冲掉） */
@@ -148,15 +158,16 @@ export class Popout {
       d.className = cls;
       return d;
     };
-    this.root = div("popout");
+    this.root = div(this.isPhone ? "popout popout-phone" : "popout");
     const stage = div("stage popout-stage");
     this.host = div("canvas-host");
     this.screen = div("remote-screen");
     this.screen.tabIndex = 0;
     this.ui = div("popout-ui");
+    this.bottomUi = div("popout-bottom-ui");
     this.host.appendChild(this.screen);
     stage.appendChild(this.host);
-    this.root.append(stage, this.ui);
+    this.root.append(this.ui, stage, this.bottomUi);
     doc.body.appendChild(this.root);
 
     const signal = this.abort.signal;
@@ -245,6 +256,47 @@ export class Popout {
     if (api.popouts) void api.popouts.focus(this.label).catch(() => this.win.focus());
     else this.win.focus();
     if (this.ready) this.screen.focus({ preventScroll: true });
+  }
+
+  /** 切换弹出窗口置顶显示（仅桌面版） */
+  async setAlwaysOnTop(on: boolean) {
+    if (!this.ready || this.closed || !api.popouts?.setAlwaysOnTop) return;
+    try {
+      await api.popouts.setAlwaysOnTop(this.label, on);
+      if (this.closed) return;
+      this.alwaysOnTop = on;
+      this.onChange?.();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** 按手机实时画面的竖屏/横屏比例调整手机小窗尺寸 */
+  async fitPhoneAspect(videoW: number, videoH: number, alwaysOnTop?: boolean) {
+    if (!this.isPhone || !this.ready || this.closed || !api.popouts?.configurePhone) return;
+    if (videoW <= 0 || videoH <= 0) return;
+    const landscape = videoW > videoH;
+    const chromeH = 38 + 44; // top popout-bar + bottom 3-key nav bar
+    let targetW: number;
+    let targetH: number;
+    if (landscape) {
+      targetW = 680;
+      targetH = Math.round((targetW * videoH) / videoW) + chromeH;
+    } else {
+      const contentH = 700;
+      targetW = Math.round((contentH * videoW) / videoH);
+      targetW = Math.max(300, Math.min(440, targetW));
+      targetH = Math.round((targetW * videoH) / videoW) + chromeH;
+    }
+    try {
+      await api.popouts.configurePhone(this.label, targetW, targetH, alwaysOnTop);
+      if (typeof alwaysOnTop === "boolean" && !this.closed) {
+        this.alwaysOnTop = alwaysOnTop;
+        this.onChange?.();
+      }
+    } catch {
+      /* ignore */
+    }
   }
 
   /** 进入 / 退出全屏（网页全屏 + 键盘锁定 + 窗口全屏）。要进入时在这个窗口里的点击里调用 */

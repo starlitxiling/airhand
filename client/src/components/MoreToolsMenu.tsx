@@ -1,7 +1,7 @@
 // "更多工具"弹出抽屉菜单：
 // 整合独立文件传输、观看模式（防误触只读锁）、免亮屏加密终端、端到端加密端口映射、副屏借用/跨屏直控，以及远程电源快捷操作。
 import { useState } from "react";
-import type { PowerAction } from "../lib/api";
+import { api, type PowerAction } from "../lib/api";
 import { t, useT } from "../lib/i18n";
 import type { RemoteSession } from "../lib/session";
 import { useSession } from "../lib/store";
@@ -11,8 +11,11 @@ import {
   IconDualScreen,
   IconEye,
   IconFolder,
+  IconKey,
   IconLock,
   IconMoon,
+  IconMouse,
+  IconPhone,
   IconPort,
   IconPower,
   IconRefresh,
@@ -20,7 +23,7 @@ import {
 } from "./Icons";
 import { Popover } from "./Popover";
 
-export type ToolDialogKind = "files" | "terminal" | "portForward" | "screenMode";
+export type ToolDialogKind = "files" | "terminal" | "portForward" | "screenMode" | "unlockSecret";
 
 export function MoreToolsMenu({
   s,
@@ -84,6 +87,67 @@ export function MoreToolsMenu({
           onChange={(e) => s.setViewOnly(e.target.checked)}
         />
       </label>
+
+      {!isDesktopHost && (
+        <>
+          <label className="dd-item toggle tools-row">
+            <span className="tools-row-icon">
+              <IconMouse size={17} />
+            </span>
+            <span className="tools-row-text">
+              <span>{t("phone.mouseShortcuts")}</span>
+              <span className="muted small block">{t("phone.mouseShortcutsHint")}</span>
+            </span>
+            <input
+              type="checkbox"
+              className="switch"
+              checked={s.mousePhoneShortcuts}
+              onChange={(e) => s.setMousePhoneShortcuts(e.target.checked)}
+            />
+          </label>
+          {api.kind === "desktop" && (
+            <button
+              className="dd-item tools-row"
+              disabled={!live}
+              onClick={() => {
+                onClose();
+                if (s.isPhonePopped) s.dockPhone();
+                else s.popOutPhone();
+              }}
+            >
+              <span className="tools-row-icon">
+                <IconPhone size={17} />
+              </span>
+              <span className="tools-row-text">
+                <span>{s.isPhonePopped ? t("phone.pipDock") : t("phone.pip")}</span>
+                <span className="muted small block">{t("phone.pipTitle")}</span>
+              </span>
+            </button>
+          )}
+          {api.unlockSecretHas && (
+            <button
+              className="dd-item tools-row"
+              onClick={() => {
+                onClose();
+                onOpenTool("unlockSecret");
+              }}
+            >
+              <span className="tools-row-icon">
+                <IconKey size={17} />
+              </span>
+              <span className="tools-row-text">
+                <span>{t("phone.fillPin")}</span>
+                <span className="muted small block">
+                  {t(s.hasUnlockSecret ? "unlock.menuHintSaved" : "unlock.menuHintUnset")}
+                </span>
+              </span>
+              <span className="tools-row-chevron">
+                <IconChevron size={14} />
+              </span>
+            </button>
+          )}
+        </>
+      )}
 
       {isDesktopHost && (
         <>
@@ -149,6 +213,30 @@ export function MoreToolsMenu({
               <IconChevron size={14} />
             </span>
           </button>
+
+          {api.unlockSecretHas && (s.hostPlatform === "windows" || s.hostPlatform === "mac") && (
+            <button
+              className="dd-item tools-row"
+              onClick={() => {
+                onClose();
+                onOpenTool("unlockSecret");
+              }}
+            >
+              <span className="tools-row-icon">
+                <IconKey size={17} />
+              </span>
+              <span className="tools-row-text">
+                <span>{t("unlock.menuTitle")}</span>
+                <span className="muted small block">
+                  {t(s.hasUnlockSecret ? "unlock.menuHintSaved" : "unlock.menuHintUnset")}
+                </span>
+              </span>
+              {s.hasUnlockSecret && <span className="tb-dot" style={{ position: "static" }} />}
+              <span className="tools-row-chevron">
+                <IconChevron size={14} />
+              </span>
+            </button>
+          )}
 
           <div className="dd-sep" />
 

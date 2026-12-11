@@ -12,15 +12,18 @@
 //! 弹出的窗口带系统的标题栏（不像控制台是无边框的），全屏就是窗口本身的全屏：没有控制台那样被拖动边缘
 //! 改大小拦住顶端的问题（见 [`crate::fullscreen`]）。macOS 上是系统全屏（单独的桌面空间）。
 
+use airhand_link::Problem;
 use tauri::webview::{Color, NewWindowFeatures, NewWindowResponse};
 use tauri::{
-    AppHandle, Manager, Monitor, PhysicalPosition, PhysicalSize, Url, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
+    AppHandle, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize, Url, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder,
 };
 use tracing::warn;
 
 /// 弹出窗口的 label 都以它开头（界面在网址的 # 后面给出完整的 label）
 const PREFIX: &str = "popout-";
+/// 手机悬浮小窗（PiP）的 label 前缀：默认紧贴主控制台所在显示器右侧以紧凑竖屏尺寸打开
+const PHONE_PREFIX: &str = "popout-phone-";
 /// 新窗口占它所在显示器可用区域的多少
 const SHARE: f64 = 0.8;
 
@@ -38,12 +41,18 @@ pub fn on_new_window(
         warn!(label, "popout window already exists");
         return NewWindowResponse::Deny;
     }
+    let is_phone = label.starts_with(PHONE_PREFIX);
+    let (min_w, min_h) = if is_phone {
+        (260.0, 240.0)
+    } else {
+        (480.0, 300.0)
+    };
     // 先不显示：摆好位置再显示，免得先在控制台上面闪一下
     let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(blank()))
         // 和控制台共用 WebView 的环境（Windows）、配置（macOS）、关联的 webview（Linux），界面才能访问它
         .window_features(features)
         .title("Airhand")
-        .min_inner_size(480.0, 300.0)
+        .min_inner_size(min_w, min_h)
         .visible(false)
         .disable_drag_drop_handler()
         .background_color(Color(5, 6, 10, 255))
@@ -57,7 +66,11 @@ pub fn on_new_window(
     let builder = builder.incognito(true);
     match builder.build() {
         Ok(window) => {
-            place(app, &window);
+            if is_phone {
+                place_phone(app, &window);
+            } else {
+                place(app, &window);
+            }
             let _ = window.show();
             let _ = window.set_focus();
             NewWindowResponse::Create { window }
@@ -137,6 +150,68 @@ fn place(app: &AppHandle, window: &WebviewWindow) {
     // 先挪过去再改大小：两个显示器的缩放不一样时，挪过去之后系统会按新的缩放改一次大小
     let _ = window.set_position(PhysicalPosition::new(x, y));
     let _ = window.set_size(PhysicalSize::new(w, h));
+}
+
+/// 手机悬浮小窗摆放在主控制台所在显示器右侧边缘（按所在显示器 DPI 换算逻辑尺寸，不遮挡主工作区中心）
+fn place_phone(app: &AppHandle, window: &WebviewWindow) {
+    let target = app
+        .get_webview_window(crate::CONSOLE)
+        .and_then(|c| c.current_monitor().ok().flatten())
+        .or_else(|| window.current_monitor().ok().flatten())
+        .or_else(|| window.available_monitors().ok()?.into_iter().next());
+    let Some(target) = target else {
+        return;
+    };
+    let area = target.work_area();
+    let scale = target.scale_factor().max(1.0);
+    let margin = (24.0 * scale).round() as u32;
+    let max_w = area.size.width.saturating_sub(margin * 2).max(260);
+    let max_h = area.size.height.saturating_sub(margin * 2).max(240);
+    let w = ((380.0 * scale).round() as u32).min(max_w);
+    let h = ((780.0 * scale).round() as u32).min(max_h);
+    let x = area.position.x + area.size.width.saturating_sub(w + margin) as i32;
+    let y = area.position.y + ((area.size.height.saturating_sub(h)) / 2) as i32;
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+    let _ = window.set_size(PhysicalSize::new(w, h));
+}
+
+/// 按手机实时画面的竖屏/横屏比例调整手机小窗尺寸（并可选同步置顶状态）
+pub fn configure_phone(
+    app: &AppHandle,
+    label: &str,
+    logical_w: f64,
+    logical_h: f64,
+    always_on_top: Option<bool>,
+) -> Result<(), Problem> {
+    let Some(w) = window(app, label) else {
+        return Err(Problem::failed("popout window not found"));
+    };
+    if logical_w.is_finite() && logical_h.is_finite() && logical_w >= 260.0 && logical_h >= 240.0 {
+        let mut target_w = logical_w.clamp(260.0, 1280.0);
+        let mut target_h = logical_h.clamp(240.0, 1280.0);
+        if let Ok(Some(mon)) = w.current_monitor() {
+            let scale = mon.scale_factor().max(1.0);
+            let area = mon.work_area();
+            let max_w = (f64::from(area.size.width) / scale - 32.0).max(260.0);
+            let max_h = (f64::from(area.size.height) / scale - 48.0).max(240.0);
+            target_w = target_w.min(max_w);
+            target_h = target_h.min(max_h);
+        }
+        w.set_size(LogicalSize::new(target_w, target_h))
+            .map_err(Problem::failed)?;
+    }
+    if let Some(on) = always_on_top {
+        w.set_always_on_top(on).map_err(Problem::failed)?;
+    }
+    Ok(())
+}
+
+/// 切换弹出窗口的「置顶显示」状态
+pub fn set_always_on_top(app: &AppHandle, label: &str, on: bool) -> Result<(), Problem> {
+    let Some(w) = window(app, label) else {
+        return Err(Problem::failed("popout window not found"));
+    };
+    w.set_always_on_top(on).map_err(Problem::failed)
 }
 
 #[cfg(test)]

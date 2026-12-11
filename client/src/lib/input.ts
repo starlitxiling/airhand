@@ -205,6 +205,10 @@ export class RemoteInput {
   onPaste: ((e: ClipboardEvent) => void) | null = null;
   /** 让对方释放了所有按键（对方也把手柄放回了原位）：会话据此把手柄现在的样子重新发一遍（见 gamepad.ts） */
   onReleaseAll: (() => void) | null = null;
+  /** 控 Android 手机时的鼠标快捷键模式："on" = 拦截并映射为返回/主页，"off" = 吞掉右键/中键/侧键/Esc 防误触，null = 桌面设备不拦截 */
+  androidShortcuts: (() => "on" | "off" | null) | null = null;
+  /** 控 Android 手机时由鼠标快捷键触发的系统操作（"back" / "home"） */
+  onAndroidSystem: ((action: "back" | "home") => void) | null = null;
 
   /** `locate`：指针在第几路画面上（多屏）；不给就是整个元素都是第 0 路画面 */
   constructor(canvas: HTMLElement, connected: () => boolean, send: (events: InputEvent[]) => void, locate?: Locate) {
@@ -511,7 +515,12 @@ export class RemoteInput {
    */
   private buttonsAfter(e: PointerEvent, move: boolean): number {
     if (move && this.locked && !(e.button >= 0)) return this.buttons;
-    return e.buttons;
+    const raw = e.buttons;
+    // 控 Android 手机时屏蔽右键(2)/中键(4)/侧退键(8)，避免混入 this.buttons 或触发 Android InputService 默认返回/主页
+    if (this.androidShortcuts?.() !== null && this.androidShortcuts?.() !== undefined) {
+      return raw & ~(2 | 4 | 8);
+    }
+    return raw;
   }
 
   /** 一个指针事件：位置（绝对坐标时）+ 按键变化。`move`：是 pointermove */
@@ -567,6 +576,10 @@ export class RemoteInput {
       if (!this._interactive) return;
       if (e.pointerType === "touch") return this.handleTouchDown(e);
       e.preventDefault(); this.focus();
+      const androidMode = this.androidShortcuts?.() ?? null;
+      if (androidMode !== null && (e.button === 1 || e.button === 2 || e.button === 3)) {
+        return;
+      }
       // 游戏模式没锁定：这一下只是锁定，从按下到松开都不发给对方（游戏里点一下可能就是开枪、选中东西）
       if (this.gamePaused) {
         this.swallowing = true;
@@ -584,6 +597,13 @@ export class RemoteInput {
       if (!this._interactive) return;
       if (e.pointerType === "touch") return this.handleTouchUp(e);
       e.preventDefault();
+      const androidMode = this.androidShortcuts?.() ?? null;
+      if (androidMode !== null && (e.button === 1 || e.button === 2 || e.button === 3)) {
+        if (androidMode === "on") {
+          this.onAndroidSystem?.(e.button === 1 ? "home" : "back");
+        }
+        return;
+      }
       // 重新锁定的那一下松开了（按下时一起按着的键都松开）：之后的照常发
       if (this.swallowing) {
         if (e.buttons === 0) this.swallowing = false;
@@ -657,6 +677,15 @@ export class RemoteInput {
           this.swallowed.add(code);
           return;
         }
+      }
+      // 控 Android 手机时由桌面端接管 Esc（开 = 返回，关 = 吞掉防重复触发 Android InputService 默认返回）
+      const androidKeyMode = this.androidShortcuts?.() ?? null;
+      if (code === "Escape" && androidKeyMode !== null && !this.locked) {
+        this.swallowed.add(code);
+        if (!e.repeat && androidKeyMode === "on") {
+          this.onAndroidSystem?.("back");
+        }
+        return;
       }
       // 锁定时的 Esc（全屏时浏览器不再用它解除锁定）：照常发给对方，按住够久就解除，松开之前不发自动重复
       if (code === "Escape" && (this.escHeld || this.locked)) {

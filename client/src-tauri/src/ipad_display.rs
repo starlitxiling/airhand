@@ -1302,6 +1302,7 @@ async fn handle_conn(
             clipboard: None,
             // 允许 iPad 连接到本机被控端的虚拟扩展副屏
             local_code: None,
+            unlock: None,
         };
         let socket = ws
             .with(|m| future::ready(Ok::<_, tungstenite::Error>(to_tungstenite(m))))

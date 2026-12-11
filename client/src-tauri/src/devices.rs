@@ -92,6 +92,9 @@ pub struct Device {
     /// 连接上时是否自动静音被控端外放（声音仅传给控制端；`None` 表示未显式设置，默认关闭）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mute_host_audio: Option<bool>,
+    /// 连接上锁屏电脑时是否自动使用本机加密凭据解锁（`None` 表示未显式设置，默认关闭）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_unlock: Option<bool>,
     /// 局域网 Wake-on-LAN MAC 地址（规范化为大写 `AA:BB:CC:DD:EE:FF`；空或无效值省略）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
@@ -208,6 +211,7 @@ fn from_table(t: &Table) -> Option<Device> {
         auto_privacy: t.get("auto_privacy").and_then(Item::as_bool),
         lock_on_disconnect: t.get("lock_on_disconnect").and_then(Item::as_bool),
         mute_host_audio: t.get("mute_host_audio").and_then(Item::as_bool),
+        auto_unlock: t.get("auto_unlock").and_then(Item::as_bool),
         mac: t.get("mac").and_then(Item::as_str).and_then(device_mac),
         host_key: t.get("host_key").and_then(Item::as_str).and_then(host_key),
     })
@@ -321,6 +325,9 @@ pub fn to_table(d: &Device) -> Option<Table> {
     if let Some(mute_host_audio) = d.mute_host_audio {
         t["mute_host_audio"] = toml_edit::value(mute_host_audio);
     }
+    if let Some(auto_unlock) = d.auto_unlock {
+        t["auto_unlock"] = toml_edit::value(auto_unlock);
+    }
     if let Some(mac) = d.mac.as_deref().and_then(device_mac) {
         t["mac"] = toml_edit::value(mac);
     }
@@ -424,6 +431,7 @@ mod tests {
             auto_privacy: Some(true),
             lock_on_disconnect: Some(true),
             mute_host_audio: Some(true),
+            auto_unlock: Some(true),
             mac: Some("AA:BB:CC:DD:EE:FF".into()),
             host_key: Some("ab".repeat(32)),
         }
@@ -463,6 +471,7 @@ mod tests {
             auto_privacy: None,
             lock_on_disconnect: None,
             mute_host_audio: None,
+            auto_unlock: None,
             mac: None,
             last_used: 0,
             host_key: None,
@@ -474,6 +483,7 @@ mod tests {
         assert!(!bare_table.contains_key("auto_privacy"));
         assert!(!bare_table.contains_key("lock_on_disconnect"));
         assert!(!bare_table.contains_key("mute_host_audio"));
+        assert!(!bare_table.contains_key("auto_unlock"));
         assert!(!bare_table.contains_key("mac"));
         assert_eq!(from_table(&bare_table), Some(bare.clone()));
         let bare_json = serde_json::to_string(&bare).unwrap();
@@ -482,6 +492,7 @@ mod tests {
         assert!(!bare_json.contains("autoPrivacy"));
         assert!(!bare_json.contains("lockOnDisconnect"));
         assert!(!bare_json.contains("muteHostAudio"));
+        assert!(!bare_json.contains("autoUnlock"));
         assert!(!bare_json.contains("\"mac\""));
         // 显式关闭（Some(false)）必须写进文件并原样读回，避免被跨平台默认开启覆盖
         let explicit_off = Device {
@@ -518,6 +529,7 @@ mod tests {
         assert!(on_json.contains("\"invertScroll\":true"));
         assert!(on_json.contains("\"autoPrivacy\":true"));
         assert!(on_json.contains("\"lockOnDisconnect\":true"));
+        assert!(on_json.contains("\"autoUnlock\":true"));
         assert!(on_json.contains("\"mac\":\"AA:BB:CC:DD:EE:FF\""));
         assert!(t.to_string().contains("mac = \"AA:BB:CC:DD:EE:FF\""));
         // MAC 地址规范化：小写/短横线/点分隔均转成大写冒号格式；空或无效的省略

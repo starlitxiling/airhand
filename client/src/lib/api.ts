@@ -177,6 +177,8 @@ export interface SavedDevice {
   lockOnDisconnect?: boolean;
   /** 连接上时是否自动静音被控端外放；未设置时默认关闭 */
   muteHostAudio?: boolean;
+  /** 连接上锁屏电脑时是否自动使用本机加密凭据解锁；未设置时默认关闭 */
+  autoUnlock?: boolean;
   /** 网络唤醒（WOL）MAC 地址（规范为 AA:BB:CC:DD:EE:FF）；未设置时不写 */
   mac?: string;
   /** 对方的端到端加密公钥（64 位十六进制，第一次连上时记下）：之后只认它 */
@@ -274,6 +276,28 @@ export interface VirtualDisplayReply {
   height: number;
   hiDpi: boolean;
   detail: string | null;
+}
+
+/** 被控端锁屏 / UAC / CapsLock 状态（airhand_proto::session::SystemStatusReply） */
+export interface SystemStatusReply {
+  reqId: number;
+  locked: boolean;
+  uacPrompt: boolean;
+  userLoggedIn: boolean;
+  desktopName: string;
+  capsLock: boolean;
+  sasRequired: boolean;
+  trayReady: boolean;
+  localIdleMs?: number;
+  humanControllers?: number;
+  remoteHumanIdleMs?: number;
+}
+
+/** 桌面端加密锁屏解锁结果 */
+export interface UnlockResult {
+  status: "unlocked" | "already_unlocked" | "sent" | "in_progress";
+  method?: string;
+  systemStatus?: SystemStatusReply;
 }
 
 /** 端到端加密本地 TCP 端口映射规则（airhand_link::tunnel::PortForwardInfo） */
@@ -485,6 +509,8 @@ export type SessionEvent =
   | { type: "termOutput"; termId: number; dataB64: string }
   /** 免亮屏加密终端进程退出 */
   | { type: "termExited"; termId: number; exitCode: number | null }
+  /** 被控端锁屏 / UAC / CapsLock 状态回报 */
+  | ({ type: "systemStatus" } & SystemStatusReply)
   | { type: "closed"; reason: Problem; retry: boolean };
 
 export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
@@ -585,6 +611,8 @@ export type Command =
   | { cmd: "videoEnabled"; sid: number; enabled: boolean }
   /** 跨屏键鼠直控：请求 Windows 笔记本被控端临时点亮并切到自带内置屏（关闭或断开时恢复原外接屏设置） */
   | { cmd: "hostInternalDisplay"; sid: number; enabled: boolean }
+  /** 查询被控端当前锁屏 / UAC / CapsLock 状态 */
+  | { cmd: "querySystemStatus"; sid: number; reqId?: number }
   | { cmd: "disconnect"; sid: number };
 
 /** 桌面版的弹出窗口（Tauri 窗口，按 label 找到它，见 src-tauri/src/popout.rs） */
@@ -594,6 +622,10 @@ export interface PopoutFrames {
   /** 把窗口拿到前面（最小化了的先还原） */
   focus(label: string): Promise<void>;
   close(label: string): Promise<void>;
+  /** 调整手机悬浮小窗（PiP）的紧凑尺寸与置顶状态 */
+  configurePhone?(label: string, width: number, height: number, alwaysOnTop?: boolean): Promise<void>;
+  /** 切换弹出窗口的置顶显示 */
+  setAlwaysOnTop?(label: string, on: boolean): Promise<void>;
 }
 
 export type NativeKeyModifier = "ControlLeft" | "ControlRight" | "MetaLeft" | "MetaRight";
@@ -728,6 +760,11 @@ export interface Backend {
   setSecondaryPlacement?(placement: RelativePlacement): Promise<DisplayArrangementInfo>;
   setIpadPlacement?(placement: RelativePlacement): Promise<DisplayArrangementInfo>;
   setMatchPrimaryDpi?(enabled: boolean): Promise<DisplayArrangementInfo>;
+  /** 桌面版加密锁屏凭据管理（绝不向前端返回明文）与一键解锁 */
+  unlockSecretHas?(code: string): Promise<boolean>;
+  unlockSecretSave?(code: string, secret: string): Promise<void>;
+  unlockSecretDelete?(code: string): Promise<boolean>;
+  unlockSession?(sid: number, code: string, platform: Platform): Promise<UnlockResult>;
   /** 立即取消断线退避并重建底层 WebSocket 控制通道（用于 iPad 6 位 PIN 配对成功或手动点“立即重连”） */
   reconnectConsole?(forceReopen?: boolean): void;
   /** 桌面版的无边框窗口（标题栏和窗口按钮由界面自己画）；网页版在浏览器里，为 null */

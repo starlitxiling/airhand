@@ -28,6 +28,7 @@ import app.airhand.android.data.PairingStore
 import app.airhand.android.data.Settings
 import app.airhand.android.data.SettingsStore
 import app.airhand.android.data.ShortcutStore
+import app.airhand.android.data.UnlockVault
 import app.airhand.android.host.HostService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -47,6 +48,8 @@ class AirhandApp : Application() {
     lateinit var games: GameStore
         private set
     lateinit var shortcuts: ShortcutStore
+        private set
+    lateinit var unlockVault: UnlockVault
         private set
     lateinit var controller: ControllerClient
         private set
@@ -73,6 +76,7 @@ class AirhandApp : Application() {
         pairing = PairingStore(this)
         games = GameStore(this)
         shortcuts = ShortcutStore(this)
+        unlockVault = UnlockVault(this)
         controller = ControllerClient(settings)
         clipboard = Clipboard(this)
 

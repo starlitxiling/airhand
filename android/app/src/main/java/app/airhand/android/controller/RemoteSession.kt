@@ -25,12 +25,15 @@ import app.airhand.android.core.Stats
 import app.airhand.android.core.SystemAction
 import app.airhand.android.core.WakeOnLan
 import app.airhand.android.core.optStringOrNull
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -53,6 +56,18 @@ data class CursorState(
     val hotX: Int = 0,
     val hotY: Int = 0,
     val inFrame: Boolean = false,
+)
+
+/** 被控端锁屏 / UAC / CapsLock 实时状态 */
+data class RemoteSystemStatus(
+    val reqId: Int,
+    val locked: Boolean,
+    val uacPrompt: Boolean,
+    val userLoggedIn: Boolean,
+    val desktopName: String,
+    val capsLock: Boolean,
+    val sasRequired: Boolean,
+    val trayReady: Boolean,
 )
 
 /**
@@ -126,6 +141,36 @@ class RemoteSession(
 
     /** 远控时是否静音被控端外放（按设备记住） */
     val muteHostAudio = MutableStateFlow(saved?.muteHostAudio ?: false)
+
+    /** 被控端实时锁屏状态（仅 Windows / macOS 轮询） */
+    val systemStatus = MutableStateFlow<RemoteSystemStatus?>(null)
+
+    /** 本机 AndroidKeyStore 凭据库中是否已为当前电脑保存解锁密码/PIN */
+    val hasUnlockSecret = MutableStateFlow(app.unlockVault.has(code))
+
+    /** 连上锁屏电脑时是否自动使用加密凭据解锁（按设备记住） */
+    val autoUnlock = MutableStateFlow(saved?.autoUnlock ?: false)
+
+    /** 正在执行加密锁屏解锁 */
+    val unlockBusy = MutableStateFlow(false)
+
+    /** 最近一次解锁错误 / 熔断提示 */
+    val unlockError = MutableStateFlow<String?>(null)
+
+    /** 1 次失败熔断保护是否已锁存（更新或删除凭据后自动清零） */
+    val unlockLatched = MutableStateFlow(false)
+
+    private var statusPollJob: Job? = null
+    private var unlockJob: Job? = null
+    private val unlockLock = Any()
+    @Volatile
+    private var unlockInFlight = false
+    @Volatile
+    private var statusSupported: Boolean? = null
+    @Volatile
+    private var entryLockChecked = false
+    private val statusReqSeq = java.util.concurrent.atomic.AtomicInteger(1)
+    private val pendingStatus = java.util.concurrent.ConcurrentHashMap<Int, CompletableDeferred<RemoteSystemStatus>>()
 
     /**
      * 对方能不能接这里的手柄（Hello 之后对方会说，见 [Gamepads]）。对方不能接（手机、旧版本）、还没说、重连的间隙里为 null：
@@ -312,6 +357,8 @@ class RemoteSession(
                     onConnected(h, ok)
                     val end = pump(h, ok.getInt("sid")) ?: break
                     sid = -1
+                    stopStatusPolling()
+                    systemStatus.value = null
                     privacyState.value = null
                     privacyDetail.value = null
                     autoPrivacyApplied = false
@@ -412,6 +459,12 @@ class RemoteSession(
         hostMuteDetail.value = null
         hostMuteApplied = false
         privacyLinkedHostMute = false
+        stopStatusPolling()
+        systemStatus.value = null
+        statusSupported = null
+        entryLockChecked = false
+        unlockError.value = null
+        hasUnlockSecret.value = app.unlockVault.has(code)
         resetGamepads()
         resume = Resume.fromJson(ok.optJSONArray("resume")) ?: resume
         // 端到端握手确认过的对方公钥：之后重连只认它；配对码用过了
@@ -539,6 +592,7 @@ class RemoteSession(
                     lockOnDisconnectSynced = true
                     command { Commands.lockOnDisconnect(it, true) }
                 }
+                startStatusPolling()
             }
             "privacy" -> {
                 val prev = privacyState.value
@@ -634,6 +688,18 @@ class RemoteSession(
                 gamepadState.value = GamepadSupport.fromWire(e.optStringOrNull("state"))
             }
             "rumble" -> onRumble?.invoke(e.optInt("pad"), e.optInt("large"), e.optInt("small"))
+            "systemStatus" -> onSystemStatus(
+                RemoteSystemStatus(
+                    reqId = e.optInt("reqId"),
+                    locked = e.optBoolean("locked"),
+                    uacPrompt = e.optBoolean("uacPrompt"),
+                    userLoggedIn = e.optBoolean("userLoggedIn"),
+                    desktopName = e.optString("desktopName"),
+                    capsLock = e.optBoolean("capsLock"),
+                    sasRequired = e.optBoolean("sasRequired"),
+                    trayReady = e.optBoolean("trayReady"),
+                ),
+            )
         }
     }
 
@@ -958,6 +1024,240 @@ class RemoteSession(
         text.chunked(512).forEach { input(listOf(Input.text(it))) }
     }
 
+    // ───────────────────────── 手机控电脑：锁屏感知与 AndroidKeyStore 加密解锁 ─────────────────────────
+
+    fun refreshUnlockSecretState() {
+        val has = app.unlockVault.has(code)
+        hasUnlockSecret.value = has
+        if (!has || !app.unlockVault.hasAnyLatch(code)) {
+            unlockLatched.value = false
+            unlockError.value = null
+        }
+        autoUnlock.value = app.devices.get(code)?.autoUnlock == true
+    }
+
+    fun setAutoUnlock(enabled: Boolean) {
+        autoUnlock.value = enabled
+        app.devices.setAutoUnlock(code, enabled)
+    }
+
+    fun saveUnlockSecret(secret: CharArray): Boolean {
+        val ok = app.unlockVault.save(code, secret)
+        if (ok) {
+            hasUnlockSecret.value = true
+            unlockLatched.value = false
+            unlockError.value = null
+        }
+        return ok
+    }
+
+    fun deleteUnlockSecret() {
+        app.unlockVault.delete(code)
+        hasUnlockSecret.value = false
+        unlockLatched.value = false
+        unlockError.value = null
+    }
+
+    private fun startStatusPolling() {
+        stopStatusPolling()
+        if (closed || viewOnly) return
+        if (os != OsKind.WINDOWS && os != OsKind.MAC) return
+        statusPollJob = scope.launch(Dispatchers.IO) {
+            val first = querySystemStatusOnce(6000L)
+            if (first == null) {
+                statusSupported = false
+                return@launch
+            }
+            statusSupported = true
+            while (!closed && _phase.value == Phase.Live && statusSupported != false) {
+                delay(2500L)
+                if (!background && !closed && _phase.value == Phase.Live) {
+                    val id = statusReqSeq.getAndIncrement()
+                    command { Commands.querySystemStatus(it, id) }
+                }
+            }
+        }
+    }
+
+    private fun stopStatusPolling() {
+        statusPollJob?.cancel()
+        statusPollJob = null
+        unlockJob?.cancel()
+        unlockJob = null
+        pendingStatus.values.forEach { it.cancel() }
+        pendingStatus.clear()
+    }
+
+    private suspend fun querySystemStatusOnce(timeoutMs: Long): RemoteSystemStatus? {
+        if (closed || sid < 0) return null
+        val id = statusReqSeq.getAndIncrement()
+        val deferred = CompletableDeferred<RemoteSystemStatus>()
+        pendingStatus[id] = deferred
+        command { Commands.querySystemStatus(it, id) }
+        return try {
+            withTimeoutOrNull(timeoutMs) { deferred.await() }
+        } finally {
+            pendingStatus.remove(id)
+        }
+    }
+
+    private fun onSystemStatus(st: RemoteSystemStatus) {
+        statusSupported = true
+        pendingStatus.remove(st.reqId)?.complete(st)
+        systemStatus.value = st
+        if (!st.locked) {
+            entryLockChecked = true
+            unlockError.value = null
+            return
+        }
+        // MF-1 兼容保护：自动解锁仅在初始连入锁屏态触发，绝不因会话中途状态跳变（如旧版 Windows 弹 UAC）误填密码
+        val allowAuto = !entryLockChecked
+        entryLockChecked = true
+        if (
+            allowAuto &&
+            autoUnlock.value &&
+            hasUnlockSecret.value &&
+            !viewOnly &&
+            !unlockInFlight &&
+            !unlockLatched.value &&
+            !st.uacPrompt &&
+            !st.sasRequired
+        ) {
+            unlockWithSavedSecret()
+        }
+    }
+
+    fun sendCtrlAltDel() {
+        if (closed || viewOnly) return
+        input(Input.chord(listOf("ControlLeft", "AltLeft", "Delete")))
+    }
+
+    fun unlockWithSavedSecret() {
+        if (closed || viewOnly || _phase.value != Phase.Live) return
+        if (os != OsKind.WINDOWS && os != OsKind.MAC) return
+        synchronized(unlockLock) {
+            if (unlockInFlight) return
+            unlockInFlight = true
+        }
+        unlockBusy.value = true
+        unlockError.value = null
+        unlockJob = scope.launch(Dispatchers.IO) {
+            try {
+                val st0 = querySystemStatusOnce(5000L)
+                if (st0 == null) {
+                    unlockError.value = "status_timeout"
+                    return@launch
+                }
+                if (!st0.locked) return@launch
+                if (st0.uacPrompt) {
+                    unlockError.value = "uac_prompt"
+                    return@launch
+                }
+                if (st0.sasRequired) {
+                    unlockError.value = "sas_required"
+                    return@launch
+                }
+
+                // 取出瞬时 CharArray 并在 finally 中清零，绝不保留 String 副本
+                val secretPair = app.unlockVault.withSecret(code) { chars, hash ->
+                    chars.copyOf() to hash
+                }
+                if (secretPair == null) {
+                    hasUnlockSecret.value = false
+                    unlockError.value = "no_secret"
+                    return@launch
+                }
+                val (secretChars, secretHash) = secretPair
+                try {
+                    if (app.unlockVault.isLatched(code, secretHash)) {
+                        unlockLatched.value = true
+                        unlockError.value = "latched"
+                        return@launch
+                    }
+
+                    // 1. 抬起 Windows Spotlight / macOS 锁屏幕布
+                    if (closed || viewOnly) return@launch
+                    input(listOf(Input.key("Escape", true), Input.key("Escape", false)))
+                    delay(150L)
+                    if (closed || viewOnly) return@launch
+                    input(listOf(Input.key("Space", true), Input.key("Space", false)))
+                    delay(650L)
+
+                    // 2. 复查锁屏状态与 CapsLock
+                    val st1 = querySystemStatusOnce(5000L) ?: return@launch
+                    if (!st1.locked) return@launch
+                    if (st1.uacPrompt) {
+                        unlockError.value = "uac_prompt"
+                        return@launch
+                    }
+                    if (st1.capsLock) {
+                        if (closed || viewOnly) return@launch
+                        input(listOf(Input.key("CapsLock", true), Input.key("CapsLock", false)))
+                        delay(100L)
+                    }
+
+                    // 3. 清空可能残留的字符
+                    val mod = if (os == OsKind.MAC) "MetaLeft" else "ControlLeft"
+                    if (closed || viewOnly) return@launch
+                    input(Input.chord(listOf(mod, "KeyA")))
+                    delay(40L)
+                    input(listOf(Input.key("Backspace", true), Input.key("Backspace", false)))
+                    delay(80L)
+
+                    // 4. 逐字符硬件扫描码注入（非 ASCII 回退 Input.text）
+                    for (ch in secretChars) {
+                        if (closed || viewOnly) return@launch
+                        val evs = asciiCharToKeyEvents(ch)
+                        if (evs != null) {
+                            input(evs)
+                        } else {
+                            input(listOf(Input.text(ch.toString())))
+                        }
+                        delay(70L)
+                    }
+
+                    // 5. 检查 Windows Hello PIN 是否已自动提交解锁
+                    delay(450L)
+                    val st2 = querySystemStatusOnce(5000L)
+                    if (st2 != null && !st2.locked) return@launch
+
+                    // 6. 发送回车并轮询最长 10 秒验证是否解锁（断线或超时绝不误触发 1 次熔断）
+                    if (closed || viewOnly || sid < 0 || _phase.value != Phase.Live) return@launch
+                    input(listOf(Input.key("Enter", true), Input.key("Enter", false)))
+                    var sawLockedReply = false
+                    repeat(25) {
+                        delay(400L)
+                        if (closed || viewOnly || sid < 0 || _phase.value != Phase.Live) return@launch
+                        val st = querySystemStatusOnce(4000L)
+                        if (st != null) {
+                            if (!st.locked) return@launch
+                            sawLockedReply = true
+                        }
+                    }
+
+                    if (sawLockedReply && !closed && sid >= 0 && _phase.value == Phase.Live) {
+                        // 1 次真实失败即锁存熔断器，防系统账户锁定
+                        app.unlockVault.latchFailure(code, secretHash)
+                        unlockLatched.value = true
+                        unlockError.value = "latched"
+                    } else if (!closed) {
+                        unlockError.value = "status_timeout"
+                    }
+                } finally {
+                    secretChars.fill('\u0000')
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "unlockWithSavedSecret failed: $e")
+                unlockError.value = e.message ?: "failed"
+            } finally {
+                synchronized(unlockLock) { unlockInFlight = false }
+                unlockBusy.value = false
+            }
+        }
+    }
+
     /** 立即重试（等对方上线时用户点了"重试"） */
     fun retryNow() = signal()
 
@@ -976,6 +1276,7 @@ class RemoteSession(
     fun close() {
         if (closed) return
         closed = true
+        stopStatusPolling()
         signal()
         val (h, s) = handle to sid
         sender.release()
@@ -1015,3 +1316,57 @@ class RemoteSession(
 }
 
 private fun JSONArray?.strings(): List<String> = if (this == null) emptyList() else (0 until length()).map { optString(it) }
+
+/** 将纯 ASCII 字符转为 W3C 硬件扫描码按抬序列（与桌面端 Rust `mcp::keys::char_to_key_events` 对齐） */
+internal fun asciiCharToKeyEvents(ch: Char): List<JSONObject>? {
+    val pair: Pair<String, Boolean> = when (ch) {
+        in 'a'..'z' -> "Key${ch.uppercaseChar()}" to false
+        in 'A'..'Z' -> "Key$ch" to true
+        in '0'..'9' -> "Digit$ch" to false
+        ' ' -> "Space" to false
+        '-' -> "Minus" to false
+        '_' -> "Minus" to true
+        '=' -> "Equal" to false
+        '+' -> "Equal" to true
+        '[' -> "BracketLeft" to false
+        '{' -> "BracketLeft" to true
+        ']' -> "BracketRight" to false
+        '}' -> "BracketRight" to true
+        '\\' -> "Backslash" to false
+        '|' -> "Backslash" to true
+        ';' -> "Semicolon" to false
+        ':' -> "Semicolon" to true
+        '\'' -> "Quote" to false
+        '"' -> "Quote" to true
+        '`' -> "Backquote" to false
+        '~' -> "Backquote" to true
+        ',' -> "Comma" to false
+        '<' -> "Comma" to true
+        '.' -> "Period" to false
+        '>' -> "Period" to true
+        '/' -> "Slash" to false
+        '?' -> "Slash" to true
+        '!' -> "Digit1" to true
+        '@' -> "Digit2" to true
+        '#' -> "Digit3" to true
+        '$' -> "Digit4" to true
+        '%' -> "Digit5" to true
+        '^' -> "Digit6" to true
+        '&' -> "Digit7" to true
+        '*' -> "Digit8" to true
+        '(' -> "Digit9" to true
+        ')' -> "Digit0" to true
+        else -> return null
+    }
+    val (code, shifted) = pair
+    return if (shifted) {
+        listOf(
+            Input.key("ShiftLeft", true),
+            Input.key(code, true),
+            Input.key(code, false),
+            Input.key("ShiftLeft", false),
+        )
+    } else {
+        listOf(Input.key(code, true), Input.key(code, false))
+    }
+}

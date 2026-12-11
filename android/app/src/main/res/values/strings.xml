@@ -567,4 +567,34 @@
     <string name="tv_scale_fit">Fit</string>
     <string name="tv_scale_fill">Fill (crop edges)</string>
     <string name="tv_scale_stretch">Stretch</string>
+
+    <!-- Encrypted lock-screen unlock -->
+    <string name="unlock_locked_banner">Remote screen locked</string>
+    <string name="unlock_sas_required">Ctrl+Alt+Del required</string>
+    <string name="unlock_send_cad">Send Ctrl+Alt+Del</string>
+    <string name="unlock_fill_now">Unlock</string>
+    <string name="unlock_filling">Unlocking…</string>
+    <string name="unlock_save_short">Save password</string>
+    <string name="unlock_manage">Manage</string>
+    <string name="unlock_update">Update</string>
+    <string name="unlock_latched_msg">Last unlock failed; 1-strike protection active. Update password to retry.</string>
+    <string name="unlock_menu_title">Lock-screen password</string>
+    <string name="unlock_menu_saved">Encrypted in Android Keystore · ready for 1-tap / auto-unlock</string>
+    <string name="unlock_menu_unset">Hardware-backed encryption · never saved in plaintext</string>
+    <string name="unlock_dialog_title">Lock password · %1$s</string>
+    <string name="unlock_security_note">Encrypted locally with hardware-backed Android Keystore (AES-256-GCM). Never stored in plaintext, never echoed back, never uploaded.</string>
+    <string name="unlock_saved_badge">Encrypted password saved on this device</string>
+    <string name="unlock_input_label">New lock password / PIN</string>
+    <string name="unlock_input_placeholder">Windows / macOS password or PIN</string>
+    <string name="unlock_save_failed">Failed to save encrypted password</string>
+    <string name="unlock_auto_label">Auto-unlock on connect</string>
+    <string name="unlock_auto_hint">Runs only when entering a locked PC; 1-strike protection prevents lockout</string>
+    <string name="unlock_save">Save encrypted</string>
+    <string name="unlock_delete">Remove</string>
+    <string name="unlock_saved_toast">Encrypted lock password saved</string>
+    <string name="unlock_deleted_toast">Saved lock password removed</string>
+    <string name="unlock_err_timeout">Timed out verifying lock state; try again</string>
+    <string name="unlock_err_uac">Remote UAC dialog active; password fill blocked</string>
+    <string name="unlock_err_no_secret">No saved unlock password for this device</string>
+    <string name="unlock_err_failed">Unlock failed; please retry</string>
 </resources>

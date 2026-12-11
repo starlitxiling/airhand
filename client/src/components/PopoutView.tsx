@@ -3,12 +3,22 @@
 // （useToolbarReveal）。这里只有这个窗口自己的操作：全屏、放回主窗口；画质、声音、键盘这些还在主窗口的工具栏里。
 import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
+import { api, type SystemAction } from "../lib/api";
 import { t, useT } from "../lib/i18n";
 import { sessionStateText } from "../lib/messages";
 import type { Popout } from "../lib/popout";
 import type { RemoteSession } from "../lib/session";
 import { useSession, useSessionTitle, useStore } from "../lib/store";
-import { IconExpand, IconPopIn, IconShrink, IconWarn } from "./Icons";
+import {
+  IconAndroidBack,
+  IconAndroidHome,
+  IconAndroidRecents,
+  IconExpand,
+  IconPin,
+  IconPopIn,
+  IconShrink,
+  IconWarn,
+} from "./Icons";
 import { useToolbarReveal } from "./SessionView";
 
 /** 所有会话的弹出窗口里的界面 */
@@ -27,14 +37,43 @@ function SessionPopouts({ s }: { s: RemoteSession }) {
   useSession(s);
   return (
     <>
-      {s.popoutWindows.map(({ display, popout, gamePaused }) =>
-        createPortal(
-          <PopoutView s={s} p={popout} display={display} gamePaused={gamePaused} />,
-          popout.ui,
-          popout.label,
-        ),
-      )}
+      {s.popoutWindows.map(({ display, popout, gamePaused }) => (
+        <span key={popout.label} style={{ display: "contents" }}>
+          {createPortal(
+            <PopoutView s={s} p={popout} display={display} gamePaused={gamePaused} />,
+            popout.ui,
+            popout.label,
+          )}
+          {popout.isPhone &&
+            !popout.fullscreen &&
+            createPortal(<PhonePopoutNav s={s} p={popout} />, popout.bottomUi, `${popout.label}-nav`)}
+        </span>
+      ))}
     </>
+  );
+}
+
+function PhonePopoutNav({ s, p }: { s: RemoteSession; p: Popout }) {
+  useT();
+  const live = s.state === "live";
+  const disabled = !live || s.viewOnly;
+  const act = (a: SystemAction) => {
+    if (disabled) return;
+    s.sendSystem(a);
+    p.focus();
+  };
+  return (
+    <div className="popout-phone-nav" role="toolbar" aria-label="Phone navigation">
+      <button className="phone-nav-btn" disabled={disabled} title={t("action.back")} onClick={() => act("back")}>
+        <IconAndroidBack size={16} />
+      </button>
+      <button className="phone-nav-btn" disabled={disabled} title={t("action.home")} onClick={() => act("home")}>
+        <IconAndroidHome size={16} />
+      </button>
+      <button className="phone-nav-btn" disabled={disabled} title={t("action.recents")} onClick={() => act("recents")}>
+        <IconAndroidRecents size={15} />
+      </button>
+    </div>
   );
 }
 
@@ -42,7 +81,7 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
   // 订阅语言切换（文案直接用导入的 t）
   useT();
   const host = useSessionTitle(s);
-  const title = `${host} · ${t("session.display", { n: display + 1 })}`;
+  const title = p.isPhone ? host : `${host} · ${t("session.display", { n: display + 1 })}`;
   // 窗口标题（桌面版由 Rust 同步到系统标题栏）
   useEffect(() => p.setTitle(title), [p, title]);
   const fullscreen = p.fullscreen;
@@ -61,6 +100,15 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
         <span className="popout-stats">
           {live ? `${Math.round(st.fps)} fps · ${rtt != null ? rtt : "—"} ms` : sessionStateText(s)}
         </span>
+        {p.isPhone && api.popouts?.setAlwaysOnTop && (
+          <button
+            className={`tb-btn icon ${p.alwaysOnTop ? "on" : ""}`}
+            title={p.alwaysOnTop ? t("phone.pinOn") : t("phone.pinOff")}
+            onClick={() => void p.setAlwaysOnTop(!p.alwaysOnTop)}
+          >
+            <IconPin size={16} />
+          </button>
+        )}
         <button
           className={`tb-btn icon ${fullscreen ? "on" : ""}`}
           title={fullscreen ? t("session.exitFullscreen") : t("session.fullscreen")}
@@ -71,9 +119,10 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
         </button>
         <button
           className="tb-btn icon"
-          title={t("session.popIn")}
+          title={p.isPhone ? t("phone.pipDock") : t("session.popIn")}
           onClick={() => {
-            s.dockDisplay(display);
+            if (p.isPhone) s.dockPhone();
+            else s.dockDisplay(display);
             window.focus();
             s.focus();
           }}

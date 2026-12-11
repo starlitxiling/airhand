@@ -421,9 +421,101 @@ class Injector(private val svc: AccessibilityService) {
             }
         }
         if (!ctrl && !alt && !meta) {
+            if (tryKeyguardKeypadFallback(code)) return
             charFor(code, shift)?.let { return insertText(it.toString()) }
         }
         EDIT_KEYS[code]?.let { editKey(it) }
+    }
+
+    /**
+     * Android 数字 PIN 锁屏页（Keyguard / `com.android.systemui`）不弹出软键盘且输入点非 `isEditable`，
+     * 当常规输入焦点与 IME 均不存在时，按物理按键在 SystemUI 交互窗口中定位并点击对应 PIN 数字键/退格/确认键。
+     */
+    private fun tryKeyguardKeypadFallback(code: String): Boolean {
+        val km = svc.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+        if (km?.isKeyguardLocked != true) return false
+
+        val digit: Char? = when {
+            code.startsWith("Digit") && code.length == 6 && code[5].isDigit() -> code[5]
+            code.startsWith("Numpad") && code.length == 7 && code[6].isDigit() -> code[6]
+            else -> null
+        }
+        val isEnter = code == "Enter" || code == "NumpadEnter"
+        val isDelete = code == "Backspace"
+        if (digit == null && !isEnter && !isDelete) return false
+
+        // 仅在没有常规 IME 与可编辑焦点时启用，绝不干扰正常输入框
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && svc.inputMethod?.currentInputConnection != null) {
+            return false
+        }
+        if (focused() != null) return false
+
+        val windows = runCatching { svc.windows }.getOrNull() ?: return false
+        val sysRoots = windows.mapNotNull { w ->
+            val r = runCatching { w.root }.getOrNull() ?: return@mapNotNull null
+            if (r.packageName?.toString() == "com.android.systemui") r else null
+        }
+        if (sysRoots.isEmpty()) return false
+
+        val match: AccessibilityNodeInfo? = sysRoots.firstNotNullOfOrNull { root ->
+            findKeyguardButton(root, digit, isEnter, isDelete)
+        }
+        if (match == null) return false
+
+        if (match.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+        val rect = android.graphics.Rect()
+        match.getBoundsInScreen(rect)
+        if (!rect.isEmpty) {
+            val path = Path().apply { moveTo(rect.exactCenterX(), rect.exactCenterY()) }
+            val stroke = GestureDescription.StrokeDescription(path, 0, 45L)
+            svc.dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+            return true
+        }
+        return false
+    }
+
+    private fun findKeyguardButton(
+        node: AccessibilityNodeInfo,
+        digit: Char?,
+        isEnter: Boolean,
+        isDelete: Boolean,
+    ): AccessibilityNodeInfo? {
+        val id = node.viewIdResourceName?.lowercase().orEmpty()
+        val text = node.text?.toString()?.trim().orEmpty()
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        val matched = when {
+            digit != null -> {
+                val d = digit.toString()
+                id.endsWith("/key$d") ||
+                    (node.isClickable && (text == d || desc == d || text.startsWith("$d\n")))
+            }
+            isEnter -> {
+                id.endsWith("/key_enter") ||
+                    (node.isClickable && (
+                        desc.equals("Enter", ignoreCase = true) ||
+                            desc.equals("OK", ignoreCase = true) ||
+                            desc.contains("确定") ||
+                            desc.contains("完成") ||
+                            text.equals("OK", ignoreCase = true) ||
+                            text == "确定"
+                    ))
+            }
+            isDelete -> {
+                id.endsWith("/delete_button") ||
+                    (node.isClickable && (
+                        desc.equals("Delete", ignoreCase = true) ||
+                            desc.contains("删除") ||
+                            desc.contains("退格")
+                    ))
+            }
+            else -> false
+        }
+        if (matched && node.isVisibleToUser) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            findKeyguardButton(child, digit, isEnter, isDelete)?.let { return it }
+        }
+        return null
     }
 
     private fun volume(dir: Int) {

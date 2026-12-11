@@ -40,6 +40,8 @@ import {
   type GamepadSupport,
   type StreamView,
   type SystemAction,
+  type SystemStatusReply,
+  type UnlockResult,
   type FileEntry,
   type FileError,
   type KvmEdge,
@@ -133,6 +135,7 @@ let nextId = 1;
 
 const ALL_DISPLAYS_FIT_KEY = "airhand:allDisplaysFit";
 const EDGE_SWITCH_KEY = "airhand:edgeSwitch";
+const PHONE_SHORTCUTS_KEY = "airhand:phoneMouseShortcuts";
 
 function readPref(key: string): string | null {
   try {
@@ -234,6 +237,29 @@ export class RemoteSession implements GamepadTarget {
   borrowedDisplayName: string | null = null;
   borrowCreatedVirtual = false;
   borrowWokeSecondary = false;
+  /** 当前通过"竖屏小窗 (PiP)"弹出的手机显示器名称（允许单屏 Android 整屏弹出） */
+  phonePopoutName: string | null = null;
+  private lastPhonePopoutOrientation: "portrait" | "landscape" | null = null;
+  /** 控 Android 手机时的鼠标快捷键开关（右键/侧键=返回，中键=主页，Esc=返回） */
+  mousePhoneShortcuts: boolean = readPref(PHONE_SHORTCUTS_KEY) !== "0";
+  /** 被控端最新锁屏 / UAC / CapsLock 状态（仅 Windows / macOS 且桌面端启用加密凭据库时轮询） */
+  systemStatus: SystemStatusReply | null = null;
+  /** 本机加密凭据库中是否已为当前设备保存解锁密码/PIN（绝不含明文） */
+  hasUnlockSecret = false;
+  /** 正在执行一次加密解锁 */
+  unlockBusy = false;
+  /** 最近一次解锁错误信息（或熔断提示） */
+  unlockError: string | null = null;
+  /** 当前设备的 1 次失败熔断器是否已被触发（更新/删除凭据后清除） */
+  unlockLatched = false;
+  private autoUnlockPref: boolean | undefined;
+  private statusPollTimer: ReturnType<typeof setInterval> | undefined;
+  private statusLegacyTimer: ReturnType<typeof setTimeout> | undefined;
+  private statusSupported: boolean | null = null;
+  private statusReqSeq = 1;
+  /** MF-1 兼容保护：仅在刚连入已锁屏或刚由本控制端主动锁屏后自动解锁，绝不因会话中途状态跳变（如旧端 UAC）误触发 */
+  private entryLockChecked = false;
+  private justLockedLocally = false;
   /** 键鼠跨屏直控（Edge KVM：对方亮着自己的物理小屏，共用本机键鼠与剪贴板） */
   kvmMode: { edge: KvmEdge; captured: boolean; pauseVideo: boolean; wakeHostInternal: boolean } | null = null;
   private termListeners = new Set<(ev: TermSessionEvent) => void>();
@@ -396,7 +422,7 @@ export class RemoteSession implements GamepadTarget {
     settings: QualitySettings,
     saved?: Pick<
       SavedDevice,
-      "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand" | "invertScroll" | "autoPrivacy" | "lockOnDisconnect" | "muteHostAudio"
+      "resume" | "name" | "os" | "hostKey" | "mouse" | "swapCtrlCommand" | "invertScroll" | "autoPrivacy" | "lockOnDisconnect" | "muteHostAudio" | "autoUnlock"
     >,
     pairing?: string | null,
     kind: "desktop" | "terminal" = "desktop",
@@ -425,6 +451,9 @@ export class RemoteSession implements GamepadTarget {
       size: (stream, w, h) => {
         this.frames[stream] = { w, h };
         this.layout();
+        if (stream === 0 && this.isPhonePopped) {
+          this.syncPhonePopoutSize(w, h);
+        }
       },
       cursor: (pkt) => this.onCursor(pkt),
       undecodable: (codec) => this.onUndecodable(codec),
@@ -444,6 +473,8 @@ export class RemoteSession implements GamepadTarget {
     this.autoPrivacyPref = typeof saved?.autoPrivacy === "boolean" ? saved.autoPrivacy : undefined;
     this.lockOnDisconnectPref = typeof saved?.lockOnDisconnect === "boolean" ? saved.lockOnDisconnect : undefined;
     this.muteHostAudioPref = typeof saved?.muteHostAudio === "boolean" ? saved.muteHostAudio : undefined;
+    this.autoUnlockPref = typeof saved?.autoUnlock === "boolean" ? saved.autoUnlock : undefined;
+    void this.refreshUnlockSecretState();
     // 这台电脑上次用的鼠标模式（不算换：不用告诉谁）。之后用户换了（菜单、快捷键）：告诉对方画不画光标、记下来
     this.input.setMode(saved?.mouse ?? "auto", false);
     this.audio.onClock = (hostUs, localMs, appliedMs) => this.view.audioClock(hostUs, localMs, appliedMs);
@@ -489,6 +520,9 @@ export class RemoteSession implements GamepadTarget {
       this.onInputSettingsChange?.(this);
     };
     input.onDisplayShortcut = (action) => this.handleDisplayShortcut(action);
+    input.androidShortcuts = () =>
+      this.hostPlatform === "android" ? (this.mousePhoneShortcuts ? "on" : "off") : null;
+    input.onAndroidSystem = (action) => this.sendSystem(action);
     // 网页版：在画面上按粘贴键时，浏览器给的剪贴板里有这里复制的文件就先公告给对方（见 files.ts），粘贴键随后才发。
     // 桌面版的本机剪贴板由 Rust 端自己同步
     if (api.kind === "web") {
@@ -781,6 +815,10 @@ export class RemoteSession implements GamepadTarget {
     }
     this.borrowedDisplayName = null;
     this.borrowCreatedVirtual = false;
+    this.phonePopoutName = null;
+    this.lastPhonePopoutOrientation = null;
+    this.stopStatusPolling();
+    this.systemStatus = null;
     this.virtualDisplay = null;
     this.termListeners?.clear();
     if (this.sid !== null) this.command({ cmd: "disconnect", sid: this.sid });
@@ -854,6 +892,13 @@ export class RemoteSession implements GamepadTarget {
         if ((this.kind === "terminal" || this.kvmMode?.pauseVideo) && this.sid !== null) {
           this.command({ cmd: "videoEnabled", sid: this.sid, enabled: false });
         }
+        this.entryLockChecked = false;
+        this.justLockedLocally = false;
+        this.statusSupported = null;
+        this.systemStatus = null;
+        this.unlockError = null;
+        void this.refreshUnlockSecretState();
+        this.startStatusPolling();
         this.armRevealFallback();
         break;
       case "displays":
@@ -955,6 +1000,10 @@ export class RemoteSession implements GamepadTarget {
           for (const cb of this.termListeners) cb(ev);
         }
         return;
+      case "systemStatus": {
+        this.onSystemStatus(ev);
+        break;
+      }
       case "notice": {
         const n = ev.notice;
         if (n.kind === "captureRecovered" || n.kind === "audioRecovered") {
@@ -984,6 +1033,10 @@ export class RemoteSession implements GamepadTarget {
         this.privacyState = null;
         this.privacyDetail = null;
         this.virtualDisplay = null;
+        this.stopStatusPolling();
+        this.systemStatus = null;
+        this.entryLockChecked = false;
+        this.justLockedLocally = false;
         if (this.kvmMode?.captured) {
           void api.kvmReleaseCursor?.(this.kvmMode.edge);
           this.kvmMode = { ...this.kvmMode, captured: false };
@@ -1409,9 +1462,12 @@ export class RemoteSession implements GamepadTarget {
     this.shown = shown?.length ? shown : [current];
     // 第一次：只看一个显示器时就看对方开始时给的那个（主显示器）
     if (this.wantName === null) this.wantName = displays[current]?.name ?? null;
-    // 弹出去的显示器没了（对方拔掉了）、对方不能同时发好几路了：关掉它的窗口
+    // 弹出去的显示器没了（对方拔掉了）、对方不能同时发好几路了：关掉它的窗口（手机小窗与副屏单屏借用豁免）
     for (const name of [...this.popouts.keys()]) {
-      if (this.maxStreams < 2 || (displays.length > 0 && !displays.some((d) => d.name === name))) this.dropPopout(name);
+      const allowSingleStream = name === this.phonePopoutName || name === this.borrowedDisplayName;
+      if ((!allowSingleStream && this.maxStreams < 2) || (displays.length > 0 && !displays.some((d) => d.name === name))) {
+        this.dropPopout(name);
+      }
     }
     this.placeCanvases(this.shown);
   }
@@ -1435,8 +1491,9 @@ export class RemoteSession implements GamepadTarget {
   private placeCanvases(displays: number[]) {
     const n = Math.min(displays.length, MAX_STREAMS);
     const allowAllPopped =
-      this.borrowedDisplayName !== null &&
-      (this.popouts.has(this.borrowedDisplayName) || this.opening.has(this.borrowedDisplayName));
+      (this.borrowedDisplayName !== null &&
+        (this.popouts.has(this.borrowedDisplayName) || this.opening.has(this.borrowedDisplayName))) ||
+      this.isPhonePopped;
     if (!allowAllPopped && n > 0 && displays.slice(0, n).every((d) => this.homeOf(d))) {
       this.dropPopout(this.displays[displays[0]].name);
     }
@@ -1741,7 +1798,262 @@ export class RemoteSession implements GamepadTarget {
   /** 发送远程电源操作（锁屏 / 睡眠 / 重启 / 关机；仅桌面端且非观看模式有效） */
   sendPower(action: PowerAction) {
     if (this.sid === null || this.disposed || this.viewOnly || this.hostPlatform === "android") return;
+    if (action === "lock") {
+      this.justLockedLocally = true;
+    }
     this.command({ cmd: "power", sid: this.sid, action });
+  }
+
+  // ───────────────────────── 锁屏感知与加密解锁 ─────────────────────────
+
+  get autoUnlock(): boolean {
+    return this.autoUnlockPref ?? false;
+  }
+
+  get autoUnlockPreference(): boolean | undefined {
+    return this.autoUnlockPref;
+  }
+
+  setAutoUnlock(enabled: boolean) {
+    if (this.autoUnlock === enabled) return;
+    this.autoUnlockPref = enabled;
+    this.onInputSettingsChange?.(this);
+    this.emit();
+  }
+
+  async refreshUnlockSecretState(clearLatch = false): Promise<boolean> {
+    if (!api.unlockSecretHas) {
+      this.hasUnlockSecret = false;
+      return false;
+    }
+    try {
+      const has = await api.unlockSecretHas(this.code);
+      if (!this.disposed) {
+        this.hasUnlockSecret = has;
+        if (clearLatch || !has) {
+          this.unlockLatched = false;
+          this.unlockError = null;
+        }
+        this.emit();
+      }
+      return has;
+    } catch {
+      return this.hasUnlockSecret;
+    }
+  }
+
+  async saveUnlockSecret(secret: string): Promise<void> {
+    if (!api.unlockSecretSave) throw new Error("not supported");
+    await api.unlockSecretSave(this.code, secret);
+    if (this.disposed) return;
+    this.hasUnlockSecret = true;
+    this.unlockLatched = false;
+    this.unlockError = null;
+    this.emit();
+  }
+
+  async deleteUnlockSecret(): Promise<void> {
+    if (!api.unlockSecretDelete) throw new Error("not supported");
+    await api.unlockSecretDelete(this.code);
+    if (this.disposed) return;
+    this.hasUnlockSecret = false;
+    this.unlockLatched = false;
+    this.unlockError = null;
+    this.emit();
+  }
+
+  private startStatusPolling() {
+    this.stopStatusPolling();
+    if (this.disposed || this.sid === null || !api.unlockSecretHas) return;
+    if (this.hostPlatform !== "windows" && this.hostPlatform !== "mac") return;
+    const pollOnce = () => {
+      if (this.disposed || this.sid === null || this.state !== "live" || this.statusSupported === false) return;
+      if (!this.visible && !this.foreground) return;
+      this.command({ cmd: "querySystemStatus", sid: this.sid, reqId: this.statusReqSeq++ });
+    };
+    pollOnce();
+    this.statusLegacyTimer = setTimeout(() => {
+      if (this.statusSupported === null) {
+        this.statusSupported = false;
+        this.stopStatusPolling();
+      }
+    }, 6000);
+    this.statusPollTimer = setInterval(pollOnce, 2500);
+  }
+
+  private stopStatusPolling() {
+    if (this.statusPollTimer !== undefined) {
+      clearInterval(this.statusPollTimer);
+      this.statusPollTimer = undefined;
+    }
+    if (this.statusLegacyTimer !== undefined) {
+      clearTimeout(this.statusLegacyTimer);
+      this.statusLegacyTimer = undefined;
+    }
+  }
+
+  private onSystemStatus(rep: SystemStatusReply) {
+    this.statusSupported = true;
+    if (this.statusLegacyTimer !== undefined) {
+      clearTimeout(this.statusLegacyTimer);
+      this.statusLegacyTimer = undefined;
+    }
+    this.systemStatus = rep;
+    if (!rep.locked) {
+      this.entryLockChecked = true;
+      this.justLockedLocally = false;
+      this.unlockError = null;
+      return;
+    }
+    const allowAuto = !this.entryLockChecked || this.justLockedLocally;
+    this.entryLockChecked = true;
+    this.justLockedLocally = false;
+    if (
+      allowAuto &&
+      this.autoUnlock &&
+      this.hasUnlockSecret &&
+      !this.viewOnly &&
+      !this.unlockBusy &&
+      !this.unlockLatched &&
+      !rep.uacPrompt &&
+      !rep.sasRequired
+    ) {
+      void this.triggerUnlock();
+    }
+  }
+
+  async triggerUnlock(): Promise<UnlockResult | null> {
+    if (this.disposed || this.sid === null || this.state !== "live" || !this.hostPlatform || !api.unlockSession) {
+      return null;
+    }
+    if (this.viewOnly || this.unlockBusy) return null;
+    this.unlockBusy = true;
+    this.unlockError = null;
+    this.emit();
+    try {
+      const res = await api.unlockSession(this.sid, this.code, this.hostPlatform);
+      if (this.disposed) return res;
+      if (res.systemStatus) {
+        this.systemStatus = res.systemStatus;
+      } else if (this.sid !== null && (this.hostPlatform === "windows" || this.hostPlatform === "mac")) {
+        this.command({ cmd: "querySystemStatus", sid: this.sid, reqId: this.statusReqSeq++ });
+      }
+      return res;
+    } catch (e) {
+      if (!this.disposed) {
+        const msg =
+          typeof e === "object" && e !== null && "detail" in e
+            ? String((e as { detail?: unknown }).detail ?? "")
+            : e instanceof Error
+              ? e.message
+              : String(e);
+        if (msg.includes("unlock_latched")) {
+          this.unlockLatched = true;
+        }
+        this.unlockError = msg || "unlock failed";
+      }
+      return null;
+    } finally {
+      if (!this.disposed) {
+        this.unlockBusy = false;
+        this.emit();
+      }
+    }
+  }
+
+  // ───────────────────────── 手机远控辅助（鼠标快捷键 & 竖屏小窗） ─────────────────────────
+
+  setMousePhoneShortcuts(enabled: boolean) {
+    if (this.mousePhoneShortcuts === enabled) return;
+    this.mousePhoneShortcuts = enabled;
+    writePref(PHONE_SHORTCUTS_KEY, enabled ? "1" : "0");
+    this.emit();
+  }
+
+  get phoneVideoLandscape(): boolean {
+    const f = this.frames[0];
+    if (this.videoReady && f && f.w > 16 && f.h > 16) return f.w > f.h;
+    const d = this.displays[0];
+    if (d && d.width > 0 && d.height > 0) return d.width > d.height;
+    return false;
+  }
+
+  get isPhonePopped(): boolean {
+    return (
+      this.phonePopoutName !== null &&
+      (this.popouts.has(this.phonePopoutName) || this.opening.has(this.phonePopoutName))
+    );
+  }
+
+  private syncPhonePopoutSize(w: number, h: number) {
+    if (!this.phonePopoutName || w <= 0 || h <= 0) return;
+    const orient: "portrait" | "landscape" = w > h ? "landscape" : "portrait";
+    if (orient === this.lastPhonePopoutOrientation) return;
+    this.lastPhonePopoutOrientation = orient;
+    const p = this.popouts.get(this.phonePopoutName)?.popout;
+    if (p) void p.fitPhoneAspect(w, h);
+  }
+
+  popOutPhone(): Popout | null {
+    if (this.hostPlatform !== "android" || this.state !== "live" || this.disposed) return null;
+    const disp = this.displays[0];
+    if (!disp) return null;
+    const name = disp.name;
+    const existing = this.popouts.get(name)?.popout;
+    if (existing) {
+      this.phonePopoutName = name;
+      existing.focus();
+      this.emit();
+      return existing;
+    }
+    const f = this.frames[0];
+    const hasRealFrame = this.videoReady && f && f.w > 16 && f.h > 16;
+    const vw = hasRealFrame ? f.w : disp.width || 1080;
+    const vh = hasRealFrame ? f.h : disp.height || 2400;
+    const popout = Popout.open(this.hostName || this.code, {
+      phone: true,
+      width: vw > vh ? 680 : 380,
+      height: vw > vh ? 440 : 780,
+    });
+    if (!popout) return null;
+    this.phonePopoutName = name;
+    this.lastPhonePopoutOrientation = vw > vh ? "landscape" : "portrait";
+    this.opening.set(name, popout);
+    popout.onClosed = () => {
+      if (this.opening.get(name) === popout) this.opening.delete(name);
+      if (this.phonePopoutName === name) {
+        this.phonePopoutName = null;
+        this.lastPhonePopoutOrientation = null;
+      }
+      this.emit();
+    };
+    const onReady = () => {
+      this.opening.delete(name);
+      if (this.disposed || this.popouts.has(name) || !this.displays.some((d) => d.name === name)) {
+        popout.close();
+        if (this.phonePopoutName === name) this.phonePopoutName = null;
+        return;
+      }
+      this.attachPopout(name, popout);
+      void popout.fitPhoneAspect(vw, vh, true);
+    };
+    if (popout.ready) onReady();
+    else popout.onReady = onReady;
+    this.emit();
+    return popout;
+  }
+
+  dockPhone() {
+    if (!this.phonePopoutName) return;
+    const name = this.phonePopoutName;
+    this.phonePopoutName = null;
+    this.lastPhonePopoutOrientation = null;
+    const idx = this.displays.findIndex((d) => d.name === name);
+    if (idx >= 0 && (this.popouts.has(name) || this.opening.has(name))) {
+      this.dockDisplay(idx);
+    } else {
+      this.emit();
+    }
   }
 
   /** 会话进入 live 且 sid 就绪时，若本设备开启了"断开后自动锁屏"则告知被控端一次 */
@@ -2116,6 +2428,10 @@ export class RemoteSession implements GamepadTarget {
       if (this.borrowedDisplayName === name) {
         this.cleanupBorrowState();
       }
+      if (this.phonePopoutName === name) {
+        this.phonePopoutName = null;
+        this.lastPhonePopoutOrientation = null;
+      }
       this.popoutsChanged();
     };
     popout.onResize = () => this.layout();
@@ -2131,6 +2447,10 @@ export class RemoteSession implements GamepadTarget {
     const d = this.popouts.get(name);
     if (!d) return;
     this.popouts.delete(name);
+    if (this.phonePopoutName === name) {
+      this.phonePopoutName = null;
+      this.lastPhonePopoutOrientation = null;
+    }
     d.input.dispose();
     d.popout.onClosed = null;
     d.popout.close();

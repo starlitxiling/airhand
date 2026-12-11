@@ -152,6 +152,18 @@ test("hello 自动上报 MAC：未设置时自动保存，不覆盖用户手动�
   assert.equal(autoSaveDeviceMac(manual, "999999", "10:22:33:44:55:66"), manual);
 });
 
+test("autoUnlock 偏好按设备独立保存并在重连后保留", () => {
+  let list = remember([], seen("482913"), 1);
+  assert.equal(list[0].autoUnlock, undefined);
+  list = patchDevice(list, "482913", { autoUnlock: true });
+  assert.equal(list[0].autoUnlock, true);
+  // 重连未传 autoUnlock 时沿用已存值
+  list = remember(list, seen("482913"), 2);
+  assert.equal(list[0].autoUnlock, true);
+  list = patchDevice(list, "482913", { autoUnlock: false });
+  assert.equal(list[0].autoUnlock, false);
+});
+
 test("自己起的名字：重连后保留；改回对方的名字或清空就是不另起名字", () => {
   let list = remember([], seen("482913"), 1);
   list = renameDevice(list, "482913", "  书房  ");

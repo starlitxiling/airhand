@@ -43,13 +43,14 @@ mod sysinfo;
 mod tray;
 #[cfg(target_os = "macos")]
 mod uninstall;
+mod unlock;
 mod updater;
 #[cfg(windows)]
 mod winsvc;
 mod wol;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -79,6 +80,8 @@ pub struct AppState {
     service_mode: bool,
     /// 控制台连过来的 WebSocket 地址（第一次要的时候开始监听，见 [`console`]）
     console: tokio::sync::OnceCell<String>,
+    /// 桌面端本机加密解锁熔断器与单会话互斥协调器
+    unlock: Arc<unlock::UnlockCoordinator>,
 }
 
 #[derive(Default)]
@@ -690,6 +693,65 @@ fn popout_close(app: AppHandle, label: String) -> Result<(), Problem> {
     }
 }
 
+/// 调整手机悬浮小窗（PiP）的紧凑尺寸与置顶状态
+#[tauri::command]
+fn popout_configure_phone(
+    app: AppHandle,
+    label: String,
+    width: f64,
+    height: f64,
+    always_on_top: Option<bool>,
+) -> Result<(), Problem> {
+    popout::configure_phone(&app, &label, width, height, always_on_top)
+}
+
+/// 切换弹出窗口的置顶显示
+#[tauri::command]
+fn popout_set_always_on_top(app: AppHandle, label: String, on: bool) -> Result<(), Problem> {
+    popout::set_always_on_top(&app, &label, on)
+}
+
+/// 查询某台设备是否已在本机加密保存了锁屏解锁凭据（绝不向前端返回明文）
+#[tauri::command]
+async fn unlock_secret_has(code: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || mcp::store::has_unlock_secret(&code))
+        .await
+        .unwrap_or(false)
+}
+
+/// 加密保存（或更新）某台设备的锁屏解锁凭据，并立即重置该设备的 1 次失败熔断器
+#[tauri::command]
+async fn unlock_secret_save(
+    state: tauri::State<'_, AppState>,
+    code: String,
+    secret: String,
+) -> Result<(), Problem> {
+    let unlock = state.unlock.clone();
+    let clean = code.clone();
+    tauri::async_runtime::spawn_blocking(move || mcp::store::save_unlock_secret(&code, &secret))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| Problem::failed(format!("{e:#}")))?;
+    unlock.clear_code(&clean);
+    Ok(())
+}
+
+/// 清除某台设备在本机加密保存的锁屏解锁凭据，并重置熔断器
+#[tauri::command]
+async fn unlock_secret_delete(
+    state: tauri::State<'_, AppState>,
+    code: String,
+) -> Result<bool, Problem> {
+    let unlock = state.unlock.clone();
+    let clean = code.clone();
+    let removed = tauri::async_runtime::spawn_blocking(move || mcp::store::delete_unlock_secret(&code))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| Problem::failed(format!("{e:#}")))?;
+    unlock.clear_code(&clean);
+    Ok(removed)
+}
+
 #[tauri::command]
 async fn switch_to_host(app: AppHandle) -> Result<(), Problem> {
     let a = app.clone();
@@ -1077,6 +1139,7 @@ pub fn run() {
             webview_dirs: Mutex::default(),
             service_mode,
             console: Default::default(),
+            unlock: unlock::UnlockCoordinator::new(),
         })
         // 控制台的麦克风（把本机的麦克风发给对方，见 client/src/lib/mic.ts）：用户在连接里打开了才会用到，
         // 直接允许，不再弹 WebView 自己的询问（控制台的数据目录是临时的，不然每次打开控制台都要问一遍）
@@ -1094,6 +1157,11 @@ pub fn run() {
             popout_fullscreen,
             popout_focus,
             popout_close,
+            popout_configure_phone,
+            popout_set_always_on_top,
+            unlock_secret_has,
+            unlock_secret_save,
+            unlock_secret_delete,
             switch_to_host,
             warp_pointer,
             set_mac_shortcut_capture,

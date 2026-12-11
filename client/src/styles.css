@@ -4080,3 +4080,338 @@ html.os-web .app {
     padding-left: 0;
   }
 }
+
+/* ───────── 0.4.10 电脑控手机 UI 适配、竖屏悬浮小窗 & 加密锁屏解锁胶囊 ───────── */
+
+.phone-stage-layout {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  padding: 14px 20px;
+  background: radial-gradient(circle at 50% 42%, rgba(76, 125, 255, 0.08), rgba(5, 6, 10, 0.98) 70%);
+}
+.phone-stage-layout.landscape {
+  padding: 8px 14px;
+  gap: 10px;
+}
+.phone-bezel-card {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  border-radius: 26px;
+  padding: 8px 8px 0 8px;
+  background: linear-gradient(180deg, #1b1e28 0%, #11131b 100%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+.phone-bezel-card.portrait {
+  width: min(460px, calc(100% - 76px));
+  max-height: 100%;
+}
+.phone-bezel-card.landscape {
+  flex: 1 1 auto;
+  width: 100%;
+  border-radius: 16px;
+  padding: 4px 4px 0 4px;
+}
+.phone-bezel-screen {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+  border-radius: 19px;
+  overflow: hidden;
+  background: #000;
+}
+.phone-bezel-card.landscape .phone-bezel-screen {
+  border-radius: 12px;
+}
+.phone-bezel-screen .overlay-card {
+  min-width: 0;
+  width: min(280px, calc(100% - 28px));
+  padding: 22px 20px;
+}
+.phone-nav-bar {
+  flex: none;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-evenly;
+  gap: 8px;
+  padding: 0 12px;
+  background: rgba(12, 14, 20, 0.96);
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.phone-bezel-card.landscape .phone-nav-bar {
+  height: 36px;
+}
+.phone-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 32px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(235, 239, 250, 0.85);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, transform 0.08s;
+}
+.phone-nav-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.11);
+  color: #fff;
+}
+.phone-nav-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+.phone-nav-btn.on {
+  background: rgba(124, 149, 255, 0.2);
+  color: var(--accent);
+}
+.phone-nav-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.phone-side-rail {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 6px;
+  border-radius: 18px;
+  background: rgba(19, 22, 32, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: var(--shadow-soft);
+  backdrop-filter: var(--blur);
+}
+.phone-side-rail.compact {
+  gap: 4px;
+  padding: 6px 5px;
+}
+.phone-rail-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: rgba(232, 236, 248, 0.86);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, transform 0.08s;
+}
+.phone-rail-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+.phone-rail-btn:active:not(:disabled) {
+  transform: scale(0.93);
+}
+.phone-rail-btn.accent {
+  background: rgba(124, 149, 255, 0.18);
+  color: #9fb5ff;
+}
+.phone-rail-btn.accent:hover:not(:disabled) {
+  background: rgba(124, 149, 255, 0.3);
+  color: #fff;
+}
+.phone-rail-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.phone-rail-sep {
+  width: 18px;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.1);
+  margin: 2px 0;
+}
+
+/* 手机悬浮小窗（PiP）底部导航栏：兄弟节点位于 .popout-stage 下方，绝不遮挡画面像素 */
+.popout.popout-phone {
+  --popout-bottom-h: 44px;
+}
+.popout.popout-phone:not(.immersive) .popout-stage {
+  inset: var(--popout-bar-h) 0 var(--popout-bottom-h) 0;
+}
+.popout-bottom-ui {
+  display: none;
+}
+.popout.popout-phone:not(.immersive) .popout-bottom-ui {
+  display: block;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--popout-bottom-h);
+  z-index: 6;
+}
+.popout-phone-nav {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-evenly;
+  background: rgba(14, 16, 24, 0.98);
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+/* 桌面端锁屏感知顶部悬浮胶囊 */
+.lock-capsule {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 7;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  max-width: calc(100% - 32px);
+  padding: 6px 10px 6px 14px;
+  border-radius: 999px;
+  background: rgba(18, 22, 34, 0.92);
+  border: 1px solid rgba(124, 149, 255, 0.45);
+  backdrop-filter: var(--blur);
+  box-shadow: var(--shadow-soft);
+  font-size: 12.5px;
+  color: #eef1fa;
+}
+.lock-capsule.warn {
+  border-color: rgba(245, 184, 74, 0.58);
+  border-radius: 16px;
+  padding: 8px 12px;
+}
+.lock-capsule-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: rgba(226, 232, 246, 0.86);
+  cursor: pointer;
+  padding: 0 4px;
+}
+.lock-capsule-err {
+  flex-basis: 100%;
+  text-align: center;
+  font-size: 11.5px;
+  color: #f9cf7a;
+}
+
+/* 加密锁屏密码配置弹窗 */
+.modal-card.unlock-modal {
+  width: min(460px, 100%);
+  padding: 18px 20px 16px;
+  border-radius: 18px;
+  background: var(--panel);
+  border: 1px solid var(--edge-2);
+  box-shadow: var(--shadow), var(--sheen);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  color: var(--text);
+}
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.modal-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.modal-title-row h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.unlock-sec-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: rgba(53, 212, 154, 0.09);
+  border: 1px solid rgba(53, 212, 154, 0.25);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.unlock-sec-banner svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--good);
+}
+.unlock-saved-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.unlock-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.field-label {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text-2);
+}
+.unlock-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.unlock-auto-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--glass-1);
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+.unlock-auto-title {
+  font-size: 13px;
+  font-weight: 550;
+}
+.unlock-err {
+  font-size: 12px;
+  color: var(--bad);
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(229, 72, 77, 0.12);
+}
+.modal-actions.unlock-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.spinner.tiny {
+  width: 12px;
+  height: 12px;
+  border-width: 1.8px;
+}

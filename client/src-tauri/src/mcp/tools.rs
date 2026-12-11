@@ -550,7 +550,7 @@ async fn perform_unlock(
 
     // 4. Inject hardware scancodes character-by-character with natural hold & inter-key flight
     if secret.is_ascii() {
-        human::type_text(svc, mgr, sess, &secret, Some("scancode")).await?;
+        human::type_ascii_scancodes(svc, sid, &secret).await?;
     } else {
         for ch in secret.chars() {
             let evs = keys::char_to_key_events(ch);

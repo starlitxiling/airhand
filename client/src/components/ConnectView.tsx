@@ -10,6 +10,7 @@ import {
   renameDevice,
   resetDraft,
   restoreDevice,
+  setDeviceAutoUnlock,
   setDeviceMac,
   wakeDeviceWithRelay,
 } from "../lib/actions";
@@ -23,8 +24,9 @@ import { store, useSession, useStore, type Draft } from "../lib/store";
 
 /** 这些问题要用户输入配对码（对方的身份变了也是：重新配对才认新的身份） */
 const PAIRING_PROBLEMS = new Set(["pairingRequired", "pairingFailed", "pairingUnavailable", "hostKeyChanged"]);
-import { IconBolt, IconClose, IconDualScreen, IconMonitor, IconNetwork, IconPencil, IconSearch, IconWarn } from "./Icons";
+import { IconBolt, IconClose, IconDualScreen, IconKey, IconMonitor, IconNetwork, IconPencil, IconSearch, IconWarn } from "./Icons";
 import { IpadDisplayModal } from "./IpadDisplayModal";
+import { UnlockSecretModal } from "./UnlockSecretModal";
 
 export function ConnectView() {
   const t = useT();
@@ -275,6 +277,13 @@ function MyDevices({ onOpen, disabled }: { onOpen: (d: SavedDevice) => void; dis
   const [editing, setEditing] = useState<{ code: string; mode: "rename" | "mac" } | null>(null);
   const [removed, setRemoved] = useState<SavedDevice | null>(null);
   const [wolNotice, setWolNotice] = useState<{ text: string; error?: boolean } | null>(null);
+  const [unlockModalDevice, setUnlockModalDevice] = useState<{ d: SavedDevice; hasSecret: boolean } | null>(null);
+
+  const openUnlockModal = async (d: SavedDevice) => {
+    if (!api.unlockSecretHas) return;
+    const hasSecret = await api.unlockSecretHas(d.code).catch(() => false);
+    setUnlockModalDevice({ d, hasSecret });
+  };
   const [waking, setWaking] = useState<string | null>(null);
 
   // 撤销的机会只保留一会儿
@@ -369,6 +378,7 @@ function MyDevices({ onOpen, disabled }: { onOpen: (d: SavedDevice) => void; dis
             onOpen={() => onOpen(d)}
             onEdit={(mode) => setEditing(mode ? { code: d.code, mode } : null)}
             onWake={() => void wakeDevice(d)}
+            onManageUnlock={() => void openUnlockModal(d)}
             onMacError={(msg) => setWolNotice({ text: msg, error: true })}
             onForget={() => {
               forgetDevice(d.code);
@@ -378,6 +388,37 @@ function MyDevices({ onOpen, disabled }: { onOpen: (d: SavedDevice) => void; dis
         ))}
       </div>
       {shown.length === 0 && <p className="nt-empty muted small">{t("devices.noMatch")}</p>}
+      {unlockModalDevice && (
+        <UnlockSecretModal
+          code={unlockModalDevice.d.code}
+          hostTitle={deviceTitle(unlockModalDevice.d)}
+          isAndroid={/android/i.test(unlockModalDevice.d.os)}
+          hasSecret={unlockModalDevice.hasSecret}
+          autoUnlock={Boolean(
+            devices.find((x) => x.code === unlockModalDevice.d.code)?.autoUnlock ?? unlockModalDevice.d.autoUnlock,
+          )}
+          onToggleAutoUnlock={
+            /android/i.test(unlockModalDevice.d.os)
+              ? undefined
+              : (on) => {
+                  setDeviceAutoUnlock(unlockModalDevice.d.code, on);
+                  const openSess = open.get(unlockModalDevice.d.code);
+                  if (openSess) openSess.setAutoUnlock(on);
+                }
+          }
+          onSaved={() => {
+            setWolNotice({ text: t("unlock.savedToast") });
+            const openSess = open.get(unlockModalDevice.d.code);
+            if (openSess) void openSess.refreshUnlockSecretState(true);
+          }}
+          onDeleted={() => {
+            setWolNotice({ text: t("unlock.deletedToast") });
+            const openSess = open.get(unlockModalDevice.d.code);
+            if (openSess) void openSess.refreshUnlockSecretState(true);
+          }}
+          onClose={() => setUnlockModalDevice(null)}
+        />
+      )}
     </section>
   );
 }
@@ -391,6 +432,7 @@ function DeviceItem({
   onOpen,
   onEdit,
   onWake,
+  onManageUnlock,
   onMacError,
   onForget,
 }: {
@@ -403,6 +445,7 @@ function DeviceItem({
   onOpen: () => void;
   onEdit: (mode: "rename" | "mac" | null) => void;
   onWake: () => void;
+  onManageUnlock: () => void;
   onMacError: (msg: string) => void;
   onForget: () => void;
 }) {
@@ -523,6 +566,18 @@ function DeviceItem({
               }}
             >
               <IconBolt size={13} />
+            </button>
+          )}
+          {api.unlockSecretHas && !/linux|ubuntu|debian|fedora|arch/i.test(d.os) && (
+            <button
+              className="icon-btn subtle"
+              title={t("unlock.deviceBtn")}
+              onClick={(e) => {
+                e.stopPropagation();
+                onManageUnlock();
+              }}
+            >
+              <IconKey size={13} />
             </button>
           )}
           {(api.sendWol || api.wakeRelay) && (

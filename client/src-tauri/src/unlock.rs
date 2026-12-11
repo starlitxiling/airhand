@@ -1,0 +1,412 @@
+//! 桌面控制台与 MCP 共用的加密锁屏解锁协调器：
+//! * 所有凭据均在 Rust 内通过 [`crate::mcp::store`] 加解密并包装在 [`Zeroizing`] 中，绝不经 IPC/WebSocket 暴露给前端；
+//! * 内置 1 次失败即熔断器（按 `(clean_code, sha256(secret))` 锁存，更新或删除凭据后自动清零）；
+//! * 内置按会话 `sid` 互斥锁（防止 2s 轮询与手动点击并发重入）及只看模式 / 断线即时中止检查。
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use airhand_link::Problem;
+use airhand_link::console::ConsoleUnlock;
+use airhand_link::controller::{Command, ControllerService};
+use airhand_proto::session::{InputEvent, Platform, TouchPhase};
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::mcp::{human, keys, store};
+
+/// 跨会话共享的解锁熔断器与单会话并发互斥锁
+#[derive(Default)]
+pub struct UnlockCoordinator {
+    failed: Mutex<HashSet<(String, [u8; 32])>>,
+    in_flight: Mutex<HashSet<u32>>,
+}
+
+struct InFlightGuard {
+    coord: Arc<UnlockCoordinator>,
+    sid: u32,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.coord.in_flight.lock().unwrap().remove(&self.sid);
+    }
+}
+
+fn clean_code(code: &str) -> String {
+    code.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+fn secret_hash(secret: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(secret.as_bytes());
+    h.finalize().into()
+}
+
+impl UnlockCoordinator {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn is_latched(&self, code: &str, secret: &str) -> bool {
+        let key = (clean_code(code), secret_hash(secret));
+        self.failed.lock().unwrap().contains(&key)
+    }
+
+    pub fn latch_failure(&self, code: &str, secret: &str) {
+        let key = (clean_code(code), secret_hash(secret));
+        self.failed.lock().unwrap().insert(key);
+    }
+
+    /// 保存、更新或删除某个设备的加密凭据时清除该设备的熔断锁存
+    pub fn clear_code(&self, code: &str) {
+        let clean = clean_code(code);
+        self.failed.lock().unwrap().retain(|(c, _)| c != &clean);
+    }
+
+    fn try_acquire(self: &Arc<Self>, sid: u32) -> Option<InFlightGuard> {
+        let mut set = self.in_flight.lock().unwrap();
+        if set.insert(sid) {
+            Some(InFlightGuard {
+                coord: self.clone(),
+                sid,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// 注入到 `airhand_link::console::Setup::unlock` 的适配器
+pub struct ConsoleUnlockRunner(pub Arc<UnlockCoordinator>);
+
+impl ConsoleUnlock for ConsoleUnlockRunner {
+    fn unlock_session(
+        &self,
+        svc: Arc<ControllerService>,
+        sid: u32,
+        code: String,
+        platform: Platform,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, Problem>> + Send>> {
+        let coord = self.0.clone();
+        Box::pin(async move {
+            let Some(_guard) = coord.try_acquire(sid) else {
+                return Ok(json!({ "status": "in_progress" }));
+            };
+            let res = match platform {
+                Platform::Android => perform_android_pin_unlock(&svc, sid, &code).await,
+                Platform::Windows | Platform::Mac => {
+                    perform_desktop_unlock(&svc, sid, &code, platform, &coord).await
+                }
+                Platform::Linux | Platform::Unknown(_) => {
+                    Err(anyhow!("lock-screen auto-unlock is not supported on Linux hosts"))
+                }
+            };
+            res.map_err(|e| Problem::failed(format!("{e:#}")))
+        })
+    }
+}
+
+fn ensure_can_inject(svc: &ControllerService, sid: u32) -> Result<()> {
+    if !svc.has_session(sid) {
+        bail!("session disconnected");
+    }
+    if svc.is_view_only(sid) {
+        bail!("cannot unlock while View-Only mode is enabled");
+    }
+    Ok(())
+}
+
+async fn send_key_tap(svc: &ControllerService, sid: u32, code: &str) -> Result<()> {
+    ensure_can_inject(svc, sid)?;
+    svc.command(Command::Input {
+        sid,
+        events: vec![InputEvent::Key {
+            code: code.to_string(),
+            down: true,
+        }],
+    })
+    .map_err(|e| anyhow!("{e}"))?;
+    tokio::time::sleep(Duration::from_millis(42)).await;
+    ensure_can_inject(svc, sid)?;
+    svc.command(Command::Input {
+        sid,
+        events: vec![InputEvent::Key {
+            code: code.to_string(),
+            down: false,
+        }],
+    })
+    .map_err(|e| anyhow!("{e}"))
+}
+
+async fn send_chord(svc: &ControllerService, sid: u32, codes: &[&str]) -> Result<()> {
+    ensure_can_inject(svc, sid)?;
+    let down_events: Vec<InputEvent> = codes
+        .iter()
+        .map(|c| InputEvent::Key {
+            code: (*c).to_string(),
+            down: true,
+        })
+        .collect();
+    svc.command(Command::Input {
+        sid,
+        events: down_events,
+    })
+    .map_err(|e| anyhow!("{e}"))?;
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    ensure_can_inject(svc, sid)?;
+    let up_events: Vec<InputEvent> = codes
+        .iter()
+        .rev()
+        .map(|c| InputEvent::Key {
+            code: (*c).to_string(),
+            down: false,
+        })
+        .collect();
+    svc.command(Command::Input {
+        sid,
+        events: up_events,
+    })
+    .map_err(|e| anyhow!("{e}"))
+}
+
+/// 生成供 Android 锁屏上滑使用的平滑插值触摸序列（克服 `InputService` 40ms 单段截断）
+pub(crate) fn android_swipe_up_points(steps: usize) -> Vec<(f32, f32)> {
+    let steps = steps.max(2);
+    let start_y = 0.82f32;
+    let end_y = 0.25f32;
+    (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            (0.5f32, start_y + (end_y - start_y) * t)
+        })
+        .collect()
+}
+
+/// 桌面控制台解锁 Windows / macOS 锁屏（与 MCP 解锁逻辑完全一致并共享熔断策略）
+pub async fn perform_desktop_unlock(
+    svc: &ControllerService,
+    sid: u32,
+    code: &str,
+    platform: Platform,
+    coord: &UnlockCoordinator,
+) -> Result<Value> {
+    ensure_can_inject(svc, sid)?;
+
+    let st0 = svc
+        .query_system_status(sid, Duration::from_secs(5))
+        .await
+        .map_err(|e| anyhow!("failed to verify lock state: {e}"))?;
+    if !st0.locked {
+        return Ok(json!({
+            "status": "already_unlocked",
+            "systemStatus": st0,
+        }));
+    }
+    if st0.uac_prompt {
+        bail!("remote desktop is showing a UAC elevation dialog; refusing to fill password");
+    }
+    if st0.sas_required {
+        bail!("remote Windows requires Ctrl+Alt+Del before sign-in");
+    }
+
+    let Some(secret) = store::load_unlock_secret(code)? else {
+        bail!("no encrypted unlock credential saved for this device");
+    };
+
+    if coord.is_latched(code, &secret) {
+        bail!("unlock_latched: previous unlock attempt failed; update saved password before retrying");
+    }
+
+    // 1. Lift Windows Spotlight / macOS lock curtain cleanly
+    send_key_tap(svc, sid, "Escape").await?;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    send_key_tap(svc, sid, "Space").await?;
+    tokio::time::sleep(Duration::from_millis(650)).await;
+
+    // 2. Re-check status (passwordless unlock, UAC switch, CapsLock state)
+    ensure_can_inject(svc, sid)?;
+    let st1 = svc
+        .query_system_status(sid, Duration::from_secs(5))
+        .await
+        .map_err(|e| anyhow!("failed to re-check lock state: {e}"))?;
+    if !st1.locked {
+        return Ok(json!({
+            "status": "unlocked",
+            "method": "curtain_dismiss",
+            "systemStatus": st1,
+        }));
+    }
+    if st1.uac_prompt {
+        bail!("remote desktop switched to UAC prompt; aborting unlock");
+    }
+    if st1.caps_lock {
+        send_key_tap(svc, sid, "CapsLock").await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 3. Clear any existing characters in the focused PIN/password field
+    let mod_key = if platform == Platform::Mac {
+        "MetaLeft"
+    } else {
+        "ControlLeft"
+    };
+    send_chord(svc, sid, &[mod_key, "KeyA"]).await?;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    send_key_tap(svc, sid, "Backspace").await?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 4. Inject hardware scancodes character-by-character
+    ensure_can_inject(svc, sid)?;
+    if secret.is_ascii() {
+        human::type_ascii_scancodes(svc, sid, &secret).await?;
+    } else {
+        for ch in secret.chars() {
+            ensure_can_inject(svc, sid)?;
+            let evs = keys::char_to_key_events(ch);
+            svc.command(Command::Input { sid, events: evs })
+                .map_err(|e| anyhow!("{e}"))?;
+            tokio::time::sleep(Duration::from_millis(55)).await;
+        }
+    }
+
+    // 5. Windows Hello PIN auto-submits without Enter; check before pressing Enter
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    ensure_can_inject(svc, sid)?;
+    let st2 = svc
+        .query_system_status(sid, Duration::from_secs(5))
+        .await
+        .map_err(|e| anyhow!("failed to verify unlock status: {e}"))?;
+    if !st2.locked {
+        return Ok(json!({
+            "status": "unlocked",
+            "method": "pin_auto_submit",
+            "systemStatus": st2,
+        }));
+    }
+
+    // 6. Submit password with Enter and poll up to 10s
+    send_key_tap(svc, sid, "Enter").await?;
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        ensure_can_inject(svc, sid)?;
+        let st = svc
+            .query_system_status(sid, Duration::from_secs(5))
+            .await
+            .map_err(|e| anyhow!("failed to poll unlock status: {e}"))?;
+        if !st.locked {
+            return Ok(json!({
+                "status": "unlocked",
+                "method": "enter_submit",
+                "systemStatus": st,
+            }));
+        }
+    }
+
+    coord.latch_failure(code, &secret);
+    bail!("unlock_latched: screen remained locked after submitting credential; 1-strike protection latched")
+}
+
+/// 桌面控制台手动触发 Android 手机解锁 PIN 填充（绝不自动触发，避免误输入普通输入框）
+pub async fn perform_android_pin_unlock(
+    svc: &ControllerService,
+    sid: u32,
+    code: &str,
+) -> Result<Value> {
+    ensure_can_inject(svc, sid)?;
+
+    let Some(secret) = store::load_unlock_secret(code)? else {
+        bail!("no encrypted unlock PIN saved for this phone");
+    };
+
+    // 1. Smoothly swipe up to dismiss Android lock curtain (11 paced Move steps * 20ms ≈ 220ms)
+    let pts = android_swipe_up_points(11);
+    for (idx, (x, y)) in pts.iter().enumerate() {
+        ensure_can_inject(svc, sid)?;
+        let phase = if idx == 0 {
+            TouchPhase::Down
+        } else if idx + 1 == pts.len() {
+            TouchPhase::Up
+        } else {
+            TouchPhase::Move
+        };
+        svc.command(Command::Input {
+            sid,
+            events: vec![InputEvent::Touch {
+                id: 1,
+                phase,
+                x: *x,
+                y: *y,
+            }],
+        })
+        .map_err(|e| anyhow!("{e}"))?;
+        if idx + 1 < pts.len() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    // Wait for Keyguard PIN keypad / password prompt animation
+    tokio::time::sleep(Duration::from_millis(550)).await;
+
+    // 2. Inject PIN digits / password characters (Android InputService handles both IME & Keyguard keypad)
+    for ch in secret.chars() {
+        ensure_can_inject(svc, sid)?;
+        let evs = keys::char_to_key_events(ch);
+        svc.command(Command::Input { sid, events: evs })
+            .map_err(|e| anyhow!("{e}"))?;
+        tokio::time::sleep(Duration::from_millis(90)).await;
+    }
+
+    // 3. Tap Enter for PINs / passwords that do not auto-confirm
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    send_key_tap(svc, sid, "Enter").await?;
+
+    Ok(json!({
+        "status": "sent",
+        "method": "android_pin",
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn circuit_breaker_latches_and_clears_per_device() {
+        let coord = UnlockCoordinator::new();
+        assert!(!coord.is_latched("620 796", "secret1"));
+        coord.latch_failure("620 796", "secret1");
+        assert!(coord.is_latched("620796", "secret1"));
+        // Changing password immediately unlatches
+        assert!(!coord.is_latched("620796", "secret2"));
+        // Clearing device code unlatches old secret too
+        coord.clear_code("620796");
+        assert!(!coord.is_latched("620796", "secret1"));
+    }
+
+    #[test]
+    fn in_flight_guard_enforces_single_unlock_per_session() {
+        let coord = UnlockCoordinator::new();
+        let g1 = coord.try_acquire(42);
+        assert!(g1.is_some());
+        assert!(coord.try_acquire(42).is_none());
+        assert!(coord.try_acquire(43).is_some());
+        drop(g1);
+        assert!(coord.try_acquire(42).is_some());
+    }
+
+    #[test]
+    fn android_swipe_up_is_paced_monotonically_upward() {
+        let pts = android_swipe_up_points(11);
+        assert_eq!(pts.len(), 12);
+        assert!((pts[0].1 - 0.82).abs() < 1e-4);
+        assert!((pts.last().unwrap().1 - 0.25).abs() < 1e-4);
+        for w in pts.windows(2) {
+            assert!(w[1].1 < w[0].1);
+        }
+    }
+}

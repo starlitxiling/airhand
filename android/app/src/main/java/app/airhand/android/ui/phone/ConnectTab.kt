@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DevicesOther
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Button
@@ -72,6 +73,7 @@ import app.airhand.android.AirhandApp
 import app.airhand.android.R
 import app.airhand.android.controller.RemoteSession
 import app.airhand.android.core.Code
+import app.airhand.android.core.OsKind
 import app.airhand.android.core.Problem
 import app.airhand.android.core.ServerState
 import app.airhand.android.core.WakeOnLan
@@ -79,6 +81,7 @@ import app.airhand.android.data.SavedDevice
 import app.airhand.android.ui.CodeInput
 import app.airhand.android.ui.ConfirmDialog
 import app.airhand.android.ui.EditTextDialog
+import app.airhand.android.ui.UnlockSecretDialog
 import app.airhand.android.ui.Logo
 import app.airhand.android.ui.Messages
 import app.airhand.android.ui.OsAvatar
@@ -114,6 +117,7 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
     var serverDetails by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<SavedDevice?>(null) }
     var editingMac by remember { mutableStateOf<SavedDevice?>(null) }
+    var editingUnlock by remember { mutableStateOf<SavedDevice?>(null) }
     var wakingCode by remember { mutableStateOf<String?>(null) }
     // 端到端握手要用户决定的失败（要配对码 / 对方的身份变了）：哪个控制码、什么问题、是不是在开终端
     var askUser by remember { mutableStateOf<Triple<String, Problem, Boolean>?>(null) }
@@ -398,6 +402,7 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
                 onCancel = { if (termWaitingCode == d.code) app.endTerminal() else app.endSession() },
                 onRename = { renaming = d },
                 onEditMac = { editingMac = d },
+                onManageUnlock = { editingUnlock = d },
                 onCopy = {
                     app.clipboard.write(Code.format(d.code))
                     scope.launch { snackbar.showSnackbar(ctx.getString(R.string.copied)) }
@@ -493,6 +498,32 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
                 app.devices.setMac(d.code, input)
                 editingMac = null
             },
+        )
+    }
+    editingUnlock?.let { d ->
+        val latest = devices.firstOrNull { it.code == d.code } ?: d
+        UnlockSecretDialog(
+            hostTitle = latest.title().ifBlank { Code.format(latest.code) },
+            hasSecret = app.unlockVault.has(latest.code),
+            autoUnlock = latest.autoUnlock,
+            onToggleAutoUnlock = {
+                app.devices.setAutoUnlock(latest.code, it)
+                app.session.value?.takeIf { s -> s.code == latest.code }?.refreshUnlockSecretState()
+            },
+            onSave = { chars ->
+                val ok = app.unlockVault.save(latest.code, chars)
+                if (ok) {
+                    app.session.value?.takeIf { it.code == latest.code }?.refreshUnlockSecretState()
+                    scope.launch { snackbar.showSnackbar(ctx.getString(R.string.unlock_saved_toast)) }
+                }
+                ok
+            },
+            onDelete = {
+                app.unlockVault.delete(latest.code)
+                app.session.value?.takeIf { it.code == latest.code }?.refreshUnlockSecretState()
+                scope.launch { snackbar.showSnackbar(ctx.getString(R.string.unlock_deleted_toast)) }
+            },
+            onDismiss = { editingUnlock = null },
         )
     }
     deleting?.let { d ->
@@ -637,6 +668,7 @@ private fun DeviceRow(
     onCancel: () -> Unit,
     onRename: () -> Unit,
     onEditMac: () -> Unit,
+    onManageUnlock: () -> Unit,
     onCopy: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -712,6 +744,14 @@ private fun DeviceRow(
                             leadingIcon = { Icon(Icons.Outlined.Bolt, null) },
                             onClick = { menu = false; onEditMac() },
                         )
+                        val hostOsKind = OsKind.of(d.hostOs)
+                        if (hostOsKind != OsKind.ANDROID && hostOsKind != OsKind.LINUX) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.unlock_menu_title)) },
+                                leadingIcon = { Icon(Icons.Outlined.Key, null) },
+                                onClick = { menu = false; onManageUnlock() },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.copy_code)) },
                             leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },

@@ -1729,6 +1729,7 @@ mod tests {
             auto_privacy: None,
             lock_on_disconnect: None,
             mute_host_audio: None,
+            auto_unlock: None,
             mac: None,
             host_key: None,
         }

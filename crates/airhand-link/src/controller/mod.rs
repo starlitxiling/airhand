@@ -84,6 +84,7 @@ use airhand_proto::handshake::SEAL_OVERHEAD;
 use airhand_proto::media;
 use airhand_proto::session::{
     ControllerMsg, InputEvent, MAX_CLIPBOARD_TEXT, PowerAction, QualitySettings, StreamView,
+    SystemStatusReply,
 };
 use airhand_proto::signal::{
     ClientMsg, ResumeToken, ServerMsg, SessionGrant, WolRelayPeer, connect_outcome,
@@ -341,6 +342,12 @@ pub enum Command {
         sid: u32,
         enabled: bool,
     },
+    /// 查询被控端当前锁屏 / UAC / CapsLock 状态（供控制台锁屏感知与加密自动解锁）
+    QuerySystemStatus {
+        sid: u32,
+        #[serde(default)]
+        req_id: u32,
+    },
     /// 断开会话（先松开所有按着的键）
     Disconnect {
         sid: u32,
@@ -374,6 +381,7 @@ impl Command {
             | Command::TermClose { sid, .. }
             | Command::VideoEnabled { sid, .. }
             | Command::HostInternalDisplay { sid, .. }
+            | Command::QuerySystemStatus { sid, .. }
             | Command::Disconnect { sid } => *sid,
         }
     }
@@ -446,6 +454,9 @@ struct SessionHandle {
     /// 远程文件管理器挂起请求表
     fs_pending: Arc<Mutex<HashMap<u32, oneshot::Sender<FsHostMsg>>>>,
     next_fs_req: Arc<AtomicU32>,
+    /// 控制台内部解锁流程挂起的系统状态查询表（req_id 从 0x8000_0000 起与前端/MCP 隔离）
+    status_pending: Arc<Mutex<HashMap<u32, oneshot::Sender<SystemStatusReply>>>>,
+    next_status_req: Arc<AtomicU32>,
 }
 
 /// 一个会话的麦克风
@@ -620,6 +631,9 @@ impl ControllerService {
         let view_only = Arc::new(AtomicBool::new(false));
         let fs_pending: Arc<Mutex<HashMap<u32, oneshot::Sender<FsHostMsg>>>> = Arc::default();
         let next_fs_req = Arc::new(AtomicU32::new(1));
+        let status_pending: Arc<Mutex<HashMap<u32, oneshot::Sender<SystemStatusReply>>>> =
+            Arc::default();
+        let next_status_req = Arc::new(AtomicU32::new(0x8000_0000));
         let tun_ctrl_tx = tx.clone();
         let tun_bulk_tx = bulk_tx.clone();
         let tunnels = ControllerTunnels::new(
@@ -687,11 +701,13 @@ impl ControllerService {
             view_only: view_only.clone(),
             tunnels: tunnels.clone(),
             fs_pending: fs_pending.clone(),
+            status_pending: status_pending.clone(),
         };
         let registration = link.registration;
         let inner = self.inner.clone();
         let tx2 = tx.clone();
         let fs_cleanup = fs_pending.clone();
+        let status_cleanup = status_pending.clone();
         let tun_cleanup = tunnels.clone();
         // Hold the registry lock until insertion; a fast EOF must not remove a
         // not-yet-inserted entry and leave a dead handle behind.
@@ -701,6 +717,7 @@ impl ControllerService {
             let _registration = registration;
             session::run(sid, io, tx2, rx).await;
             fs_cleanup.lock().unwrap().clear();
+            status_cleanup.lock().unwrap().clear();
             tun_cleanup.close();
             inner.sessions.lock().unwrap().remove(&sid);
         });
@@ -721,6 +738,8 @@ impl ControllerService {
                 tunnels,
                 fs_pending,
                 next_fs_req,
+                status_pending,
+                next_status_req,
             },
         );
         info!(sid, code, host = %grant.host_name, %safety, "session established");
@@ -901,6 +920,9 @@ impl ControllerService {
             Command::HostInternalDisplay { sid, enabled } => {
                 (sid, ControllerMsg::HostInternalDisplay { enabled })
             }
+            Command::QuerySystemStatus { sid, req_id } => {
+                (sid, ControllerMsg::QuerySystemStatus { req_id })
+            }
             Command::Disconnect { sid } => {
                 self.disconnect(sid);
                 return Ok(());
@@ -1007,6 +1029,52 @@ impl ControllerService {
         let sessions = self.inner.sessions.lock().unwrap();
         let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
         s.tx.send(msg)
+    }
+
+    /// 检查指定会话是否存在
+    pub fn has_session(&self, sid: u32) -> bool {
+        self.inner.sessions.lock().unwrap().contains_key(&sid)
+    }
+
+    /// 检查指定会话当前是否处于只看（观看模式）
+    pub fn is_view_only(&self, sid: u32) -> bool {
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&sid)
+            .is_some_and(|s| s.view_only.load(Ordering::Relaxed))
+    }
+
+    /// 异步查询被控端系统锁屏 / UAC / CapsLock 状态（供控制台加密解锁状态机使用）
+    pub async fn query_system_status(
+        &self,
+        sid: u32,
+        timeout: Duration,
+    ) -> Result<SystemStatusReply, Problem> {
+        let (req_id, rx, pending_map, tx_ctrl) = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+            let req_id = s.next_status_req.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = oneshot::channel();
+            s.status_pending.lock().unwrap().insert(req_id, tx);
+            (req_id, rx, s.status_pending.clone(), s.tx.clone())
+        };
+        if tx_ctrl
+            .send(ControllerMsg::QuerySystemStatus { req_id })
+            .is_err()
+        {
+            pending_map.lock().unwrap().remove(&req_id);
+            return Err(Problem::SessionEnded);
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(_)) => Err(Problem::SessionEnded),
+            Err(_) => {
+                pending_map.lock().unwrap().remove(&req_id);
+                Err(Problem::failed("system status query timed out"))
+            }
+        }
     }
 
     pub async fn tunnel_add(

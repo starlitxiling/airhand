@@ -185,6 +185,10 @@ fn commands() -> Vec<(Value, Command)> {
             },
         ),
         (
+            json!({ "cmd": "querySystemStatus", "sid": 3, "reqId": 7 }),
+            Command::QuerySystemStatus { sid: 3, req_id: 7 },
+        ),
+        (
             json!({ "cmd": "disconnect", "sid": 3 }),
             Command::Disconnect { sid: 3 },
         ),

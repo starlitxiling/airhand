@@ -831,3 +831,48 @@ test("多屏快捷键 Ctrl+Alt+1~9/0/`：命中处理时吞掉按下/重复/抬�
 
   input.dispose();
 });
+
+test("控 Android 手机鼠标快捷键：开启时映射为 back/home 且不重复发 mouseButton/Escape，关闭时吞掉防双触", async () => {
+  const batches: any[][] = [];
+  const sysActions: string[] = [];
+  const { canvas, fire } = fakeCanvas();
+  let mode: "on" | "off" | null = "on";
+  const input = new RemoteInput(canvas, () => true, events => batches.push(events));
+  input.androidShortcuts = () => mode;
+  input.onAndroidSystem = (a) => sysActions.push(a);
+  input.interactive = true;
+
+  // 1) 开启态：右键 -> back，中键 -> home，侧键(button=3) -> back，Esc -> back；不发 mouseButton/Escape
+  const pt = { clientX: 40, clientY: 50, pointerId: 1, pointerType: "mouse" };
+  fire("pointerdown", { ...pt, button: 2, buttons: 2 });
+  fire("pointerup", { ...pt, button: 2, buttons: 0 });
+  fire("pointerdown", { ...pt, button: 1, buttons: 4 });
+  fire("pointerup", { ...pt, button: 1, buttons: 0 });
+  fire("pointerdown", { ...pt, button: 3, buttons: 8 });
+  fire("pointerup", { ...pt, button: 3, buttons: 0 });
+  fire("keydown", ESC);
+  fire("keyup", ESC);
+  await Promise.resolve();
+  assert.deepEqual(sysActions.splice(0), ["back", "home", "back", "back"]);
+  assert.deepEqual(batches.splice(0), []);
+
+  // 2) 关闭态：右键/中键/Esc 全部吞掉，不触发 system 也不泄漏给 Android InputService
+  mode = "off";
+  fire("pointerdown", { ...pt, button: 2, buttons: 2 });
+  fire("pointerup", { ...pt, button: 2, buttons: 0 });
+  fire("pointerdown", { ...pt, button: 1, buttons: 4 });
+  fire("pointerup", { ...pt, button: 1, buttons: 0 });
+  fire("keydown", ESC);
+  fire("keyup", ESC);
+  // 左键仍正常发
+  fire("pointerdown", { ...pt, button: 0, buttons: 1 });
+  fire("pointerup", { ...pt, button: 0, buttons: 0 });
+  await Promise.resolve();
+  assert.deepEqual(sysActions.splice(0), []);
+  const flat = batches.splice(0).flat();
+  assert.ok(flat.some((e) => e.type === "mouseButton" && e.button === "left" && e.down === true));
+  assert.ok(!flat.some((e) => e.type === "mouseButton" && e.button !== "left"));
+  assert.ok(!flat.some((e) => e.type === "key" && e.code === "Escape"));
+
+  input.dispose();
+});

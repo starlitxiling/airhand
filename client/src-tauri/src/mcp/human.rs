@@ -374,6 +374,30 @@ pub async fn hotkey(svc: &ControllerService, sid: u32, codes: &[String]) -> Resu
     Ok(())
 }
 
+/// 对纯 ASCII 字符逐键发送真实硬件扫描码（带 Shift 错位按抬、自然驻留与键间抖动），
+/// 不依赖 `McpManager`，供 MCP 与桌面控制台锁屏解锁共同复用。
+pub async fn type_ascii_scancodes(svc: &ControllerService, sid: u32, text: &str) -> Result<()> {
+    for ch in text.chars() {
+        let evs = keys::char_to_key_events(ch);
+        let split = evs.len() / 2;
+        for ev in &evs[..split] {
+            send_one(svc, sid, ev.clone())?;
+            if split > 1 {
+                tokio::time::sleep(rand_ms(22, 45)).await;
+            }
+        }
+        tokio::time::sleep(rand_ms(45, 92)).await;
+        for ev in &evs[split..] {
+            send_one(svc, sid, ev.clone())?;
+            if split > 1 {
+                tokio::time::sleep(rand_ms(18, 38)).await;
+            }
+        }
+        tokio::time::sleep(rand_ms(62, 138)).await;
+    }
+    Ok(())
+}
+
 /// 拟人化文本输入：
 /// * `"paste"`（默认 `"auto"` 对任意界面文本同样优先采用）：把文本写入远端系统剪贴板后，使用真实物理扫描码
 ///   执行拟人化 `Ctrl+V`（macOS 为 `Cmd+V`），既**彻底杜绝 `VK_PACKET` (`KEYEVENTF_UNICODE`) / `keycode=0` 风控特征**，
@@ -413,30 +437,8 @@ pub async fn type_text(
         other => bail!("unsupported `typing_mode` {other:?}; expected \"auto\", \"paste\", or \"scancode\""),
     };
 
-    let type_ascii_scancodes = async || -> Result<()> {
-        for ch in text.chars() {
-            let evs = keys::char_to_key_events(ch);
-            let split = evs.len() / 2;
-            for ev in &evs[..split] {
-                send_one(svc, sid, ev.clone())?;
-                if split > 1 {
-                    tokio::time::sleep(rand_ms(22, 45)).await;
-                }
-            }
-            tokio::time::sleep(rand_ms(45, 92)).await;
-            for ev in &evs[split..] {
-                send_one(svc, sid, ev.clone())?;
-                if split > 1 {
-                    tokio::time::sleep(rand_ms(18, 38)).await;
-                }
-            }
-            tokio::time::sleep(rand_ms(62, 138)).await;
-        }
-        Ok(())
-    };
-
     if use_scancode {
-        return type_ascii_scancodes().await;
+        return type_ascii_scancodes(svc, sid, text).await;
     }
 
     // Snapshot remote clipboard before paste so we never clobber copied text, screenshots, or staged files
@@ -452,7 +454,7 @@ pub async fn type_text(
     {
         // Protect user's copied files / screenshot on clipboard: avoid overwriting clipboard altogether!
         if text.is_ascii() {
-            return type_ascii_scancodes().await;
+            return type_ascii_scancodes(svc, sid, text).await;
         }
         for ch in text.chars() {
             send_one(

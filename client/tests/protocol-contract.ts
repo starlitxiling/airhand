@@ -95,6 +95,11 @@ export const contract = {
       "sid": 3
     },
     {
+      "cmd": "querySystemStatus",
+      "reqId": 7,
+      "sid": 3
+    },
+    {
       "cmd": "disconnect",
       "sid": 3
     }

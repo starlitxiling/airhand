@@ -19,7 +19,7 @@ use airhand_proto::media::{self, VideoHeader};
 use airhand_proto::session::{
     ByeReason, Codec, ControllerDatagram, ControllerMsg, DirectOffer, DisplayInfo, GamepadSupport,
     HostMsg, HostMuteState, MAX_GAMEPADS, MicState, Notice, Platform, PrivacyState, REPORT_EVERY,
-    SystemAction, VideoReport,
+    SystemAction, SystemStatusReply, VideoReport,
 };
 use airhand_proto::tools::{FsHostMsg, TermHostMsg, VirtualDisplayState};
 use airhand_proto::{MAX_STREAMS, datagram};
@@ -360,6 +360,8 @@ pub enum SessionEvent {
     },
     /// 第 `pad` 个手柄该怎么震（大马达、小马达，0-255），直到下一次；都是 0 是停下
     Rumble { pad: u8, large: u8, small: u8 },
+    /// 被控端锁屏 / UAC / CapsLock 状态回报（响应 [`super::Command::QuerySystemStatus`]）
+    SystemStatus(SystemStatusReply),
     /// `retry=false` 表示对方主动断开，不应自动重连
     Closed { reason: Problem, retry: bool },
 }
@@ -510,6 +512,11 @@ pub(super) struct SessionIo {
             std::collections::HashMap<u32, tokio::sync::oneshot::Sender<FsHostMsg>>,
         >,
     >,
+    pub status_pending: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<u32, tokio::sync::oneshot::Sender<SystemStatusReply>>,
+        >,
+    >,
 }
 
 /// 会话的直连任务（[`crate::direct::controller`]）：被控端发来的候选地址交给它
@@ -555,6 +562,7 @@ pub(super) async fn run(
         view_only,
         tunnels,
         fs_pending,
+        status_pending,
     } = io;
     let mut file_notices = files.notices();
     let notices_ui = ui.clone();
@@ -617,6 +625,7 @@ pub(super) async fn run(
     let reporter_feedback = feedback.clone();
     let tunnels_in = tunnels.clone();
     let fs_pending_in = fs_pending.clone();
+    let status_pending_in = status_pending.clone();
     let view_only_clip = view_only.clone();
     let reader = async move {
         let mut cursor = super::cursor::CursorReceiver::default();
@@ -920,9 +929,16 @@ pub(super) async fn run(
                     }
                 }
                 HostMsg::Term(None) | HostMsg::Tunnel(None) | HostMsg::Fs(None) => {}
+                HostMsg::SystemStatus(rep) => {
+                    if let Some(tx) = status_pending_in.lock().unwrap().remove(&rep.req_id) {
+                        let _ = tx.send(rep.clone());
+                    }
+                    let _ = out.event(SessionEvent::SystemStatus(rep.clone()));
+                    out.host_reply(HostMsg::SystemStatus(rep))
+                        .map_err(|_| ui_closed())?;
+                }
                 HostMsg::McpReady { .. }
                 | HostMsg::Screenshot(_)
-                | HostMsg::SystemStatus(_)
                 | HostMsg::WindowsList { .. }
                 | HostMsg::FocusWindowResult { .. }
                 | HostMsg::ClipboardContent { .. } => {

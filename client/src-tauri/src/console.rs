@@ -129,6 +129,9 @@ async fn connection(tcp: TcpStream, gate: Arc<Gate>, app: AppHandle) {
                 .code
                 .or_else(|| config::settings().code().map(|r| r.code))
         })),
+        unlock: Some(Arc::new(crate::unlock::ConsoleUnlockRunner(
+            state.unlock.clone(),
+        ))),
     };
     let socket = ws
         .with(|m| future::ready(Ok::<_, tungstenite::Error>(to_tungstenite(m))))

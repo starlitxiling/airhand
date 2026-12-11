@@ -56,6 +56,9 @@ const popoutFrames: PopoutFrames = {
   isFullscreen: (label) => invoke<boolean>("popout_fullscreen", { label }),
   focus: (label) => invoke<void>("popout_focus", { label }),
   close: (label) => invoke<void>("popout_close", { label }),
+  configurePhone: (label, width, height, alwaysOnTop) =>
+    invoke<void>("popout_configure_phone", { label, width, height, alwaysOnTop: alwaysOnTop ?? null }),
+  setAlwaysOnTop: (label, on) => invoke<void>("popout_set_always_on_top", { label, on }),
 };
 
 class DesktopConsole extends ConsoleLink implements Backend {
@@ -209,6 +212,18 @@ class DesktopConsole extends ConsoleLink implements Backend {
 
   setMatchPrimaryDpi(enabled: boolean) {
     return invoke<DisplayArrangementInfo>("set_match_primary_dpi", { enabled });
+  }
+
+  unlockSecretHas(code: string) {
+    return invoke<boolean>("unlock_secret_has", { code });
+  }
+
+  unlockSecretSave(code: string, secret: string) {
+    return invoke<void>("unlock_secret_save", { code, secret });
+  }
+
+  unlockSecretDelete(code: string) {
+    return invoke<boolean>("unlock_secret_delete", { code });
   }
 }
 

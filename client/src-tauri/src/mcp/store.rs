@@ -6,6 +6,7 @@
 //!   且绝不写入 `config.toml`、绝不返回给大模型，文件被拷走也无法在其它机器或账户解密。
 
 use anyhow::{Context, Result, bail};
+use zeroize::Zeroizing;
 
 const SERVICE_NAME: &str = "app.airhand.mcp.unlock";
 
@@ -23,8 +24,8 @@ pub fn save_unlock_secret(code: &str, secret: &str) -> Result<()> {
     vault_store::save(code, trimmed)
 }
 
-/// 读取指定 6 位控制码的远端解锁凭据（未配置时返回 `Ok(None)`）。
-pub fn load_unlock_secret(code: &str) -> Result<Option<String>> {
+/// 读取指定 6 位控制码的远端解锁凭据（未配置时返回 `Ok(None)`，内存释放时自动清零）。
+pub fn load_unlock_secret(code: &str) -> Result<Option<Zeroizing<String>>> {
     vault_store::load(code)
 }
 
@@ -138,12 +139,17 @@ mod vault_store {
         }
     }
 
-    fn file_for(code: &str) -> Result<PathBuf> {
+    fn clean_code(code: &str) -> Result<String> {
         let safe: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
         if safe.is_empty() {
             bail!("invalid device code");
         }
-        Ok(dir()?.join(format!("{safe}.sec")))
+        Ok(safe)
+    }
+
+    fn file_for(code: &str) -> Result<(String, PathBuf)> {
+        let safe = clean_code(code)?;
+        Ok((safe.clone(), dir()?.join(format!("{safe}.sec"))))
     }
 
     #[cfg(not(windows))]
@@ -247,7 +253,7 @@ mod vault_store {
     }
 
     pub fn save(code: &str, secret: &str) -> Result<()> {
-        let path = file_for(code)?;
+        let (clean, path) = file_for(code)?;
         if let Some(parent) = path.parent() {
             #[cfg(unix)]
             {
@@ -274,8 +280,8 @@ mod vault_store {
             if let Some(s) = unsaved {
                 let _ = crate::config::save_controller_key(&s);
             }
-            let key = derive_aead_key(id.private(), &machine_binding(), code);
-            seal_aead(&key, code, secret.as_bytes())?
+            let key = derive_aead_key(id.private(), &machine_binding(), &clean);
+            seal_aead(&key, &clean, secret.as_bytes())?
         };
 
         #[cfg(unix)]
@@ -300,8 +306,9 @@ mod vault_store {
         Ok(())
     }
 
-    pub fn load(code: &str) -> Result<Option<String>> {
-        let path = file_for(code)?;
+    pub fn load(code: &str) -> Result<Option<super::Zeroizing<String>>> {
+        use zeroize::Zeroize;
+        let (clean, path) = file_for(code)?;
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -310,11 +317,13 @@ mod vault_store {
 
         #[cfg(windows)]
         {
-            let bytes = crate::config::secret::open_bytes(
+            let mut bytes = crate::config::secret::open_bytes(
                 &text,
                 crate::config::secret::Kind::ControllerKey,
             )?;
-            Ok(Some(String::from_utf8(bytes)?))
+            let s = String::from_utf8(std::mem::take(&mut bytes))?;
+            bytes.zeroize();
+            Ok(Some(super::Zeroizing::new(s)))
         }
 
         #[cfg(not(windows))]
@@ -323,14 +332,16 @@ mod vault_store {
             if unsaved.is_some() {
                 bail!("controller identity missing in config.toml");
             }
-            let key = derive_aead_key(id.private(), &machine_binding(), code);
-            let bytes = open_aead(&key, code, &text)?;
-            Ok(Some(String::from_utf8(bytes)?))
+            let key = derive_aead_key(id.private(), &machine_binding(), &clean);
+            let mut bytes = open_aead(&key, &clean, &text)?;
+            let s = String::from_utf8(std::mem::take(&mut bytes))?;
+            bytes.zeroize();
+            Ok(Some(super::Zeroizing::new(s)))
         }
     }
 
     pub fn delete(code: &str) -> Result<bool> {
-        let path = file_for(code)?;
+        let (_, path) = file_for(code)?;
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -339,7 +350,7 @@ mod vault_store {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::vault_store::{derive_aead_key, open_aead, seal_aead};
 

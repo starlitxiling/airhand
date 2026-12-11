@@ -138,6 +138,7 @@ object Commands {
     fun lockOnDisconnect(sid: Int, enabled: Boolean): JSONObject = cmd("lockOnDisconnect", sid).put("enabled", enabled)
     fun clipboard(sid: Int, text: String): JSONObject = cmd("clipboard", sid).put("text", text)
     fun videoEnabled(sid: Int, enabled: Boolean): JSONObject = cmd("videoEnabled", sid).put("enabled", enabled)
+    fun querySystemStatus(sid: Int, reqId: Int = 0): JSONObject = cmd("querySystemStatus", sid).put("reqId", reqId)
     fun disconnect(sid: Int): JSONObject = cmd("disconnect", sid)
 
     // ── 远程终端（见 [TerminalSession] 和 Rust 的 airhand_link::controller::Command）──

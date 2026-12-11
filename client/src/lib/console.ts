@@ -19,11 +19,13 @@ import type {
   FsDirReply,
   FsOpReply,
   FsRootsReply,
+  Platform,
   PortForwardInfo,
   Problem,
   ServerState,
   SessionEvent,
   SessionInfo,
+  UnlockResult,
   WolRelayPeer,
 } from "./api";
 import { FILE_ERRORS, type LocalFiles } from "./files";
@@ -588,6 +590,10 @@ export class ConsoleLink {
     return this.call<FsOpReply>("fsWriteChunk", { sid, path, offset, truncate, dataB64 });
   }
 
+  unlockSession(sid: number, code: string, platform: Platform): Promise<UnlockResult> {
+    return this.call<UnlockResult>("unlockSession", { sid, code, platform });
+  }
+
   /** 对会话的操作。输入这类高频消息不等回复 */
   command(c: Command): Promise<void> {
     switch (c.cmd) {
@@ -595,6 +601,7 @@ export class ConsoleLink {
       case "ack":
       case "termInput":
       case "termResize":
+      case "querySystemStatus":
         return this.notify(c);
       case "disconnect":
         for (const [ch, chan] of this.chans) if (chan.sid === c.sid) this.unbind(ch);

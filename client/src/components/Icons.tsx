@@ -400,6 +400,69 @@ export const IconLink = (p: P) =>
       <path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1" />
     </>,
   );
+/** 置顶图钉 */
+export const IconPin = (p: P) =>
+  base(
+    p,
+    <>
+      <path d="M15 4.5l4.5 4.5-2.5 2.5 1 4.5-4.5-1-3.5 3.5-2.5-2.5 3.5-3.5-1-4.5 4.5 1z" />
+      <path d="M4.5 19.5l4-4" />
+    </>,
+  );
+/** 手机图标 */
+export const IconPhone = (p: P) =>
+  base(
+    p,
+    <>
+      <rect x="6.5" y="2.5" width="11" height="19" rx="2.4" />
+      <path d="M10.5 18.2h3" />
+    </>,
+  );
+/** 通知铃铛 */
+export const IconBell = (p: P) =>
+  base(
+    p,
+    <>
+      <path d="M18 15.5H6l1.5-2.2V10a4.5 4.5 0 0 1 9 0v3.3z" />
+      <path d="M10.2 18.5a2 2 0 0 0 3.6 0" />
+    </>,
+  );
+/** 截屏相机 */
+export const IconCamera = (p: P) =>
+  base(
+    p,
+    <>
+      <path d="M4 8.5A2 2 0 0 1 6 6.5h2.2l1.3-2h5l1.3 2H18a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" />
+      <circle cx="12" cy="12.8" r="3.2" />
+    </>,
+  );
+/** 音量加 */
+export const IconVolumeUp = (p: P) =>
+  base(
+    p,
+    <>
+      <path d="M11 6.5L6.5 10H3.5v4h3l4.5 3.5z" />
+      <path d="M15 12h6M18 9v6" />
+    </>,
+  );
+/** 音量减 */
+export const IconVolumeDown = (p: P) =>
+  base(
+    p,
+    <>
+      <path d="M11 6.5L6.5 10H3.5v4h3l4.5 3.5z" />
+      <path d="M15 12h6" />
+    </>,
+  );
+/** Android 返回三角 */
+export const IconAndroidBack = (p: P) =>
+  base(p, <path d="M15.5 6.5L8.5 12l7 5.5z" />);
+/** Android 主页圆圈 */
+export const IconAndroidHome = (p: P) =>
+  base(p, <circle cx="12" cy="12" r="5.2" />);
+/** Android 多任务方框 */
+export const IconAndroidRecents = (p: P) =>
+  base(p, <rect x="6.8" y="6.8" width="10.4" height="10.4" rx="2" />);
 
 // 窗口按钮：细线图标（10×10），与 Windows 11 的标题栏按钮一致
 function win(children: React.ReactNode) {
