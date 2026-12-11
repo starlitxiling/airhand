@@ -235,7 +235,7 @@ export default {
   "privacy.auto": "连接时自动开启隐私屏",
   "privacy.autoHint": "按这台设备记住；对方本机退出后本次会话不会自动重新开启",
   "session.power": "远程电源与锁屏",
-  "power.title": "远程电源",
+  "power.title": "锁屏与电源",
   "power.lock": "锁屏",
   "power.sleep": "睡眠",
   "power.reboot": "重启…",
@@ -648,6 +648,8 @@ export default {
 
   // 加密锁屏自动解锁
   "unlock.lockedTitle": "对方已锁屏",
+  "unlock.toolbarLocked": "已锁屏",
+  "unlock.toolbarFailed": "解锁未通过",
   "unlock.sasRequired": "对方需要 Ctrl+Alt+Del 才能登录",
   "unlock.sendCad": "发送 Ctrl+Alt+Del",
   "unlock.fillNow": "一键填充解锁",

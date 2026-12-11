@@ -1146,17 +1146,47 @@ export function SessionView({ s }: { s: RemoteSession }) {
             </div>
           )}
           {s.hostPlatform !== "android" && (
-            // 远程电源操作（锁屏 / 睡眠 / 重启 / 关机）与断开后自动锁屏；手机端不显示
+            // 锁屏与远程电源（锁屏 / 解锁 / 睡眠 / 重启 / 关机 / 断开自动锁屏 / 加密自动解锁）；手机端不显示
             <div className="menu-anchor">
-              <button
-                className={`tb-btn icon ${menu === "power" ? "on" : ""}`}
-                title={t("session.power")}
-                onClick={() => toggleMenu("power")}
-              >
-                <IconLock size={17} />
-                {s.lockOnDisconnect && <span className="tb-dot" />}
-              </button>
-              {menu === "power" && <PowerMenu s={s} live={live} onClose={closeMenu} />}
+              {(() => {
+                const canUnlock =
+                  !s.viewOnly &&
+                  live &&
+                  Boolean(api.unlockSecretHas) &&
+                  (s.hostPlatform === "windows" || s.hostPlatform === "mac");
+                const isLocked = canUnlock && Boolean(s.systemStatus?.locked) && !s.systemStatus?.uacPrompt;
+                const hasWarn = isLocked && (s.unlockLatched || Boolean(s.unlockError));
+                return (
+                  <button
+                    className={`tb-btn ${isLocked ? "lock-pill" : "icon"} ${menu === "power" ? "on" : ""} ${hasWarn ? "warn" : ""}`}
+                    title={t("session.power")}
+                    onClick={() => toggleMenu("power")}
+                  >
+                    {s.unlockBusy ? <span className="spinner tiny" /> : <IconLock size={16} />}
+                    {isLocked && (
+                      <span className="lock-pill-label">
+                        {s.unlockBusy
+                          ? t("unlock.filling")
+                          : hasWarn
+                            ? t("unlock.toolbarFailed")
+                            : t("unlock.toolbarLocked")}
+                      </span>
+                    )}
+                    {!isLocked && (s.lockOnDisconnect || s.autoUnlock) && <span className="tb-dot" />}
+                  </button>
+                );
+              })()}
+              {menu === "power" && (
+                <PowerMenu
+                  s={s}
+                  live={live}
+                  onOpenUnlockModal={() => {
+                    closeMenu();
+                    setToolDialog("unlockSecret");
+                  }}
+                  onClose={closeMenu}
+                />
+              )}
             </div>
           )}
           {s.hostPlatform !== "android" && (
@@ -1344,7 +1374,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
                 >
                   <CanvasHost
                     s={s}
-                    interactive={s.state === "live" && !s.viewOnly && toolDialog === null && !s.kvmMode}
+                    interactive={s.state === "live" && !s.viewOnly && !s.unlockBusy && toolDialog === null && !s.kvmMode}
                     hostRef={canvasHostRef}
                     overlays={tileOverlays}
                     onScreensPointerMove={onScreensPointerMove}
@@ -1354,7 +1384,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
               ) : (
                 <CanvasHost
                   s={s}
-                  interactive={s.state === "live" && !s.viewOnly && toolDialog === null && !s.kvmMode}
+                  interactive={s.state === "live" && !s.viewOnly && !s.unlockBusy && toolDialog === null && !s.kvmMode}
                   hostRef={canvasHostRef}
                   overlays={tileOverlays}
                   onScreensPointerMove={onScreensPointerMove}
@@ -1408,73 +1438,25 @@ export function SessionView({ s }: { s: RemoteSession }) {
             </div>
           </div>
         )}
-        {s.viewOnly && (
-          <div className="view-only-pill" role="status">
-            <IconEye size={15} />
-            <span>{t("tools.viewOnlyBanner")}</span>
-            <button className="ghost-btn small" onClick={() => s.setViewOnly(false)}>
-              {t("tools.viewOnlyExit")}
-            </button>
+        {(s.notice || s.viewOnly) && (
+          <div className="stage-top-stack">
+            {s.notice && (
+              <div className="notice" onClick={() => s.dismissNotice()}>
+                <IconWarn size={16} />
+                <span>{noticeText(s.notice)}</span>
+              </div>
+            )}
+            {s.viewOnly && (
+              <div className="view-only-pill" role="status">
+                <IconEye size={15} />
+                <span>{t("tools.viewOnlyBanner")}</span>
+                <button className="ghost-btn small" onClick={() => s.setViewOnly(false)}>
+                  {t("tools.viewOnlyExit")}
+                </button>
+              </div>
+            )}
           </div>
         )}
-        {!s.viewOnly &&
-          live &&
-          api.unlockSecretHas &&
-          (s.hostPlatform === "windows" || s.hostPlatform === "mac") &&
-          s.systemStatus?.locked &&
-          !s.systemStatus.uacPrompt && (
-            <div className={`lock-capsule ${s.unlockLatched || s.unlockError ? "warn" : ""}`} role="status">
-              <IconLock size={15} />
-              {s.systemStatus.sasRequired ? (
-                <>
-                  <span>{t("unlock.sasRequired")}</span>
-                  <button
-                    className="primary-btn small"
-                    onClick={() => s.sendCombo(["ControlLeft", "AltLeft", "Delete"])}
-                  >
-                    {t("unlock.sendCad")}
-                  </button>
-                </>
-              ) : s.hasUnlockSecret ? (
-                <>
-                  <span>{t("unlock.lockedTitle")}</span>
-                  <button
-                    className="primary-btn small"
-                    disabled={s.unlockBusy || s.unlockLatched}
-                    onClick={() => void s.triggerUnlock()}
-                  >
-                    {s.unlockBusy ? <span className="spinner tiny" /> : <IconKey size={13} />}
-                    {t(s.unlockBusy ? "unlock.filling" : "unlock.fillNow")}
-                  </button>
-                  <label className="lock-capsule-toggle">
-                    <input
-                      type="checkbox"
-                      className="switch"
-                      checked={s.autoUnlock}
-                      onChange={(e) => s.setAutoUnlock(e.target.checked)}
-                    />
-                    <span>{t("unlock.autoToggle")}</span>
-                  </label>
-                  <button className="ghost-btn small" onClick={() => setToolDialog("unlockSecret")}>
-                    {t(s.unlockLatched ? "unlock.update" : "unlock.manage")}
-                  </button>
-                </>
-              ) : (
-                <>
-                  <span>{t("unlock.lockedTitle")}</span>
-                  <button className="primary-btn small" onClick={() => setToolDialog("unlockSecret")}>
-                    <IconKey size={13} />
-                    {t("unlock.saveHint")}
-                  </button>
-                </>
-              )}
-              {(s.unlockLatched || s.unlockError) && (
-                <div className="lock-capsule-err">
-                  {s.unlockLatched ? t("unlock.latched") : s.unlockError}
-                </div>
-              )}
-            </div>
-          )}
         {softKbOpen && !s.viewOnly && (
           <form
             className="soft-kb-bar"
@@ -1521,12 +1503,6 @@ export function SessionView({ s }: { s: RemoteSession }) {
         {edgeHint && <div className={`edge-switch-hint ${edgeHint}`} />}
         {dropping && <div className="drop-hint">{t("session.dropFiles")}</div>}
 
-        {s.notice && (
-          <div className="notice" onClick={() => s.dismissNotice()}>
-            <IconWarn size={16} />
-            <span>{noticeText(s.notice)}</span>
-          </div>
-        )}
         {live && s.gamePaused && <div className="lock-hint">{t("session.clickToLock")}</div>}
         {s.fileTransfer ? (
           (() => {
@@ -1678,16 +1654,79 @@ function MouseMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
   );
 }
 
-/** 远程电源菜单：锁屏、睡眠立即生效；重启和关机需要二次确认；支持断开后自动锁屏 */
-function PowerMenu({ s, live, onClose }: { s: RemoteSession; live: boolean; onClose: () => void }) {
+/** 锁屏与远程电源菜单：整合锁屏自动/一键解锁、密码管理、断开自动锁屏及电源操作 */
+function PowerMenu({
+  s,
+  live,
+  onOpenUnlockModal,
+  onClose,
+}: {
+  s: RemoteSession;
+  live: boolean;
+  onOpenUnlockModal: () => void;
+  onClose: () => void;
+}) {
   const [confirm, setConfirm] = useState<"reboot" | "shutdown" | null>(null);
   const run = (action: PowerAction) => {
     s.sendPower(action);
     onClose();
   };
+  const supportsUnlock =
+    Boolean(api.unlockSecretHas) && (s.hostPlatform === "windows" || s.hostPlatform === "mac");
+  const isLocked =
+    supportsUnlock && live && !s.viewOnly && Boolean(s.systemStatus?.locked) && !s.systemStatus?.uacPrompt;
+
   return (
-    <Dropdown onClose={onClose} className="mouse-menu">
+    <Dropdown onClose={onClose} className="mouse-menu power-menu">
       <div className="dd-title pop-title">{t("power.title")}</div>
+      {isLocked && (
+        <>
+          <div className={`power-unlock-card ${s.unlockLatched || s.unlockError ? "warn" : ""}`}>
+            <div className="power-unlock-head">
+              <IconLock size={14} />
+              <span>{s.systemStatus?.sasRequired ? t("unlock.sasRequired") : t("unlock.lockedTitle")}</span>
+            </div>
+            <div className="power-unlock-actions">
+              {s.systemStatus?.sasRequired ? (
+                <button
+                  className="primary-btn small"
+                  onClick={() => {
+                    s.sendCombo(["ControlLeft", "AltLeft", "Delete"]);
+                    onClose();
+                  }}
+                >
+                  {t("unlock.sendCad")}
+                </button>
+              ) : s.hasUnlockSecret ? (
+                <button
+                  className="primary-btn small"
+                  disabled={s.unlockBusy || s.unlockLatched}
+                  onClick={() => void s.triggerUnlock()}
+                >
+                  {s.unlockBusy ? <span className="spinner tiny" /> : <IconKey size={13} />}
+                  {t(s.unlockBusy ? "unlock.filling" : "unlock.fillNow")}
+                </button>
+              ) : (
+                <button className="primary-btn small" onClick={onOpenUnlockModal}>
+                  <IconKey size={13} />
+                  {t("unlock.saveHint")}
+                </button>
+              )}
+              {s.hasUnlockSecret && (
+                <button className="ghost-btn small" onClick={onOpenUnlockModal}>
+                  {t(s.unlockLatched ? "unlock.update" : "unlock.manage")}
+                </button>
+              )}
+            </div>
+            {(s.unlockLatched || s.unlockError) && (
+              <div className="power-unlock-err">
+                {s.unlockLatched ? t("unlock.latched") : s.unlockError}
+              </div>
+            )}
+          </div>
+          <div className="dd-sep" />
+        </>
+      )}
       <button className="dd-item" disabled={!live} onClick={() => run("lock")}>
         <span className="dd-main">
           <IconLock size={16} />
@@ -1764,6 +1803,33 @@ function PowerMenu({ s, live, onClose }: { s: RemoteSession; live: boolean; onCl
           onChange={(e) => s.setLockOnDisconnect(e.target.checked)}
         />
       </label>
+      {supportsUnlock && (
+        <>
+          <label className="dd-item toggle">
+            <span>
+              {t("unlock.autoConnectLabel")}
+              <span className="muted small block">{t("unlock.autoConnectHint")}</span>
+            </span>
+            <input
+              type="checkbox"
+              className="switch"
+              checked={s.autoUnlock}
+              onChange={(e) => s.setAutoUnlock(e.target.checked)}
+            />
+          </label>
+          <button className="dd-item" onClick={onOpenUnlockModal}>
+            <span className="dd-main">
+              <IconKey size={16} />
+              <span>
+                {t("unlock.menuTitle")}
+                <span className="muted small block">
+                  {t(s.hasUnlockSecret ? "unlock.menuHintSaved" : "unlock.menuHintUnset")}
+                </span>
+              </span>
+            </span>
+          </button>
+        </>
+      )}
     </Dropdown>
   );
 }

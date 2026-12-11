@@ -1475,6 +1475,7 @@ mod tests {
             r#"{"id":4,"cmd":"nope"}"#,
             r#"{"cmd":"input","sid":9,"events":[]}"#,
             r#"{"id":5,"cmd":"ping"}"#,
+            r#"{"id":6,"cmd":"unlockSession","sid":9,"code":"931258","platform":"mac"}"#,
         ] {
             to_service.send(WsMessage::Text(m.into())).unwrap();
         }
@@ -1484,7 +1485,7 @@ mod tests {
             ])))
             .unwrap();
         let mut replies = Vec::new();
-        while replies.len() < 5 {
+        while replies.len() < 6 {
             let m = next().await;
             if m["type"] == "reply" {
                 replies.push(m);
@@ -1505,6 +1506,17 @@ mod tests {
         );
         // 不带 id 的输入没有回复
         assert_eq!(replies[4], json!({ "type": "reply", "id": 5, "ok": null }));
+        // unlockSession 能被正确反序列化（这里 setup.unlock 为 None，返回 desktop-only 错误而非 parse error）
+        assert_eq!(replies[5]["id"], json!(6));
+        assert_eq!(replies[5]["err"]["kind"], json!("failed"));
+        assert!(
+            replies[5]["err"]["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("desktop app"),
+            "unexpected reply: {}",
+            replies[5]
+        );
         to_service.send(WsMessage::Close).unwrap();
         served.await.unwrap().unwrap();
     }

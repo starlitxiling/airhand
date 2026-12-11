@@ -2089,6 +2089,31 @@ kbd {
   gap: 10px;
   margin-top: 8px;
 }
+/* 画面顶部居中堆叠容器：黄色报错 notice 始终在最上方，绝不被任何状态胶囊遮挡 */
+.stage-top-stack {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: max-content;
+  max-width: min(720px, calc(100% - 32px));
+  pointer-events: none;
+}
+.stage-top-stack > .notice,
+.stage-top-stack > .view-only-pill {
+  position: static;
+  left: auto;
+  top: auto;
+  transform: none;
+  max-width: 100%;
+  pointer-events: auto;
+}
+
 .notice,
 .toast {
   position: absolute;
@@ -4267,46 +4292,67 @@ html.os-web .app {
   border-top: 1px solid rgba(255, 255, 255, 0.09);
 }
 
-/* 桌面端锁屏感知顶部悬浮胶囊 */
-.lock-capsule {
-  position: absolute;
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 7;
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px;
-  max-width: calc(100% - 32px);
-  padding: 6px 10px 6px 14px;
+/* 工具栏锁屏状态胶囊按钮（锁屏时内联显示在锁屏按钮上，不遮挡画面与黄色报错） */
+.tb-btn.lock-pill {
+  width: auto;
+  padding: 0 10px;
+  gap: 6px;
   border-radius: 999px;
-  background: rgba(18, 22, 34, 0.92);
-  border: 1px solid rgba(124, 149, 255, 0.45);
-  backdrop-filter: var(--blur);
-  box-shadow: var(--shadow-soft);
-  font-size: 12.5px;
+  background: rgba(124, 149, 255, 0.16);
+  border: 1px solid rgba(124, 149, 255, 0.42);
   color: #eef1fa;
+  font-size: 12px;
+  font-weight: 500;
 }
-.lock-capsule.warn {
-  border-color: rgba(245, 184, 74, 0.58);
-  border-radius: 16px;
-  padding: 8px 12px;
+.tb-btn.lock-pill:hover,
+.tb-btn.lock-pill.on {
+  background: rgba(124, 149, 255, 0.26);
+  border-color: rgba(124, 149, 255, 0.65);
 }
-.lock-capsule-toggle {
-  display: inline-flex;
+.tb-btn.lock-pill.warn {
+  background: rgba(245, 184, 74, 0.16);
+  border-color: rgba(245, 184, 74, 0.55);
+  color: #ffd690;
+}
+.lock-pill-label {
+  white-space: nowrap;
+}
+
+/* 锁屏与电源菜单内的锁屏解锁卡片 */
+.power-menu {
+  width: 296px;
+}
+.power-unlock-card {
+  margin: 2px 2px 4px;
+  padding: 10px 11px;
+  border-radius: 12px;
+  background: rgba(124, 149, 255, 0.1);
+  border: 1px solid rgba(124, 149, 255, 0.32);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.power-unlock-card.warn {
+  background: rgba(245, 184, 74, 0.1);
+  border-color: rgba(245, 184, 74, 0.45);
+}
+.power-unlock-head {
+  display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
-  color: rgba(226, 232, 246, 0.86);
-  cursor: pointer;
-  padding: 0 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
 }
-.lock-capsule-err {
-  flex-basis: 100%;
-  text-align: center;
+.power-unlock-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.power-unlock-err {
   font-size: 11.5px;
+  line-height: 1.4;
   color: #f9cf7a;
 }
 

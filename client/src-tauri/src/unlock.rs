@@ -16,6 +16,7 @@ use airhand_proto::session::{InputEvent, Platform, TouchPhase};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tracing::{info, warn};
 
 use crate::mcp::{human, keys, store};
 
@@ -131,7 +132,7 @@ async fn send_key_tap(svc: &ControllerService, sid: u32, code: &str) -> Result<(
         }],
     })
     .map_err(|e| anyhow!("{e}"))?;
-    tokio::time::sleep(Duration::from_millis(42)).await;
+    tokio::time::sleep(Duration::from_millis(58)).await;
     ensure_can_inject(svc, sid)?;
     svc.command(Command::Input {
         sid,
@@ -140,38 +141,58 @@ async fn send_key_tap(svc: &ControllerService, sid: u32, code: &str) -> Result<(
             down: false,
         }],
     })
-    .map_err(|e| anyhow!("{e}"))
+    .map_err(|e| anyhow!("{e}"))?;
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    Ok(())
 }
 
 async fn send_chord(svc: &ControllerService, sid: u32, codes: &[&str]) -> Result<()> {
-    ensure_can_inject(svc, sid)?;
-    let down_events: Vec<InputEvent> = codes
-        .iter()
-        .map(|c| InputEvent::Key {
-            code: (*c).to_string(),
-            down: true,
+    if codes.is_empty() {
+        return Ok(());
+    }
+    let mut pressed: Vec<&str> = Vec::with_capacity(codes.len());
+    for (idx, &code) in codes.iter().enumerate() {
+        ensure_can_inject(svc, sid)?;
+        if let Err(e) = svc.command(Command::Input {
+            sid,
+            events: vec![InputEvent::Key {
+                code: code.to_string(),
+                down: true,
+            }],
+        }) {
+            for p in pressed.into_iter().rev() {
+                let _ = svc.command(Command::Input {
+                    sid,
+                    events: vec![InputEvent::Key {
+                        code: p.to_string(),
+                        down: false,
+                    }],
+                });
+            }
+            return Err(anyhow!("{e}"));
+        }
+        pressed.push(code);
+        if idx + 1 < codes.len() {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(65)).await;
+    for (idx, &p) in pressed.iter().rev().enumerate() {
+        ensure_can_inject(svc, sid)?;
+        svc.command(Command::Input {
+            sid,
+            events: vec![InputEvent::Key {
+                code: p.to_string(),
+                down: false,
+            }],
         })
-        .collect();
-    svc.command(Command::Input {
-        sid,
-        events: down_events,
-    })
-    .map_err(|e| anyhow!("{e}"))?;
-    tokio::time::sleep(Duration::from_millis(45)).await;
-    ensure_can_inject(svc, sid)?;
-    let up_events: Vec<InputEvent> = codes
-        .iter()
-        .rev()
-        .map(|c| InputEvent::Key {
-            code: (*c).to_string(),
-            down: false,
-        })
-        .collect();
-    svc.command(Command::Input {
-        sid,
-        events: up_events,
-    })
-    .map_err(|e| anyhow!("{e}"))
+        .map_err(|e| anyhow!("{e}"))?;
+        if idx + 1 < pressed.len() {
+            tokio::time::sleep(Duration::from_millis(32)).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    Ok(())
 }
 
 /// 生成供 Android 锁屏上滑使用的平滑插值触摸序列（克服 `InputService` 40ms 单段截断）
@@ -192,7 +213,7 @@ pub(crate) fn android_swipe_up_points(steps: usize) -> Vec<(f32, f32)> {
 /// * macOS：`Escape` 在锁屏页会直接熄屏并丢失 `loginwindow` 密码框焦点，改用无害修饰键 `ShiftLeft` 唤醒屏幕/屏保且绝不熄屏、不输入字符。
 pub(crate) fn wake_curtain_steps(platform: Platform) -> &'static [(&'static str, u64)] {
     match platform {
-        Platform::Mac => &[("ShiftLeft", 300)],
+        Platform::Mac => &[("ShiftLeft", 500)],
         _ => &[("Escape", 150), ("Space", 650)],
     }
 }
@@ -231,6 +252,15 @@ pub async fn perform_desktop_unlock(
     if coord.is_latched(code, &secret) {
         bail!("unlock_latched: previous unlock attempt failed; update saved password before retrying");
     }
+
+    info!(
+        sid,
+        ?platform,
+        secret_chars = secret.chars().count(),
+        caps_lock = st0.caps_lock,
+        desktop = %st0.desktop_name,
+        "desktop unlock starting"
+    );
 
     // 1. Lift Windows Spotlight curtain / gently wake macOS lock screen without sleeping display
     for &(key, wait_ms) in wake_curtain_steps(platform) {
@@ -313,6 +343,7 @@ pub async fn perform_desktop_unlock(
             .await
             .map_err(|e| anyhow!("failed to poll unlock status: {e}"))?;
         if !st.locked {
+            info!(sid, ?platform, "desktop unlock succeeded via enter_submit");
             return Ok(json!({
                 "status": "unlocked",
                 "method": "enter_submit",
@@ -321,6 +352,7 @@ pub async fn perform_desktop_unlock(
         }
     }
 
+    warn!(sid, ?platform, "desktop unlock timed out still locked; latching 1-strike breaker");
     coord.latch_failure(code, &secret);
     bail!("unlock_latched: screen remained locked after submitting credential; 1-strike protection latched")
 }

@@ -228,7 +228,7 @@ const en: Record<MsgKey, Msg> = {
   "privacy.auto": "Auto-enable privacy screen on connect",
   "privacy.autoHint": "Remembered for this device; won't re-enable in the same session if exited remotely",
   "session.power": "Remote power & lock",
-  "power.title": "Remote power",
+  "power.title": "Lock & Power",
   "power.lock": "Lock screen",
   "power.sleep": "Sleep",
   "power.reboot": "Restart…",
@@ -629,6 +629,8 @@ const en: Record<MsgKey, Msg> = {
   "phone.railToggle": "Toggle Side Keys",
 
   "unlock.lockedTitle": "Remote screen is locked",
+  "unlock.toolbarLocked": "Locked",
+  "unlock.toolbarFailed": "Unlock failed",
   "unlock.sasRequired": "Ctrl+Alt+Del required before sign-in",
   "unlock.sendCad": "Send Ctrl+Alt+Del",
   "unlock.fillNow": "One-Click Unlock",

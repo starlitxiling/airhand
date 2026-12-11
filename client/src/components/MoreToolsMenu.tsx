@@ -214,30 +214,6 @@ export function MoreToolsMenu({
             </span>
           </button>
 
-          {api.unlockSecretHas && (s.hostPlatform === "windows" || s.hostPlatform === "mac") && (
-            <button
-              className="dd-item tools-row"
-              onClick={() => {
-                onClose();
-                onOpenTool("unlockSecret");
-              }}
-            >
-              <span className="tools-row-icon">
-                <IconKey size={17} />
-              </span>
-              <span className="tools-row-text">
-                <span>{t("unlock.menuTitle")}</span>
-                <span className="muted small block">
-                  {t(s.hasUnlockSecret ? "unlock.menuHintSaved" : "unlock.menuHintUnset")}
-                </span>
-              </span>
-              {s.hasUnlockSecret && <span className="tb-dot" style={{ position: "static" }} />}
-              <span className="tools-row-chevron">
-                <IconChevron size={14} />
-              </span>
-            </button>
-          )}
-
           <div className="dd-sep" />
 
           <div className="tools-power-grid">

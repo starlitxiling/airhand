@@ -897,8 +897,9 @@ export class RemoteSession implements GamepadTarget {
         this.statusSupported = null;
         this.systemStatus = null;
         this.unlockError = null;
-        void this.refreshUnlockSecretState();
-        this.startStatusPolling();
+        void this.refreshUnlockSecretState().finally(() => {
+          if (!this.disposed && this.state === "live") this.startStatusPolling();
+        });
         this.armRevealFallback();
         break;
       case "displays":
@@ -2675,7 +2676,11 @@ export class RemoteSession implements GamepadTarget {
   }
 
   focus() { this.input.focus(); }
-  private releaseAll() { this.input.releaseAll(); }
+  private releaseAll() {
+    // 自动/一键解锁正在向锁屏密码框注入扫描码时，忽略焦点切换触发的 ReleaseAll，避免中途打断 Shift 组合键
+    if (this.unlockBusy) return;
+    this.input.releaseAll();
+  }
   private enqueue(events: InputEvent[], urgent: boolean) {
     if (!this.viewOnly) this.input.enqueue(events, urgent);
   }
