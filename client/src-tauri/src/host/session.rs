@@ -169,6 +169,7 @@ struct Desktop {
     identity: Option<(std::net::IpAddr, airhand_link::host::Admitted)>,
     is_mcp: bool,
     mcp_read_only: bool,
+    mcp_mode_confirmed: bool,
     /// 控制端开启了观看模式（旁观防误触只读锁）
     view_only: bool,
     out: Outbox,
@@ -214,8 +215,14 @@ struct Desktop {
     video_enabled: bool,
     /// 按需高清静态抓图工作线程（懒启动）
     shots: Option<super::automation::ScreenshotWorker>,
-    /// 按需虚拟扩展副屏（macOS CGVirtualDisplay）
+    /// 按需虚拟扩展副屏（macOS CGVirtualDisplay / Windows IddCx）
     vdisplay: Arc<Mutex<super::vdisplay::SessionVirtualDisplay>>,
+    /// 合盖无物理显示器时的进程级无头兜底虚拟主屏租约（退出或物理屏恢复时自动卸载）
+    headless_lease: Option<super::vdisplay::HeadlessVdLease>,
+    /// 握手请求的首屏短边上限（用于延迟挂载无头兜底屏时匹配分辨率）
+    start_max_short: u32,
+    /// 连续轮询到 0 块活跃显示器的计数（过滤掉瞬时切换分辨率闪烁）
+    empty_display_ticks: u8,
     /// 免亮屏交互式加密终端
     terms: super::term::SessionTerms,
     /// 端到端加密本地端口映射（回环连接代理）
@@ -411,6 +418,7 @@ impl Desktop {
             identity: None,
             is_mcp,
             mcp_read_only: false,
+            mcp_mode_confirmed: false,
             view_only: false,
             out: senders.out.clone(),
             video: senders.video,
@@ -467,6 +475,9 @@ impl Desktop {
             vdisplay: Arc::new(Mutex::new(super::vdisplay::SessionVirtualDisplay::new(
                 session_id,
             ))),
+            headless_lease: None,
+            start_max_short: 1080,
+            empty_display_ticks: 0,
             terms: super::term::SessionTerms::new(session_id, out_for_terms),
             tunnels,
             gamepads: Gamepads::new(controller, session_id, senders.out),
@@ -478,6 +489,25 @@ impl Desktop {
 
     fn is_read_only(&self) -> bool {
         self.mcp_read_only || self.view_only
+    }
+
+    /// S3：在专用阻塞线程池上释放无头兜底虚拟主屏租约（避免阻塞 Tokio 工作线程）；
+    /// 若释放后本机已无任何活跃显示器，立即清空 `self.displays` 并停止采集管线，确保再次切回可写态时立即重挂。
+    async fn release_headless_lease_async(&mut self) {
+        let Some(lease) = self.headless_lease.take() else {
+            return;
+        };
+        let remaining = tokio::task::spawn_blocking(move || {
+            drop(lease);
+            capture::displays()
+        })
+        .await
+        .unwrap_or_default();
+        if remaining.is_empty() && !self.displays.is_empty() {
+            self.displays.clear();
+            self.apply_view(Vec::new()).await;
+            let _ = self.out.send(&self.displays_msg());
+        }
     }
 
     /// 告诉控制端隐私屏当前状态，并在本机用户紧急退出时附带提示
@@ -691,14 +721,34 @@ impl Platform for Desktop {
     }
 
     async fn start(&mut self, start: Start) -> Result<()> {
+        let start_max_short = start.view.first().map_or(1080u32, |v| u32::from(v.max_short));
+        self.start_max_short = start_max_short;
+        let allow_headless_on_start = !self.is_mcp;
+        let sid = self.session_id;
         #[cfg(target_os = "macos")]
-        let (wake_guard, displays, codecs, chroma_444, env_notice, mac) =
-            tokio::task::spawn_blocking(|| {
+        let (wake_guard, displays, headless_lease, codecs, chroma_444, env_notice, mac) =
+            tokio::task::spawn_blocking(move || {
                 let mut guard = super::macos::DisplayWakeGuard::acquire();
-                let displays = super::macos::wait_for_displays(&mut guard);
+                let mut displays = super::macos::wait_for_displays(&mut guard);
+                let mut lease = None;
+                if displays.is_empty()
+                    && allow_headless_on_start
+                    && super::vdisplay::is_supported()
+                {
+                    match super::vdisplay::acquire_headless(sid, start_max_short) {
+                        Ok(l) => {
+                            lease = Some(l);
+                            displays = capture::displays();
+                        }
+                        Err(e) => {
+                            tracing::warn!(session_id = sid, "headless virtual display fallback failed: {e}");
+                        }
+                    }
+                }
                 (
                     Some(guard),
                     displays,
+                    lease,
                     super::encoder::available_codecs(),
                     super::encoder::supports_chroma_444(),
                     capture::environment_notice(),
@@ -710,16 +760,46 @@ impl Platform for Desktop {
         #[cfg(target_os = "macos")]
         {
             self.wake_guard = wake_guard;
+            self.headless_lease = headless_lease;
         }
         #[cfg(windows)]
-        let wake_guard = tokio::task::spawn_blocking(super::desktop::DisplayWakeGuard::acquire)
+        let (wake_guard, displays, headless_lease, codecs, chroma_444, env_notice, mac) =
+            tokio::task::spawn_blocking(move || {
+                let guard = super::desktop::DisplayWakeGuard::acquire();
+                let mut displays = super::desktop::wait_for_displays(&guard);
+                let mut lease = None;
+                if displays.is_empty()
+                    && allow_headless_on_start
+                    && super::vdisplay::is_supported()
+                {
+                    match super::vdisplay::acquire_headless(sid, start_max_short) {
+                        Ok(l) => {
+                            lease = Some(l);
+                            displays = capture::displays();
+                        }
+                        Err(e) => {
+                            tracing::warn!(session_id = sid, "headless virtual display fallback failed: {e}");
+                        }
+                    }
+                }
+                (
+                    Some(guard),
+                    displays,
+                    lease,
+                    super::encoder::available_codecs(),
+                    super::encoder::supports_chroma_444(),
+                    capture::environment_notice(),
+                    crate::wol::detect_primary_mac(),
+                )
+            })
             .await
-            .ok();
+            .unwrap_or_default();
         #[cfg(windows)]
         {
             self.wake_guard = wake_guard;
+            self.headless_lease = headless_lease;
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         let (displays, codecs, chroma_444, env_notice, mac) = tokio::task::spawn_blocking(|| {
             (
                 capture::displays(),
@@ -731,6 +811,8 @@ impl Platform for Desktop {
         })
         .await
         .unwrap_or_default();
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let _ = (allow_headless_on_start, sid);
         self.displays = displays;
         let view = resolve_view(&start.view, self.displays.len(), MAX_STREAMS);
         let (hostname, os) = crate::sysinfo::host_identity();
@@ -1051,8 +1133,10 @@ impl Platform for Desktop {
             Request::SetMcpSession { read_only } => {
                 self.is_mcp = true;
                 self.mcp_read_only = read_only;
+                self.mcp_mode_confirmed = true;
                 self.gate.set_mcp_session(self.session_id, read_only);
                 if read_only {
+                    self.release_headless_lease_async().await;
                     self.injector.release_all();
                     self.gamepads.handle(&[InputEvent::ReleaseAll]);
                     self.lock_on_disconnect = false;
@@ -1070,6 +1154,32 @@ impl Platform for Desktop {
                         let status = mic::probe(self.session_id).await;
                         self.send_mic(status)?;
                     }
+                } else if self.displays.is_empty()
+                    && self.headless_lease.is_none()
+                    && !self.view_only
+                    && super::vdisplay::is_supported()
+                {
+                    let sid = self.session_id;
+                    let max_short = self.start_max_short;
+                    let (lease, now) = tokio::task::spawn_blocking(move || {
+                        match super::vdisplay::acquire_headless(sid, max_short) {
+                            Ok(l) => (Some(l), capture::displays()),
+                            Err(e) => {
+                                tracing::warn!(session_id = sid, "MCP headless virtual display fallback failed: {e}");
+                                (None, Vec::new())
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap_or((None, Vec::new()));
+                    self.headless_lease = lease;
+                    if !now.is_empty() && now != self.displays {
+                        let next = follow_view(&self.displays, &self.view, &now);
+                        self.displays = now;
+                        self.apply_view(next).await;
+                        self.out.send(&self.displays_msg())?;
+                        let _ = tokio::task::spawn_blocking(privacy::sync_displays).await;
+                    }
                 }
             }
             Request::TransientClipboard(text) => {
@@ -1080,6 +1190,7 @@ impl Platform for Desktop {
             Request::SetViewOnly(view_only) => {
                 self.view_only = view_only;
                 if view_only {
+                    self.release_headless_lease_async().await;
                     self.injector.release_all();
                     self.gamepads.handle(&[InputEvent::ReleaseAll]);
                     self.terms.clear();
@@ -1290,9 +1401,52 @@ impl Platform for Desktop {
                 {
                     guard.pulse();
                 }
-                let now = tokio::task::spawn_blocking(capture::displays)
+                // 若正在使用无头兜底虚拟主屏，且检测到真实物理显示器已重新上线（开盖/插上外接屏），
+                // 立即卸载无头兜底屏并重新枚举真实物理显示器。
+                let released_headless = tokio::task::spawn_blocking(|| {
+                    if super::vdisplay::is_headless_mounted()
+                        && super::vdisplay::has_active_physical_display()
+                    {
+                        super::vdisplay::release_headless_all()
+                    } else {
+                        false
+                    }
+                })
+                .await
+                .unwrap_or(false);
+                if released_headless {
+                    self.headless_lease = None;
+                }
+                let mut now = tokio::task::spawn_blocking(capture::displays)
                     .await
                     .unwrap_or_default();
+                if now.is_empty() {
+                    self.empty_display_ticks = self.empty_display_ticks.saturating_add(1);
+                    if self.empty_display_ticks >= 2
+                        && !self.is_read_only()
+                        && (!self.is_mcp || self.mcp_mode_confirmed)
+                        && self.headless_lease.is_none()
+                        && super::vdisplay::is_supported()
+                    {
+                        let sid = self.session_id;
+                        let max_short = self.start_max_short;
+                        let (lease, refreshed) = tokio::task::spawn_blocking(move || {
+                            match super::vdisplay::acquire_headless(sid, max_short) {
+                                Ok(l) => (Some(l), capture::displays()),
+                                Err(e) => {
+                                    tracing::warn!(session_id = sid, "mid-session headless virtual display fallback failed: {e}");
+                                    (None, Vec::new())
+                                }
+                            }
+                        })
+                        .await
+                        .unwrap_or((None, Vec::new()));
+                        self.headless_lease = lease;
+                        now = refreshed;
+                    }
+                } else {
+                    self.empty_display_ticks = 0;
+                }
                 // 列不出来（例如切换显示模式的瞬间）时保留原来的列表
                 if !now.is_empty() && now != self.displays {
                     let next = follow_view(&self.displays, &self.view, &now);
@@ -1383,6 +1537,9 @@ impl Platform for Desktop {
         self.terms.clear();
         self.tunnels.close();
         self.vdisplay.lock().unwrap().clear();
+        if let Some(lease) = self.headless_lease.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(lease)).await;
+        }
         self.privacy.worker.cancel();
         self.host_mute.worker.cancel();
         // 先停掉还拿着画面 / 声音发送端的东西，写任务才能把排着队的（例如 Bye）发完

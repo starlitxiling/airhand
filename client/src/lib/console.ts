@@ -115,6 +115,7 @@ export class ConsoleLink {
   private readonly worker: Worker;
   private connected = false;
   private retries = 0;
+  private reopenTimer: ReturnType<typeof setTimeout> | null = null;
   private nextId = 1;
   private nextCh = 1;
   private nextView = 1;
@@ -145,6 +146,10 @@ export class ConsoleLink {
   // ───────────────────────── 连接 ─────────────────────────
 
   private async open() {
+    if (this.reopenTimer !== null) {
+      clearTimeout(this.reopenTimer);
+      this.reopenTimer = null;
+    }
     try {
       this.post({ t: "open", url: await this.url() });
     } catch (e) {
@@ -154,9 +159,53 @@ export class ConsoleLink {
   }
 
   private reopen() {
+    if (this.reopenTimer !== null) {
+      clearTimeout(this.reopenTimer);
+      this.reopenTimer = null;
+    }
     const delay = Math.min(500 * 2 ** this.retries, RECONNECT_MAX_MS);
     this.retries++;
-    setTimeout(() => void this.open(), delay);
+    this.reopenTimer = setTimeout(() => {
+      this.reopenTimer = null;
+      void this.open();
+    }, delay);
+  }
+
+  /** M3：取消退避定时器并立即重建底层控制通道 WebSocket（用于 6 位 PIN 配对成功或点击“立即重连”） */
+  reconnectConsole(forceReopen = false) {
+    if (this.reopenTimer !== null) {
+      clearTimeout(this.reopenTimer);
+      this.reopenTimer = null;
+    }
+    this.retries = 0;
+    if (forceReopen && this.connected) {
+      this.post({ t: "close", reason: "token updated" });
+      return;
+    }
+    if (!this.connected) {
+      void this.open();
+    }
+  }
+
+  private whenOpenWithin(timeoutMs: number): Promise<void> {
+    if (this.connected) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const onOpen = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        const idx = this.openWaiters.indexOf(onOpen);
+        if (idx >= 0) this.openWaiters.splice(idx, 1);
+        reject(LOST);
+      }, timeoutMs);
+      this.openWaiters.push(onOpen);
+    });
   }
 
   private onClose() {
@@ -423,6 +472,11 @@ export class ConsoleLink {
     onEvent: (ev: SessionEvent) => void,
     clipboard: boolean,
   ): Promise<SessionInfo> {
+    // M3：若控制端 WebSocket 正处于断线退避（如 6 位 PIN 配对或休眠恢复瞬间），立即唤醒并等待通道就绪再发 connect
+    if (!this.connected) {
+      this.reconnectConsole(false);
+      await this.whenOpenWithin(4000);
+    }
     const ch = this.nextCh++;
     const chan: Chan = { sid: null, onEvent };
     this.chans.set(ch, chan);

@@ -72,6 +72,8 @@ pub enum ToTray {
     Status(AgentStatus),
     /// 请求交互用户会话里的托盘调用 `LockWorkStation()`（SYSTEM 服务进程直接调用可能失败）
     LockWorkStation,
+    /// 请求交互用户会话里的托盘对新挂载的 MttVDD 虚拟副屏执行主屏 DPI 缩放对齐（写入登录用户的 HKCU）
+    AlignVirtualDisplayDpi,
 }
 
 fn lock_bus() -> &'static tokio::sync::broadcast::Sender<()> {
@@ -79,9 +81,19 @@ fn lock_bus() -> &'static tokio::sync::broadcast::Sender<()> {
     TX.get_or_init(|| tokio::sync::broadcast::channel(8).0)
 }
 
+fn align_dpi_bus() -> &'static tokio::sync::broadcast::Sender<()> {
+    static TX: std::sync::OnceLock<tokio::sync::broadcast::Sender<()>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| tokio::sync::broadcast::channel(8).0)
+}
+
 /// 通知已连接的交互用户托盘执行 `LockWorkStation()`；若当前有托盘在线并成功投递返回 `true`。
 pub fn request_lock_workstation() -> bool {
     lock_bus().send(()).is_ok()
+}
+
+/// 通知已连接的交互用户托盘对齐 MttVDD 虚拟副屏的 DPI 缩放；若托盘在线并投递成功返回 `true`。
+pub fn request_align_virtual_display_dpi() -> bool {
+    align_dpi_bus().send(()).is_ok()
 }
 
 /// 托盘 → 被控端
@@ -126,6 +138,10 @@ pub enum ToAgent {
         secondary_placement: Option<String>,
         #[serde(default)]
         ipad_placement: Option<String>,
+        #[serde(default)]
+        match_primary_dpi: Option<bool>,
+        #[serde(default)]
+        ipad_display_autostart: Option<bool>,
         width: u32,
         height: u32,
     },
@@ -246,6 +262,7 @@ async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Resu
     let mut hub_rx = hub.subscribe();
     let mut auto_rx = agent.autostart.subscribe();
     let mut lock_rx = lock_bus().subscribe();
+    let mut align_dpi_rx = align_dpi_bus().subscribe();
     let mut last: Option<AgentStatus> = None;
     loop {
         let status = AgentStatus {
@@ -262,6 +279,12 @@ async fn serve_tray(pipe: NamedPipeServer, hub: StatusHub, agent: Agent) -> Resu
             r = lock_rx.recv() => match r {
                 Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     send_line(&mut w, &ToTray::LockWorkStation).await?;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+            },
+            r = align_dpi_rx.recv() => match r {
+                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    send_line(&mut w, &ToTray::AlignVirtualDisplayDpi).await?;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
             },
@@ -365,6 +388,8 @@ async fn handle(msg: ToAgent, agent: &Agent) {
             ipad_warm_standby,
             secondary_placement,
             ipad_placement,
+            match_primary_dpi,
+            ipad_display_autostart,
             width,
             height,
         } => {
@@ -374,6 +399,18 @@ async fn handle(msg: ToAgent, agent: &Agent) {
                     && let Err(e) = crate::config::save_secondary_standby(sec)
                 {
                     warn!("can't save secondary_standby: {e:#}");
+                }
+                if let Some(m) = match_primary_dpi {
+                    crate::config::set_match_primary_dpi_cached(m);
+                    if let Err(e) = crate::config::save_match_primary_dpi(m) {
+                        warn!("can't save match_primary_dpi: {e:#}");
+                    }
+                }
+                if let Some(a) = ipad_display_autostart {
+                    crate::config::set_ipad_display_autostart_cached(a);
+                    if let Err(e) = crate::config::save_ipad_display_autostart(a) {
+                        warn!("can't save ipad_display_autostart: {e:#}");
+                    }
                 }
                 if let Some(ref sp) = secondary_placement
                     && let Some(parsed) = crate::placement::RelativePlacement::parse(sp)
@@ -569,6 +606,8 @@ async fn talk(
             ipad_warm_standby: None,
             secondary_placement: None,
             ipad_placement: None,
+            match_primary_dpi: Some(crate::config::is_match_primary_dpi_enabled()),
+            ipad_display_autostart: None,
             width: 0,
             height: 0,
         };
@@ -595,6 +634,13 @@ async fn talk(
                         let _ = std::thread::Builder::new()
                             .name("airhand-tray-lock".into())
                             .spawn(crate::host::power::lock_workstation_local);
+                    }
+                    ToTray::AlignVirtualDisplayDpi => {
+                        let _ = std::thread::Builder::new()
+                            .name("airhand-tray-align-dpi".into())
+                            .spawn(|| {
+                                let _ = crate::display_topo::align_virtual_display_dpi();
+                            });
                     }
                 }
             }

@@ -14,7 +14,8 @@ import { errorText } from "../lib/messages";
 import { encodeQrMatrix, qrSvgPath } from "../lib/qr";
 import type { RemoteSession } from "../lib/session";
 import { DisplayArrangementEditor } from "./DisplayArrangementEditor";
-import { IconCheck, IconClose, IconCopy, IconDualScreen, IconWarn } from "./Icons";
+import { IconCheck, IconClose, IconCopy, IconDualScreen, IconKey, IconRefresh, IconWarn } from "./Icons";
+import { OS } from "../lib/platform";
 
 export function QrCodeSvg({ value, size = 160 }: { value: string; size?: number }) {
   const { viewBox, d } = useMemo(() => qrSvgPath(encodeQrMatrix(value), 4), [value]);
@@ -48,6 +49,10 @@ export function IpadDisplayPanel({
   const [extendDisplay, setExtendDisplay] = useState(true);
   const [warmStandby, setWarmStandby] = useState(false);
   const [warmBusy, setWarmBusy] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetDone, setResetDone] = useState(false);
+  const [dpiBusy, setDpiBusy] = useState(false);
   const [epIdx, setEpIdx] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -163,9 +168,80 @@ export function IpadDisplayPanel({
     [targetCode, remotePlatform],
   );
 
+  // M1 + S1：先串行开启 6 位手输临时配对码窗口，再拉起/刷新副屏服务（杜绝并发竞态抹掉 pairPin），
+  // 打开期间每 2 秒同步一次状态以便 5 次输错自动轮换后电脑端即时显示最新 6 位配对码，关闭弹窗立即撤销。
   useEffect(() => {
-    void startOrRefresh(extendDisplay);
+    let alive = true;
+    void (async () => {
+      if (api.ipadDisplaySetModalOpen) {
+        try {
+          await api.ipadDisplaySetModalOpen(true);
+        } catch {}
+      }
+      if (!alive) return;
+      await startOrRefresh(extendDisplay);
+    })();
+    const poll = window.setInterval(() => {
+      if (!api.ipadDisplayStatus) return;
+      void api
+        .ipadDisplayStatus()
+        .then((st) => {
+          if (alive && st.active) setStatus(st);
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => {
+      alive = false;
+      window.clearInterval(poll);
+      if (api.ipadDisplaySetModalOpen) {
+        void api.ipadDisplaySetModalOpen(false).catch(() => {});
+      }
+    };
   }, [startOrRefresh]);
+
+  const toggleAutostart = async (next: boolean) => {
+    if (!api.ipadDisplaySetAutostart) return;
+    setAutostartBusy(true);
+    setError(null);
+    try {
+      const res = await api.ipadDisplaySetAutostart(next);
+      setStatus(res);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setAutostartBusy(false);
+    }
+  };
+
+  const resetToken = async () => {
+    if (!api.ipadDisplayResetToken) return;
+    setResetBusy(true);
+    setError(null);
+    try {
+      const res = await api.ipadDisplayResetToken();
+      setStatus(res);
+      setResetDone(true);
+      setTimeout(() => setResetDone(false), 1800);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  const toggleMatchPrimaryDpi = async (next: boolean) => {
+    if (!api.setMatchPrimaryDpi) return;
+    setDpiBusy(true);
+    setError(null);
+    try {
+      const updated = await api.setMatchPrimaryDpi(next);
+      setArrangement(updated);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setDpiBusy(false);
+    }
+  };
 
   const stopService = async () => {
     if (!api.ipadDisplayStop) return;
@@ -274,8 +350,8 @@ export function IpadDisplayPanel({
                 onCommit={(next) => void handleIpadPlacementCommit(next)}
               />
 
-              <div className="sm-win-wake-box">
-                <label className="sm-check">
+              <div className="ipad-toggles-grid">
+                <label className="sm-check ipad-toggle-item" title={t("ipad.warmStandbyHint")}>
                   <input
                     type="checkbox"
                     className="switch"
@@ -283,11 +359,51 @@ export function IpadDisplayPanel({
                     disabled={warmBusy || busy}
                     onChange={(e) => void toggleWarmStandby(e.target.checked)}
                   />
-                  <span>{t("ipad.warmStandby")}</span>
+                  <span>{t("ipad.warmStandbyShort")}</span>
                 </label>
-                <div className="muted small sm-sub-hint">{t("ipad.warmStandbyHint")}</div>
+
+                {api.ipadDisplaySetAutostart && (
+                  <label className="sm-check ipad-toggle-item" title={t("ipad.autostartHint")}>
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      checked={status.autostart}
+                      disabled={autostartBusy || busy}
+                      onChange={(e) => void toggleAutostart(e.target.checked)}
+                    />
+                    <span>{t("ipad.autostartShort")}</span>
+                  </label>
+                )}
+
+                {OS === "win" && isLocal && arrangement && api.setMatchPrimaryDpi && (
+                  <label className="sm-check ipad-toggle-item" title={t("sm.matchPrimaryDpiHint")}>
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      checked={arrangement.matchPrimaryDpi}
+                      disabled={dpiBusy || busy}
+                      onChange={(e) => void toggleMatchPrimaryDpi(e.target.checked)}
+                    />
+                    <span>{t("sm.matchPrimaryDpiShort")}</span>
+                  </label>
+                )}
               </div>
             </>
+          )}
+
+          {!(status.supportsVirtualDisplay && extendDisplay) && api.ipadDisplaySetAutostart && (
+            <div className="ipad-toggles-grid">
+              <label className="sm-check ipad-toggle-item" title={t("ipad.autostartHint")}>
+                <input
+                  type="checkbox"
+                  className="switch"
+                  checked={status.autostart}
+                  disabled={autostartBusy || busy}
+                  onChange={(e) => void toggleAutostart(e.target.checked)}
+                />
+                <span>{t("ipad.autostartShort")}</span>
+              </label>
+            </div>
           )}
 
           <div className="ipad-qr-grid">
@@ -353,6 +469,18 @@ export function IpadDisplayPanel({
                     {copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
                     <span>{t(copied ? "ipad.copiedUrl" : "ipad.copyUrl")}</span>
                   </button>
+                  {api.ipadDisplayResetToken && (
+                    <button
+                      type="button"
+                      className="ghost-btn small"
+                      disabled={resetBusy || busy}
+                      onClick={() => void resetToken()}
+                      title={t("ipad.resetTokenHint")}
+                    >
+                      {resetDone ? <IconCheck size={14} /> : <IconRefresh size={14} />}
+                      <span>{t(resetDone ? "ipad.resetTokenDone" : "ipad.resetTokenBtn")}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="ghost-btn small danger-text"
@@ -363,7 +491,15 @@ export function IpadDisplayPanel({
                   </button>
                 </div>
               </div>
-              <div className="muted small">{t("ipad.manualTip", { addr: activeEp.shortHttp.replace(/^http:\/\//, "") })}</div>
+              <div className="ipad-manual-row muted small">
+                <span>{t("ipad.manualTip", { addr: activeEp.shortHttp.replace(/^http:\/\//, "") })}</span>
+                {status.pairPin && (
+                  <span className="ipad-pin-badge" title={t("ipad.manualPinHint")}>
+                    <IconKey size={12} />
+                    <span>{t("ipad.manualPinLabel", { pin: `${status.pairPin.slice(0, 3)} ${status.pairPin.slice(3)}` })}</span>
+                  </span>
+                )}
+              </div>
             </div>
           </div>
         </>
@@ -398,7 +534,7 @@ export function IpadDisplayModal({
   useT();
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="tool-modal sm-modal" role="dialog" aria-label={t("ipad.modalTitle")}>
+      <div className="tool-modal sm-modal ipad-standalone-modal" role="dialog" aria-label={t("ipad.modalTitle")}>
         <header className="tool-modal-head">
           <div className="tool-modal-title">
             <IconDualScreen size={18} />
@@ -409,14 +545,8 @@ export function IpadDisplayModal({
           </button>
         </header>
         <div className="sm-body">
-          <section className="sm-card">
-            <div className="sm-card-head">
-              <IconDualScreen size={18} />
-              <div>
-                <div className="sm-card-title">{t("sm.vdisplayTitle")}</div>
-                <div className="muted small">{t("sm.vdisplayDesc")}</div>
-              </div>
-            </div>
+          <section className="sm-card ipad-standalone-card">
+            <div className="muted small ipad-standalone-desc">{t("sm.vdisplayDesc")}</div>
             <IpadDisplayPanel targetCode={targetCode} remotePlatform={remotePlatform} />
           </section>
         </div>

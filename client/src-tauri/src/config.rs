@@ -117,6 +117,10 @@ pub struct Settings {
     pub secondary_placement: Option<String>,
     /// iPad / 虚拟扩展副屏相对于主大屏的排列位置（`ipad_placement`，如 `"bottom:0.50"`）
     pub ipad_placement: Option<String>,
+    /// Windows 多屏缩放比例自动对齐主屏（`match_primary_dpi`，默认 `true`）：解决 4K 大屏与 1080p 副屏 / iPad 虚拟屏混排时跨屏截图截不全与跨屏窗口缩放跳变
+    pub match_primary_dpi: bool,
+    /// 启动 Airhand 时自动在后台开启 iPad 无线副屏局域网服务（`ipad_display_autostart`，默认 `false`），iPad 主屏幕图标随时一键直连免重新扫码
+    pub ipad_display_autostart: bool,
     /// 服务器分配的控制码和加密过的密钥（`[code]`），用 [`Settings::code`] 解开
     saved_code: Option<(i64, String)>,
 }
@@ -134,6 +138,8 @@ impl Default for Settings {
             ipad_warm_standby: false,
             secondary_placement: None,
             ipad_placement: None,
+            match_primary_dpi: true,
+            ipad_display_autostart: false,
             saved_code: None,
         }
     }
@@ -280,6 +286,12 @@ fn parse(text: &str) -> Result<Settings> {
         if !trimmed.is_empty() {
             s.ipad_placement = Some(trimmed.to_string());
         }
+    }
+    if let Some(v) = doc.get("match_primary_dpi").and_then(|v| v.as_bool()) {
+        s.match_primary_dpi = v;
+    }
+    if let Some(v) = doc.get("ipad_display_autostart").and_then(|v| v.as_bool()) {
+        s.ipad_display_autostart = v;
     }
     if let Some(t) = doc.get("code").and_then(|v| v.as_table_like()) {
         let code = t.get("code").and_then(|v| v.as_integer());
@@ -634,6 +646,12 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
         .filter(|s| !s.is_empty())
     {
         put_ipad_placement(&mut doc, ip);
+    }
+    if old.get("match_primary_dpi").and_then(Item::as_bool) == Some(false) {
+        put_match_primary_dpi(&mut doc, false);
+    }
+    if old.get("ipad_display_autostart").and_then(Item::as_bool) == Some(true) {
+        put_ipad_display_autostart(&mut doc, true);
     }
     if let (Some(from), Some(to)) = (
         old.get("code").and_then(Item::as_table_like),
@@ -1066,6 +1084,93 @@ fn ipad_warm_standby_note() -> String {
     tr!(
         "# iPad 无线扩展副屏热待命：后台保持虚拟副屏挂载并在未连接时锁住主屏鼠标边缘，扫码秒连且主屏零闪烁\n",
         "# iPad virtual display warm-standby: keeps the virtual extended display mounted with an idle cursor barrier for zero-flicker instant QR connection\n"
+    )
+}
+
+static MATCH_PRIMARY_DPI_CACHE: std::sync::OnceLock<std::sync::atomic::AtomicBool> =
+    std::sync::OnceLock::new();
+static IPAD_AUTOSTART_CACHE: std::sync::OnceLock<std::sync::atomic::AtomicBool> =
+    std::sync::OnceLock::new();
+
+pub fn is_match_primary_dpi_enabled() -> bool {
+    MATCH_PRIMARY_DPI_CACHE
+        .get_or_init(|| std::sync::atomic::AtomicBool::new(settings().match_primary_dpi))
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_match_primary_dpi_cached(enabled: bool) {
+    MATCH_PRIMARY_DPI_CACHE
+        .get_or_init(|| std::sync::atomic::AtomicBool::new(settings().match_primary_dpi))
+        .store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+pub fn is_ipad_display_autostart_enabled() -> bool {
+    IPAD_AUTOSTART_CACHE
+        .get_or_init(|| std::sync::atomic::AtomicBool::new(settings().ipad_display_autostart))
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_ipad_display_autostart_cached(enabled: bool) {
+    IPAD_AUTOSTART_CACHE
+        .get_or_init(|| std::sync::atomic::AtomicBool::new(settings().ipad_display_autostart))
+        .store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+/// 保存 Windows 多屏 DPI 缩放自动对齐主屏开关（默认 true，true 时移除配置项保持简洁）
+pub fn save_match_primary_dpi(enabled: bool) -> Result<()> {
+    set_match_primary_dpi_cached(enabled);
+    edit(|doc| {
+        if enabled {
+            doc.remove("match_primary_dpi");
+        } else {
+            put_match_primary_dpi(doc, false);
+        }
+        Ok(())
+    })
+}
+
+fn put_match_primary_dpi(doc: &mut DocumentMut, enabled: bool) {
+    put_setting(
+        doc,
+        "match_primary_dpi",
+        toml_edit::value(enabled),
+        match_primary_dpi_note,
+    );
+}
+
+fn match_primary_dpi_note() -> String {
+    tr!(
+        "# Windows 多屏自动对齐主屏缩放比例（默认开启）：避免 4K 主屏与 1080p 副屏 / iPad 扩展屏混排时跨屏截图截不全\n",
+        "# Windows multi-display primary DPI alignment (enabled by default): prevents mixed-DPI partial screenshots and scaling jumps across 4K primary and secondary/iPad displays\n"
+    )
+}
+
+/// 保存随 Airhand 自动启动 iPad 无线副屏服务开关（默认 false，false 时移除配置项）
+pub fn save_ipad_display_autostart(enabled: bool) -> Result<()> {
+    set_ipad_display_autostart_cached(enabled);
+    edit(|doc| {
+        if enabled {
+            put_ipad_display_autostart(doc, true);
+        } else {
+            doc.remove("ipad_display_autostart");
+        }
+        Ok(())
+    })
+}
+
+fn put_ipad_display_autostart(doc: &mut DocumentMut, enabled: bool) {
+    put_setting(
+        doc,
+        "ipad_display_autostart",
+        toml_edit::value(enabled),
+        ipad_display_autostart_note,
+    );
+}
+
+fn ipad_display_autostart_note() -> String {
+    tr!(
+        "# 随 Airhand 启动自动保持 iPad 无线副屏服务就绪：iPad 主屏幕图标随时一键重连，无需每次重新扫码\n",
+        "# Keep the iPad wireless display server ready on Airhand startup so Home Screen icons reconnect with one tap without rescanning\n"
     )
 }
 

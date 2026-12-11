@@ -40,6 +40,118 @@ pub struct DisplayArrangementInfo {
     pub ipad_placement: crate::placement::RelativePlacement,
     pub can_reposition_secondary: bool,
     pub can_reposition_ipad: bool,
+    /// Windows 下是否自动把副屏 / iPad 虚拟屏 DPI 缩放对齐到主屏（修复跨屏截图截不全）
+    pub match_primary_dpi: bool,
+}
+
+/// Windows CCD 标准 DPI 缩放档位表（`min_scale_rel` 对应 100%，`0` 对应推荐档位）。
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_DPI_VALS: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+/// 将 CCD `DisplayConfigSourceDpiScaleGet` 返回的相对偏移换算为具体缩放百分比。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn ccd_scale_rel_to_pct(min_rel: i32, rel: i32) -> Option<u32> {
+    if min_rel > 0 {
+        return None;
+    }
+    let rec_idx = (-min_rel) as usize;
+    if rec_idx >= WINDOWS_DPI_VALS.len() {
+        return None;
+    }
+    let idx = (rec_idx as isize) + (rel as isize);
+    if idx < 0 || (idx as usize) >= WINDOWS_DPI_VALS.len() {
+        return None;
+    }
+    Some(WINDOWS_DPI_VALS[idx as usize])
+}
+
+/// 计算最接近 `target_pct` 且落在 `[min_rel, max_rel]` 范围内的目标 CCD 相对缩放值。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn compute_target_scale_rel(min_rel: i32, max_rel: i32, target_pct: u32) -> Option<i32> {
+    if min_rel > 0 || max_rel < min_rel {
+        return None;
+    }
+    let rec_idx = (-min_rel) as usize;
+    if rec_idx >= WINDOWS_DPI_VALS.len() {
+        return None;
+    }
+    let (target_idx, _) = WINDOWS_DPI_VALS
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, pct)| pct.abs_diff(target_pct))?;
+    let desired = (target_idx as i32) - (rec_idx as i32);
+    Some(desired.clamp(min_rel, max_rel))
+}
+
+/// 启动时清理任何因上次进程异常崩溃残留的副屏 DPI 覆盖记录（仅在未处于副屏息屏待命/借屏态时执行）。
+pub fn init_from_config() {
+    let _ = crate::config::is_match_primary_dpi_enabled();
+    #[cfg(windows)]
+    if !crate::standby::is_secondary_standby_enabled() && !crate::standby::is_borrow_active() {
+        std::thread::spawn(|| {
+            let _ = win_topo::restore_saved_dpi_overrides();
+        });
+    }
+}
+
+/// Windows 交互用户会话内对齐所有已激活物理副屏 DPI 缩放至主屏档位。
+#[cfg(windows)]
+pub fn align_physical_secondary_dpi() -> bool {
+    win_topo::align_active_secondary_dpi_to_primary(false)
+}
+
+/// Windows 交互用户会话内对齐已挂载 MttVDD 虚拟副屏 DPI 缩放至主屏档位。
+#[cfg(windows)]
+pub fn align_virtual_display_dpi() -> bool {
+    win_topo::align_active_secondary_dpi_to_primary(true)
+}
+
+/// 当 MttVDD 虚拟副屏就绪时触发主屏 DPI 缩放对齐：
+/// 在 `--agent`（SYSTEM 服务）里优先经命名管道交由登录用户托盘在交互用户 `HKCU` 下执行；调试直连模式直接本地执行。
+#[cfg(windows)]
+pub fn trigger_align_virtual_display_dpi() {
+    if !crate::config::is_match_primary_dpi_enabled() {
+        return;
+    }
+    if crate::winsvc::ipc::request_align_virtual_display_dpi() {
+        return;
+    }
+    let _ = align_virtual_display_dpi();
+}
+
+/// 读取当前 Windows `(0,0)` 主屏的 DPI 缩放百分比（100..=500，读取失败回退 100）。
+#[cfg(windows)]
+pub fn primary_dpi_scale_pct() -> u32 {
+    win_topo::primary_dpi_scale_pct()
+}
+
+/// 恢复并清除持久化日志里记录的所有物理副屏原始 DPI 缩放值。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn restore_dpi_overrides_if_any() -> bool {
+    #[cfg(windows)]
+    {
+        win_topo::restore_saved_dpi_overrides()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 切换 `match_primary_dpi` 时即时在当前活跃显示器上生效（关闭时立即还原物理副屏及虚拟屏推荐档位，开启时立即对齐）。
+pub fn on_match_primary_dpi_changed(enabled: bool) {
+    #[cfg(windows)]
+    {
+        if !enabled {
+            let _ = win_topo::restore_saved_dpi_overrides();
+            win_topo::reset_virtual_display_dpi_to_recommended();
+        } else {
+            let _ = win_topo::align_active_secondary_dpi_to_primary(false);
+            let _ = win_topo::align_active_secondary_dpi_to_primary(true);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = enabled;
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -179,6 +291,25 @@ pub async fn prepare_secondary_display(app: AppHandle) -> Result<SecondaryDispla
             }
             ensure_console_on_origin_primary(&app, &monitors);
             console_mon = monitors.iter().find(|m| is_origin_primary(m)).cloned().or(console_mon);
+        }
+    }
+
+    // S3：无论是刚唤醒的副屏还是原本已处于扩展态的双屏，借屏前均执行主屏 DPI 缩放对齐，
+    // 并在缩放发生变动后短暂等待 WM_DPICHANGED 生效再回报精确逻辑尺寸（解决 Snow Shot Mini 等跨屏截图截不全）
+    #[cfg(windows)]
+    if monitors.len() >= 2 && crate::config::is_match_primary_dpi_enabled() {
+        let aligned = tauri::async_runtime::spawn_blocking(align_physical_secondary_dpi)
+            .await
+            .unwrap_or(false);
+        if aligned {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let (ms, cm) = list_monitors(&app);
+            monitors = ms;
+            console_mon = monitors
+                .iter()
+                .find(|m| is_origin_primary(m))
+                .cloned()
+                .or(cm);
         }
     }
 
@@ -531,6 +662,7 @@ pub fn get_display_arrangement() -> DisplayArrangementInfo {
             ipad_placement: ipad_p,
             can_reposition_secondary: false,
             can_reposition_ipad: false,
+            match_primary_dpi: false,
         }
     }
 }
@@ -664,6 +796,7 @@ mod macos_topo {
             secondary_placement: sec_p,
             ipad_placement: ipad_p,
             can_reposition_ipad: crate::host::vdisplay::is_supported(),
+            match_primary_dpi: false,
         }
     }
 
@@ -723,29 +856,334 @@ mod macos_topo {
 
 #[cfg(windows)]
 mod win_topo {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::path::PathBuf;
     use std::sync::Mutex;
 
     use tracing::{info, warn};
     use windows::Win32::Devices::Display::{
         DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
         DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
-        DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+        DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
+        DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
-        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_ROTATION_IDENTITY,
-        DISPLAYCONFIG_SCALING_IDENTITY, DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED,
-        DISPLAYCONFIG_SOURCE_MODE, DISPLAYCONFIG_TARGET_DEVICE_NAME,
-        DISPLAYCONFIG_TARGET_PREFERRED_MODE, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ALL_PATHS,
-        QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY,
+        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_RATIONAL,
+        DISPLAYCONFIG_ROTATION_IDENTITY, DISPLAYCONFIG_SCALING_IDENTITY,
+        DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED, DISPLAYCONFIG_SOURCE_MODE,
+        DISPLAYCONFIG_TARGET_DEVICE_NAME, DISPLAYCONFIG_TARGET_PREFERRED_MODE,
+        DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
+        QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY,
         SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL, SDC_TOPOLOGY_INTERNAL,
         SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
     };
-    use windows::Win32::Foundation::{LUID, POINTL, WIN32_ERROR};
+    use windows::Win32::Foundation::{LUID, POINT, POINTL, WIN32_ERROR};
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
-    use super::{DisplayArrangementInfo, DisplayBox};
+    use super::{
+        DisplayArrangementInfo, DisplayBox, ccd_scale_rel_to_pct, compute_target_scale_rel,
+    };
     use crate::placement::{RelativePlacement, compute_placement_origin};
     use crate::standby::ScreenRect;
+
+    const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
+    const DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE: i32 = -4;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DisplayConfigSourceDpiScaleGet {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        min_scale_rel: i32,
+        cur_scale_rel: i32,
+        max_scale_rel: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DisplayConfigSourceDpiScaleSet {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        scale_rel: i32,
+    }
+
+    // N2：编译期校验 Windows 未文档化 CCD DPI 结构体的精确 ABI 字节大小
+    const _: () = assert!(std::mem::size_of::<DisplayConfigSourceDpiScaleGet>() == 32);
+    const _: () = assert!(std::mem::size_of::<DisplayConfigSourceDpiScaleSet>() == 24);
+
+    static DPI_JOURNAL_LOCK: Mutex<()> = Mutex::new(());
+
+    fn dpi_journal_path() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        base.join("Airhand").join("saved-dpi-overrides.json")
+    }
+
+    fn load_dpi_journal() -> BTreeMap<String, i32> {
+        let path = dpi_journal_path();
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<BTreeMap<String, i32>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_dpi_journal(map: &BTreeMap<String, i32>) {
+        let path = dpi_journal_path();
+        if map.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(json) = serde_json::to_string_pretty(map) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    fn query_target_device_path(adapter_id: LUID, target_id: u32) -> Option<String> {
+        let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: adapter_id,
+                id: target_id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut info.header) } != 0 {
+            return None;
+        }
+        let path = trim_wide(&info.monitorDevicePath);
+        (!path.is_empty()).then_some(path)
+    }
+
+    fn query_source_dpi_scale(adapter_id: LUID, source_id: u32) -> Option<DisplayConfigSourceDpiScaleGet> {
+        let mut req = DisplayConfigSourceDpiScaleGet {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE),
+                size: std::mem::size_of::<DisplayConfigSourceDpiScaleGet>() as u32,
+                adapterId: adapter_id,
+                id: source_id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut req.header) } == 0 {
+            Some(req)
+        } else {
+            None
+        }
+    }
+
+    fn set_source_dpi_scale(adapter_id: LUID, source_id: u32, scale_rel: i32) -> bool {
+        let mut req = DisplayConfigSourceDpiScaleSet {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE),
+                size: std::mem::size_of::<DisplayConfigSourceDpiScaleSet>() as u32,
+                adapterId: adapter_id,
+                id: source_id,
+            },
+            scale_rel,
+        };
+        unsafe { DisplayConfigSetDeviceInfo(&mut req.header) == 0 }
+    }
+
+    fn fallback_monitor_dpi_pct_at(pos: POINTL) -> Option<u32> {
+        crate::host::dpi_aware(|| unsafe {
+            let hmon = MonitorFromPoint(
+                POINT {
+                    x: pos.x.saturating_add(1),
+                    y: pos.y.saturating_add(1),
+                },
+                MONITOR_DEFAULTTONEAREST,
+            );
+            if hmon.is_invalid() {
+                return None;
+            }
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                && dpi_x >= 96
+            {
+                let pct = ((f64::from(dpi_x) / 96.0) * 100.0).round() as u32;
+                return Some(pct.clamp(100, 500));
+            }
+            None
+        })
+    }
+
+    fn source_mode_for(
+        snap: &SavedTopology,
+        p: &DISPLAYCONFIG_PATH_INFO,
+    ) -> Option<DISPLAYCONFIG_SOURCE_MODE> {
+        let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        snap.modes
+            .get(idx)
+            .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+            .map(|m| unsafe { m.Anonymous.sourceMode })
+    }
+
+    pub fn primary_dpi_scale_pct() -> u32 {
+        let Some(snap) = snapshot_active() else {
+            return 100;
+        };
+        let Some(prim) = snap
+            .paths
+            .iter()
+            .find(|p| {
+                source_mode_for(&snap, p)
+                    .is_some_and(|sm| sm.position.x == 0 && sm.position.y == 0)
+            })
+            .or_else(|| snap.paths.first())
+        else {
+            return 100;
+        };
+        if let Some(info) = query_source_dpi_scale(prim.sourceInfo.adapterId, prim.sourceInfo.id)
+            && let Some(pct) = ccd_scale_rel_to_pct(info.min_scale_rel, info.cur_scale_rel)
+        {
+            return pct;
+        }
+        source_mode_for(&snap, prim)
+            .and_then(|sm| fallback_monitor_dpi_pct_at(sm.position))
+            .unwrap_or(100)
+    }
+
+    /// 对齐已激活的物理副屏（`virtual_only == false`）或 MttVDD 虚拟副屏（`virtual_only == true`）DPI 缩放至主屏档位；
+    /// 物理副屏在修改前必先按 `monitorDevicePath` 将原始缩放写入崩溃安全恢复日志（不覆盖已有原始值）。
+    pub fn align_active_secondary_dpi_to_primary(virtual_only: bool) -> bool {
+        if !crate::config::is_match_primary_dpi_enabled() {
+            return false;
+        }
+        let Some(snap) = snapshot_active() else {
+            return false;
+        };
+        let Some(prim_path) = snap.paths.iter().find(|p| {
+            source_mode_for(&snap, p).is_some_and(|sm| sm.position.x == 0 && sm.position.y == 0)
+        }) else {
+            return false;
+        };
+        let prim_key = target_key(prim_path);
+        let target_pct = primary_dpi_scale_pct();
+        let _lock = DPI_JOURNAL_LOCK.lock().unwrap();
+        let mut journal = load_dpi_journal();
+        let mut journal_dirty = false;
+        let mut changed_any = false;
+
+        for p in &snap.paths {
+            if target_key(p) == prim_key {
+                continue;
+            }
+            let is_vdd = crate::host::vdisplay::is_mtt_vdd_target(p);
+            let is_any_virt = crate::host::vdisplay::is_any_virtual_target(p);
+            if virtual_only {
+                if !is_vdd {
+                    continue;
+                }
+            } else if is_any_virt {
+                continue;
+            }
+            let Some(cur) = query_source_dpi_scale(p.sourceInfo.adapterId, p.sourceInfo.id) else {
+                continue;
+            };
+            let Some(desired_rel) =
+                compute_target_scale_rel(cur.min_scale_rel, cur.max_scale_rel, target_pct)
+            else {
+                continue;
+            };
+            if desired_rel == cur.cur_scale_rel {
+                continue;
+            }
+            if !is_vdd
+                && let Some(dev_path) =
+                    query_target_device_path(p.targetInfo.adapterId, p.targetInfo.id)
+                && !journal.contains_key(&dev_path)
+            {
+                journal.insert(dev_path, cur.cur_scale_rel);
+                journal_dirty = true;
+            }
+            if journal_dirty {
+                save_dpi_journal(&journal);
+                journal_dirty = false;
+            }
+            if set_source_dpi_scale(p.sourceInfo.adapterId, p.sourceInfo.id, desired_rel) {
+                info!(
+                    virtual_only,
+                    target_pct,
+                    old_rel = cur.cur_scale_rel,
+                    new_rel = desired_rel,
+                    "aligned Windows secondary display DPI scale to match primary"
+                );
+                changed_any = true;
+            }
+        }
+        changed_any
+    }
+
+    /// 还原崩溃恢复日志里记录的物理副屏原始 DPI 缩放值；仅在确认还原成功或已处于目标档位时才移除日志条目（S2）。
+    pub fn restore_saved_dpi_overrides() -> bool {
+        let _lock = DPI_JOURNAL_LOCK.lock().unwrap();
+        let mut journal = load_dpi_journal();
+        if journal.is_empty() {
+            return false;
+        }
+        let Some(snap) = snapshot_active() else {
+            return false;
+        };
+        let mut restored_any = false;
+        for p in &snap.paths {
+            let Some(dev_path) = query_target_device_path(p.targetInfo.adapterId, p.targetInfo.id)
+            else {
+                continue;
+            };
+            let Some(&orig_rel) = journal.get(&dev_path) else {
+                continue;
+            };
+            let Some(cur) = query_source_dpi_scale(p.sourceInfo.adapterId, p.sourceInfo.id) else {
+                continue;
+            };
+            let clamped = orig_rel.clamp(cur.min_scale_rel, cur.max_scale_rel);
+            let done = if clamped == cur.cur_scale_rel {
+                true
+            } else if set_source_dpi_scale(p.sourceInfo.adapterId, p.sourceInfo.id, clamped) {
+                info!(
+                    dev_path,
+                    orig_rel = clamped,
+                    "restored saved Windows display DPI scale override"
+                );
+                restored_any = true;
+                true
+            } else {
+                false
+            };
+            if done {
+                journal.remove(&dev_path);
+            }
+        }
+        save_dpi_journal(&journal);
+        restored_any
+    }
+
+    /// N2：关闭 `match_primary_dpi` 时顺手把已挂载的 MttVDD 虚拟副屏切回系统推荐档位（scale_rel = 0）。
+    pub fn reset_virtual_display_dpi_to_recommended() {
+        let Some(snap) = snapshot_active() else {
+            return;
+        };
+        for p in &snap.paths {
+            if !crate::host::vdisplay::is_mtt_vdd_target(p) {
+                continue;
+            }
+            if let Some(cur) = query_source_dpi_scale(p.sourceInfo.adapterId, p.sourceInfo.id)
+                && cur.cur_scale_rel != 0
+            {
+                let target = 0i32.clamp(cur.min_scale_rel, cur.max_scale_rel);
+                let _ = set_source_dpi_scale(p.sourceInfo.adapterId, p.sourceInfo.id, target);
+            }
+        }
+    }
 
     const PATH_ACTIVE: u32 = 1;
     type TargetKey = (i32, u32, u32);
@@ -877,6 +1315,7 @@ mod win_topo {
                 ipad_placement: ipad_p,
                 can_reposition_secondary: false,
                 can_reposition_ipad: crate::host::vdisplay::is_supported(),
+                match_primary_dpi: crate::config::is_match_primary_dpi_enabled(),
             };
         };
 
@@ -1033,6 +1472,7 @@ mod win_topo {
             secondary_placement: sec_p,
             ipad_placement: ipad_p,
             can_reposition_ipad: crate::host::vdisplay::is_supported(),
+            match_primary_dpi: crate::config::is_match_primary_dpi_enabled(),
         }
     }
 
@@ -1634,6 +2074,8 @@ mod win_topo {
 
     /// 精准摘除本次曾自动唤醒的物理副屏目标，而不回放旧快照——确保期间若挂载了 iPad 虚拟副屏不会被连带拔掉
     pub fn restore_saved() -> bool {
+        // 先在物理副屏仍处于激活态时还原我们调整过的 DPI 缩放，再将其摘除，确保后续单独开笔记本时恢复原状
+        let _ = restore_saved_dpi_overrides();
         let Some(woken_key) = WOKEN_TARGET.lock().unwrap().take() else {
             return false;
         };
@@ -1669,5 +2111,27 @@ mod win_topo {
         }
         let fallback = unsafe { SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTERNAL | SDC_APPLY) };
         fallback == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_ccd_scale_rel_to_percentages_and_clamps_targets() {
+        // 典型 4K 屏：推荐 150% (index 2 => min_rel = -2, max_rel = 4 => 300%)
+        assert_eq!(ccd_scale_rel_to_pct(-2, 0), Some(150));
+        assert_eq!(ccd_scale_rel_to_pct(-2, -2), Some(100));
+        assert_eq!(ccd_scale_rel_to_pct(-2, 2), Some(200));
+
+        // 1080p 笔记本屏：推荐 125% (min_rel = -1, max_rel = 2 => 175%)
+        assert_eq!(compute_target_scale_rel(-1, 2, 150), Some(1));
+        assert_eq!(compute_target_scale_rel(-1, 2, 200), Some(2));
+        assert_eq!(compute_target_scale_rel(-1, 2, 100), Some(-1));
+
+        // 异常自定义缩放（min_rel > 0）必须安全拒绝
+        assert_eq!(ccd_scale_rel_to_pct(1, 0), None);
+        assert_eq!(compute_target_scale_rel(1, 2, 150), None);
     }
 }

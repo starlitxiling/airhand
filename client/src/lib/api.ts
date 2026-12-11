@@ -367,6 +367,9 @@ export interface IpadDisplayStatus {
   isLocalHost: boolean;
   supportsVirtualDisplay: boolean;
   extendDisplay: boolean;
+  autostart: boolean;
+  mdnsHost: string | null;
+  pairPin: string | null;
   endpoints: IpadEndpoint[];
 }
 
@@ -401,6 +404,7 @@ export interface DisplayArrangementInfo {
   ipadPlacement: RelativePlacement;
   canRepositionSecondary: boolean;
   canRepositionIpad: boolean;
+  matchPrimaryDpi: boolean;
 }
 
 /** 系统操作（手机的导航键等），与 airhand_proto::session::SystemAction 对应 */
@@ -711,6 +715,9 @@ export interface Backend {
     extendDisplay: boolean;
   }): Promise<IpadDisplayStatus>;
   ipadDisplayStop?(): Promise<IpadDisplayStatus>;
+  ipadDisplaySetAutostart?(enabled: boolean): Promise<IpadDisplayStatus>;
+  ipadDisplayResetToken?(): Promise<IpadDisplayStatus>;
+  ipadDisplaySetModalOpen?(open: boolean): Promise<IpadDisplayStatus>;
   /** 桌面版多屏零黑屏待命（物理副屏息屏待命 + 虚拟副屏热待命 + 鼠标边缘护栏） */
   standbyStatus?(): Promise<StandbyStatus>;
   setSecondaryStandby?(enabled: boolean): Promise<StandbyStatus>;
@@ -720,6 +727,9 @@ export interface Backend {
   getDisplayArrangement?(): Promise<DisplayArrangementInfo>;
   setSecondaryPlacement?(placement: RelativePlacement): Promise<DisplayArrangementInfo>;
   setIpadPlacement?(placement: RelativePlacement): Promise<DisplayArrangementInfo>;
+  setMatchPrimaryDpi?(enabled: boolean): Promise<DisplayArrangementInfo>;
+  /** 立即取消断线退避并重建底层 WebSocket 控制通道（用于 iPad 6 位 PIN 配对成功或手动点“立即重连”） */
+  reconnectConsole?(forceReopen?: boolean): void;
   /** 桌面版的无边框窗口（标题栏和窗口按钮由界面自己画）；网页版在浏览器里，为 null */
   readonly frame: WindowFrame | null;
 }

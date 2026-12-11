@@ -2,28 +2,30 @@
 //!
 //! * 浏览器只在安全上下文（`https://` 或 `localhost`）中暴露 WebCodecs 硬件视频解码，因此本模块在 `0.0.0.0:18443`
 //!   （端口被占用时自动回退随机端口）启动双协议监听：
-//!   * 首字节 `0x16`：TLS 1.3 握手后提供内嵌 Web 控制台静态资源与 `/ws?token=...` 控制端会话通道；
-//!   * 普通 HTTP 请求：自动按 `Host` 头 302 跳转到带一次性认证参数与自动连接哈希的 `https://` 地址，哪怕用户在 iPad
-//!     地址栏手输 `192.168.x.x:18443` 也能免输控制码与配对码直连；
-//! * 自签名证书保存在配置目录（`ipad-display-cert.pem` / `ipad-display-key.pem`），包含当前所有局域网/组网 IP 的 SAN，
-//!   在 iPad Safari 首次点一次"显示详细信息 → 访问此网站"后即可持续复用；
-//! * 连接目标既可以是**本机**（自动读取本机被控端控制码与配对码，macOS 下自动挂载匹配 iPad 视口的 Retina 虚拟扩展副屏），
-//!   也可以是当前正在远控的**另一台电脑**（自动复用本机已保存的设备公钥与重连凭证）。
+//!   * 首字节 `0x16`：TLS 1.3 握手后提供内嵌 Web 控制台静态资源、动态引导接口 `GET /api/ipad-launch?token=...`、
+//!     手动输入配对接口 `POST /api/ipad-pair` 与 `/ws?token=...` 控制端会话通道；
+//!   * 普通 HTTP 请求：严格校验 `Host` 头后 302 跳转到不携带任何令牌/配对码的 `https://<host>/#ipad=1`；
+//! * 持久化令牌（`ipad-display-token.txt`）、持久化控制端身份密钥（`ipad-display-identity.key`）与自签名证书
+//!   （`ipad-display-cert.pem` / `ipad-display-key.pem` / 单调并集 SAN `ipad-display-sans.txt`，包含 `.local` mDNS 域名
+//!   与局域网 IP）保存在本机用户目录，支持“首次扫码添加到主屏幕、以后永久一键直连免重新扫码”；
+//! * 界面随时支持一键重置连接密钥（原地轮换并踢掉旧令牌连接，无需重启端口）、开启随 Airhand 自动保持副屏服务就绪，
+//!   以及仅在弹窗打开期间有效的 6 位一次性手输配对码（防局域网未授权探测）。
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use airhand_link::Problem;
 use airhand_link::console::{self, MAX_MESSAGE, Setup, WsMessage};
-use airhand_link::secure::Identity;
+use airhand_link::secure::{self, Identity};
 use futures_util::{SinkExt, StreamExt, future};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -38,9 +40,72 @@ use crate::{AppState, config, devices};
 const PREFERRED_PORT: u16 = 18443;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_HEAD: usize = 16 * 1024;
+const MAX_PAIR_BODY: usize = 512;
+const MAX_SAN_ENTRIES: usize = 16;
+const MAX_PIN_ATTEMPTS: u8 = 5;
 
-static LOCAL_IPAD_IDENTITY: LazyLock<Identity> = LazyLock::new(Identity::generate);
+static LOCAL_IPAD_IDENTITY: LazyLock<Identity> = LazyLock::new(load_or_create_ipad_identity);
 static RUNNING: Mutex<Option<RunningServer>> = Mutex::new(None);
+static PAIR_PIN: LazyLock<Arc<Mutex<PairPinState>>> =
+    LazyLock::new(|| Arc::new(Mutex::new(PairPinState::default())));
+
+#[derive(Default)]
+struct PairPinState {
+    modal_open: bool,
+    pin: Option<String>,
+    attempts: u8,
+}
+
+impl PairPinState {
+    fn generate_pin() -> String {
+        let n = rand::random::<u32>() % 1_000_000;
+        format!("{n:06}")
+    }
+
+    fn set_modal_open(&mut self, open: bool) {
+        self.modal_open = open;
+        self.attempts = 0;
+        if open {
+            if self.pin.is_none() {
+                self.pin = Some(Self::generate_pin());
+            }
+        } else {
+            self.pin = None;
+        }
+    }
+
+    fn current_pin(&self) -> Option<String> {
+        if self.modal_open {
+            self.pin.clone()
+        } else {
+            None
+        }
+    }
+
+    fn verify(&mut self, submitted: &str) -> Result<(), &'static str> {
+        if !self.modal_open {
+            return Err("pairing_closed");
+        }
+        let Some(expected) = self.pin.as_deref() else {
+            return Err("pairing_closed");
+        };
+        let clean: String = submitted
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        if constant_time_eq(clean.as_bytes(), expected.as_bytes()) {
+            self.attempts = 0;
+            return Ok(());
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        if self.attempts >= MAX_PIN_ATTEMPTS {
+            self.attempts = 0;
+            self.pin = Some(Self::generate_pin());
+            return Err("pin_rotated");
+        }
+        Err("invalid_pin")
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,9 +126,22 @@ pub struct IpadDisplayStatus {
     pub is_local_host: bool,
     pub supports_virtual_display: bool,
     pub extend_display: bool,
+    pub autostart: bool,
+    pub mdns_host: Option<String>,
+    /// 仅在电脑端「iPad 副屏」弹窗打开时返回 6 位临时配对码，供 iPad 手动输入网址时安全换取持久令牌
+    pub pair_pin: Option<String>,
     pub endpoints: Vec<IpadEndpoint>,
 }
 
+#[derive(Debug, Clone)]
+struct TargetSpec {
+    requested_code: Option<String>,
+    remote_platform: Option<String>,
+    extend_display: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct TargetLaunch {
     code: String,
     name: String,
@@ -73,68 +151,39 @@ struct TargetLaunch {
     pairing: Option<String>,
     host_key: Option<String>,
     resume: Option<String>,
+    #[serde(skip_serializing)]
     use_local_identity: bool,
 }
 
 struct RunningServer {
     port: u16,
-    token: String,
-    ips: Vec<(String, Ipv4Addr)>,
-    target: Arc<Mutex<TargetLaunch>>,
+    token: Arc<RwLock<String>>,
+    token_gen_tx: watch::Sender<u64>,
+    target_spec: Arc<Mutex<TargetSpec>>,
+    last_launch: Arc<Mutex<TargetLaunch>>,
     stop_tx: watch::Sender<bool>,
 }
 
 impl RunningServer {
-    fn hash_fragment(&self) -> String {
-        let t = self.target.lock().unwrap();
-        let mut parts = vec![
-            "ipad=1".to_string(),
-            format!("token={}", self.token),
-            format!("code={}", url_encode(&t.code)),
-            format!("ext={}", if t.extend_display { "1" } else { "0" }),
-        ];
-        if !t.name.is_empty() {
-            parts.push(format!("name={}", url_encode(&t.name)));
-        }
-        if let Some(pair) = &t.pairing
-            && !pair.is_empty()
-        {
-            parts.push(format!("pair={}", url_encode(pair)));
-        }
-        if let Some(hk) = &t.host_key
-            && !hk.is_empty()
-        {
-            parts.push(format!("hk={}", url_encode(hk)));
-        }
-        if let Some(res) = &t.resume
-            && !res.is_empty()
-        {
-            parts.push(format!("resume={}", url_encode(res)));
-        }
-        parts.join("&")
-    }
-
     fn to_status(&self) -> IpadDisplayStatus {
-        let frag = self.hash_fragment();
-        let t = self.target.lock().unwrap();
-        let endpoints = self
-            .ips
-            .iter()
-            .map(|(label, ip)| IpadEndpoint {
-                label: label.clone(),
-                ip: ip.to_string(),
-                https_url: format!("https://{ip}:{}/#{frag}", self.port),
-                short_http: format!("http://{ip}:{}", self.port),
-            })
-            .collect();
+        let token = self.token.read().unwrap().clone();
+        let frag = format!("ipad=1&token={token}");
+        let t = self.last_launch.lock().unwrap().clone();
+        let mdns = detect_mdns_hostname();
+        let lan_ips = detect_lan_ipv4s();
+        let endpoints = build_endpoints(self.port, &frag, mdns.as_deref(), &lan_ips);
+        let pair_pin = PAIR_PIN.lock().unwrap().current_pin();
         IpadDisplayStatus {
             active: true,
             port: self.port,
-            target_code: t.code.clone(),
-            target_name: t.name.clone(),
+            target_code: t.code,
+            target_name: t.name,
             is_local_host: t.is_local_host,
             supports_virtual_display: t.supports_virtual_display,
             extend_display: t.extend_display,
+            autostart: config::is_ipad_display_autostart_enabled(),
+            mdns_host: mdns,
+            pair_pin,
             endpoints,
         }
     }
@@ -149,19 +198,285 @@ fn empty_status() -> IpadDisplayStatus {
         is_local_host: true,
         supports_virtual_display: cfg!(any(target_os = "macos", windows)),
         extend_display: true,
+        autostart: config::is_ipad_display_autostart_enabled(),
+        mdns_host: detect_mdns_hostname(),
+        pair_pin: PAIR_PIN.lock().unwrap().current_pin(),
         endpoints: Vec::new(),
     }
 }
 
-fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
+fn ipad_data_dir() -> PathBuf {
+    // Windows 安装版 config.toml 在受保护的 Program Files 下，非提权托盘进程无写权限；
+    // 将自签名证书、持久令牌与身份密钥持久化到 %LOCALAPPDATA%\Airhand
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join("Airhand"))
+            .unwrap_or_else(std::env::temp_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        config::path()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .unwrap_or_else(std::env::temp_dir)
+    }
+}
+
+/// 原子写入敏感文件（Unix 下在创建临时文件阶段即设 0o600 权限后再重命名替换，避免 0o644 竞争窗口）。
+fn write_secret_file(path: &PathBuf, content: &str) {
+    if let Some(parent) = path.parent() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::create_dir_all(parent);
         }
     }
+    let tmp = path.with_extension("tmp");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::remove_file(&tmp);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            if f.write_all(content.as_bytes()).is_ok() && f.sync_all().is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+                return;
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::write(&tmp, content).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::write(path, content);
+    }
+}
+
+fn generate_hex_token() -> String {
+    rand::random::<[u8; 16]>()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn load_or_create_token() -> String {
+    let path = ipad_data_dir().join("ipad-display-token.txt");
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return trimmed.to_ascii_lowercase();
+        }
+    }
+    let tok = generate_hex_token();
+    write_secret_file(&path, &tok);
+    tok
+}
+
+fn save_new_token() -> String {
+    let tok = generate_hex_token();
+    let path = ipad_data_dir().join("ipad-display-token.txt");
+    write_secret_file(&path, &tok);
+    tok
+}
+
+fn load_or_create_ipad_identity() -> Identity {
+    let path = ipad_data_dir().join("ipad-display-identity.key");
+    if let Ok(raw) = std::fs::read_to_string(&path)
+        && let Some(priv_bytes) = secure::unhex32(raw.trim())
+    {
+        return Identity::from_private(priv_bytes);
+    }
+    let id = Identity::generate();
+    write_secret_file(&path, &secure::hex(id.private()));
+    id
+}
+
+/// 严格按 RFC 1123 校验并构造 `<label>.local` mDNS 域名（拒绝空格、中文、下划线与首尾连字符）。
+pub(crate) fn sanitize_mdns_label(raw: &str) -> Option<String> {
+    let stripped = raw
+        .trim()
+        .trim_end_matches('.')
+        .strip_suffix(".local")
+        .or_else(|| raw.trim().trim_end_matches('.').strip_suffix(".LOCAL"))
+        .unwrap_or_else(|| raw.trim().trim_end_matches('.'));
+    let label = stripped.trim();
+    if label.is_empty() || label.len() > 63 {
+        return None;
+    }
+    if label.starts_with('-') || label.ends_with('-') {
+        return None;
+    }
+    if !label
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some(format!("{label}.local"))
+}
+
+#[cfg(target_os = "macos")]
+fn detect_mdns_hostname() -> Option<String> {
+    use std::ffi::c_void;
+    use objc2_core_foundation::{CFRetained, CFString};
+
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    unsafe extern "C" {
+        fn SCDynamicStoreCopyLocalHostName(store: *const c_void) -> *const CFString;
+    }
+
+    let raw = unsafe { SCDynamicStoreCopyLocalHostName(std::ptr::null()) };
+    if raw.is_null() {
+        return None;
+    }
+    let cf = unsafe { CFRetained::from_raw(std::ptr::NonNull::new_unchecked(raw.cast_mut())) };
+    sanitize_mdns_label(&cf.to_string())
+}
+
+#[cfg(windows)]
+fn detect_mdns_hostname() -> Option<String> {
+    use windows::Win32::System::SystemInformation::{
+        ComputerNameDnsHostname, GetComputerNameExW,
+    };
+    use windows::core::PWSTR;
+
+    let mut len = 0u32;
+    let _ = unsafe { GetComputerNameExW(ComputerNameDnsHostname, None, &mut len) };
+    if len == 0 || len > 256 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    if unsafe {
+        GetComputerNameExW(
+            ComputerNameDnsHostname,
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+    sanitize_mdns_label(&s)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn detect_mdns_hostname() -> Option<String> {
+    let raw = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .unwrap_or_else(|| crate::sysinfo::host_identity().0);
+    sanitize_mdns_label(&raw)
+}
+
+/// 严格校验并清洗普通 HTTP 请求里的 `Host` 头，只提取主机名/IP（支持 `[ipv6]`）并强制拼接本服务 `port`，
+/// 防止 CRLF / XSS / 端口覆盖与无端口 IPv6 跳转异常（S6）。
+pub(crate) fn sanitize_host_header(raw: &str, port: u16) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    {
+        return format!("localhost:{port}");
+    }
+    let host_only = if trimmed.starts_with('[') {
+        match trimmed.find(']') {
+            Some(end) if end > 1 => {
+                let after = &trimmed[end + 1..];
+                if !after.is_empty()
+                    && !(after.starts_with(':')
+                        && after.len() > 1
+                        && after[1..].bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return format!("localhost:{port}");
+                }
+                &trimmed[..=end]
+            }
+            _ => return format!("localhost:{port}"),
+        }
+    } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') || p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("localhost:{port}");
+        }
+        h
+    } else {
+        trimmed
+    };
+    format!("{host_only}:{port}")
+}
+
+fn build_endpoints(
+    port: u16,
+    frag: &str,
+    mdns: Option<&str>,
+    lan_ips: &[(String, Ipv4Addr)],
+) -> Vec<IpadEndpoint> {
+    let mut out = Vec::new();
+    let make_mdns = |host: &str| IpadEndpoint {
+        label: if cfg!(target_os = "macos") {
+            "本机局域网域名 (推荐 · 换 IP 免重扫)".into()
+        } else {
+            "本机域名 (.local)".into()
+        },
+        ip: host.to_string(),
+        https_url: format!("https://{host}:{port}/#{frag}"),
+        short_http: format!("http://{host}:{port}"),
+    };
+
+    // S4：macOS Bonjour 原生开箱即用，将 `.local` 置顶为默认二维码地址；
+    // Windows 公共 Wi-Fi 防火墙可能屏蔽 UDP 5353 mDNS，优先将物理局域网 IPv4 置顶，`.local` 紧随其后。
+    #[cfg(target_os = "macos")]
+    if let Some(host) = mdns {
+        out.push(make_mdns(host));
+    }
+
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
+    let mut inserted_mdns_win = false;
+    for (idx, (label, ip)) in lan_ips.iter().enumerate() {
+        out.push(IpadEndpoint {
+            label: label.clone(),
+            ip: ip.to_string(),
+            https_url: format!("https://{ip}:{port}/#{frag}"),
+            short_http: format!("http://{ip}:{port}"),
+        });
+        #[cfg(not(target_os = "macos"))]
+        if idx == 0
+            && !inserted_mdns_win
+            && let Some(host) = mdns
+        {
+            out.push(make_mdns(host));
+            inserted_mdns_win = true;
+        }
+        #[cfg(target_os = "macos")]
+        let _ = idx;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    if !inserted_mdns_win
+        && let Some(host) = mdns
+    {
+        out.push(make_mdns(host));
+    }
+    #[cfg(target_os = "macos")]
+    let _ = inserted_mdns_win;
+
     out
 }
 
@@ -212,34 +527,71 @@ fn detect_lan_ipv4s() -> Vec<(String, Ipv4Addr)> {
     dedup
 }
 
-fn load_or_create_tls(ips: &[Ipv4Addr]) -> anyhow::Result<TlsAcceptor> {
-    let mut names: Vec<String> = vec!["localhost".into(), "127.0.0.1".into()];
-    for ip in ips {
-        let s = ip.to_string();
-        if !names.contains(&s) {
-            names.push(s);
+/// 计算单调并集 SAN 列表：优先保留 `current` 中的全部地址与 `.local` 域名，并并入历史 SAN（上限 16 条），
+/// 避免开机 Wi-Fi 尚未就绪时抹掉旧证书 SAN 导致 iPad 重复弹出证书信任提示。
+pub(crate) fn merge_san_union(saved: &[String], current: &[String]) -> (Vec<String>, bool) {
+    let saved_set: BTreeSet<&str> = saved.iter().map(String::as_str).collect();
+    let all_covered = !saved.is_empty()
+        && current.iter().all(|entry| saved_set.contains(entry.as_str()));
+    if all_covered {
+        return (saved.to_vec(), false);
+    }
+    let mut merged: Vec<String> = Vec::new();
+    for entry in current.iter().chain(saved.iter()) {
+        let clean = entry.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if !merged.iter().any(|e| e == clean) {
+            merged.push(clean.to_string());
+        }
+        if merged.len() >= MAX_SAN_ENTRIES {
+            break;
         }
     }
-    names.sort();
-    let stamp = names.join(",");
+    merged.sort();
+    (merged, true)
+}
 
-    // Windows 安装版 config.toml 在受保护的 Program Files 下，非提权托盘进程无写权限；
-    // 将自签名证书持久化到 %LOCALAPPDATA%\Airhand，保证重启后 iPad Safari 无需每次重新信任证书
-    #[cfg(windows)]
-    let base_dir: PathBuf = std::env::var_os("LOCALAPPDATA")
-        .map(|d| PathBuf::from(d).join("Airhand"))
-        .unwrap_or_else(std::env::temp_dir);
-    #[cfg(not(windows))]
-    let base_dir: PathBuf = config::path()
-        .and_then(|p| p.parent().map(PathBuf::from))
-        .unwrap_or_else(std::env::temp_dir);
+fn load_or_create_tls(ips: &[Ipv4Addr], mdns_host: Option<&str>) -> anyhow::Result<TlsAcceptor> {
+    load_or_create_tls_in(&ipad_data_dir(), ips, mdns_host)
+}
+
+fn load_or_create_tls_in(
+    base_dir: &std::path::Path,
+    ips: &[Ipv4Addr],
+    mdns_host: Option<&str>,
+) -> anyhow::Result<TlsAcceptor> {
+    let mut current: Vec<String> = vec!["localhost".into(), "127.0.0.1".into()];
+    if let Some(host) = mdns_host
+        && !current.iter().any(|x| x == host)
+    {
+        current.push(host.to_string());
+    }
+    for ip in ips {
+        let s = ip.to_string();
+        if !current.contains(&s) {
+            current.push(s);
+        }
+    }
+
     let cert_path = base_dir.join("ipad-display-cert.pem");
     let key_path = base_dir.join("ipad-display-key.pem");
     let san_path = base_dir.join("ipad-display-sans.txt");
 
-    let reuse = cert_path.is_file()
-        && key_path.is_file()
-        && std::fs::read_to_string(&san_path).ok().as_deref() == Some(stamp.as_str());
+    let saved: Vec<String> = std::fs::read_to_string(&san_path)
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (merged_sans, needs_regen) = merge_san_union(&saved, &current);
+    let reuse = !needs_regen && cert_path.is_file() && key_path.is_file();
 
     let (chain, key) = if reuse
         && let Ok(iter) = CertificateDer::pem_file_iter(&cert_path)
@@ -249,18 +601,19 @@ fn load_or_create_tls(ips: &[Ipv4Addr]) -> anyhow::Result<TlsAcceptor> {
     {
         (certs, k)
     } else {
-        let ck = rcgen::generate_simple_self_signed(names)?;
+        // M7：复用已有私钥签发扩展 SAN 后的新证书，保持密钥稳定
+        let key_pair = std::fs::read_to_string(&key_path)
+            .ok()
+            .and_then(|pem| rcgen::KeyPair::from_pem(&pem).ok())
+            .unwrap_or_else(|| rcgen::KeyPair::generate().expect("generate ECDSA keypair"));
+        let params = rcgen::CertificateParams::new(merged_sans.clone())?;
+        let cert = params.self_signed(&key_pair)?;
         let _ = std::fs::create_dir_all(&base_dir);
-        let _ = std::fs::write(&cert_path, ck.cert.pem());
-        let _ = std::fs::write(&key_path, ck.signing_key.serialize_pem());
-        let _ = std::fs::write(&san_path, &stamp);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-        }
-        let der = ck.cert.der().clone();
-        let pk = PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der());
+        let _ = std::fs::write(&cert_path, cert.pem());
+        write_secret_file(&key_path, &key_pair.serialize_pem());
+        let _ = std::fs::write(&san_path, merged_sans.join(","));
+        let der = cert.der().clone();
+        let pk = PrivatePkcs8KeyDer::from(key_pair.serialize_der());
         (vec![der], pk.into())
     };
 
@@ -339,6 +692,52 @@ fn resolve_target(
     })
 }
 
+/// 随 Airhand 启动自动在后台拉起 iPad 无线副屏服务（S5：服务模式下跳过用户态 DPAPI 读取避免警告刷屏；
+/// 冷启动网络或中转注册慢时按退避持续等待而不永久放弃）。
+pub fn autostart_if_enabled(app: AppHandle) {
+    if !config::is_ipad_display_autostart_enabled() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let mut attempt: u32 = 0;
+        loop {
+            if !config::is_ipad_display_autostart_enabled() {
+                return;
+            }
+            if RUNNING.lock().unwrap().is_some() {
+                return;
+            }
+            let ready = {
+                let st = app.state::<AppState>();
+                let code_ok = st.hub.borrow().host.code.is_some()
+                    || (!st.service_mode && config::settings().code().is_some());
+                let net_ok = detect_lan_ipv4s()
+                    .iter()
+                    .any(|(_, ip)| !ip.is_loopback());
+                code_ok && net_ok
+            };
+            if ready {
+                match ipad_display_start(app.clone(), None, None, true).await {
+                    Ok(st) => {
+                        info!(port = st.port, "auto-started embedded iPad wireless display service");
+                        return;
+                    }
+                    Err(e) => {
+                        warn!("could not auto-start iPad display service (will retry): {e:?}");
+                    }
+                }
+            }
+            attempt = attempt.saturating_add(1);
+            let delay = if attempt < 30 {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(3)
+            };
+            tokio::time::sleep(delay).await;
+        }
+    });
+}
+
 #[tauri::command]
 pub async fn ipad_display_status() -> Result<IpadDisplayStatus, Problem> {
     let guard = RUNNING.lock().unwrap();
@@ -359,27 +758,55 @@ pub async fn ipad_display_stop() -> Result<IpadDisplayStatus, Problem> {
 }
 
 #[tauri::command]
+pub async fn ipad_display_set_modal_open(open: bool) -> Result<IpadDisplayStatus, Problem> {
+    PAIR_PIN.lock().unwrap().set_modal_open(open);
+    ipad_display_status().await
+}
+
+#[tauri::command]
+pub async fn ipad_display_reset_token() -> Result<IpadDisplayStatus, Problem> {
+    let new_token = tauri::async_runtime::spawn_blocking(save_new_token)
+        .await
+        .map_err(Problem::failed)?;
+    let guard = RUNNING.lock().unwrap();
+    if let Some(srv) = guard.as_ref() {
+        *srv.token.write().unwrap() = new_token;
+        let next_gen = srv.token_gen_tx.borrow().wrapping_add(1);
+        let _ = srv.token_gen_tx.send(next_gen);
+        info!(port = srv.port, "rotated persistent iPad display token in-place");
+        return Ok(srv.to_status());
+    }
+    Ok(empty_status())
+}
+
+#[tauri::command]
 pub async fn ipad_display_start(
     app: AppHandle,
     target_code: Option<String>,
     remote_platform: Option<String>,
     extend_display: bool,
 ) -> Result<IpadDisplayStatus, Problem> {
+    let spec = TargetSpec {
+        requested_code: target_code.clone(),
+        remote_platform: remote_platform.clone(),
+        extend_display,
+    };
     let launch = resolve_target(&app, target_code, remote_platform, extend_display)?;
 
-    // 已经在运行时直接热更新目标与扩展模式，保持端口、TLS 证书和 iPad 主屏幕书签不变
+    // 已经在运行时直接热更新目标与扩展模式，保持端口、TLS 证书与持久书签不变
     {
-        let mut guard = RUNNING.lock().unwrap();
-        if let Some(srv) = guard.as_mut() {
-            srv.ips = detect_lan_ipv4s();
-            *srv.target.lock().unwrap() = launch;
+        let guard = RUNNING.lock().unwrap();
+        if let Some(srv) = guard.as_ref() {
+            *srv.target_spec.lock().unwrap() = spec;
+            *srv.last_launch.lock().unwrap() = launch;
             return Ok(srv.to_status());
         }
     }
 
     let ips = detect_lan_ipv4s();
+    let mdns = detect_mdns_hostname();
     let raw_ips: Vec<Ipv4Addr> = ips.iter().map(|(_, ip)| *ip).collect();
-    let tls = load_or_create_tls(&raw_ips)
+    let tls = load_or_create_tls(&raw_ips, mdns.as_deref())
         .map_err(|e| Problem::failed(format!("can't initialize HTTPS certificate: {e:#}")))?;
 
     let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, PREFERRED_PORT)).await {
@@ -393,31 +820,36 @@ pub async fn ipad_display_start(
         .map_err(|e| Problem::failed(e.to_string()))?
         .port();
 
-    let token: String = rand::random::<[u8; 16]>()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let target = Arc::new(Mutex::new(launch));
+    let token_str = tauri::async_runtime::spawn_blocking(load_or_create_token)
+        .await
+        .map_err(Problem::failed)?;
+    let token = Arc::new(RwLock::new(token_str));
+    let (token_gen_tx, token_gen_rx) = watch::channel(0u64);
+    let target_spec = Arc::new(Mutex::new(spec));
+    let last_launch = Arc::new(Mutex::new(launch));
     let (stop_tx, stop_rx) = watch::channel(false);
 
     let srv = RunningServer {
         port,
         token: token.clone(),
-        ips,
-        target: target.clone(),
+        token_gen_tx,
+        target_spec: target_spec.clone(),
+        last_launch: last_launch.clone(),
         stop_tx,
     };
     let status = srv.to_status();
     *RUNNING.lock().unwrap() = Some(srv);
 
-    info!(port, "started embedded iPad wireless display HTTPS service");
+    info!(port, mdns = ?mdns, "started embedded iPad wireless display HTTPS service");
     let app_clone = app.clone();
     tauri::async_runtime::spawn(accept_loop(
         listener,
         tls,
         token,
+        token_gen_rx,
         port,
-        target,
+        target_spec,
+        last_launch,
         app_clone,
         stop_rx,
     ));
@@ -425,12 +857,15 @@ pub async fn ipad_display_start(
     Ok(status)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn accept_loop(
     listener: TcpListener,
     tls: TlsAcceptor,
-    token: String,
+    token: Arc<RwLock<String>>,
+    token_gen_rx: watch::Receiver<u64>,
     port: u16,
-    target: Arc<Mutex<TargetLaunch>>,
+    target_spec: Arc<Mutex<TargetSpec>>,
+    last_launch: Arc<Mutex<TargetLaunch>>,
     app: AppHandle,
     mut stop_rx: watch::Receiver<bool>,
 ) {
@@ -454,11 +889,16 @@ async fn accept_loop(
         };
         let tls_c = tls.clone();
         let tok_c = token.clone();
-        let tgt_c = target.clone();
+        let gen_c = token_gen_rx.clone();
+        let spec_c = target_spec.clone();
+        let launch_c = last_launch.clone();
         let app_c = app.clone();
         let stop_c = stop_rx.clone();
         tauri::async_runtime::spawn(async move {
-            handle_conn(tcp, peer, tls_c, tok_c, port, tgt_c, app_c, stop_c).await;
+            handle_conn(
+                tcp, peer, tls_c, tok_c, gen_c, port, spec_c, launch_c, app_c, stop_c,
+            )
+            .await;
         });
     }
 }
@@ -523,16 +963,26 @@ async fn read_http_head<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Vec<u8>>
     }
 }
 
-fn parse_request_line_and_headers(raw: &[u8]) -> Option<(String, String, bool)> {
+struct ParsedHttpHead {
+    method: String,
+    target: String,
+    host: String,
+    is_ws: bool,
+    content_length: usize,
+    body_offset: usize,
+}
+
+fn parse_request_line_and_headers(raw: &[u8]) -> Option<ParsedHttpHead> {
     let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
     let text = std::str::from_utf8(&raw[..head_end]).ok()?;
     let mut lines = text.split("\r\n");
     let first = lines.next()?;
     let mut parts = first.split_whitespace();
-    let _method = parts.next()?;
+    let method = parts.next()?.to_string();
     let target = parts.next()?.to_string();
     let mut host = String::new();
     let mut is_ws = false;
+    let mut content_length = 0usize;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let k = k.trim();
@@ -541,10 +991,42 @@ fn parse_request_line_and_headers(raw: &[u8]) -> Option<(String, String, bool)> 
                 host = v.to_string();
             } else if k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket") {
                 is_ws = true;
+            } else if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.parse::<usize>().unwrap_or(0);
             }
         }
     }
-    Some((target, host, is_ws))
+    Some(ParsedHttpHead {
+        method,
+        target,
+        host,
+        is_ws,
+        content_length,
+        body_offset: head_end + 4,
+    })
+}
+
+async fn read_body_bytes<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    raw: &[u8],
+    head: &ParsedHttpHead,
+    max_len: usize,
+) -> Option<Vec<u8>> {
+    if head.content_length > max_len {
+        return None;
+    }
+    let mut body = raw.get(head.body_offset..)?.to_vec();
+    while body.len() < head.content_length {
+        let mut tmp = [0u8; 256];
+        let want = (head.content_length - body.len()).min(tmp.len());
+        let n = match tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read(&mut tmp[..want])).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return None,
+        };
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(head.content_length);
+    Some(body)
 }
 
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
@@ -586,10 +1068,25 @@ fn guess_mime(path: &str) -> &'static str {
     }
 }
 
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+fn is_safe_relative_asset_path(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.contains("..")
+        || rel.contains('\\')
+        || rel.contains(':')
+        || rel.contains('\0')
+    {
+        return false;
+    }
+    std::path::Path::new(rel)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 fn load_embedded_asset(app: &AppHandle, raw_path: &str) -> Option<(Vec<u8>, String)> {
     let clean = raw_path.trim_start_matches('/');
     let rel = if clean.is_empty() { "index.html" } else { clean };
-    if rel.contains("..") {
+    if !is_safe_relative_asset_path(rel) {
         return None;
     }
     for candidate in [rel.to_string(), format!("/{rel}")] {
@@ -597,23 +1094,53 @@ fn load_embedded_asset(app: &AppHandle, raw_path: &str) -> Option<(Vec<u8>, Stri
             return Some((asset.bytes, asset.mime_type));
         }
     }
-    // 开发模式兜底：直接从 client/dist 读取
-    let dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist").join(rel);
-    if dist.is_file()
-        && let Ok(bytes) = std::fs::read(&dist)
+    // M1：仅在 debug 构建下启用本地 `../dist` 文件回退，发布版严格只从编译内嵌的 `asset_resolver()` 提供静态资源，
+    // 并同时验证规范化路径严格落在 `dist_root` 目录之内，彻底杜绝 Windows 盘符路径绕过读取任意本地文件。
+    #[cfg(debug_assertions)]
     {
-        return Some((bytes, guess_mime(rel).to_string()));
+        let dist_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../dist")
+            .canonicalize()
+            .ok()?;
+        let dist = dist_root.join(rel).canonicalize().ok()?;
+        if dist.starts_with(&dist_root)
+            && dist.is_file()
+            && let Ok(bytes) = std::fs::read(&dist)
+        {
+            return Some((bytes, guess_mime(rel).to_string()));
+        }
     }
     None
 }
 
+async fn write_json_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: &str,
+    body: &str,
+) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+#[derive(Deserialize)]
+struct PairPinPayload {
+    pin: String,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_conn(
     mut tcp: TcpStream,
     peer: SocketAddr,
     tls: TlsAcceptor,
-    token: String,
+    token: Arc<RwLock<String>>,
+    mut token_gen_rx: watch::Receiver<u64>,
     port: u16,
-    target: Arc<Mutex<TargetLaunch>>,
+    target_spec: Arc<Mutex<TargetSpec>>,
+    last_launch: Arc<Mutex<TargetLaunch>>,
     app: AppHandle,
     mut stop_rx: watch::Receiver<bool>,
 ) {
@@ -624,32 +1151,21 @@ async fn handle_conn(
         _ => return,
     }
 
-    // 普通 HTTP：自动跳转到带完整免输认证哈希的 HTTPS 页面
+    // M1：普通明文 HTTP 绝不携带任何 token / 配对码 / 密钥；严格清洗 Host 头后仅重定向到 `https://<host>/#ipad=1`
     if first[0] != 0x16 {
         let Some(raw) = read_http_head(&mut tcp).await else {
             return;
         };
-        let (_, host_hdr, _) = parse_request_line_and_headers(&raw).unwrap_or_default();
-        let host_part = if host_hdr.is_empty() {
-            format!("localhost:{port}")
-        } else if host_hdr.contains(':') {
-            host_hdr
-        } else {
-            format!("{host_hdr}:{port}")
-        };
-        let frag = {
-            let guard = RUNNING.lock().unwrap();
-            guard
-                .as_ref()
-                .map(RunningServer::hash_fragment)
-                .unwrap_or_else(|| format!("ipad=1&token={token}"))
-        };
-        let https_target = format!("https://{host_part}/#{frag}");
+        let host_hdr = parse_request_line_and_headers(&raw)
+            .map(|h| h.host)
+            .unwrap_or_default();
+        let host_part = sanitize_host_header(&host_hdr, port);
+        let https_target = format!("https://{host_part}/#ipad=1");
         let body = format!(
             "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Airhand iPad 副屏</title><body style=\"background:#07080e;color:#eef0f8;font-family:-apple-system,sans-serif;display:grid;place-items:center;min-height:90vh;margin:0;padding:24px;text-align:center\"><div><h2 style=\"margin:0 0 12px\">正在进入 Airhand 无线扩展副屏…</h2><p style=\"color:#9aa2bd;font-size:14px;line-height:1.6;max-width:420px;margin:0 auto 20px\">首次打开若 Safari 提示“此连接非私人连接”，请点左下角<b>“显示详细信息” → “访问此网站”</b>以开启硬件视频解码。</p><a href=\"{https_target}\" style=\"display:inline-block;background:#6d86ff;color:#fff;text-decoration:none;padding:12px 24px;border-radius:10px;font-weight:600\">打开加密副屏</a></div><script>location.replace({https_target:?});</script></body>"
         );
         let resp = format!(
-            "HTTP/1.1 302 Found\r\nLocation: {https_target}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 302 Found\r\nLocation: {https_target}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let _ = tcp.write_all(resp.as_bytes()).await;
@@ -669,16 +1185,83 @@ async fn handle_conn(
     let Some(raw) = read_http_head(&mut tls_stream).await else {
         return;
     };
-    let Some((req_target, _, is_ws)) = parse_request_line_and_headers(&raw) else {
+    let Some(head) = parse_request_line_and_headers(&raw) else {
         return;
     };
-    let (path, query) = req_target
+    let (path, query) = head
+        .target
         .split_once('?')
-        .map_or((req_target.as_str(), ""), |(p, q)| (p, q));
+        .map_or((head.target.as_str(), ""), |(p, q)| (p, q));
 
-    if is_ws && path == "/ws" {
+    // 动态引导接口：凭持久令牌实时拉取最新本机控制码、配对凭证与扩展设置，彻底告别过期重扫
+    if head.method.eq_ignore_ascii_case("GET") && path == "/api/ipad-launch" {
         let provided = query_param(query, "token").unwrap_or("");
-        if !constant_time_eq(provided.as_bytes(), token.as_bytes()) {
+        let current_tok = token.read().unwrap().clone();
+        if !constant_time_eq(provided.as_bytes(), current_tok.as_bytes()) {
+            write_json_response(&mut tls_stream, "403 Forbidden", r#"{"error":"invalid_token"}"#)
+                .await;
+            return;
+        }
+        let spec = target_spec.lock().unwrap().clone();
+        match resolve_target(
+            &app,
+            spec.requested_code,
+            spec.remote_platform,
+            spec.extend_display,
+        ) {
+            Ok(launch) => {
+                *last_launch.lock().unwrap() = launch.clone();
+                let json = serde_json::to_string(&launch).unwrap_or_else(|_| "{}".into());
+                write_json_response(&mut tls_stream, "200 OK", &json).await;
+            }
+            Err(_) => {
+                write_json_response(
+                    &mut tls_stream,
+                    "503 Service Unavailable",
+                    r#"{"error":"host_not_ready"}"#,
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    // M1：手输 HTTPS 网址时凭电脑弹窗里显示的 6 位一次性配对码换取持久令牌（仅弹窗打开时开放，5 次失败自动轮换）
+    if head.method.eq_ignore_ascii_case("POST") && path == "/api/ipad-pair" {
+        let Some(body_bytes) = read_body_bytes(&mut tls_stream, &raw, &head, MAX_PAIR_BODY).await
+        else {
+            write_json_response(&mut tls_stream, "400 Bad Request", r#"{"error":"bad_body"}"#)
+                .await;
+            return;
+        };
+        let Ok(payload) = serde_json::from_slice::<PairPinPayload>(&body_bytes) else {
+            write_json_response(&mut tls_stream, "400 Bad Request", r#"{"error":"bad_json"}"#)
+                .await;
+            return;
+        };
+        let verdict = PAIR_PIN.lock().unwrap().verify(&payload.pin);
+        match verdict {
+            Ok(()) => {
+                let current_tok = token.read().unwrap().clone();
+                let body = serde_json::json!({ "token": current_tok }).to_string();
+                write_json_response(&mut tls_stream, "200 OK", &body).await;
+            }
+            Err(code) => {
+                let body = serde_json::json!({ "error": code }).to_string();
+                write_json_response(&mut tls_stream, "403 Forbidden", &body).await;
+            }
+        }
+        return;
+    }
+
+    if head.is_ws && path == "/ws" {
+        let provided = query_param(query, "token").unwrap_or("");
+        let (current_tok, initial_gen) = {
+            let t = token.read().unwrap().clone();
+            let g = *token_gen_rx.borrow_and_update();
+            (t, g)
+        };
+        if !constant_time_eq(provided.as_bytes(), current_tok.as_bytes()) {
             let _ = tls_stream
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await;
@@ -699,7 +1282,7 @@ async fn handle_conn(
             return;
         };
 
-        let use_local_id = target.lock().unwrap().use_local_identity;
+        let use_local_id = last_launch.lock().unwrap().use_local_identity;
         let identity = if use_local_id {
             LOCAL_IPAD_IDENTITY.clone()
         } else {
@@ -728,6 +1311,9 @@ async fn handle_conn(
             r = console::serve(socket, setup) => match r {
                 Ok(()) => info!(%peer, "iPad wireless display disconnected"),
                 Err(e) => info!(%peer, "iPad wireless display disconnected: {e:#}"),
+            },
+            _ = token_gen_rx.wait_for(|g| *g != initial_gen) => {
+                info!(%peer, "iPad wireless display disconnected due to token rotation");
             },
             _ = stop_rx.wait_for(|stopped| *stopped) => {}
         }
@@ -785,20 +1371,89 @@ mod tests {
     #[test]
     fn parses_http_headers_and_ws_token() {
         let raw = b"GET /ws?token=deadbeef0123 HTTP/1.1\r\nHost: 192.168.1.10:18443\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
-        let (target, host, is_ws) = parse_request_line_and_headers(raw).unwrap();
-        assert_eq!(target, "/ws?token=deadbeef0123");
-        assert_eq!(host, "192.168.1.10:18443");
-        assert!(is_ws);
-        let (_, q) = target.split_once('?').unwrap();
+        let head = parse_request_line_and_headers(raw).unwrap();
+        assert_eq!(head.method, "GET");
+        assert_eq!(head.target, "/ws?token=deadbeef0123");
+        assert_eq!(head.host, "192.168.1.10:18443");
+        assert!(head.is_ws);
+        let (_, q) = head.target.split_once('?').unwrap();
         assert_eq!(query_param(q, "token"), Some("deadbeef0123"));
         assert!(constant_time_eq(b"deadbeef0123", b"deadbeef0123"));
         assert!(!constant_time_eq(b"deadbeef0123", b"deadbeef0124"));
     }
 
     #[test]
+    fn sanitizes_mdns_labels_per_rfc1123() {
+        assert_eq!(sanitize_mdns_label("mac-wujie"), Some("mac-wujie.local".into()));
+        assert_eq!(sanitize_mdns_label("DESKTOP-OSQF7E8.local."), Some("DESKTOP-OSQF7E8.local".into()));
+        assert_eq!(sanitize_mdns_label("my_host"), None);
+        assert_eq!(sanitize_mdns_label("-leading"), None);
+        assert_eq!(sanitize_mdns_label("trailing-"), None);
+        assert_eq!(sanitize_mdns_label("Mac's Book"), None);
+        assert_eq!(sanitize_mdns_label("测试主机"), None);
+    }
+
+    #[test]
+    fn sanitizes_http_host_header_against_injection() {
+        assert_eq!(sanitize_host_header("192.168.1.10", 18443), "192.168.1.10:18443");
+        assert_eq!(sanitize_host_header("mac-wujie.local:18443", 18443), "mac-wujie.local:18443");
+        assert_eq!(sanitize_host_header("mac-wujie.local:443", 18443), "mac-wujie.local:18443");
+        assert_eq!(sanitize_host_header("[::1]", 18443), "[::1]:18443");
+        assert_eq!(sanitize_host_header("[::1]:9999", 18443), "[::1]:18443");
+        assert_eq!(sanitize_host_header("evil.com/foo?x=1", 18443), "localhost:18443");
+        assert_eq!(sanitize_host_header("a.com\r\nX-Inject: 1", 18443), "localhost:18443");
+        assert_eq!(sanitize_host_header("", 18443), "localhost:18443");
+    }
+
+    #[test]
+    fn blocks_windows_drive_and_traversal_asset_paths() {
+        assert!(is_safe_relative_asset_path("index.html"));
+        assert!(is_safe_relative_asset_path("assets/app-123.js"));
+        assert!(!is_safe_relative_asset_path("C:\\Users\\x\\ipad-display-token.txt"));
+        assert!(!is_safe_relative_asset_path("C:/Users/x/ipad-display-token.txt"));
+        assert!(!is_safe_relative_asset_path("\\Windows\\win.ini"));
+        assert!(!is_safe_relative_asset_path("../secret.txt"));
+        assert!(!is_safe_relative_asset_path(""));
+    }
+
+    #[test]
+    fn merges_san_union_monotonically() {
+        let saved = vec!["127.0.0.1".into(), "192.168.1.10".into(), "localhost".into()];
+        let subset = vec!["127.0.0.1".into(), "localhost".into()];
+        let (res, regen) = merge_san_union(&saved, &subset);
+        assert!(!regen);
+        assert_eq!(res, saved);
+
+        let with_new = vec!["127.0.0.1".into(), "192.168.1.25".into(), "mac-wujie.local".into(), "localhost".into()];
+        let (res2, regen2) = merge_san_union(&saved, &with_new);
+        assert!(regen2);
+        assert!(res2.contains(&"192.168.1.10".to_string()));
+        assert!(res2.contains(&"192.168.1.25".to_string()));
+        assert!(res2.contains(&"mac-wujie.local".to_string()));
+    }
+
+    #[test]
+    fn pair_pin_modal_lifecycle_and_rate_limit() {
+        let mut st = PairPinState::default();
+        assert_eq!(st.verify("123456"), Err("pairing_closed"));
+        st.set_modal_open(true);
+        let pin1 = st.current_pin().unwrap();
+        assert_eq!(pin1.len(), 6);
+        assert_eq!(st.verify(&pin1), Ok(()));
+        for _ in 0..(MAX_PIN_ATTEMPTS - 1) {
+            assert_eq!(st.verify("000000"), Err("invalid_pin"));
+        }
+        assert_eq!(st.verify("000000"), Err("pin_rotated"));
+        st.set_modal_open(false);
+        assert_eq!(st.current_pin(), None);
+        assert_eq!(st.verify(&pin1), Err("pairing_closed"));
+    }
+
+    #[test]
     fn self_signed_tls_generates_cleanly() {
+        let dir = std::env::temp_dir().join(format!("airhand-tls-test-{}", rand::random::<u64>()));
         let ips = vec![Ipv4Addr::new(192, 168, 1, 88)];
-        assert!(load_or_create_tls(&ips).is_ok());
-        assert!(!detect_lan_ipv4s().is_empty());
+        assert!(load_or_create_tls_in(&dir, &ips, Some("mac-test.local")).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

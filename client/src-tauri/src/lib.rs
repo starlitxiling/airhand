@@ -359,6 +359,8 @@ fn on_console_destroyed(app: &AppHandle) {
                 ipad_warm_standby: None,
                 secondary_placement: None,
                 ipad_placement: None,
+                match_primary_dpi: None,
+                ipad_display_autostart: None,
                 width: 0,
                 height: 0,
             });
@@ -732,6 +734,8 @@ async fn set_secondary_standby(
             ipad_warm_standby: None,
             secondary_placement: None,
             ipad_placement: None,
+            match_primary_dpi: None,
+            ipad_display_autostart: None,
             width: 0,
             height: 0,
         });
@@ -762,6 +766,8 @@ fn set_secondary_borrow_active(state: tauri::State<'_, AppState>, active: bool) 
             ipad_warm_standby: None,
             secondary_placement: None,
             ipad_placement: None,
+            match_primary_dpi: None,
+            ipad_display_autostart: None,
             width: 0,
             height: 0,
         });
@@ -796,6 +802,8 @@ async fn set_secondary_placement(
             ipad_warm_standby: None,
             secondary_placement: Some(encoded),
             ipad_placement: None,
+            match_primary_dpi: None,
+            ipad_display_autostart: None,
             width: 0,
             height: 0,
         });
@@ -832,6 +840,8 @@ async fn set_ipad_placement(
                 ipad_warm_standby: None,
                 secondary_placement: None,
                 ipad_placement: Some(encoded),
+                match_primary_dpi: None,
+                ipad_display_autostart: None,
                 width: 0,
                 height: 0,
             });
@@ -879,6 +889,8 @@ async fn set_ipad_warm_standby(
                 ipad_warm_standby: Some(enabled),
                 secondary_placement: None,
                 ipad_placement: None,
+                match_primary_dpi: None,
+                ipad_display_autostart: None,
                 width: w,
                 height: h,
             });
@@ -895,6 +907,87 @@ async fn set_ipad_warm_standby(
     .map_err(Problem::failed)?
     .map_err(Problem::failed)?;
     Ok(standby::status(service_mode))
+}
+
+#[tauri::command]
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn set_match_primary_dpi(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<display_topo::DisplayArrangementInfo, Problem> {
+    config::set_match_primary_dpi_cached(enabled);
+    let service_mode = state.service_mode;
+    #[cfg(windows)]
+    if service_mode
+        && let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host
+    {
+        link.send(winsvc::ipc::ToAgent::SetDisplayStandby {
+            secondary_standby: None,
+            borrow_active: None,
+            ipad_warm_standby: None,
+            secondary_placement: None,
+            ipad_placement: None,
+            match_primary_dpi: Some(enabled),
+            ipad_display_autostart: None,
+            width: 0,
+            height: 0,
+        });
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if !service_mode
+            && let Err(e) = config::save_match_primary_dpi(enabled)
+        {
+            warn!("can't save match_primary_dpi: {e:#}");
+        }
+        display_topo::on_match_primary_dpi_changed(enabled);
+        display_topo::get_display_arrangement()
+    })
+    .await
+    .map_err(Problem::failed)
+}
+
+#[tauri::command]
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn ipad_display_set_autostart(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<ipad_display::IpadDisplayStatus, Problem> {
+    config::set_ipad_display_autostart_cached(enabled);
+    let service_mode = state.service_mode;
+    #[cfg(windows)]
+    if service_mode
+        && let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host
+    {
+        link.send(winsvc::ipc::ToAgent::SetDisplayStandby {
+            secondary_standby: None,
+            borrow_active: None,
+            ipad_warm_standby: None,
+            secondary_placement: None,
+            ipad_placement: None,
+            match_primary_dpi: None,
+            ipad_display_autostart: Some(enabled),
+            width: 0,
+            height: 0,
+        });
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if !service_mode
+            && let Err(e) = config::save_ipad_display_autostart(enabled)
+        {
+            warn!("can't save ipad_display_autostart: {e:#}");
+        }
+    })
+    .await
+    .map_err(Problem::failed)?;
+    if enabled {
+        let st = ipad_display::ipad_display_status().await?;
+        if !st.active {
+            return ipad_display::ipad_display_start(app, None, None, true).await;
+        }
+        return Ok(st);
+    }
+    ipad_display::ipad_display_status().await
 }
 
 /// 控制端系统快捷键拦截：远程画面激活时在 macOS（`CGEventTap`）拦截 Ctrl+方向键 / Cmd+W/Q/H/M，
@@ -1015,6 +1108,9 @@ pub fn run() {
             ipad_display::ipad_display_status,
             ipad_display::ipad_display_start,
             ipad_display::ipad_display_stop,
+            ipad_display::ipad_display_reset_token,
+            ipad_display::ipad_display_set_modal_open,
+            ipad_display_set_autostart,
             standby_status,
             set_secondary_standby,
             set_secondary_borrow_active,
@@ -1022,6 +1118,7 @@ pub fn run() {
             get_display_arrangement,
             set_secondary_placement,
             set_ipad_placement,
+            set_match_primary_dpi,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -1044,6 +1141,8 @@ pub fn run() {
             app.state::<AppState>().services.lock().unwrap().host = Some(hosting);
             placement::init_from_config();
             standby::init_from_config(&handle, service_mode);
+            display_topo::init_from_config();
+            ipad_display::autostart_if_enabled(handle.clone());
             // 仅调试构建：方便开发时直接进入控制端
             let dev_controller =
                 cfg!(debug_assertions) && std::env::var_os("AIRHAND_DEV_CONTROLLER").is_some();

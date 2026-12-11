@@ -17,6 +17,7 @@ import { useSession } from "../lib/store";
 import { DisplayArrangementEditor } from "./DisplayArrangementEditor";
 import { IconCheck, IconClose, IconDualScreen, IconKeyboard, IconMonitor, IconMouse, IconPopIn, IconWarn } from "./Icons";
 import { IpadDisplayPanel } from "./IpadDisplayModal";
+import { OS } from "../lib/platform";
 
 const CTRL_COMMAND_SWAP: Record<string, string> = {
   ControlLeft: "MetaLeft",
@@ -77,6 +78,7 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
   const [standbyBusy, setStandbyBusy] = useState(false);
   const [arrangement, setArrangement] = useState<DisplayArrangementInfo | null>(null);
   const [secPlacementBusy, setSecPlacementBusy] = useState(false);
+  const [dpiBusy, setDpiBusy] = useState(false);
   const [borrowingBusy, setBorrowingBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -129,6 +131,20 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
       setError(errorText(e));
     } finally {
       setStandbyBusy(false);
+    }
+  };
+
+  const toggleMatchPrimaryDpi = async (next: boolean) => {
+    if (!api.setMatchPrimaryDpi) return;
+    setDpiBusy(true);
+    setError(null);
+    try {
+      const updated = await api.setMatchPrimaryDpi(next);
+      setArrangement(updated);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setDpiBusy(false);
     }
   };
 
@@ -313,6 +329,21 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
                       <span>{t("sm.borrowStandby")}</span>
                     </label>
                     <div className="muted small sm-sub-hint">{t("sm.borrowStandbyHint")}</div>
+                  </div>
+                )}
+                {OS === "win" && arrangement && api.setMatchPrimaryDpi && (
+                  <div className="sm-win-wake-box">
+                    <label className="sm-check">
+                      <input
+                        type="checkbox"
+                        className="switch"
+                        checked={arrangement.matchPrimaryDpi}
+                        disabled={dpiBusy}
+                        onChange={(e) => void toggleMatchPrimaryDpi(e.target.checked)}
+                      />
+                      <span>{t("sm.matchPrimaryDpi")}</span>
+                    </label>
+                    <div className="muted small sm-sub-hint">{t("sm.matchPrimaryDpiHint")}</div>
                   </div>
                 )}
                 {s.canSwapCtrlCommand && (

@@ -2695,7 +2695,7 @@ html.os-web .app {
 }
 .tool-modal {
   width: min(920px, 100%);
-  max-height: min(720px, calc(100vh - 40px));
+  max-height: min(756px, calc(100vh - 28px));
   display: flex;
   flex-direction: column;
   border-radius: 18px;
@@ -3300,7 +3300,16 @@ html.os-web .app {
 
 /* 副屏借用、一套键鼠跨屏（带双屏方位示意图）与 iPad 扫码无线副屏 */
 .sm-modal {
-  width: min(740px, 100%);
+  width: min(790px, 100%);
+}
+.ipad-standalone-card {
+  gap: 8px;
+}
+.ipad-standalone-desc {
+  line-height: 1.45;
+}
+.ipad-standalone-modal .ipad-panel {
+  padding-left: 0;
 }
 .sm-mode-choice {
   display: flex;
@@ -3557,7 +3566,168 @@ html.os-web .app {
 .ipad-url-actions {
   display: flex;
   align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.ipad-url-actions .ghost-btn.small {
+  padding: 0 9px;
+}
+.ipad-toggles-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: rgba(12, 15, 24, 0.56);
+  border: 1px solid var(--line);
+}
+.ipad-toggle-item {
+  font-size: 12px;
+}
+.ipad-manual-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ipad-pin-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(124, 149, 255, 0.16);
+  border: 1px solid rgba(124, 149, 255, 0.36);
+  color: #dfe6ff;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+/* iPad 无线扩展副屏一键重连与手输配对浮层 */
+.ipad-reconnect-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(7, 8, 14, 0.84);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+.ipad-reconnect-card {
+  width: min(400px, 100%);
+  padding: 28px 24px 22px;
+  border-radius: 20px;
+  background: rgba(18, 21, 33, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.58);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 16px;
+}
+.ipad-reconnect-icon {
+  width: 58px;
+  height: 58px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.ipad-reconnect-icon.connecting {
+  background: rgba(124, 149, 255, 0.18);
+  color: #9bb1ff;
+}
+.ipad-reconnect-icon.offline {
+  background: rgba(245, 180, 76, 0.16);
+  color: #f6c46b;
+}
+.ipad-reconnect-icon.auth {
+  background: rgba(98, 212, 165, 0.16);
+  color: #7ee3b8;
+}
+.ipad-reconnect-head {
+  display: flex;
+  flex-direction: column;
   gap: 6px;
+}
+.ipad-reconnect-title {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text-1);
+}
+.ipad-reconnect-sub {
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+.ipad-reconnect-err {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(240, 96, 110, 0.14);
+  border: 1px solid rgba(240, 96, 110, 0.32);
+  color: #ff9ea8;
+  font-size: 12.5px;
+}
+.ipad-reconnect-actions,
+.ipad-pin-form {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.ipad-reconnect-btn {
+  width: 100%;
+  min-height: 46px;
+  border-radius: 999px;
+  font-size: 15px;
+  font-weight: 600;
+  justify-content: center;
+}
+.ipad-reconnect-countdown {
+  font-size: 12.5px;
+  color: var(--text-3);
+}
+.ipad-pin-input {
+  width: 100%;
+  min-height: 48px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(8, 10, 18, 0.72);
+  color: #ffffff;
+  font-family: var(--mono);
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: 0.34em;
+  text-indent: 0.34em;
+  text-align: center;
+  padding: 0 12px;
+}
+.ipad-pin-input::placeholder {
+  color: rgba(255, 255, 255, 0.22);
+  font-weight: 500;
+}
+.ipad-pin-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(124, 149, 255, 0.22);
+}
+.ipad-reconnect-exit {
+  margin-top: 2px;
+  min-height: 44px;
+  padding: 0 18px;
+  font-size: 13px;
 }
 
 @media (max-width: 620px) {

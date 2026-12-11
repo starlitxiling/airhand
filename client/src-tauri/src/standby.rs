@@ -185,6 +185,8 @@ pub fn init_from_config(app: &AppHandle, service_mode: bool) {
     CACHED_IPAD_WARM.store(cfg.ipad_warm_standby, Ordering::Release);
 
     if cfg.secondary_standby {
+        // S2：同步置位 SECONDARY_STANDBY，避免紧随其后的 display_topo::init_from_config 误判为未开启待命而并发还原 DPI
+        SECONDARY_STANDBY.store(true, Ordering::Release);
         std::thread::spawn(|| {
             set_secondary_standby(true);
         });
@@ -252,6 +254,11 @@ pub fn set_secondary_standby(enabled: bool) -> bool {
     SECONDARY_STANDBY.store(enabled, Ordering::Release);
     if enabled && !BORROW_ACTIVE.load(Ordering::Acquire) {
         let _ = crate::display_topo::wake_secondary_for_standby();
+        // S2：息屏待命态下同样保持物理副屏与主屏 DPI 一致，防止闲时在主大屏使用跨屏截图工具截不全
+        #[cfg(windows)]
+        if crate::config::is_match_primary_dpi_enabled() {
+            let _ = crate::display_topo::align_physical_secondary_dpi();
+        }
     }
     apply_physical_standby_state();
     if !enabled && !BORROW_ACTIVE.load(Ordering::Acquire) {
@@ -936,8 +943,9 @@ mod win_impl {
 
         if targets.is_empty() {
             clear_curtains();
-            // 外接主屏被拔掉退回单屏时，立即恢复内置屏背光
+            // 外接主屏被拔掉退回单屏时，立即恢复内置屏背光并还原曾修改的 DPI 缩放覆盖
             let _ = brightness_worker().send(false);
+            let _ = crate::display_topo::restore_dpi_overrides_if_any();
             return;
         }
 

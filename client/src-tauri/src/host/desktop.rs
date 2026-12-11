@@ -11,7 +11,9 @@
 
 use std::cell::Cell;
 use std::sync::{LazyLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use airhand_proto::session::DisplayInfo;
 
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{GENERIC_ALL, HANDLE};
@@ -258,6 +260,50 @@ impl Drop for DisplayWakeGuard {
             let _ = tx.send(WakeCmd::Release);
         }
     }
+}
+
+const WIN_WAKE_POLL: Duration = Duration::from_millis(60);
+const WIN_WAKE_PHYSICAL_TIMEOUT: Duration = Duration::from_millis(2600);
+const WIN_WAKE_HEADLESS_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// 唤醒后自适应等待显示器就绪：
+/// * 已有活跃显示器时立即返回；
+/// * 若检测到存在物理显示器目标（例如 DP/HDMI 大屏刚从 Modern Standby/S3 唤醒），最多等 2.6 秒并在 500ms/1500ms 重推唤醒；
+/// * 若当前没有任何可用物理目标（例如合盖拔线无外接屏），600ms 快速退出，让会话立即挂载按需虚拟屏。
+pub fn wait_for_displays(guard: &DisplayWakeGuard) -> Vec<DisplayInfo> {
+    let list = crate::host::capture::displays();
+    if !list.is_empty() {
+        return list;
+    }
+    let has_physical = crate::host::vdisplay::has_any_physical_target();
+    let timeout = if has_physical {
+        WIN_WAKE_PHYSICAL_TIMEOUT
+    } else {
+        WIN_WAKE_HEADLESS_TIMEOUT
+    };
+    let started = Instant::now();
+    let mut repulsed = 0u8;
+    while started.elapsed() < timeout {
+        std::thread::sleep(WIN_WAKE_POLL);
+        let list = crate::host::capture::displays();
+        if !list.is_empty() {
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                displays = list.len(),
+                "Windows displays became active after wake"
+            );
+            return list;
+        }
+        let elapsed = started.elapsed();
+        if has_physical
+            && ((repulsed == 0 && elapsed >= Duration::from_millis(500))
+                || (repulsed == 1 && elapsed >= Duration::from_millis(1500)))
+        {
+            repulsed += 1;
+            guard.pulse();
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(test)]

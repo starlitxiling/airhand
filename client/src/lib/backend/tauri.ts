@@ -163,6 +163,18 @@ class DesktopConsole extends ConsoleLink implements Backend {
     return invoke<IpadDisplayStatus>("ipad_display_stop");
   }
 
+  ipadDisplaySetAutostart(enabled: boolean) {
+    return invoke<IpadDisplayStatus>("ipad_display_set_autostart", { enabled });
+  }
+
+  ipadDisplayResetToken() {
+    return invoke<IpadDisplayStatus>("ipad_display_reset_token");
+  }
+
+  ipadDisplaySetModalOpen(open: boolean) {
+    return invoke<IpadDisplayStatus>("ipad_display_set_modal_open", { open });
+  }
+
   standbyStatus() {
     return invoke<StandbyStatus>("standby_status");
   }
@@ -193,6 +205,10 @@ class DesktopConsole extends ConsoleLink implements Backend {
 
   setIpadPlacement(placement: RelativePlacement) {
     return invoke<DisplayArrangementInfo>("set_ipad_placement", { placement });
+  }
+
+  setMatchPrimaryDpi(enabled: boolean) {
+    return invoke<DisplayArrangementInfo>("set_match_primary_dpi", { enabled });
   }
 }
 

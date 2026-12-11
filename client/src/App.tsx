@@ -1,19 +1,30 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ConnectView } from "./components/ConnectView";
 import { GridView } from "./components/GridView";
+import { IpadReconnectOverlay, type IpadOverlayMode } from "./components/IpadReconnectOverlay";
 import { Popouts } from "./components/PopoutView";
 import { SessionView } from "./components/SessionView";
 import { TitleBar } from "./components/TitleBar";
 import { WebUnsupported, webUnsupported } from "./components/WebUnsupported";
 import { allowClose, applyFullscreen, closeTab, loadDevices, openSession, reopenLast } from "./lib/actions";
 import { api } from "./lib/api";
-import { getIpadLaunchParams } from "./lib/backend/web";
+import {
+  exitIpadMode,
+  fetchIpadLaunch,
+  getIpadToken,
+  getLegacyIpadLaunchParams,
+  isIpadMode,
+  pairIpadPin,
+  setIpadToken,
+  type IpadLaunchParams,
+} from "./lib/ipad-launch";
 import { bestCodec, supportedChroma444, supportedDecoders } from "./lib/codec";
 import { presetSettings } from "./lib/presets";
-import { setLang, useLang } from "./lib/i18n";
+import { setLang, t, useLang } from "./lib/i18n";
 import { markPlatform } from "./lib/platform";
-import { store, useStore } from "./lib/store";
+import type { RemoteSession } from "./lib/session";
+import { store, useSession, useStore } from "./lib/store";
 
 markPlatform();
 
@@ -108,34 +119,34 @@ function Console() {
     };
   }, []);
 
-  // iPad / 平板 Safari 扫码打开 `#ipad=1&...` 时免输控制码与配对码自动建立会话，并在连接成功后按视口尺寸自动挂载 Retina 扩展副屏
-  const ipadLaunched = useRef(false);
-  useEffect(() => {
-    if (api.kind !== "web" || ipadLaunched.current) return;
-    const params = getIpadLaunchParams();
-    if (!params) return;
-    ipadLaunched.current = true;
-    void supportedDecoders().then(async (decs) => {
-      const codec = bestCodec(decs);
-      await openSession(params.code, presetSettings("balanced", codec), {
-        pairing: params.pairing,
-        hostKey: params.hostKey,
-        resume: params.resume,
-        name: params.name,
-      });
-      store.setImmersive(true);
-      const sess = store.get().sessions.find((x) => x.code === params.code);
-      if (!sess || !params.extendDisplay) return;
+  // iPad / 平板 Safari 无线扩展副屏零重扫引导、自动重连与重连后自动重挂虚拟扩展屏（M8 + N1 + N3）
+  const [ipadActive, setIpadActive] = useState(() => api.kind === "web" && isIpadMode());
+  const [ipadOverlayMode, setIpadOverlayMode] = useState<IpadOverlayMode>("connecting");
+  const [ipadBusy, setIpadBusy] = useState(false);
+  const [ipadError, setIpadError] = useState<string | null>(null);
+  const [ipadHostName, setIpadHostName] = useState<string | null>(null);
+  const ipadExtendRef = useRef(true);
+  const ipadConnectingRef = useRef(false);
+  const ipadLastSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const ipadMountInFlight = useRef(new WeakSet<RemoteSession>());
+
+  const mountIpadVirtualDisplay = useCallback(async (sess: RemoteSession, extendDisplay: boolean) => {
+    if (!extendDisplay || ipadMountInFlight.current.has(sess)) return;
+    ipadMountInFlight.current.add(sess);
+    try {
       const deadline = performance.now() + 8000;
       while (performance.now() < deadline) {
+        if (sess.state === "closed") return;
         if (sess.state === "live" && sess.virtualDisplay && sess.virtualDisplay.state !== "unsupported") {
           const vpW = Math.max(640, Math.round(window.innerWidth) & ~1);
           const vpH = Math.max(480, Math.round(window.innerHeight) & ~1);
           const hiDpi = window.devicePixelRatio >= 1.5;
+          ipadLastSizeRef.current = { w: vpW, h: vpH };
           sess.configureVirtualDisplay(true, vpW, vpH, hiDpi, 60);
           const vdDeadline = performance.now() + 7000;
           while (performance.now() < vdDeadline) {
             await new Promise((r) => setTimeout(r, 80));
+            if (sess.state !== "live") return;
             if (sess.virtualDisplay?.state === "active" && sess.virtualDisplay.displayIndex !== null) {
               sess.selectDisplay(sess.virtualDisplay.displayIndex);
               return;
@@ -144,11 +155,154 @@ function Console() {
           }
           return;
         }
-        if (sess.state === "closed") return;
         await new Promise((r) => setTimeout(r, 120));
       }
-    });
+    } finally {
+      ipadMountInFlight.current.delete(sess);
+    }
   }, []);
+
+  const connectIpadSession = useCallback(async () => {
+    if (api.kind !== "web" || !ipadActive || ipadConnectingRef.current) return;
+    const token = getIpadToken();
+    const legacy = getLegacyIpadLaunchParams();
+    if (!token && !legacy) {
+      setIpadOverlayMode("needs_pin");
+      setIpadBusy(false);
+      return;
+    }
+
+    ipadConnectingRef.current = true;
+    setIpadBusy(true);
+    setIpadError(null);
+    setIpadOverlayMode("connecting");
+
+    try {
+      let launch: IpadLaunchParams | null = null;
+      if (token) {
+        const res = await fetchIpadLaunch(token);
+        if (res.ok) {
+          launch = res.launch;
+        } else if (res.reason === "unauthorized") {
+          setIpadToken(null);
+          for (const existing of [...store.get().sessions]) {
+            if (existing.state !== "live") {
+              closeTab(existing.id);
+            }
+          }
+          setIpadOverlayMode("needs_pin");
+          setIpadError(t("ipad.pinTokenExpired"));
+          return;
+        } else if (res.reason === "not_ready") {
+          setIpadOverlayMode("not_ready");
+          return;
+        } else if (legacy) {
+          launch = legacy;
+        } else {
+          setIpadOverlayMode("disconnected");
+          return;
+        }
+      } else if (legacy) {
+        launch = legacy;
+      }
+
+      if (!launch) {
+        setIpadOverlayMode("disconnected");
+        return;
+      }
+
+      setIpadHostName(launch.name || launch.code);
+      ipadExtendRef.current = launch.extendDisplay;
+
+      // 清理已断开的旧会话标签，避免每次重连堆叠重复标签
+      for (const existing of [...store.get().sessions]) {
+        if (existing.state !== "live") {
+          closeTab(existing.id);
+        }
+      }
+
+      // M3：唤醒可能处于 403/断网退避中的 WebSocket 通道，避免 openSession 首帧被 consoleLost 拒绝
+      api.reconnectConsole?.(false);
+
+      const decs = await supportedDecoders();
+      const codec = bestCodec(decs);
+      await openSession(launch.code, presetSettings("balanced", codec), {
+        pairing: launch.pairing,
+        hostKey: launch.hostKey,
+        resume: launch.resume,
+        name: launch.name,
+      });
+      store.setImmersive(true);
+
+      const sess = store.get().sessions.find((x) => x.code === launch.code);
+      if (!sess) {
+        setIpadOverlayMode("disconnected");
+        return;
+      }
+      const ext = launch.extendDisplay;
+      // S6：串联保留 openSession 注册的 onConnected（如 rememberSession 刷新 ResumeToken），避免被覆盖
+      const prevOnConnected = sess.onConnected;
+      sess.onConnected = (connected) => {
+        prevOnConnected?.(connected);
+        store.setImmersive(true);
+        void mountIpadVirtualDisplay(connected, ext);
+      };
+      if (sess.state === "live") {
+        void mountIpadVirtualDisplay(sess, ext);
+      }
+    } catch {
+      setIpadOverlayMode("disconnected");
+    } finally {
+      ipadConnectingRef.current = false;
+      setIpadBusy(false);
+    }
+  }, [ipadActive, mountIpadVirtualDisplay]);
+
+  const ipadLaunched = useRef(false);
+  useEffect(() => {
+    if (!ipadActive || ipadLaunched.current) return;
+    ipadLaunched.current = true;
+    void connectIpadSession();
+  }, [ipadActive, connectIpadSession]);
+
+  // N1：iPad 横竖屏旋转 / 窗口尺寸变化防抖 350ms 自动同步虚拟扩展副屏分辨率
+  useEffect(() => {
+    if (!ipadActive) return;
+    let timer: number | undefined;
+    const onResize = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        const st = store.get();
+        const cur = st.sessions.find((s) => s.id === st.view);
+        if (
+          !cur ||
+          cur.state !== "live" ||
+          !ipadExtendRef.current ||
+          !cur.virtualDisplay ||
+          cur.virtualDisplay.state !== "active"
+        ) {
+          return;
+        }
+        const vpW = Math.max(640, Math.round(window.innerWidth) & ~1);
+        const vpH = Math.max(480, Math.round(window.innerHeight) & ~1);
+        if (
+          Math.abs(vpW - ipadLastSizeRef.current.w) < 20 &&
+          Math.abs(vpH - ipadLastSizeRef.current.h) < 20
+        ) {
+          return;
+        }
+        ipadLastSizeRef.current = { w: vpW, h: vpH };
+        cur.configureVirtualDisplay(true, vpW, vpH, window.devicePixelRatio >= 1.5, 60);
+      }, 350);
+    };
+    window.addEventListener("resize", onResize);
+    window.addEventListener("orientationchange", onResize);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("orientationchange", onResize);
+    };
+  }, [ipadActive]);
 
   // 退出沉浸模式（包括关掉了全屏中的会话、切到了别的页面）时，窗口也退出全屏
   const wasImmersive = useRef(immersive);
@@ -158,6 +312,15 @@ function Console() {
   }, [immersive]);
 
   const active = sessions.find((s) => s.id === view);
+  useSession(active);
+
+  const showIpadOverlay = ipadActive && (!active || active.state !== "live");
+  const effectiveIpadOverlayMode: IpadOverlayMode =
+    ipadOverlayMode === "needs_pin" || ipadOverlayMode === "not_ready"
+      ? ipadOverlayMode
+      : active?.state === "connecting" || ipadBusy
+        ? "connecting"
+        : "disconnected";
 
   return (
     <div className={`app ${immersive ? "immersive" : ""}`}>
@@ -171,6 +334,44 @@ function Console() {
           <ConnectView />
         )}
       </main>
+      {showIpadOverlay && (
+        <IpadReconnectOverlay
+          mode={effectiveIpadOverlayMode}
+          hostName={active?.hostName || ipadHostName}
+          busy={ipadBusy || active?.state === "connecting"}
+          errorText={ipadError}
+          onReconnect={() => void connectIpadSession()}
+          onSubmitPin={async (pin) => {
+            setIpadError(null);
+            const res = await pairIpadPin(pin);
+            if (res.ok) {
+              api.reconnectConsole?.(true);
+              setIpadOverlayMode("connecting");
+              void connectIpadSession();
+            } else {
+              const key =
+                res.error === "pairing_closed"
+                  ? "ipad.pinClosed"
+                  : res.error === "pin_rotated"
+                    ? "ipad.pinRotated"
+                    : res.error === "offline"
+                      ? "ipad.reconnectDisconnected"
+                      : "ipad.pinInvalid";
+              setIpadError(t(key));
+            }
+          }}
+          onExitIpadMode={() => {
+            exitIpadMode();
+            for (const existing of [...store.get().sessions]) {
+              if (existing.state !== "live") {
+                closeTab(existing.id);
+              }
+            }
+            setIpadActive(false);
+            store.setImmersive(false);
+          }}
+        />
+      )}
       <ConfirmDialog />
       {/* 放在单独窗口里的显示器：界面渲染到那些窗口里（portal） */}
       <Popouts />

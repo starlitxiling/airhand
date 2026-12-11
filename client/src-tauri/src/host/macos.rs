@@ -66,6 +66,7 @@ const WAKE_DISPLAY_POLL: Duration = Duration::from_millis(50);
 /// 远控会话期间的显示器唤醒与防息屏断言：建立会话时唤醒已息屏的显示器，并在会话结束（Drop）时自动释放。
 pub struct DisplayWakeGuard {
     prevent_sleep_id: Option<u32>,
+    prevent_system_sleep_id: Option<u32>,
     user_activity_id: u32,
 }
 
@@ -88,8 +89,31 @@ impl DisplayWakeGuard {
             tracing::warn!(kr, "failed to create PreventUserIdleDisplaySleep assertion");
             None
         };
+        // 合盖无外接屏（DarkWake）唤醒期间必须同时持有 PreventUserIdleSystemSleep，
+        // 否则 macOS 会在约 30 秒后重新强制挂起整机，导致虚拟屏与远控会话中断。
+        let mut prevent_system_sleep_id = 0u32;
+        let sys_type = CFString::from_static_str("PreventUserIdleSystemSleep");
+        let sys_kr = unsafe {
+            IOPMAssertionCreateWithName(
+                CFRetained::as_ptr(&sys_type).as_ptr().cast(),
+                IOPM_ASSERTION_LEVEL_ON,
+                CFRetained::as_ptr(&reason).as_ptr().cast(),
+                &mut prevent_system_sleep_id,
+            )
+        };
+        let prevent_system_sleep_id =
+            if sys_kr == IOPM_RETURN_SUCCESS && prevent_system_sleep_id != 0 {
+                Some(prevent_system_sleep_id)
+            } else {
+                tracing::warn!(
+                    kr = sys_kr,
+                    "failed to create PreventUserIdleSystemSleep assertion"
+                );
+                None
+            };
         let mut guard = Self {
             prevent_sleep_id,
+            prevent_system_sleep_id,
             user_activity_id: 0,
         };
         guard.pulse();
@@ -119,6 +143,12 @@ impl Drop for DisplayWakeGuard {
             let kr = unsafe { IOPMAssertionRelease(id) };
             if kr != IOPM_RETURN_SUCCESS {
                 tracing::debug!(kr, id, "releasing PreventUserIdleDisplaySleep assertion");
+            }
+        }
+        if let Some(id) = self.prevent_system_sleep_id.take() {
+            let kr = unsafe { IOPMAssertionRelease(id) };
+            if kr != IOPM_RETURN_SUCCESS {
+                tracing::debug!(kr, id, "releasing PreventUserIdleSystemSleep assertion");
             }
         }
         if self.user_activity_id != 0 {
