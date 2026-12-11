@@ -1137,6 +1137,7 @@ async fn e2e_live_040_cross_machine() {
         hi_dpi: true,
         refresh_hz: 60,
         keep_warm: None,
+        placement: None,
     })
     .expect("发送挂载虚拟屏命令");
 
@@ -1183,6 +1184,7 @@ async fn e2e_live_040_cross_machine() {
         hi_dpi: true,
         refresh_hz: 60,
         keep_warm: None,
+        placement: None,
     })
     .unwrap();
     let mut vd_off = false;

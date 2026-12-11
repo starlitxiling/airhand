@@ -297,6 +297,8 @@ pub enum Command {
         refresh_hz: u16,
         #[serde(default)]
         keep_warm: Option<bool>,
+        #[serde(default)]
+        placement: Option<String>,
     },
     /// 打开或重连一个免亮屏加密伪终端
     TermOpen {
@@ -826,6 +828,7 @@ impl ControllerService {
                 hi_dpi,
                 refresh_hz,
                 keep_warm,
+                placement,
             } => (
                 sid,
                 ControllerMsg::VirtualDisplay(VirtualDisplayReq {
@@ -839,6 +842,7 @@ impl ControllerService {
                         refresh_hz.clamp(24, 120)
                     },
                     keep_warm,
+                    placement,
                 }),
             ),
             Command::TermOpen {

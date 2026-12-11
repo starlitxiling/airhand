@@ -11,11 +11,14 @@
 // 和 Rust 之间的 JSON 全都是 camelCase：字段名、枚举值（"h264"、"android"、"quickSettings"），
 // 带字段的联合类型用一个字段标明是哪一种（命令 cmd、事件和输入 type、问题和提示 kind）。
 import { isTauri } from "@tauri-apps/api/core";
+import type { PlacementEdge, RelativePlacement } from "./arrangement";
 import { tauriBackend } from "./backend/tauri";
 import { webBackend } from "./backend/web";
 import type { MediaView, ViewOutput } from "./console";
 import type { LocalFiles } from "./files";
 import type { Lang } from "./i18n";
+
+export type { PlacementEdge, RelativePlacement };
 
 export type Codec = "h264" | "h265" | "av1";
 
@@ -376,6 +379,30 @@ export interface StandbyStatus {
   guardrailActive: boolean;
 }
 
+export interface DisplayBox {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  primary: boolean;
+  isVirtual: boolean;
+  isInternal: boolean;
+  active: boolean;
+}
+
+export interface DisplayArrangementInfo {
+  primary: DisplayBox | null;
+  physicalSecondary: DisplayBox | null;
+  virtualDisplay: DisplayBox | null;
+  others: DisplayBox[];
+  secondaryPlacement: RelativePlacement;
+  ipadPlacement: RelativePlacement;
+  canRepositionSecondary: boolean;
+  canRepositionIpad: boolean;
+}
+
 /** 系统操作（手机的导航键等），与 airhand_proto::session::SystemAction 对应 */
 export type GamepadSupport = "unsupported" | "noDriver" | "noPermission" | "ready" | "failed";
 
@@ -534,6 +561,7 @@ export type Command =
       hiDpi?: boolean;
       refreshHz?: number;
       keepWarm?: boolean;
+      placement?: string;
     }
   /** 免亮屏加密终端操作 */
   | {
@@ -688,6 +716,10 @@ export interface Backend {
   setSecondaryStandby?(enabled: boolean): Promise<StandbyStatus>;
   setSecondaryBorrowActive?(active: boolean): Promise<StandbyStatus>;
   setIpadWarmStandby?(enabled: boolean, width?: number, height?: number): Promise<StandbyStatus>;
+  /** 桌面版可拖拽多屏排布查询与实时移位 */
+  getDisplayArrangement?(): Promise<DisplayArrangementInfo>;
+  setSecondaryPlacement?(placement: RelativePlacement): Promise<DisplayArrangementInfo>;
+  setIpadPlacement?(placement: RelativePlacement): Promise<DisplayArrangementInfo>;
   /** 桌面版的无边框窗口（标题栏和窗口按钮由界面自己画）；网页版在浏览器里，为 null */
   readonly frame: WindowFrame | null;
 }

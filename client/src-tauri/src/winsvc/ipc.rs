@@ -116,10 +116,16 @@ pub enum ToAgent {
     SetPrivacyWallpaper {
         path: Option<String>,
     },
-    /// 控制台更新多屏待命设置（写进 config.toml，并在被控端热挂载/卸载虚拟副屏）
+    /// 控制台更新多屏待命与屏幕排布设置（写进 config.toml、同步防互弹状态，并在被控端热挂载/重排虚拟副屏）
     SetDisplayStandby {
         secondary_standby: Option<bool>,
+        #[serde(default)]
+        borrow_active: Option<bool>,
         ipad_warm_standby: Option<bool>,
+        #[serde(default)]
+        secondary_placement: Option<String>,
+        #[serde(default)]
+        ipad_placement: Option<String>,
         width: u32,
         height: u32,
     },
@@ -355,15 +361,38 @@ async fn handle(msg: ToAgent, agent: &Agent) {
         }
         ToAgent::SetDisplayStandby {
             secondary_standby,
+            borrow_active,
             ipad_warm_standby,
+            secondary_placement,
+            ipad_placement,
             width,
             height,
         } => {
             let _ = tokio::task::spawn_blocking(move || {
+                crate::standby::sync_agent_secondary_state(secondary_standby, borrow_active);
                 if let Some(sec) = secondary_standby
                     && let Err(e) = crate::config::save_secondary_standby(sec)
                 {
                     warn!("can't save secondary_standby: {e:#}");
+                }
+                if let Some(ref sp) = secondary_placement
+                    && let Some(parsed) = crate::placement::RelativePlacement::parse(sp)
+                {
+                    let clean = crate::placement::set_secondary_placement_cached(parsed);
+                    let to_save = (!clean.is_default()).then(|| clean.encode());
+                    if let Err(e) = crate::config::save_secondary_placement(to_save.as_deref()) {
+                        warn!("can't save secondary_placement: {e:#}");
+                    }
+                }
+                if let Some(ref ip) = ipad_placement
+                    && let Some(parsed) = crate::placement::RelativePlacement::parse(ip)
+                {
+                    let clean = crate::placement::set_ipad_placement_cached(parsed);
+                    let to_save = (!clean.is_default()).then(|| clean.encode());
+                    if let Err(e) = crate::config::save_ipad_placement(to_save.as_deref()) {
+                        warn!("can't save ipad_placement: {e:#}");
+                    }
+                    let _ = crate::host::vdisplay::reposition_active_virtual(clean);
                 }
                 if let Some(warm) = ipad_warm_standby {
                     if let Err(e) = crate::config::save_ipad_warm_standby(warm) {
@@ -532,6 +561,18 @@ async fn talk(
     let mut lines = BufReader::new(r).lines();
     if let Some(msg) = first {
         send_line(&mut w, &msg).await?;
+    }
+    if crate::standby::is_service_mode_tray() {
+        let sync = ToAgent::SetDisplayStandby {
+            secondary_standby: Some(crate::standby::is_secondary_standby_enabled()),
+            borrow_active: Some(crate::standby::is_borrow_active()),
+            ipad_warm_standby: None,
+            secondary_placement: None,
+            ipad_placement: None,
+            width: 0,
+            height: 0,
+        };
+        send_line(&mut w, &sync).await?;
     }
     loop {
         tokio::select! {

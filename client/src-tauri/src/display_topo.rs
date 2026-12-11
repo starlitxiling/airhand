@@ -16,6 +16,34 @@ use tauri::{AppHandle, Manager, Monitor, PhysicalPosition, PhysicalSize};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DisplayBox {
+    pub id: String,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+    pub is_virtual: bool,
+    pub is_internal: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayArrangementInfo {
+    pub primary: Option<DisplayBox>,
+    pub physical_secondary: Option<DisplayBox>,
+    pub virtual_display: Option<DisplayBox>,
+    pub others: Vec<DisplayBox>,
+    pub secondary_placement: crate::placement::RelativePlacement,
+    pub ipad_placement: crate::placement::RelativePlacement,
+    pub can_reposition_secondary: bool,
+    pub can_reposition_ipad: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SecondaryDisplayPrep {
     /// 本次是否在 Windows 上自动唤醒了原本关闭的笔记本自带屏 / 第二屏幕
     pub woke_secondary: bool,
@@ -480,27 +508,248 @@ mod cursor_ops {
     pub fn warp_cursor_logical(_mon: &Monitor, _x: f64, _y: f64) {}
 }
 
+/// 查询当前本机显示器排布信息（macOS 使用逻辑点，Windows 使用物理像素且包含休眠中的笔记本内置屏预测尺寸）
+pub fn get_display_arrangement() -> DisplayArrangementInfo {
+    let sec_p = crate::placement::secondary_placement();
+    let ipad_p = crate::placement::ipad_placement();
+    #[cfg(target_os = "macos")]
+    {
+        macos_topo::get_display_arrangement(sec_p, ipad_p)
+    }
+    #[cfg(windows)]
+    {
+        win_topo::get_display_arrangement(sec_p, ipad_p)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        DisplayArrangementInfo {
+            primary: None,
+            physical_secondary: None,
+            virtual_display: None,
+            others: Vec::new(),
+            secondary_placement: sec_p,
+            ipad_placement: ipad_p,
+            can_reposition_secondary: false,
+            can_reposition_ipad: false,
+        }
+    }
+}
+
+/// 立即将当前活动的物理副屏挪到指定排布位置（若副屏当前休眠，仅保存偏好，下次唤醒时原子挂载到该方位）
+pub fn apply_secondary_placement(placement: crate::placement::RelativePlacement) -> bool {
+    let clean = crate::placement::set_secondary_placement_cached(placement);
+    #[cfg(target_os = "macos")]
+    {
+        let moved = macos_topo::apply_secondary_placement(clean);
+        if moved {
+            crate::placement::bump_arrangement_generation();
+            crate::standby::refresh_after_topology_change();
+        }
+        moved
+    }
+    #[cfg(windows)]
+    {
+        let moved = win_topo::apply_secondary_placement(clean);
+        if moved {
+            crate::placement::bump_arrangement_generation();
+            crate::standby::refresh_after_topology_change();
+        }
+        moved
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = clean;
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_topo {
+    use std::ffi::c_void;
+
+    use super::{DisplayArrangementInfo, DisplayBox};
+    use crate::placement::{RelativePlacement, compute_placement_origin};
+    use crate::standby::ScreenRect;
+
+    const AIRHAND_VENDOR_ID: u32 = 0x4148;
+    const AIRHAND_PRODUCT_ID: u32 = 0x0400;
+    const K_CG_CONFIGURE_PERMANENTLY: u32 = 2;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDisplayIsBuiltin(display: u32) -> i32;
+        fn CGDisplayVendorNumber(display: u32) -> u32;
+        fn CGDisplayModelNumber(display: u32) -> u32;
+        fn CGBeginDisplayConfiguration(config: *mut *mut c_void) -> i32;
+        fn CGConfigureDisplayOrigin(config: *mut c_void, display: u32, x: i32, y: i32) -> i32;
+        fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
+        fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
+    }
+
+    fn is_virtual(id: u32) -> bool {
+        unsafe {
+            CGDisplayVendorNumber(id) == AIRHAND_VENDOR_ID
+                && CGDisplayModelNumber(id) == AIRHAND_PRODUCT_ID
+        }
+    }
+
+    fn is_builtin(id: u32) -> bool {
+        unsafe { CGDisplayIsBuiltin(id) != 0 }
+    }
+
+    fn to_box(d: &crate::host::macos::Display) -> DisplayBox {
+        let virt = is_virtual(d.id);
+        let builtin = !virt && is_builtin(d.id);
+        let name = if virt {
+            "iPad / Airhand Virtual".to_string()
+        } else if builtin {
+            "Built-in Display".to_string()
+        } else if d.primary {
+            "Primary Display".to_string()
+        } else {
+            format!("Display {}", d.id)
+        };
+        DisplayBox {
+            id: d.id.to_string(),
+            name,
+            x: d.x.round() as i32,
+            y: d.y.round() as i32,
+            width: (d.points_w.round() as u32).max(1),
+            height: (d.points_h.round() as u32).max(1),
+            primary: d.primary,
+            is_virtual: virt,
+            is_internal: builtin,
+            active: true,
+        }
+    }
+
+    pub fn get_display_arrangement(
+        sec_p: RelativePlacement,
+        ipad_p: RelativePlacement,
+    ) -> DisplayArrangementInfo {
+        let list = crate::host::macos::displays();
+        let primary_d = list.iter().find(|d| d.primary).or_else(|| list.first());
+        let primary_id = primary_d.map(|d| d.id);
+        let primary = primary_d.map(to_box);
+
+        let virtual_d = list
+            .iter()
+            .find(|d| Some(d.id) != primary_id && is_virtual(d.id));
+        let virtual_id = virtual_d.map(|d| d.id);
+        let virtual_display = virtual_d.map(to_box);
+
+        let phys_sec_d = list
+            .iter()
+            .filter(|d| Some(d.id) != primary_id && !is_virtual(d.id))
+            .max_by_key(|d| u8::from(is_builtin(d.id)));
+        let phys_sec_id = phys_sec_d.map(|d| d.id);
+        let physical_secondary = phys_sec_d.map(to_box);
+
+        let others = list
+            .iter()
+            .filter(|d| {
+                Some(d.id) != primary_id
+                    && Some(d.id) != phys_sec_id
+                    && Some(d.id) != virtual_id
+            })
+            .map(to_box)
+            .collect();
+
+        DisplayArrangementInfo {
+            primary,
+            can_reposition_secondary: physical_secondary.is_some(),
+            physical_secondary,
+            virtual_display,
+            others,
+            secondary_placement: sec_p,
+            ipad_placement: ipad_p,
+            can_reposition_ipad: crate::host::vdisplay::is_supported(),
+        }
+    }
+
+    pub fn apply_secondary_placement(placement: RelativePlacement) -> bool {
+        let list = crate::host::macos::displays();
+        let Some(primary) = list.iter().find(|d| d.primary).or_else(|| list.first()) else {
+            return false;
+        };
+        let Some(target) = list
+            .iter()
+            .filter(|d| d.id != primary.id && !is_virtual(d.id))
+            .max_by_key(|d| u8::from(is_builtin(d.id)))
+        else {
+            return false;
+        };
+        let primary_rect = ScreenRect::new(
+            primary.x.round() as i32,
+            primary.y.round() as i32,
+            (primary.x + primary.points_w).round() as i32,
+            (primary.y + primary.points_h).round() as i32,
+        );
+        let others: Vec<ScreenRect> = list
+            .iter()
+            .filter(|d| d.id != primary.id && d.id != target.id)
+            .map(|d| {
+                ScreenRect::new(
+                    d.x.round() as i32,
+                    d.y.round() as i32,
+                    (d.x + d.points_w).round() as i32,
+                    (d.y + d.points_h).round() as i32,
+                )
+            })
+            .collect();
+        let sw = (target.points_w.round() as u32).max(320);
+        let sh = (target.points_h.round() as u32).max(240);
+        let (tx, ty) = compute_placement_origin(primary_rect, &others, sw, sh, placement);
+        if (target.x.round() as i32) == tx && (target.y.round() as i32) == ty {
+            return true;
+        }
+        unsafe {
+            let mut cfg: *mut c_void = std::ptr::null_mut();
+            if CGBeginDisplayConfiguration(&mut cfg) != 0 || cfg.is_null() {
+                return false;
+            }
+            if CGConfigureDisplayOrigin(cfg, target.id, tx, ty) != 0 {
+                let _ = CGCancelDisplayConfiguration(cfg);
+                return false;
+            }
+            if CGCompleteDisplayConfiguration(cfg, K_CG_CONFIGURE_PERMANENTLY) != 0 {
+                let _ = CGCancelDisplayConfiguration(cfg);
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[cfg(windows)]
 mod win_topo {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
 
     use tracing::{info, warn};
     use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
         DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE, DISPLAYCONFIG_DEVICE_INFO_HEADER,
         DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
         DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS, DISPLAYCONFIG_PATH_INFO,
-        DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_SOURCE_MODE,
-        DISPLAYCONFIG_TARGET_PREFERRED_MODE, DisplayConfigGetDeviceInfo,
-        GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
-        SDC_ALLOW_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL,
-        SDC_TOPOLOGY_INTERNAL, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
+        DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_ROTATION_IDENTITY,
+        DISPLAYCONFIG_SCALING_IDENTITY, DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED,
+        DISPLAYCONFIG_SOURCE_MODE, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+        DISPLAYCONFIG_TARGET_PREFERRED_MODE, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ALL_PATHS,
+        QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY,
+        SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL, SDC_TOPOLOGY_INTERNAL,
+        SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
     };
-    use windows::Win32::Foundation::{POINTL, WIN32_ERROR};
+    use windows::Win32::Foundation::{LUID, POINTL, WIN32_ERROR};
+
+    use super::{DisplayArrangementInfo, DisplayBox};
+    use crate::placement::{RelativePlacement, compute_placement_origin};
+    use crate::standby::ScreenRect;
 
     const PATH_ACTIVE: u32 = 1;
+    type TargetKey = (i32, u32, u32);
 
     #[derive(Clone)]
     struct SavedTopology {
@@ -508,11 +757,377 @@ mod win_topo {
         modes: Vec<DISPLAYCONFIG_MODE_INFO>,
     }
 
-    static SAVED: Mutex<Option<SavedTopology>> = Mutex::new(None);
+    static WOKEN_TARGET: Mutex<Option<TargetKey>> = Mutex::new(None);
     static SAVED_HOST_INTERNAL: Mutex<Option<SavedTopology>> = Mutex::new(None);
 
     pub fn has_saved_borrow() -> bool {
-        SAVED.lock().unwrap().is_some()
+        WOKEN_TARGET.lock().unwrap().is_some()
+    }
+
+    fn target_key(p: &DISPLAYCONFIG_PATH_INFO) -> TargetKey {
+        (
+            p.targetInfo.adapterId.HighPart,
+            p.targetInfo.adapterId.LowPart,
+            p.targetInfo.id,
+        )
+    }
+
+    fn is_internal_tech(t: windows::Win32::Devices::Display::DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> bool {
+        t == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+            || t == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+            || t == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+    }
+
+    fn trim_wide(buf: &[u16]) -> String {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+
+    fn target_friendly_name(adapter_id: LUID, target_id: u32, fallback: &str) -> String {
+        let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: adapter_id,
+                id: target_id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut info.header) } == 0 {
+            let name = trim_wide(&info.monitorFriendlyDeviceName);
+            if !name.trim().is_empty() {
+                return name;
+            }
+        }
+        fallback.to_string()
+    }
+
+    fn compact_paths_and_modes(
+        paths: &[DISPLAYCONFIG_PATH_INFO],
+        modes: &[DISPLAYCONFIG_MODE_INFO],
+    ) -> (Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>) {
+        let mut out_paths = Vec::with_capacity(paths.len());
+        let mut out_modes = Vec::new();
+        let mut remap: HashMap<u32, u32> = HashMap::new();
+        let mut map_idx = |old_idx: u32| -> u32 {
+            if old_idx == u32::MAX {
+                return u32::MAX;
+            }
+            if let Some(&mapped) = remap.get(&old_idx) {
+                return mapped;
+            }
+            if let Some(m) = modes.get(old_idx as usize) {
+                let new_idx = out_modes.len() as u32;
+                out_modes.push(*m);
+                remap.insert(old_idx, new_idx);
+                new_idx
+            } else {
+                u32::MAX
+            }
+        };
+        for &p in paths {
+            let mut np = p;
+            let s_old = unsafe { p.sourceInfo.Anonymous.modeInfoIdx };
+            let t_old = unsafe { p.targetInfo.Anonymous.modeInfoIdx };
+            np.sourceInfo.Anonymous.modeInfoIdx = map_idx(s_old);
+            np.targetInfo.Anonymous.modeInfoIdx = map_idx(t_old);
+            out_paths.push(np);
+        }
+        (out_paths, out_modes)
+    }
+
+    fn query_all_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
+        unsafe {
+            let mut n_paths = 0u32;
+            let mut n_modes = 0u32;
+            if GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut n_paths, &mut n_modes)
+                != WIN32_ERROR(0)
+                || n_paths == 0
+            {
+                return None;
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n_paths as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); n_modes as usize];
+            if QueryDisplayConfig(
+                QDC_ALL_PATHS,
+                &mut n_paths,
+                paths.as_mut_ptr(),
+                &mut n_modes,
+                modes.as_mut_ptr(),
+                None,
+            ) != WIN32_ERROR(0)
+            {
+                return None;
+            }
+            paths.truncate(n_paths as usize);
+            Some(paths)
+        }
+    }
+
+    pub fn get_display_arrangement(
+        sec_p: RelativePlacement,
+        ipad_p: RelativePlacement,
+    ) -> DisplayArrangementInfo {
+        let Some(active) = snapshot_active() else {
+            return DisplayArrangementInfo {
+                primary: None,
+                physical_secondary: None,
+                virtual_display: None,
+                others: Vec::new(),
+                secondary_placement: sec_p,
+                ipad_placement: ipad_p,
+                can_reposition_secondary: false,
+                can_reposition_ipad: crate::host::vdisplay::is_supported(),
+            };
+        };
+
+        let mut active_boxes = Vec::new();
+        let mut active_targets = HashSet::new();
+        let mut third_party_virtual_ids = HashSet::new();
+        for p in &active.paths {
+            let tk = target_key(p);
+            active_targets.insert(tk);
+            let s_idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+            let Some(m) = active
+                .modes
+                .get(s_idx)
+                .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+            else {
+                continue;
+            };
+            let sm = unsafe { m.Anonymous.sourceMode };
+            let is_virt = crate::host::vdisplay::is_mtt_vdd_target(p);
+            let is_any_virtual =
+                p.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+            let is_int = !is_any_virtual && is_internal_tech(p.targetInfo.outputTechnology);
+            let is_prim = sm.position.x == 0 && sm.position.y == 0;
+            let fallback = if is_virt {
+                "iPad / Airhand Virtual"
+            } else if is_int {
+                "Built-in Display"
+            } else if is_prim {
+                "Primary Display"
+            } else {
+                "Secondary Display"
+            };
+            let name = target_friendly_name(p.targetInfo.adapterId, p.targetInfo.id, fallback);
+            let box_id = format!("{}:{}:{}", tk.0, tk.1, tk.2);
+            if is_any_virtual && !is_virt {
+                third_party_virtual_ids.insert(box_id.clone());
+            }
+            active_boxes.push(DisplayBox {
+                id: box_id,
+                name,
+                x: sm.position.x,
+                y: sm.position.y,
+                width: sm.width.max(1),
+                height: sm.height.max(1),
+                primary: is_prim,
+                is_virtual: is_virt,
+                is_internal: is_int,
+                active: true,
+            });
+        }
+
+        let primary = active_boxes
+            .iter()
+            .find(|b| b.primary)
+            .or_else(|| active_boxes.first())
+            .cloned();
+        let primary_id = primary.as_ref().map(|b| b.id.clone());
+
+        let virtual_display = active_boxes
+            .iter()
+            .find(|b| Some(&b.id) != primary_id.as_ref() && b.is_virtual)
+            .cloned();
+        let virtual_id = virtual_display.as_ref().map(|b| b.id.clone());
+
+        let mut physical_secondary = active_boxes
+            .iter()
+            .filter(|b| {
+                Some(&b.id) != primary_id.as_ref()
+                    && !b.is_virtual
+                    && !third_party_virtual_ids.contains(&b.id)
+            })
+            .max_by_key(|b| u8::from(b.is_internal))
+            .cloned();
+
+        // 若物理副屏当前处于休眠（仅第二屏幕模式），从 QDC_ALL_PATHS 查出其原生分辨率供界面预览与拖拽预设
+        if physical_secondary.is_none()
+            && let Some(ref prim) = primary
+            && let Some(all_paths) = query_all_paths()
+            && let Some(cand) = all_paths
+                .iter()
+                .filter(|p| {
+                    p.targetInfo.targetAvailable.as_bool()
+                        && p.targetInfo.outputTechnology
+                            != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+                        && !active_targets.contains(&target_key(p))
+                })
+                .max_by_key(|p| u8::from(is_internal_tech(p.targetInfo.outputTechnology)))
+        {
+            let mut pref = DISPLAYCONFIG_TARGET_PREFERRED_MODE {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+                    size: std::mem::size_of::<DISPLAYCONFIG_TARGET_PREFERRED_MODE>() as u32,
+                    adapterId: cand.targetInfo.adapterId,
+                    id: cand.targetInfo.id,
+                },
+                ..Default::default()
+            };
+            let got_pref = unsafe { DisplayConfigGetDeviceInfo(&mut pref.header) } == 0
+                && pref.width >= 640
+                && pref.height >= 480;
+            let pw = if got_pref { pref.width } else { 1920 };
+            let ph = if got_pref { pref.height } else { 1080 };
+            let prim_rect = ScreenRect::new(
+                prim.x,
+                prim.y,
+                prim.x + prim.width as i32,
+                prim.y + prim.height as i32,
+            );
+            let other_rects: Vec<ScreenRect> = active_boxes
+                .iter()
+                .filter(|b| Some(&b.id) != primary_id.as_ref())
+                .map(|b| ScreenRect::new(b.x, b.y, b.x + b.width as i32, b.y + b.height as i32))
+                .collect();
+            let (sx, sy) = compute_placement_origin(prim_rect, &other_rects, pw, ph, sec_p);
+            let tk = target_key(cand);
+            let is_int = is_internal_tech(cand.targetInfo.outputTechnology);
+            let name = target_friendly_name(
+                cand.targetInfo.adapterId,
+                cand.targetInfo.id,
+                if is_int {
+                    "Built-in Display"
+                } else {
+                    "Secondary Display"
+                },
+            );
+            physical_secondary = Some(DisplayBox {
+                id: format!("{}:{}:{}", tk.0, tk.1, tk.2),
+                name,
+                x: sx,
+                y: sy,
+                width: pw,
+                height: ph,
+                primary: false,
+                is_virtual: false,
+                is_internal: is_int,
+                active: false,
+            });
+        }
+
+        let phys_sec_id = physical_secondary.as_ref().map(|b| b.id.clone());
+        let others = active_boxes
+            .into_iter()
+            .filter(|b| {
+                Some(&b.id) != primary_id.as_ref()
+                    && Some(&b.id) != phys_sec_id.as_ref()
+                    && Some(&b.id) != virtual_id.as_ref()
+            })
+            .collect();
+
+        DisplayArrangementInfo {
+            primary,
+            can_reposition_secondary: physical_secondary.is_some(),
+            physical_secondary,
+            virtual_display,
+            others,
+            secondary_placement: sec_p,
+            ipad_placement: ipad_p,
+            can_reposition_ipad: crate::host::vdisplay::is_supported(),
+        }
+    }
+
+    pub fn apply_secondary_placement(placement: RelativePlacement) -> bool {
+        let Some(mut active) = snapshot_active() else {
+            return false;
+        };
+        let primary_src_idx = active
+            .modes
+            .iter()
+            .enumerate()
+            .find(|(_, m)| {
+                m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE && {
+                    let pos = unsafe { m.Anonymous.sourceMode.position };
+                    pos.x == 0 && pos.y == 0
+                }
+            })
+            .map(|(i, _)| i);
+        let Some(primary_src_idx) = primary_src_idx else {
+            return false;
+        };
+
+        let target_path = active
+            .paths
+            .iter()
+            .filter(|p| {
+                p.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+                    && (unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize) != primary_src_idx
+            })
+            .max_by_key(|p| u8::from(is_internal_tech(p.targetInfo.outputTechnology)))
+            .copied();
+        let Some(target_path) = target_path else {
+            return false;
+        };
+        let target_src_idx = unsafe { target_path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        let Some(target_mode) = active
+            .modes
+            .get(target_src_idx)
+            .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        else {
+            return false;
+        };
+        let (sw, sh, cur_pos) = unsafe {
+            let sm = target_mode.Anonymous.sourceMode;
+            (sm.width.max(640), sm.height.max(480), sm.position)
+        };
+        let prim_rect = unsafe {
+            let sm = active.modes[primary_src_idx].Anonymous.sourceMode;
+            ScreenRect::new(
+                sm.position.x,
+                sm.position.y,
+                sm.position.x + (sm.width as i32).max(640),
+                sm.position.y + (sm.height as i32).max(480),
+            )
+        };
+        let mut other_rects = Vec::new();
+        for (i, m) in active.modes.iter().enumerate() {
+            if i != primary_src_idx
+                && i != target_src_idx
+                && m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            {
+                let sm = unsafe { m.Anonymous.sourceMode };
+                let r = ScreenRect::new(
+                    sm.position.x,
+                    sm.position.y,
+                    sm.position.x + (sm.width as i32).max(640),
+                    sm.position.y + (sm.height as i32).max(480),
+                );
+                if r.is_valid() {
+                    other_rects.push(r);
+                }
+            }
+        }
+        let (nx, ny) = compute_placement_origin(prim_rect, &other_rects, sw, sh, placement);
+        if cur_pos.x == nx && cur_pos.y == ny {
+            return true;
+        }
+        active.modes[target_src_idx].Anonymous.sourceMode.position = POINTL { x: nx, y: ny };
+        let rc = unsafe {
+            SetDisplayConfig(
+                Some(&active.paths),
+                Some(&active.modes),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+            )
+        };
+        if rc == 0 {
+            info!(nx, ny, "repositioned active Windows secondary display");
+            true
+        } else {
+            warn!(rc, "failed to reposition active Windows secondary display");
+            false
+        }
     }
 
     fn count_available_targets() -> usize {
@@ -609,18 +1224,16 @@ mod win_topo {
     }
 
     /// 当 `SDC_TOPOLOGY_EXTEND` 默认把刚点亮的笔记本内屏抢成 `(0,0)` 主屏时，立即把用户原先正在使用的外接屏恢复为 `(0,0)` 主屏，
-    /// 并将新点亮的笔记本屏排列到外接大屏右侧，保证外接大屏上的任务栏、桌面图标与窗口纹丝不动。
-    fn lock_original_target_as_primary(orig_key: (i32, u32, u32)) {
+    /// 并按用户设定的相对排布方位摆放新点亮的副屏，同时记录被唤醒的目标标识供无损还原。
+    fn lock_original_target_as_primary(
+        orig_key: TargetKey,
+        before_targets: &HashSet<TargetKey>,
+        placement: RelativePlacement,
+    ) {
         let Some(mut ext) = snapshot_active() else {
             return;
         };
-        let Some(orig_path) = ext.paths.iter().find(|p| {
-            (
-                p.targetInfo.adapterId.HighPart,
-                p.targetInfo.adapterId.LowPart,
-                p.targetInfo.id,
-            ) == orig_key
-        }) else {
+        let Some(orig_path) = ext.paths.iter().find(|p| target_key(p) == orig_key) else {
             return;
         };
         let orig_src_idx = unsafe { orig_path.sourceInfo.Anonymous.modeInfoIdx } as usize;
@@ -630,19 +1243,69 @@ mod win_topo {
         if orig_mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
             return;
         }
-        let orig_pos = unsafe { orig_mode.Anonymous.sourceMode.position };
         let orig_w = (unsafe { orig_mode.Anonymous.sourceMode.width } as i32).max(640);
-        if orig_pos.x == 0 && orig_pos.y == 0 {
-            return;
+        let orig_h = (unsafe { orig_mode.Anonymous.sourceMode.height } as i32).max(480);
+        let orig_pos = unsafe { orig_mode.Anonymous.sourceMode.position };
+
+        // 记录本次新唤醒的物理副屏目标（排除虚拟屏），供 restore_saved 精准摘除；仅对新唤醒副屏应用 secondary_placement
+        let woken_path = ext
+            .paths
+            .iter()
+            .find(|p| {
+                !before_targets.contains(&target_key(p))
+                    && p.targetInfo.outputTechnology
+                        != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+            })
+            .copied();
+        let woken_src_idx = woken_path.map(|p| unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize);
+        if let Some(p) = woken_path {
+            let mut guard = WOKEN_TARGET.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(target_key(&p));
+            }
+        }
+
+        // 先按原主屏的偏移量平移所有既有多屏，保持原主屏在 (0,0) 且保留既有虚拟屏/第三屏相对位置
+        if orig_pos.x != 0 || orig_pos.y != 0 {
+            for mode in &mut ext.modes {
+                if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                    unsafe {
+                        mode.Anonymous.sourceMode.position.x -= orig_pos.x;
+                        mode.Anonymous.sourceMode.position.y -= orig_pos.y;
+                    }
+                }
+            }
         }
         ext.modes[orig_src_idx].Anonymous.sourceMode.position = POINTL { x: 0, y: 0 };
-        let mut next_x = orig_w;
-        for (idx, mode) in ext.modes.iter_mut().enumerate() {
-            if idx != orig_src_idx && mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-                let w = (unsafe { mode.Anonymous.sourceMode.width } as i32).max(640);
-                mode.Anonymous.sourceMode.position = POINTL { x: next_x, y: 0 };
-                next_x += w;
+
+        let prim_rect = ScreenRect::new(0, 0, orig_w, orig_h);
+        let mut existing_others = Vec::new();
+        for (idx, mode) in ext.modes.iter().enumerate() {
+            if idx != orig_src_idx
+                && Some(idx) != woken_src_idx
+                && mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            {
+                let sm = unsafe { mode.Anonymous.sourceMode };
+                let r = ScreenRect::new(
+                    sm.position.x,
+                    sm.position.y,
+                    sm.position.x + (sm.width as i32).max(640),
+                    sm.position.y + (sm.height as i32).max(480),
+                );
+                if r.is_valid() {
+                    existing_others.push(r);
+                }
             }
+        }
+        if let Some(w_idx) = woken_src_idx
+            && let Some(mode) = ext.modes.get_mut(w_idx)
+            && mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+        {
+            let w = unsafe { mode.Anonymous.sourceMode.width }.max(640);
+            let h = unsafe { mode.Anonymous.sourceMode.height }.max(480);
+            let (nx, ny) =
+                compute_placement_origin(prim_rect, &existing_others, w, h, placement);
+            mode.Anonymous.sourceMode.position = POINTL { x: nx, y: ny };
         }
         let fix_rc = unsafe {
             SetDisplayConfig(
@@ -652,7 +1315,7 @@ mod win_topo {
             )
         };
         if fix_rc == 0 {
-            info!("preserved original external display as (0,0) primary and placed woken laptop screen on the right");
+            info!("preserved original external display as (0,0) primary and placed woken laptop screen per placement");
         } else {
             warn!(fix_rc, "failed to re-pin original external display as (0,0) primary");
         }
@@ -660,8 +1323,11 @@ mod win_topo {
 
     /// 单次原子拓扑扩展：原封不动保留用户当前外接大屏的活跃 `VidPn` 路径、`(0, 0)` 主屏坐标与刷新率时序，
     /// 直接从 `QDC_ALL_PATHS` 挑选未激活的物理副屏（优先笔记本内置 eDP 面板），查询其原生首选分辨率与时序后
-    /// 一次性放置在当前主桌面右侧并单次 `SetDisplayConfig` 提交，彻底消除主副屏互抢与二次黑屏。
-    fn try_atomic_single_pass_extend(orig_snap: &SavedTopology) -> bool {
+    /// 一次性按 `placement` 摆放到位并单次 `SetDisplayConfig` 提交，彻底消除主副屏互抢与二次黑屏。
+    fn try_atomic_single_pass_extend(
+        orig_snap: &SavedTopology,
+        placement: RelativePlacement,
+    ) -> Option<TargetKey> {
         unsafe {
             let mut n_paths = 0u32;
             let mut n_modes = 0u32;
@@ -669,7 +1335,7 @@ mod win_topo {
                 != WIN32_ERROR(0)
                 || n_paths == 0
             {
-                return false;
+                return None;
             }
             let mut all_paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n_paths as usize];
             let mut all_modes = vec![DISPLAYCONFIG_MODE_INFO::default(); n_modes as usize];
@@ -682,21 +1348,12 @@ mod win_topo {
                 None,
             ) != WIN32_ERROR(0)
             {
-                return false;
+                return None;
             }
             all_paths.truncate(n_paths as usize);
 
-            let active_targets: HashSet<(i32, u32, u32)> = orig_snap
-                .paths
-                .iter()
-                .map(|p| {
-                    (
-                        p.targetInfo.adapterId.HighPart,
-                        p.targetInfo.adapterId.LowPart,
-                        p.targetInfo.id,
-                    )
-                })
-                .collect();
+            let active_targets: HashSet<TargetKey> =
+                orig_snap.paths.iter().map(target_key).collect();
             let used_sources: HashSet<(i32, u32, u32)> = orig_snap
                 .paths
                 .iter()
@@ -709,23 +1366,49 @@ mod win_topo {
                 })
                 .collect();
 
-            let right_edge = orig_snap
+            let prim_idx = orig_snap
                 .modes
                 .iter()
-                .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
-                .map(|m| {
-                    let sm = m.Anonymous.sourceMode;
-                    sm.position.x + (sm.width as i32).max(640)
+                .enumerate()
+                .find(|(_, m)| {
+                    m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE && {
+                        let pos = m.Anonymous.sourceMode.position;
+                        pos.x == 0 && pos.y == 0
+                    }
                 })
-                .max()
-                .unwrap_or(1920);
-
-            // 在所有未激活但物理已连接的可用目标中，优先选笔记本内置屏（eDP / Internal / LVDS），排除虚拟屏，并选尚未占用的 sourceInfo.id
-            let is_internal_tech = |t| {
-                t == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
-                    || t == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
-                    || t == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+                .or_else(|| {
+                    orig_snap
+                        .modes
+                        .iter()
+                        .enumerate()
+                        .find(|(_, m)| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                })
+                .map(|(i, _)| i)?;
+            let prim_rect = {
+                let sm = orig_snap.modes[prim_idx].Anonymous.sourceMode;
+                ScreenRect::new(
+                    sm.position.x,
+                    sm.position.y,
+                    sm.position.x + (sm.width as i32).max(640),
+                    sm.position.y + (sm.height as i32).max(480),
+                )
             };
+            let other_rects: Vec<ScreenRect> = orig_snap
+                .modes
+                .iter()
+                .enumerate()
+                .filter(|(i, m)| *i != prim_idx && m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                .map(|(_, m)| {
+                    let sm = m.Anonymous.sourceMode;
+                    ScreenRect::new(
+                        sm.position.x,
+                        sm.position.y,
+                        sm.position.x + (sm.width as i32).max(640),
+                        sm.position.y + (sm.height as i32).max(480),
+                    )
+                })
+                .filter(|r| r.is_valid())
+                .collect();
 
             let candidate = all_paths
                 .iter()
@@ -733,11 +1416,7 @@ mod win_topo {
                     p.targetInfo.targetAvailable.as_bool()
                         && p.targetInfo.outputTechnology
                             != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
-                        && !active_targets.contains(&(
-                            p.targetInfo.adapterId.HighPart,
-                            p.targetInfo.adapterId.LowPart,
-                            p.targetInfo.id,
-                        ))
+                        && !active_targets.contains(&target_key(p))
                         && !used_sources.contains(&(
                             p.sourceInfo.adapterId.HighPart,
                             p.sourceInfo.adapterId.LowPart,
@@ -747,11 +1426,9 @@ mod win_topo {
                 .max_by_key(|p| u8::from(is_internal_tech(p.targetInfo.outputTechnology)))
                 .copied();
 
-            let Some(mut new_path) = candidate else {
-                return false;
-            };
+            let mut new_path = candidate?;
+            let woken_key = target_key(&new_path);
 
-            // 查询该物理副屏的原生首选分辨率与目标信号时序，避免系统先切低分再二次闪烁
             let mut pref = DISPLAYCONFIG_TARGET_PREFERRED_MODE {
                 header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                     r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
@@ -766,6 +1443,8 @@ mod win_topo {
                 && pref.height >= 480;
             let pref_w = if got_pref { pref.width } else { 1920 };
             let pref_h = if got_pref { pref.height } else { 1080 };
+            let (sx, sy) =
+                compute_placement_origin(prim_rect, &other_rects, pref_w, pref_h, placement);
 
             let mut paths = orig_snap.paths.clone();
             let mut modes = orig_snap.modes.clone();
@@ -781,7 +1460,7 @@ mod win_topo {
                 width: pref_w,
                 height: pref_h,
                 pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
-                position: POINTL { x: right_edge, y: 0 },
+                position: POINTL { x: sx, y: sy },
             };
             modes.push(src_info);
             new_path.sourceInfo.Anonymous.modeInfoIdx = src_mode_idx;
@@ -799,8 +1478,15 @@ mod win_topo {
                 new_path.targetInfo.Anonymous.modeInfoIdx = tgt_mode_idx;
             } else {
                 new_path.targetInfo.Anonymous.modeInfoIdx = u32::MAX;
+                new_path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+                    Numerator: 0,
+                    Denominator: 0,
+                };
+                new_path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
             }
-            new_path.flags |= PATH_ACTIVE;
+            new_path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+            new_path.targetInfo.scaling = DISPLAYCONFIG_SCALING_IDENTITY;
+            new_path.flags = PATH_ACTIVE;
             paths.push(new_path);
 
             let rc = SetDisplayConfig(
@@ -812,13 +1498,14 @@ mod win_topo {
                 info!(
                     width = pref_w,
                     height = pref_h,
-                    right_edge,
+                    sx,
+                    sy,
                     "woke inactive Windows secondary display in a single atomic SetDisplayConfig pass"
                 );
-                true
+                Some(woken_key)
             } else {
                 warn!(rc, "single-pass atomic SetDisplayConfig extend returned non-zero, falling back");
-                false
+                None
             }
         }
     }
@@ -829,27 +1516,30 @@ mod win_topo {
         }
         let orig_snap = snapshot_active();
         let orig_primary_key = orig_snap.as_ref().and_then(find_primary_target_key);
-        {
-            let mut guard = SAVED.lock().unwrap();
-            if guard.is_none() {
-                *guard = orig_snap.clone();
-            }
-        }
+        let before_targets: HashSet<TargetKey> = orig_snap
+            .as_ref()
+            .map(|s| s.paths.iter().map(target_key).collect())
+            .unwrap_or_default();
+        let placement = crate::placement::secondary_placement();
+
         if let Some(ref snap) = orig_snap
-            && try_atomic_single_pass_extend(snap)
+            && let Some(woken_key) = try_atomic_single_pass_extend(snap, placement)
         {
+            let mut guard = WOKEN_TARGET.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(woken_key);
+            }
             return true;
         }
         let rc = unsafe { SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY) };
         if rc == 0 {
             if let Some(key) = orig_primary_key {
-                lock_original_target_as_primary(key);
+                lock_original_target_as_primary(key, &before_targets, placement);
             }
             info!("woke inactive Windows secondary display via fallback SDC_TOPOLOGY_EXTEND");
             true
         } else {
             warn!(rc, "SetDisplayConfig(SDC_TOPOLOGY_EXTEND) failed");
-            SAVED.lock().unwrap().take();
             false
         }
     }
@@ -858,7 +1548,14 @@ mod win_topo {
         let Some(active) = snapshot_active() else {
             return false;
         };
-        if active.paths.len() >= 2 {
+        let active_physical = active
+            .paths
+            .iter()
+            .filter(|p| {
+                p.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+            })
+            .count();
+        if active_physical >= 2 {
             return false;
         }
         wake_secondary_extend()
@@ -942,25 +1639,41 @@ mod win_topo {
         }
     }
 
+    /// 精准摘除本次曾自动唤醒的物理副屏目标，而不回放旧快照——确保期间若挂载了 iPad 虚拟副屏不会被连带拔掉
     pub fn restore_saved() -> bool {
-        let Some(saved) = SAVED.lock().unwrap().take() else {
+        let Some(woken_key) = WOKEN_TARGET.lock().unwrap().take() else {
             return false;
         };
-        let rc = unsafe {
-            SetDisplayConfig(
-                Some(&saved.paths),
-                Some(&saved.modes),
-                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
-            )
-        };
-        if rc == 0 {
-            info!("restored previous Windows display topology");
-            return true;
+        if let Some(cur) = snapshot_active() {
+            let kept_raw: Vec<DISPLAYCONFIG_PATH_INFO> = cur
+                .paths
+                .iter()
+                .copied()
+                .filter(|p| target_key(p) != woken_key)
+                .collect();
+            if kept_raw.len() == cur.paths.len() {
+                // 目标本就不再活跃，无需重复提交
+                return true;
+            }
+            if !kept_raw.is_empty() {
+                let (kept_paths, kept_modes) = compact_paths_and_modes(&kept_raw, &cur.modes);
+                let rc = unsafe {
+                    SetDisplayConfig(
+                        Some(&kept_paths),
+                        Some(&kept_modes),
+                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                    )
+                };
+                if rc == 0 {
+                    info!("removed woken Windows secondary display while preserving live displays");
+                    return true;
+                }
+                warn!(
+                    rc,
+                    "targeted secondary display removal failed, falling back to SDC_TOPOLOGY_EXTERNAL"
+                );
+            }
         }
-        warn!(
-            rc,
-            "exact display topology restore failed, falling back to SDC_TOPOLOGY_EXTERNAL"
-        );
         let fallback = unsafe { SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTERNAL | SDC_APPLY) };
         fallback == 0
     }

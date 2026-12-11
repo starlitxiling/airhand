@@ -81,6 +81,7 @@ pub struct MacInjector {
     wheel: (f64, f64),
     displays: Vec<Display>,
     displays_at: Option<Instant>,
+    displays_gen: u64,
     permission_checked: Option<Instant>,
     /// 已经提示过没有权限（授权之后又收回会再提示一次）
     warned: bool,
@@ -217,12 +218,21 @@ impl MacInjector {
 
     /// 显示器内的归一化坐标 → 全局坐标（点）。
     fn global_point(&mut self, d: &DisplayInfo, x: f32, y: f32) -> CGPoint {
-        let stale = self.displays_at.is_none_or(|t| t.elapsed() > DISPLAY_CACHE);
+        let cur_gen = crate::placement::arrangement_generation();
+        let stale = self.displays_gen != cur_gen
+            || self.displays_at.is_none_or(|t| t.elapsed() > DISPLAY_CACHE);
         if stale || self.displays.len() <= d.index as usize {
             self.displays = macos::displays();
             self.displays_at = Some(Instant::now());
+            self.displays_gen = cur_gen;
         }
-        match self.displays.get(d.index as usize) {
+        // 非主屏优先按 `Display <CGDirectDisplayID>` 匹配，避免拖拽改变左右方位后因排序序号互换而点错屏幕
+        let by_id = d
+            .name
+            .strip_prefix("Display ")
+            .and_then(|s| s.parse::<u32>().ok())
+            .and_then(|id| self.displays.iter().find(|m| m.id == id));
+        match by_id.or_else(|| self.displays.get(d.index as usize)) {
             Some(m) => to_points(m, x, y),
             // 列不出显示器时按控制端给出的位置大致换算
             None => CGPoint::new(

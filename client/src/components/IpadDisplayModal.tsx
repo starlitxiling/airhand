@@ -1,11 +1,19 @@
 // iPad / 平板 Safari 扫码即连无线扩展副屏面板与独立弹窗：
 // 自动拉起内嵌局域网 HTTPS + WebSocket 副屏通道，离线生成可被 iPad 系统相机直接识别的二维码 SVG 与三步图文引导。
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, type IpadDisplayStatus, type Platform } from "../lib/api";
+import {
+  api,
+  type DisplayArrangementInfo,
+  type IpadDisplayStatus,
+  type Platform,
+  type RelativePlacement,
+} from "../lib/api";
+import { DEFAULT_PLACEMENT, encodePlacement } from "../lib/arrangement";
 import { t, useT } from "../lib/i18n";
 import { errorText } from "../lib/messages";
 import { encodeQrMatrix, qrSvgPath } from "../lib/qr";
 import type { RemoteSession } from "../lib/session";
+import { DisplayArrangementEditor } from "./DisplayArrangementEditor";
 import { IconCheck, IconClose, IconCopy, IconDualScreen, IconWarn } from "./Icons";
 
 export function QrCodeSvg({ value, size = 160 }: { value: string; size?: number }) {
@@ -44,32 +52,77 @@ export function IpadDisplayPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [arrangement, setArrangement] = useState<DisplayArrangementInfo | null>(null);
+  const [remotePlacement, setRemotePlacement] = useState<RelativePlacement>(DEFAULT_PLACEMENT);
+  const [placementBusy, setPlacementBusy] = useState(false);
 
   useEffect(() => {
     let alive = true;
-    if ((!targetCode || status?.isLocalHost) && api.standbyStatus) {
-      void api
-        .standbyStatus()
-        .then((st) => {
-          if (alive) setWarmStandby(st.ipadWarmStandby);
-        })
-        .catch(() => {});
+    if (!targetCode || status?.isLocalHost) {
+      if (api.standbyStatus) {
+        void api
+          .standbyStatus()
+          .then((st) => {
+            if (alive) setWarmStandby(st.ipadWarmStandby);
+          })
+          .catch(() => {});
+      }
+      if (api.getDisplayArrangement) {
+        void api
+          .getDisplayArrangement()
+          .then((arr) => {
+            if (alive) setArrangement(arr);
+          })
+          .catch(() => {});
+      }
     }
     return () => {
       alive = false;
     };
   }, [targetCode, status?.isLocalHost]);
 
+  const handleIpadPlacementCommit = async (next: RelativePlacement) => {
+    if (status && !status.isLocalHost && remoteSession) {
+      setRemotePlacement(next);
+      const vd = remoteSession.virtualDisplay;
+      // 始终同步排布给远端被控端（仅当本会话本身挂载了虚拟屏时才传 enabled: true，避免占用远端 ACTIVE_VD_SESSIONS 破坏热待命护栏）
+      remoteSession.configureVirtualDisplay(
+        vd?.state === "active",
+        vd?.width || 1194,
+        vd?.height || 834,
+        vd?.hiDpi ?? remoteSession.hostPlatform === "mac",
+        60,
+        undefined,
+        encodePlacement(next),
+      );
+      return;
+    }
+    if (!api.setIpadPlacement) return;
+    setPlacementBusy(true);
+    setError(null);
+    try {
+      const updated = await api.setIpadPlacement(next);
+      setArrangement(updated);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setPlacementBusy(false);
+    }
+  };
+
   const toggleWarmStandby = async (next: boolean) => {
     setWarmStandby(next);
     if (status && !status.isLocalHost && remoteSession) {
+      const vd = remoteSession.virtualDisplay;
+      // 传 enabled: vd?.state === "active" + keepWarm: next，在远端后台待命池挂载/卸载热待命虚拟屏而不占用活动会话计数
       remoteSession.configureVirtualDisplay(
-        next,
-        1194,
-        834,
-        remoteSession.hostPlatform === "mac",
+        vd?.state === "active",
+        vd?.width || 1194,
+        vd?.height || 834,
+        vd?.hiDpi ?? remoteSession.hostPlatform === "mac",
         60,
         next,
+        encodePlacement(remotePlacement),
       );
       return;
     }
@@ -130,6 +183,35 @@ export function IpadDisplayPanel({
 
   const activeEp = status?.endpoints[epIdx] ?? status?.endpoints[0] ?? null;
 
+  const isLocal = status?.isLocalHost ?? !targetCode;
+  const remotePrimary =
+    remoteSession?.displays.find((d) => d.primary) ?? remoteSession?.displays[0] ?? null;
+  const ipadEditorPrimarySize = isLocal
+    ? { width: arrangement?.primary?.width ?? 1920, height: arrangement?.primary?.height ?? 1080 }
+    : { width: remotePrimary?.width ?? 1920, height: remotePrimary?.height ?? 1080 };
+  const ipadEditorPrimaryLabel = isLocal
+    ? arrangement?.primary?.name || t("arr.primaryFallback")
+    : status?.targetName || remoteSession?.hostName || t("arr.primaryFallback");
+  const ipadEditorSecSize = isLocal
+    ? {
+        width: arrangement?.virtualDisplay?.width ?? 1194,
+        height: arrangement?.virtualDisplay?.height ?? 834,
+      }
+    : {
+        width: remoteSession?.virtualDisplay?.width || 1194,
+        height: remoteSession?.virtualDisplay?.height || 834,
+      };
+  const ipadEditorValue = isLocal
+    ? (arrangement?.ipadPlacement ?? DEFAULT_PLACEMENT)
+    : remotePlacement;
+  const ipadEditorSub = isLocal
+    ? arrangement?.virtualDisplay
+      ? t("arr.activeSub")
+      : undefined
+    : remoteSession?.virtualDisplay?.state === "active"
+      ? t("arr.activeSub")
+      : undefined;
+
   return (
     <div className="ipad-panel">
       {error && (
@@ -179,25 +261,39 @@ export function IpadDisplayPanel({
           </div>
 
           {status.supportsVirtualDisplay && extendDisplay && (
-            <div className="sm-win-wake-box">
-              <label className="sm-check">
-                <input
-                  type="checkbox"
-                  className="switch"
-                  checked={warmStandby}
-                  disabled={warmBusy || busy}
-                  onChange={(e) => void toggleWarmStandby(e.target.checked)}
-                />
-                <span>{t("ipad.warmStandby")}</span>
-              </label>
-              <div className="muted small sm-sub-hint">{t("ipad.warmStandbyHint")}</div>
-            </div>
+            <>
+              <DisplayArrangementEditor
+                title={t("arr.ipadTitle")}
+                primaryLabel={ipadEditorPrimaryLabel}
+                secondaryLabel={t("arr.ipadTile")}
+                secondarySubLabel={ipadEditorSub}
+                primarySize={ipadEditorPrimarySize}
+                secondarySize={ipadEditorSecSize}
+                value={ipadEditorValue}
+                disabled={busy || placementBusy}
+                onCommit={(next) => void handleIpadPlacementCommit(next)}
+              />
+
+              <div className="sm-win-wake-box">
+                <label className="sm-check">
+                  <input
+                    type="checkbox"
+                    className="switch"
+                    checked={warmStandby}
+                    disabled={warmBusy || busy}
+                    onChange={(e) => void toggleWarmStandby(e.target.checked)}
+                  />
+                  <span>{t("ipad.warmStandby")}</span>
+                </label>
+                <div className="muted small sm-sub-hint">{t("ipad.warmStandbyHint")}</div>
+              </div>
+            </>
           )}
 
           <div className="ipad-qr-grid">
             <div className="ipad-qr-col">
               <div className="ipad-qr-frame">
-                <QrCodeSvg value={activeEp.httpsUrl} size={156} />
+                <QrCodeSvg value={activeEp.httpsUrl} size={132} />
               </div>
               <div className="ipad-qr-caption">{t("ipad.scanCaption")}</div>
               {status.endpoints.length > 1 && (

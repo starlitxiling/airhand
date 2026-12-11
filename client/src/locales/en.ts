@@ -575,6 +575,15 @@ const en: Record<MsgKey, Msg> = {
   "ipad.copyUrl": "Copy display URL",
   "ipad.copiedUrl": "Copied URL",
   "ipad.manualTip": "Or enter directly in iPad Safari on the same LAN: {addr}",
+
+  "arr.dragHint": "Drag screen 2 around the main display; release to apply live",
+  "arr.ipadTitle": "iPad Display Position",
+  "arr.secondaryTitle": "Secondary / Built-in Display Position",
+  "arr.primaryFallback": "Main Display",
+  "arr.ipadTile": "iPad Display",
+  "arr.secondaryTile": "Built-in Screen",
+  "arr.sleepingSub": "Off · auto-wake",
+  "arr.activeSub": "Active",
 };
 
 export default en;

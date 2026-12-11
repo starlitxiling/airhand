@@ -223,6 +223,13 @@ fn load_or_create_tls(ips: &[Ipv4Addr]) -> anyhow::Result<TlsAcceptor> {
     names.sort();
     let stamp = names.join(",");
 
+    // Windows 安装版 config.toml 在受保护的 Program Files 下，非提权托盘进程无写权限；
+    // 将自签名证书持久化到 %LOCALAPPDATA%\Airhand，保证重启后 iPad Safari 无需每次重新信任证书
+    #[cfg(windows)]
+    let base_dir: PathBuf = std::env::var_os("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join("Airhand"))
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(not(windows))]
     let base_dir: PathBuf = config::path()
         .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(std::env::temp_dir);

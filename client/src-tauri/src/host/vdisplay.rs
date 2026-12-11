@@ -26,6 +26,28 @@ static WARM_SCREEN: Mutex<Option<macos::VirtualScreen>> = Mutex::new(None);
 #[cfg(windows)]
 static WARM_SCREEN: Mutex<Option<win::VirtualScreen>> = Mutex::new(None);
 
+#[cfg(windows)]
+pub(crate) fn is_mtt_vdd_target(
+    p: &windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO,
+) -> bool {
+    win::is_mtt_vdd_target(p)
+}
+
+pub fn is_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_supported()
+    }
+    #[cfg(windows)]
+    {
+        win::is_supported()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        false
+    }
+}
+
 pub fn is_warm_standby_enabled() -> bool {
     WARM_ENABLED.load(Ordering::Acquire)
 }
@@ -101,6 +123,7 @@ pub fn set_warm_standby(
             hi_dpi: ldpi,
             refresh_hz: 60,
             keep_warm: Some(true),
+            placement: None,
         };
         let mut guard = WARM_SCREEN.lock().unwrap();
         if guard.is_none() && ACTIVE_VD_SESSIONS.load(Ordering::Acquire) == 0 {
@@ -133,6 +156,7 @@ pub fn set_warm_standby(
             hi_dpi: ldpi,
             refresh_hz: 60,
             keep_warm: Some(true),
+            placement: None,
         };
         let mut guard = WARM_SCREEN.lock().unwrap();
         if guard.is_none() && ACTIVE_VD_SESSIONS.load(Ordering::Acquire) == 0 {
@@ -147,6 +171,34 @@ pub fn set_warm_standby(
     {
         let _ = (width, height, hi_dpi);
         Err("Virtual display warm standby requires macOS or Windows".into())
+    }
+}
+
+/// 实时将当前已挂载的虚拟副屏（无论由热待命池还是普通会话持有）挪动到最新排布位置（零拔插）
+pub fn reposition_active_virtual(placement: crate::placement::RelativePlacement) -> bool {
+    let clean = crate::placement::set_ipad_placement_cached(placement);
+    #[cfg(target_os = "macos")]
+    {
+        let moved = macos::reposition_any_active(clean);
+        if moved {
+            crate::placement::bump_arrangement_generation();
+            crate::standby::refresh_after_topology_change();
+        }
+        moved
+    }
+    #[cfg(windows)]
+    {
+        let moved = win::reposition_any_active(clean);
+        if moved {
+            crate::placement::bump_arrangement_generation();
+            crate::standby::refresh_after_topology_change();
+        }
+        moved
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = clean;
+        false
     }
 }
 
@@ -314,6 +366,17 @@ impl SessionVirtualDisplay {
             WARM_ENABLED.store(kw, Ordering::Release);
             let _ = crate::config::save_ipad_warm_standby(kw);
         }
+        let parsed_placement = req
+            .placement
+            .as_deref()
+            .and_then(crate::placement::RelativePlacement::parse)
+            .map(|p| {
+                let clean = crate::placement::set_ipad_placement_cached(p);
+                let encoded = clean.encode();
+                let to_save = (!clean.is_default()).then_some(encoded.as_str());
+                let _ = crate::config::save_ipad_placement(to_save);
+                clean
+            });
         if req.enabled && req.width >= 320 && req.height >= 240 {
             *LAST_WARM_MODE.lock().unwrap() = (req.width, req.height, req.hi_dpi);
         }
@@ -324,6 +387,12 @@ impl SessionVirtualDisplay {
             }
             if !req.enabled {
                 self.release_active(true);
+                if let Some(kw) = req.keep_warm {
+                    let _ = set_warm_standby(kw, req.width, req.height, req.hi_dpi);
+                }
+                if let Some(clean) = parsed_placement {
+                    let _ = reposition_active_virtual(clean);
+                }
                 return VirtualDisplayReply {
                     state: VirtualDisplayState::Off,
                     display_index: None,
@@ -384,8 +453,20 @@ impl SessionVirtualDisplay {
                     }
                 }
             }
-            // 非热待命模式：先卸下旧虚拟屏，再按新尺寸创建，确保窗口系统刷新模式列表
+            // 非热待命模式：先尝试原位复用/移位（支持横竖屏旋转和远端拖拽排布零拔插），不行再卸下重建
             self.using_warm = false;
+            if let Some(scr) = self.active.as_mut()
+                && let Some(idx) = scr.reuse_or_apply_mode(req)
+            {
+                return VirtualDisplayReply {
+                    state: VirtualDisplayState::Active,
+                    display_index: Some(idx),
+                    width: scr.width,
+                    height: scr.height,
+                    hi_dpi: scr.hi_dpi,
+                    detail: None,
+                };
+            }
             self.active = None;
             match macos::VirtualScreen::create(self.session_id, req) {
                 Ok((screen, idx)) => {
@@ -420,6 +501,12 @@ impl SessionVirtualDisplay {
             }
             if !req.enabled {
                 self.release_active(true);
+                if let Some(kw) = req.keep_warm {
+                    let _ = set_warm_standby(kw, req.width, req.height, req.hi_dpi);
+                }
+                if let Some(clean) = parsed_placement {
+                    let _ = reposition_active_virtual(clean);
+                }
                 return VirtualDisplayReply {
                     state: VirtualDisplayState::Off,
                     display_index: None,
@@ -483,6 +570,18 @@ impl SessionVirtualDisplay {
                 }
             }
             self.using_warm = false;
+            if let Some(scr) = self.active.as_mut()
+                && let Some(idx) = scr.reuse_or_apply_mode(req)
+            {
+                return VirtualDisplayReply {
+                    state: VirtualDisplayState::Active,
+                    display_index: Some(idx),
+                    width: scr.width,
+                    height: scr.height,
+                    hi_dpi: false,
+                    detail: None,
+                };
+            }
             self.active = None;
             win::wait_display_gone();
             match win::VirtualScreen::create(self.session_id, req) {
@@ -532,7 +631,7 @@ impl SessionVirtualDisplay {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::ffi::CStr;
+    use std::ffi::{CStr, c_void};
     use std::time::{Duration, Instant};
 
     use airhand_proto::tools::VirtualDisplayReq;
@@ -542,6 +641,91 @@ mod macos {
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_core_foundation::{CGPoint, CGSize};
     use objc2_foundation::{NSArray, NSString};
+
+    const AIRHAND_VENDOR_ID: u32 = 0x4148;
+    const AIRHAND_PRODUCT_ID: u32 = 0x0400;
+    const K_CG_CONFIGURE_FOR_SESSION: u32 = 1;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDisplayVendorNumber(display: u32) -> u32;
+        fn CGDisplayModelNumber(display: u32) -> u32;
+        fn CGBeginDisplayConfiguration(config: *mut *mut c_void) -> i32;
+        fn CGConfigureDisplayOrigin(config: *mut c_void, display: u32, x: i32, y: i32) -> i32;
+        fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
+        fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
+    }
+
+    pub fn is_airhand_virtual_id(display_id: u32) -> bool {
+        unsafe {
+            CGDisplayVendorNumber(display_id) == AIRHAND_VENDOR_ID
+                && CGDisplayModelNumber(display_id) == AIRHAND_PRODUCT_ID
+        }
+    }
+
+    pub fn position_virtual_display(
+        display_id: u32,
+        placement: crate::placement::RelativePlacement,
+    ) -> bool {
+        let list = crate::host::macos::displays();
+        let Some(me) = list.iter().find(|d| d.id == display_id) else {
+            return false;
+        };
+        let Some(primary) = list.iter().find(|d| d.primary).or_else(|| list.first()) else {
+            return false;
+        };
+        if primary.id == display_id {
+            return false;
+        }
+        let primary_rect = crate::standby::ScreenRect::new(
+            primary.x.round() as i32,
+            primary.y.round() as i32,
+            (primary.x + primary.points_w).round() as i32,
+            (primary.y + primary.points_h).round() as i32,
+        );
+        let others: Vec<crate::standby::ScreenRect> = list
+            .iter()
+            .filter(|d| d.id != primary.id && d.id != display_id)
+            .map(|d| {
+                crate::standby::ScreenRect::new(
+                    d.x.round() as i32,
+                    d.y.round() as i32,
+                    (d.x + d.points_w).round() as i32,
+                    (d.y + d.points_h).round() as i32,
+                )
+            })
+            .collect();
+        let my_w = (me.points_w.round() as u32).max(320);
+        let my_h = (me.points_h.round() as u32).max(240);
+        let (tx, ty) =
+            crate::placement::compute_placement_origin(primary_rect, &others, my_w, my_h, placement);
+        if (me.x.round() as i32) == tx && (me.y.round() as i32) == ty {
+            return true;
+        }
+        unsafe {
+            let mut cfg: *mut c_void = std::ptr::null_mut();
+            if CGBeginDisplayConfiguration(&mut cfg) != 0 || cfg.is_null() {
+                return false;
+            }
+            if CGConfigureDisplayOrigin(cfg, display_id, tx, ty) != 0 {
+                let _ = CGCancelDisplayConfiguration(cfg);
+                return false;
+            }
+            if CGCompleteDisplayConfiguration(cfg, K_CG_CONFIGURE_FOR_SESSION) != 0 {
+                let _ = CGCancelDisplayConfiguration(cfg);
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn reposition_any_active(placement: crate::placement::RelativePlacement) -> bool {
+        let list = crate::host::macos::displays();
+        let Some(v) = list.iter().find(|d| !d.primary && is_airhand_virtual_id(d.id)) else {
+            return false;
+        };
+        position_virtual_display(v.id, placement)
+    }
 
     pub struct VirtualScreen {
         _display: Retained<AnyObject>,
@@ -679,17 +863,29 @@ mod macos {
                 }
             })?;
 
-            // 等待 WindowServer 将新虚拟屏登记进 CGGetActiveDisplayList 并返回其对应序号
+            // 等待 WindowServer 将新虚拟屏登记进 CGGetActiveDisplayList
             let deadline = Instant::now() + Duration::from_millis(1800);
-            let mut found_idx = None;
+            let mut appeared = false;
             while Instant::now() < deadline {
                 let list = crate::host::macos::displays();
-                if let Some(pos) = list.iter().position(|d| d.id == display_id) {
-                    found_idx = u8::try_from(pos).ok();
+                if list.iter().any(|d| d.id == display_id) {
+                    appeared = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(45));
             }
+            if appeared {
+                let placement = crate::placement::ipad_placement();
+                if position_virtual_display(display_id, placement) {
+                    crate::placement::bump_arrangement_generation();
+                    crate::standby::refresh_after_topology_change();
+                }
+            }
+            // 移位到左侧/上方会改变 displays() 的从左到右排序下标，必须在定位后重新查询序号
+            let found_idx = crate::host::macos::displays()
+                .iter()
+                .position(|d| d.id == display_id)
+                .and_then(|pos| u8::try_from(pos).ok());
 
             Ok((
                 Self {
@@ -712,12 +908,17 @@ mod macos {
                 .and_then(|pos| u8::try_from(pos).ok())
         }
 
-        /// 热待命复用：分辨率相同时 0ms 直接返回序号；分辨率变化但在描述符上限内时尝试原位 `applySettings:`（零拔插）
+        /// 热待命复用：分辨率相同时应用最新摆位并 0ms 返回序号；分辨率变化但在描述符上限内时原位 `applySettings:`（零拔插）
         pub fn reuse_or_apply_mode(&mut self, req: &VirtualDisplayReq) -> Option<u8> {
             let logical_w = req.width.clamp(640, 5120) & !1;
             let logical_h = req.height.clamp(480, 3200) & !1;
             let use_hidpi = req.hi_dpi && logical_w <= 3840 && logical_h <= 2400;
+            let placement = crate::placement::ipad_placement();
             if self.width == logical_w && self.height == logical_h && self.hi_dpi == use_hidpi {
+                if position_virtual_display(self._display_id, placement) {
+                    crate::placement::bump_arrangement_generation();
+                    crate::standby::refresh_after_topology_change();
+                }
                 return self.current_display_index();
             }
             let scale = if use_hidpi { 2 } else { 1 };
@@ -783,7 +984,7 @@ mod macos {
             let deadline = Instant::now() + Duration::from_millis(320);
             while Instant::now() < deadline {
                 let list = crate::host::macos::displays();
-                if let Some(pos) = list.iter().position(|d| {
+                if list.iter().any(|d| {
                     d.id == self._display_id
                         && (d.points_w.round() as u32) == logical_w
                         && (d.points_h.round() as u32) == logical_h
@@ -791,7 +992,11 @@ mod macos {
                     self.width = logical_w;
                     self.height = logical_h;
                     self.hi_dpi = use_hidpi;
-                    return u8::try_from(pos).ok();
+                    if position_virtual_display(self._display_id, placement) {
+                        crate::placement::bump_arrangement_generation();
+                        crate::standby::refresh_after_topology_change();
+                    }
+                    return self.current_display_index();
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -802,7 +1007,7 @@ mod macos {
 
 #[cfg(windows)]
 mod win {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -811,18 +1016,24 @@ mod win {
     use std::time::{Duration, Instant};
 
     use airhand_proto::tools::VirtualDisplayReq;
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO,
+        DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
+        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_RATIONAL,
+        DISPLAYCONFIG_ROTATION_IDENTITY, DISPLAYCONFIG_SCALING_IDENTITY,
+        DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+        DISPLAYCONFIG_SOURCE_MODE, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+        GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
+        QUERY_DISPLAY_CONFIG_FLAGS, QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY,
+        SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
+    };
     use windows::Win32::Devices::Enumeration::Pnp::{
         HSWDEVICE, SW_DEVICE_CREATE_INFO, SWDeviceCapabilitiesDriverRequired,
         SWDeviceCapabilitiesRemovable, SWDeviceCapabilitiesSilentInstall, SwDeviceClose,
         SwDeviceCreate,
     };
-    use windows::Win32::Foundation::POINTL;
-    use windows::Win32::Graphics::Gdi::{
-        CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
-        DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW,
-        DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
-        EnumDisplaySettingsExW, ENUM_DISPLAY_SETTINGS_FLAGS,
-    };
+    use windows::Win32::Foundation::{LUID, POINTL, WIN32_ERROR};
     use windows::Win32::Security::Cryptography::{
         CERT_CONTEXT, CERT_OPEN_STORE_FLAGS, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED,
         CERT_QUERY_ENCODING_TYPE, CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE,
@@ -838,8 +1049,12 @@ mod win {
     use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const PATH_ACTIVE: u32 = 1;
     const VDD_REG_SUBKEY: &str = r"SOFTWARE\MikeTheTech\VirtualDisplayDriver";
     const VDD_REG_VALUE: &str = "VDDPATH";
+
+    type TargetKey = (i32, u32, u32);
+    type SourceKey = (i32, u32, u32);
 
     static DRIVER_STAGED: AtomicBool = AtomicBool::new(false);
 
@@ -1104,14 +1319,27 @@ mod win {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("can't create {}: {e}", dir.display()))?;
         let mut modes = vec![(w, h, hz)];
+        if w != h && w >= 600 && h >= 600 {
+            modes.push((h, w, hz));
+        }
         if hi_dpi && w * 2 <= 3840 && h * 2 <= 2400 {
             modes.push((w * 2, h * 2, hz));
         }
         for fallback in [
             (1920, 1344, 60),
+            (1344, 1920, 60),
             (2048, 1536, 60),
+            (1536, 2048, 60),
+            (1366, 1024, 60),
+            (1024, 1366, 60),
+            (1194, 834, 60),
+            (834, 1194, 60),
+            (1180, 820, 60),
+            (820, 1180, 60),
             (1920, 1280, 60),
+            (1280, 1920, 60),
             (1920, 1080, 60),
+            (1080, 1920, 60),
             (2560, 1440, 60),
         ] {
             if !modes.iter().any(|&(mw, mh, _)| mw == fallback.0 && mh == fallback.1) {
@@ -1167,103 +1395,325 @@ mod win {
             .map_err(|e| format!("can't write vdd_settings.xml: {e}"))
     }
 
-    #[derive(Clone, Debug)]
-    struct GdiDisplay {
-        name: String,
-        adapter: String,
-        attached: bool,
-        x: i32,
-        y: i32,
-        w: u32,
-        h: u32,
-    }
-
     fn trim_wide(buf: &[u16]) -> String {
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..end])
     }
 
-    fn enum_gdi_displays() -> Vec<GdiDisplay> {
-        let mut out = Vec::new();
-        let mut idx = 0u32;
-        loop {
-            let mut dd = DISPLAY_DEVICEW {
-                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
-                ..Default::default()
-            };
-            let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), idx, &mut dd, 0) };
-            if !ok.as_bool() {
-                break;
-            }
-            idx += 1;
-            let name = trim_wide(&dd.DeviceName);
-            let adapter = trim_wide(&dd.DeviceString);
-            let attached = (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP).0 != 0;
-            let mut x = 0;
-            let mut y = 0;
-            let mut w = 0;
-            let mut h = 0;
-            if attached {
-                let mut dm = DEVMODEW {
-                    dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                    ..Default::default()
-                };
-                let got = unsafe {
-                    EnumDisplaySettingsExW(
-                        &HSTRING::from(&name),
-                        ENUM_CURRENT_SETTINGS,
-                        &mut dm,
-                        ENUM_DISPLAY_SETTINGS_FLAGS(0),
-                    )
-                };
-                if got.as_bool() {
-                    let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
-                    x = pos.x;
-                    y = pos.y;
-                    w = dm.dmPelsWidth;
-                    h = dm.dmPelsHeight;
-                }
-            }
-            out.push(GdiDisplay {
-                name,
-                adapter,
-                attached,
-                x,
-                y,
-                w,
-                h,
-            });
-        }
-        out
+    fn target_key(p: &DISPLAYCONFIG_PATH_INFO) -> TargetKey {
+        (
+            p.targetInfo.adapterId.HighPart,
+            p.targetInfo.adapterId.LowPart,
+            p.targetInfo.id,
+        )
     }
 
-    fn attach_and_position_right(dev_name: &str, right_x: i32, target_w: u32, target_h: u32, hz: u32) {
-        let dev_h = HSTRING::from(dev_name);
-        let mut dm = DEVMODEW {
-            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-            dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION,
-            dmPelsWidth: target_w,
-            dmPelsHeight: target_h,
-            dmDisplayFrequency: hz,
+    fn source_key(p: &DISPLAYCONFIG_PATH_INFO) -> SourceKey {
+        (
+            p.sourceInfo.adapterId.HighPart,
+            p.sourceInfo.adapterId.LowPart,
+            p.sourceInfo.id,
+        )
+    }
+
+    fn query_ccd(
+        flags: QUERY_DISPLAY_CONFIG_FLAGS,
+    ) -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+        unsafe {
+            let mut n_paths = 0u32;
+            let mut n_modes = 0u32;
+            if GetDisplayConfigBufferSizes(flags, &mut n_paths, &mut n_modes) != WIN32_ERROR(0)
+                || n_paths == 0
+            {
+                return None;
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n_paths as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); n_modes as usize];
+            if QueryDisplayConfig(
+                flags,
+                &mut n_paths,
+                paths.as_mut_ptr(),
+                &mut n_modes,
+                modes.as_mut_ptr(),
+                None,
+            ) != WIN32_ERROR(0)
+            {
+                return None;
+            }
+            paths.truncate(n_paths as usize);
+            modes.truncate(n_modes as usize);
+            Some((paths, modes))
+        }
+    }
+
+    fn query_target_names(adapter_id: LUID, target_id: u32) -> (String, String) {
+        let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: adapter_id,
+                id: target_id,
+            },
             ..Default::default()
         };
-        unsafe {
-            dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: right_x, y: 0 };
-            // 优先使用纯内存动态模式（CDS_TYPE(0)，不传 CDS_UPDATEREGISTRY），避免把临时虚拟副屏写进持久化开机显示配置表
-            let dyn_rc = ChangeDisplaySettingsExW(&dev_h, Some(&dm), None, CDS_TYPE(0), None);
-            if dyn_rc != DISP_CHANGE_SUCCESSFUL {
-                let r = ChangeDisplaySettingsExW(
-                    &dev_h,
-                    Some(&dm),
-                    None,
-                    CDS_UPDATEREGISTRY | CDS_NORESET,
-                    None,
-                );
-                if r == DISP_CHANGE_SUCCESSFUL {
-                    let _ = ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None);
+        if unsafe { DisplayConfigGetDeviceInfo(&mut info.header) } == 0 {
+            (
+                trim_wide(&info.monitorFriendlyDeviceName),
+                trim_wide(&info.monitorDevicePath),
+            )
+        } else {
+            (String::new(), String::new())
+        }
+    }
+
+    fn query_source_gdi_name(adapter_id: LUID, source_id: u32) -> Option<String> {
+        let mut info = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: adapter_id,
+                id: source_id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut info.header) } != 0 {
+            return None;
+        }
+        let raw = trim_wide(&info.viewGdiDeviceName);
+        let trimmed = raw.trim_start_matches(r"\\.\").to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    /// 严格识别 Airhand 管理的 MttVDD 虚拟屏目标（排除 GameViewer / 其它第三方常驻虚拟显卡）
+    pub(super) fn is_mtt_vdd_target(p: &DISPLAYCONFIG_PATH_INFO) -> bool {
+        if p.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL {
+            return false;
+        }
+        let (friendly, path) = query_target_names(p.targetInfo.adapterId, p.targetInfo.id);
+        let path_up = path.to_ascii_uppercase();
+        if path_up.contains("MTT1337") || path_up.contains("MTTVDD") || path_up.contains("AIRHAND") {
+            return true;
+        }
+        let friendly_low = friendly.to_ascii_lowercase();
+        if friendly_low.contains("gameviewer")
+            || friendly_low.contains("parsec")
+            || friendly_low.contains("sunshine")
+        {
+            return false;
+        }
+        friendly_low.contains("virtual display")
+            || friendly_low.contains("mttvdd")
+            || friendly_low.contains("idd")
+    }
+
+    fn compact_paths_and_modes(
+        paths: &[DISPLAYCONFIG_PATH_INFO],
+        modes: &[DISPLAYCONFIG_MODE_INFO],
+    ) -> (Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>) {
+        let mut out_paths = Vec::with_capacity(paths.len());
+        let mut out_modes = Vec::new();
+        let mut remap: HashMap<u32, u32> = HashMap::new();
+        let mut map_idx = |old_idx: u32| -> u32 {
+            if old_idx == u32::MAX {
+                return u32::MAX;
+            }
+            if let Some(&mapped) = remap.get(&old_idx) {
+                return mapped;
+            }
+            if let Some(m) = modes.get(old_idx as usize) {
+                let new_idx = out_modes.len() as u32;
+                out_modes.push(*m);
+                remap.insert(old_idx, new_idx);
+                new_idx
+            } else {
+                u32::MAX
+            }
+        };
+        for &p in paths {
+            let mut np = p;
+            let s_old = unsafe { p.sourceInfo.Anonymous.modeInfoIdx };
+            let t_old = unsafe { p.targetInfo.Anonymous.modeInfoIdx };
+            np.sourceInfo.Anonymous.modeInfoIdx = map_idx(s_old);
+            np.targetInfo.Anonymous.modeInfoIdx = map_idx(t_old);
+            out_paths.push(np);
+        }
+        (out_paths, out_modes)
+    }
+
+    /// 使用 WDDM CCD `SetDisplayConfig`（纯内存生效，绝不传 `SDC_SAVE_TO_DATABASE`）将 `vdd_key` 强制拆为独立桌面源
+    /// 并按 `placement` 精准摆放到 `(0, 0)` 主大屏指定边与对齐点，彻底根治单外接屏下的“复制屏幕”与开机记忆污染。
+    fn extend_and_position_vdd_ccd(
+        vdd_key: TargetKey,
+        target_w: u32,
+        target_h: u32,
+        placement: crate::placement::RelativePlacement,
+    ) -> Option<String> {
+        let (active_paths, active_modes) = query_ccd(QDC_ONLY_ACTIVE_PATHS)?;
+        let (all_paths, _) = query_ccd(QDC_ALL_PATHS)?;
+
+        // 先剔除 vdd_key 再统计 used_sources，避免 MttVDD 单源 (source_id = 0) 被误判占用
+        let raw_kept: Vec<DISPLAYCONFIG_PATH_INFO> = active_paths
+            .iter()
+            .copied()
+            .filter(|p| target_key(p) != vdd_key)
+            .collect();
+        if raw_kept.is_empty() {
+            return None;
+        }
+        let (mut kept_paths, mut kept_modes) = compact_paths_and_modes(&raw_kept, &active_modes);
+        let used_sources: HashSet<SourceKey> = kept_paths.iter().map(source_key).collect();
+
+        // 定位 (0, 0) 主屏；若无 (0, 0) 则把第一个物理源归一化为 (0, 0)
+        let primary_src_idx = kept_modes
+            .iter()
+            .enumerate()
+            .find(|(_, m)| {
+                m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE && {
+                    let pos = unsafe { m.Anonymous.sourceMode.position };
+                    pos.x == 0 && pos.y == 0
+                }
+            })
+            .or_else(|| {
+                kept_modes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+            })
+            .map(|(i, _)| i)?;
+
+        let shift = unsafe { kept_modes[primary_src_idx].Anonymous.sourceMode.position };
+        if shift.x != 0 || shift.y != 0 {
+            for m in &mut kept_modes {
+                if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                    unsafe {
+                        m.Anonymous.sourceMode.position.x -= shift.x;
+                        m.Anonymous.sourceMode.position.y -= shift.y;
+                    }
                 }
             }
         }
+
+        let primary_rect = unsafe {
+            let sm = kept_modes[primary_src_idx].Anonymous.sourceMode;
+            crate::standby::ScreenRect::new(
+                sm.position.x,
+                sm.position.y,
+                sm.position.x + (sm.width as i32).max(640),
+                sm.position.y + (sm.height as i32).max(480),
+            )
+        };
+        let mut other_rects = Vec::new();
+        for (i, m) in kept_modes.iter().enumerate() {
+            if i != primary_src_idx && m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                let sm = unsafe { m.Anonymous.sourceMode };
+                let r = crate::standby::ScreenRect::new(
+                    sm.position.x,
+                    sm.position.y,
+                    sm.position.x + (sm.width as i32).max(640),
+                    sm.position.y + (sm.height as i32).max(480),
+                );
+                if r.is_valid() {
+                    other_rects.push(r);
+                }
+            }
+        }
+
+        let (vx, vy) = crate::placement::compute_placement_origin(
+            primary_rect,
+            &other_rects,
+            target_w,
+            target_h,
+            placement,
+        );
+
+        let mut vdd_path = all_paths
+            .iter()
+            .copied()
+            .find(|p| {
+                target_key(p) == vdd_key
+                    && p.targetInfo.targetAvailable.as_bool()
+                    && !used_sources.contains(&source_key(p))
+            })?;
+
+        let src_mode_idx = kept_modes.len() as u32;
+        let mut src_info = DISPLAYCONFIG_MODE_INFO {
+            infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+            id: vdd_path.sourceInfo.id,
+            adapterId: vdd_path.sourceInfo.adapterId,
+            ..Default::default()
+        };
+        src_info.Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE {
+            width: target_w,
+            height: target_h,
+            pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
+            position: POINTL { x: vx, y: vy },
+        };
+        kept_modes.push(src_info);
+
+        vdd_path.sourceInfo.Anonymous.modeInfoIdx = src_mode_idx;
+        vdd_path.targetInfo.Anonymous.modeInfoIdx = u32::MAX;
+        vdd_path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+            Numerator: 0,
+            Denominator: 0,
+        };
+        vdd_path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+        vdd_path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+        vdd_path.targetInfo.scaling = DISPLAYCONFIG_SCALING_IDENTITY;
+        vdd_path.flags = PATH_ACTIVE;
+        kept_paths.push(vdd_path);
+
+        let rc = unsafe {
+            SetDisplayConfig(
+                Some(&kept_paths),
+                Some(&kept_modes),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+            )
+        };
+        if rc != 0 {
+            tracing::warn!(rc, target_w, target_h, vx, vy, "CCD SetDisplayConfig for MttVDD failed");
+            return None;
+        }
+        query_source_gdi_name(vdd_path.sourceInfo.adapterId, vdd_path.sourceInfo.id)
+    }
+
+    pub fn reposition_any_active(placement: crate::placement::RelativePlacement) -> bool {
+        let Some((active_paths, active_modes)) = query_ccd(QDC_ONLY_ACTIVE_PATHS) else {
+            return false;
+        };
+        let Some(vdd_path) = active_paths.iter().find(|p| is_mtt_vdd_target(p)) else {
+            return false;
+        };
+        let src_idx = unsafe { vdd_path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        let (cur_w, cur_h) = active_modes
+            .get(src_idx)
+            .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+            .map(|m| unsafe { (m.Anonymous.sourceMode.width, m.Anonymous.sourceMode.height) })
+            .unwrap_or((1920, 1344));
+        extend_and_position_vdd_ccd(target_key(vdd_path), cur_w, cur_h, placement).is_some()
+    }
+
+    fn match_dxgi_vdd<'a>(
+        dxgi: &'a [airhand_proto::session::DisplayInfo],
+        gdi_source_name: Option<&str>,
+    ) -> Option<(u8, &'a airhand_proto::session::DisplayInfo)> {
+        if let Some(src) = gdi_source_name
+            && let Some((idx, d)) = dxgi.iter().enumerate().find(|(_, d)| {
+                d.name.eq_ignore_ascii_case(src) && !d.primary && (d.x != 0 || d.y != 0)
+            })
+        {
+            return u8::try_from(idx).ok().map(|i| (i, d));
+        }
+        // 回退：从活动 CCD 路径查 MttVDD 的 GDI 源名
+        if let Some((active_paths, _)) = query_ccd(QDC_ONLY_ACTIVE_PATHS)
+            && let Some(p) = active_paths.iter().find(|p| is_mtt_vdd_target(p))
+            && let Some(src) = query_source_gdi_name(p.sourceInfo.adapterId, p.sourceInfo.id)
+            && let Some((idx, d)) = dxgi.iter().enumerate().find(|(_, d)| {
+                d.name.eq_ignore_ascii_case(&src) && !d.primary && (d.x != 0 || d.y != 0)
+            })
+        {
+            return u8::try_from(idx).ok().map(|i| (i, d));
+        }
+        None
     }
 
     type SwWaitState = (Mutex<Option<i32>>, Condvar);
@@ -1288,7 +1738,8 @@ mod win {
     pub struct VirtualScreen {
         hsw: HSWDEVICE,
         prev_vdd_path: Option<String>,
-        pub gdi_name: Option<String>,
+        pub gdi_source_name: Option<String>,
+        pub target_key: Option<TargetKey>,
         pub width: u32,
         pub height: u32,
     }
@@ -1323,19 +1774,10 @@ mod win {
             let prev_vdd_path = read_vdd_reg_path().filter(|p| p != &rt_str);
             write_vdd_reg_path(&rt_str)?;
 
-            let before_gdi = enum_gdi_displays();
-            let before_attached: HashSet<String> = before_gdi
-                .iter()
-                .filter(|d| d.attached)
-                .map(|d| d.name.clone())
-                .collect();
-            let right_edge = before_gdi
-                .iter()
-                .filter(|d| d.attached && d.w > 0)
-                .map(|d| d.x + d.w as i32)
-                .max()
-                .unwrap_or(1920);
-            let before_dxgi_len = crate::host::capture::displays().len();
+            // 在拉起 SwDevice 前记录 QDC_ALL_PATHS 中的全部已有目标（含第三方闲置虚拟网卡），杜绝误激活 GameViewer 等旧虚拟屏
+            let before_all_targets: HashSet<TargetKey> = query_ccd(QDC_ALL_PATHS)
+                .map(|(paths, _)| paths.iter().map(target_key).collect())
+                .unwrap_or_default();
 
             // 双空终止多字符串（REG_MULTI_SZ 格式）："MttVDD\0Root\MttVDD\0\0"
             let hw_ids: Vec<u16> = "MttVDD\0Root\\MttVDD\0\0".encode_utf16().collect();
@@ -1375,7 +1817,6 @@ mod win {
                 ) {
                     Ok(h) => h,
                     Err(e) => {
-                        // SwDeviceCreate 同步失败时回调不会触发，回收刚才转交的 Arc 引用
                         let _ = Arc::from_raw(cb_ctx.cast::<SwWaitState>());
                         if let Some(prev) = prev_vdd_path {
                             let _ = write_vdd_reg_path(&prev);
@@ -1385,7 +1826,6 @@ mod win {
                 }
             };
 
-            // 等待 PnP 完成软件设备节点枚举与驱动绑定
             let (lock, cvar) = &*wait_state;
             let mut guard = lock.lock().unwrap();
             let deadline = Instant::now() + Duration::from_secs(6);
@@ -1409,54 +1849,70 @@ mod win {
                 if let Some(prev) = prev_vdd_path {
                     let _ = write_vdd_reg_path(&prev);
                 }
-                return Err(format!("Windows PnP failed to start virtual display (HRESULT 0x{hr:08x})"));
+                return Err(format!(
+                    "Windows PnP failed to start virtual display (HRESULT 0x{hr:08x})"
+                ));
             }
 
             let mut screen = Self {
                 hsw,
                 prev_vdd_path,
-                gdi_name: None,
+                gdi_source_name: None,
+                target_key: None,
                 width: target_w,
                 height: target_h,
             };
 
-            // 等待新虚拟显示器出现在 GDI 与 DXGI 桌面输出列表，并固定在现有主桌面右侧（绝不抢占 (0, 0) 主屏）
-            let poll_deadline = Instant::now() + Duration::from_millis(4500);
-            let mut positioned = false;
+            // 轮询 QDC_ALL_PATHS 定位新出现的 MttVDD 目标，通过 CCD 拆掉任何默认复制组并精确挂到用户排布位置；
+            // 若 Windows 异步热插拔策略短暂重设回复制模式，每 ~450ms 自动重试直到 DXGI 确认为独立非 (0,0) 扩展屏
+            let placement = crate::placement::ipad_placement();
+            let poll_deadline = Instant::now() + Duration::from_millis(5500);
+            let mut last_ccd_try: Option<Instant> = None;
             let mut found_idx = None;
             let mut actual_w = target_w;
             let mut actual_h = target_h;
 
             while Instant::now() < poll_deadline {
-                let cur_gdi = enum_gdi_displays();
-                if let Some(vdd_dev) = cur_gdi.iter().find(|d| {
-                    !before_attached.contains(&d.name)
-                        && (d.adapter.contains("Virtual Display")
-                            || d.adapter.contains("MttVDD")
-                            || d.adapter.contains("IddSample"))
-                }) {
-                    screen.gdi_name = Some(vdd_dev.name.clone());
-                    if (!vdd_dev.attached
-                        || vdd_dev.w != target_w
-                        || vdd_dev.h != target_h
-                        || (vdd_dev.x == 0 && vdd_dev.y == 0 && !before_attached.is_empty()))
-                        && !positioned
+                if screen.target_key.is_none()
+                    && let Some((all_paths, _)) = query_ccd(QDC_ALL_PATHS)
+                    && let Some(p) = all_paths
+                        .iter()
+                        .find(|p| {
+                            p.targetInfo.targetAvailable.as_bool()
+                                && !before_all_targets.contains(&target_key(p))
+                                && is_mtt_vdd_target(p)
+                        })
+                        .or_else(|| {
+                            all_paths.iter().find(|p| {
+                                p.targetInfo.targetAvailable.as_bool() && is_mtt_vdd_target(p)
+                            })
+                        })
+                {
+                    screen.target_key = Some(target_key(p));
+                }
+
+                let need_ccd = last_ccd_try
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(450));
+                if let Some(vdd_key) = screen.target_key
+                    && need_ccd
+                {
+                    last_ccd_try = Some(Instant::now());
+                    if let Some(gdi_src) =
+                        extend_and_position_vdd_ccd(vdd_key, target_w, target_h, placement)
                     {
-                        attach_and_position_right(&vdd_dev.name, right_edge, target_w, target_h, hz);
-                        positioned = true;
+                        screen.gdi_source_name = Some(gdi_src);
+                        crate::placement::bump_arrangement_generation();
+                        crate::standby::refresh_after_topology_change();
                         std::thread::sleep(Duration::from_millis(160));
                     }
                 }
 
-                let dxgi = crate::host::capture::displays();
-                if dxgi.len() > before_dxgi_len {
-                    // 优先选非主屏且位于右侧的新扩展显示器
-                    if let Some((idx, d)) = dxgi
-                        .iter()
-                        .enumerate()
-                        .rfind(|(_, d)| !d.primary || dxgi.len() == 1)
+                if screen.gdi_source_name.is_some() {
+                    let dxgi = crate::host::capture::displays();
+                    if let Some((idx, d)) =
+                        match_dxgi_vdd(&dxgi, screen.gdi_source_name.as_deref())
                     {
-                        found_idx = u8::try_from(idx).ok();
+                        found_idx = Some(idx);
                         actual_w = d.width;
                         actual_h = d.height;
                         break;
@@ -1465,60 +1921,46 @@ mod win {
                 std::thread::sleep(Duration::from_millis(110));
             }
 
+            let Some(idx) = found_idx else {
+                return Err(
+                    "Windows virtual display did not appear as an independent extended monitor"
+                        .into(),
+                );
+            };
             screen.width = actual_w;
             screen.height = actual_h;
-            Ok((screen, found_idx))
+            Ok((screen, Some(idx)))
         }
 
         pub fn current_display_index(&self) -> Option<u8> {
             let dxgi = crate::host::capture::displays();
-            dxgi.iter()
-                .enumerate()
-                .rfind(|(_, d)| {
-                    (!d.primary || dxgi.len() == 1)
-                        && d.width == self.width
-                        && d.height == self.height
-                })
-                .or_else(|| dxgi.iter().enumerate().rfind(|(_, d)| !d.primary))
-                .and_then(|(idx, _)| u8::try_from(idx).ok())
+            match_dxgi_vdd(&dxgi, self.gdi_source_name.as_deref()).map(|(idx, _)| idx)
         }
 
         pub fn reuse_or_apply_mode(&mut self, req: &VirtualDisplayReq) -> Option<u8> {
-            let (target_w, target_h, hz) = compute_target_mode(req);
-            if self.width == target_w && self.height == target_h {
-                return self.current_display_index();
-            }
-            let dev_name = self.gdi_name.clone().or_else(|| {
-                enum_gdi_displays()
-                    .into_iter()
-                    .find(|d| {
-                        d.attached
-                            && (d.adapter.contains("Virtual Display")
-                                || d.adapter.contains("MttVDD")
-                                || d.adapter.contains("IddSample"))
-                    })
-                    .map(|d| d.name)
+            let (target_w, target_h, _hz) = compute_target_mode(req);
+            let placement = crate::placement::ipad_placement();
+            let vdd_key = self.target_key.or_else(|| {
+                query_ccd(QDC_ONLY_ACTIVE_PATHS).and_then(|(paths, _)| {
+                    paths.iter().find(|p| is_mtt_vdd_target(p)).map(target_key)
+                })
             })?;
-            let dev_h = HSTRING::from(&dev_name);
-            let dm = DEVMODEW {
-                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                dmFields: DM_PELSWIDTH | DM_PELSHEIGHT,
-                dmPelsWidth: target_w,
-                dmPelsHeight: target_h,
-                dmDisplayFrequency: hz,
-                ..Default::default()
-            };
-            let rc = unsafe {
-                ChangeDisplaySettingsExW(&dev_h, Some(&dm), None, CDS_TYPE(0), None)
-            };
-            if rc != DISP_CHANGE_SUCCESSFUL {
+            let gdi_src = extend_and_position_vdd_ccd(vdd_key, target_w, target_h, placement)?;
+            self.target_key = Some(vdd_key);
+            self.gdi_source_name = Some(gdi_src.clone());
+            crate::placement::bump_arrangement_generation();
+            crate::standby::refresh_after_topology_change();
+            std::thread::sleep(Duration::from_millis(120));
+            // 核对 DXGI 实际生效宽高是否与请求模式一致（SDC_ALLOW_CHANGES 下缺失的自定义比例会静默回退旧模式，
+            // 此时返回 None 触发重新生成 vdd_settings.xml 并重建一次即可 100% 匹配 iPad 比例）
+            let dxgi = crate::host::capture::displays();
+            let (idx, d) = match_dxgi_vdd(&dxgi, Some(&gdi_src))?;
+            if d.width != target_w || d.height != target_h {
                 return None;
             }
-            self.width = target_w;
-            self.height = target_h;
-            self.gdi_name = Some(dev_name);
-            std::thread::sleep(Duration::from_millis(120));
-            self.current_display_index()
+            self.width = d.width;
+            self.height = d.height;
+            Some(idx)
         }
     }
 }

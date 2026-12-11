@@ -2393,6 +2393,7 @@ export class RemoteSession implements GamepadTarget {
     hiDpi = true,
     refreshHz = 60,
     keepWarm?: boolean,
+    placement?: string,
   ) {
     if (this.sid === null || (enabled && this.viewOnly)) return;
     this.command({
@@ -2404,6 +2405,7 @@ export class RemoteSession implements GamepadTarget {
       hiDpi,
       refreshHz,
       ...(keepWarm !== undefined ? { keepWarm } : {}),
+      ...(placement ? { placement } : {}),
     });
   }
 
@@ -2502,7 +2504,8 @@ export class RemoteSession implements GamepadTarget {
     }
     if (wokeSecondary) {
       void api.restoreSecondaryDisplay?.();
-    } else if (wasBorrowing) {
+    }
+    if (wasBorrowing || wokeSecondary) {
       void api.setSecondaryBorrowActive?.(false);
     }
   }

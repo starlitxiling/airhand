@@ -1093,7 +1093,9 @@ impl Platform for Desktop {
                 }
             }
             Request::VirtualDisplay(req) => {
-                if self.is_read_only() && req.enabled {
+                if self.is_read_only()
+                    && (req.enabled || req.keep_warm.is_some() || req.placement.is_some())
+                {
                     self.out.send(&HostMsg::VirtualDisplay(VirtualDisplayReply {
                         state: VirtualDisplayState::Failed,
                         display_index: None,

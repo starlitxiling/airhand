@@ -591,4 +591,14 @@ export default {
   "ipad.copyUrl": "复制副屏链接",
   "ipad.copiedUrl": "已复制链接",
   "ipad.manualTip": "也可在同一局域网的 iPad Safari 地址栏直接输入：{addr}",
+
+  // 可拖拽多屏排布画布
+  "arr.dragHint": "拖动屏幕 2 环绕主屏调整方位，松手即时生效",
+  "arr.ipadTitle": "iPad 副屏相对位置",
+  "arr.secondaryTitle": "物理副屏 / 笔记本内屏相对位置",
+  "arr.primaryFallback": "主大屏",
+  "arr.ipadTile": "iPad 副屏",
+  "arr.secondaryTile": "笔记本内屏",
+  "arr.sleepingSub": "休眠 · 启动点亮",
+  "arr.activeSub": "已连接",
 } satisfies Record<string, Msg>;

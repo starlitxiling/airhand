@@ -8,12 +8,14 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   Backend,
+  DisplayArrangementInfo,
   IpadDisplayStatus,
   KvmEdge,
   KvmEdgePoll,
   NativeKeyEvent,
   Platform,
   PopoutFrames,
+  RelativePlacement,
   SavedDevice,
   SecondaryDisplayPrep,
   StandbyStatus,
@@ -179,6 +181,18 @@ class DesktopConsole extends ConsoleLink implements Backend {
       width: width ?? null,
       height: height ?? null,
     });
+  }
+
+  getDisplayArrangement() {
+    return invoke<DisplayArrangementInfo>("get_display_arrangement");
+  }
+
+  setSecondaryPlacement(placement: RelativePlacement) {
+    return invoke<DisplayArrangementInfo>("set_secondary_placement", { placement });
+  }
+
+  setIpadPlacement(placement: RelativePlacement) {
+    return invoke<DisplayArrangementInfo>("set_ipad_placement", { placement });
   }
 }
 

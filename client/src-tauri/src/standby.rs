@@ -116,6 +116,8 @@ static SECONDARY_STANDBY: AtomicBool = AtomicBool::new(false);
 static BORROW_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SECONDARY_CURTAINED: AtomicBool = AtomicBool::new(false);
 static CACHED_IPAD_WARM: AtomicBool = AtomicBool::new(false);
+static SERVICE_MODE_TRAY: AtomicBool = AtomicBool::new(false);
+static IS_AGENT_PROCESS: AtomicBool = AtomicBool::new(false);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static GUARD_NOTIFY: LazyLock<(Mutex<u64>, Condvar)> =
     LazyLock::new(|| (Mutex::new(0), Condvar::new()));
@@ -126,6 +128,16 @@ static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 
 pub fn is_secondary_standby_enabled() -> bool {
     SECONDARY_STANDBY.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+pub fn is_borrow_active() -> bool {
+    BORROW_ACTIVE.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+pub fn is_service_mode_tray() -> bool {
+    SERVICE_MODE_TRAY.load(Ordering::Acquire)
 }
 
 pub fn set_cached_ipad_warm_standby(enabled: bool) {
@@ -169,6 +181,7 @@ pub fn init_from_config(app: &AppHandle, service_mode: bool) {
     ensure_guardrail_thread();
 
     let cfg = crate::config::settings();
+    SERVICE_MODE_TRAY.store(service_mode, Ordering::Release);
     CACHED_IPAD_WARM.store(cfg.ipad_warm_standby, Ordering::Release);
 
     if cfg.secondary_standby {
@@ -181,13 +194,46 @@ pub fn init_from_config(app: &AppHandle, service_mode: bool) {
     }
 }
 
-/// Windows 系统服务 `--agent` 进程启动时调用：按配置预挂载热待命虚拟显示器并启动虚拟屏鼠标护栏。
+/// Windows 系统服务 `--agent` 进程启动时调用：按配置初始化排布缓存、同步物理待命标记（防双护栏互弹），
+/// 预挂载热待命虚拟显示器并启动虚拟屏鼠标护栏。
 #[cfg(windows)]
 pub fn init_agent_warm_standby() {
+    IS_AGENT_PROCESS.store(true, Ordering::Release);
+    crate::placement::init_from_config();
+    let cfg = crate::config::settings();
+    SECONDARY_STANDBY.store(cfg.secondary_standby, Ordering::Release);
     ensure_guardrail_thread();
-    if crate::config::settings().ipad_warm_standby {
+    if cfg.ipad_warm_standby {
         crate::host::vdisplay::init_from_config();
     }
+}
+
+/// Windows 系统服务 `--agent` 接收来自托盘的物理副屏待命/借屏状态同步（仅用于排除受保护物理屏，不在此进程画黑幕）
+#[cfg(windows)]
+pub fn sync_agent_secondary_state(secondary_standby: Option<bool>, borrow_active: Option<bool>) {
+    if let Some(s) = secondary_standby {
+        SECONDARY_STANDBY.store(s, Ordering::Release);
+    }
+    if let Some(b) = borrow_active {
+        BORROW_ACTIVE.store(b, Ordering::Release);
+    }
+    notify_guardrail_changed();
+}
+
+/// 拓扑或屏幕排布坐标变更后立即刷新黑幕位置与鼠标边缘护栏（macOS 追加 120ms 延迟以等 NSScreen 更新完成）
+pub fn refresh_after_topology_change() {
+    if !IS_AGENT_PROCESS.load(Ordering::Acquire) && SECONDARY_STANDBY.load(Ordering::Acquire) {
+        apply_physical_standby_state();
+        #[cfg(target_os = "macos")]
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(120));
+            if !SHUTTING_DOWN.load(Ordering::Acquire) && SECONDARY_STANDBY.load(Ordering::Acquire) {
+                apply_physical_standby_state();
+                notify_guardrail_changed();
+            }
+        });
+    }
+    notify_guardrail_changed();
 }
 
 pub fn notify_guardrail_changed() {
@@ -242,6 +288,10 @@ fn want_physical_curtain() -> bool {
 }
 
 fn apply_physical_standby_state() {
+    if IS_AGENT_PROCESS.load(Ordering::Acquire) {
+        // Windows 系统服务 `--agent` 绝不在 SYSTEM 会话中绘制物理黑幕或运行 WMI 调光脚本（由托盘独占物理副屏 UI）
+        return;
+    }
     let want = want_physical_curtain();
     #[cfg(target_os = "macos")]
     mac_impl::apply(want);
@@ -255,8 +305,14 @@ fn apply_physical_standby_state() {
 }
 
 fn should_guard_any() -> bool {
-    !SHUTTING_DOWN.load(Ordering::Acquire)
-        && (want_physical_curtain() || crate::host::vdisplay::is_warm_standby_idle())
+    if SHUTTING_DOWN.load(Ordering::Acquire) {
+        return false;
+    }
+    if IS_AGENT_PROCESS.load(Ordering::Acquire) {
+        crate::host::vdisplay::is_warm_standby_idle()
+    } else {
+        want_physical_curtain() || crate::host::vdisplay::is_warm_standby_idle()
+    }
 }
 
 fn ensure_guardrail_thread() {
@@ -284,7 +340,8 @@ fn guardrail_loop() {
             continue;
         }
 
-        let guard_phys = want_physical_curtain();
+        let is_agent = IS_AGENT_PROCESS.load(Ordering::Acquire);
+        let guard_phys = !is_agent && want_physical_curtain();
         let guard_warm = crate::host::vdisplay::is_warm_standby_idle();
 
         #[cfg(target_os = "macos")]
@@ -722,9 +779,14 @@ mod win_impl {
             let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
             let is_primary =
                 (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE).0 != 0 || (pos.x == 0 && pos.y == 0);
-            let is_virtual = adapter.contains("Virtual Display")
-                || adapter.contains("MttVDD")
-                || adapter.contains("IddSample");
+            let adapter_low = adapter.to_ascii_lowercase();
+            let is_third_party_vdd = adapter_low.contains("gameviewer")
+                || adapter_low.contains("parsec")
+                || adapter_low.contains("sunshine");
+            let is_virtual = !is_third_party_vdd
+                && (adapter_low.contains("virtual display")
+                    || adapter_low.contains("mttvdd")
+                    || adapter_low.contains("iddsample"));
             let rect = ScreenRect::new(
                 pos.x,
                 pos.y,
@@ -1052,17 +1114,28 @@ mod win_impl {
             if mons.len() < 2 {
                 return;
             }
+            let tray_knows_warm = super::SERVICE_MODE_TRAY.load(Ordering::Acquire)
+                && super::CACHED_IPAD_WARM.load(Ordering::Acquire);
+            let agent_knows_phys_standby = super::IS_AGENT_PROCESS.load(Ordering::Acquire)
+                && super::want_physical_curtain();
             let mut allowed = Vec::with_capacity(mons.len());
             let mut guarded = Vec::new();
             for m in &mons {
                 if m.is_virtual {
                     if guard_warm {
                         guarded.push(m.rect);
-                    } else {
+                    } else if !tray_knows_warm {
                         allowed.push(m.rect);
                     }
-                } else if !m.is_primary && guard_phys {
-                    guarded.push(m.rect);
+                    // 注意：Windows 安装版托盘进程在 `ipad_warm_standby` 开启时绝不把虚拟屏当作 allowed 拉回目标，
+                    // 防止与 `--agent` 进程里的虚拟屏护栏在三屏共边接缝处形成 50Hz 无限互弹死循环
+                } else if !m.is_primary {
+                    if guard_phys {
+                        guarded.push(m.rect);
+                    } else if !agent_knows_phys_standby {
+                        allowed.push(m.rect);
+                    }
+                    // 同理：`--agent` 绝不拦物理屏，但在物理副屏息屏待命期间不把它纳入 allowed 拉回目标
                 } else {
                     allowed.push(m.rect);
                 }

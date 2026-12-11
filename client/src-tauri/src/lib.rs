@@ -33,6 +33,7 @@ mod keygrab_win;
 #[cfg(target_os = "macos")]
 mod login_item;
 pub mod mcp;
+mod placement;
 mod pointer;
 mod popout;
 mod single_instance;
@@ -346,6 +347,23 @@ fn on_console_destroyed(app: &AppHandle) {
     // 弹出窗口里的画面是控制台画的，控制台没了它们也就没用了
     popout::close_all(app);
     display_topo::on_console_closed();
+    #[cfg(windows)]
+    {
+        let st = app.state::<AppState>();
+        if st.service_mode
+            && let Some(Hosting::Service(link)) = &st.services.lock().unwrap().host
+        {
+            link.send(winsvc::ipc::ToAgent::SetDisplayStandby {
+                secondary_standby: None,
+                borrow_active: Some(false),
+                ipad_warm_standby: None,
+                secondary_placement: None,
+                ipad_placement: None,
+                width: 0,
+                height: 0,
+            });
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         // 全屏中被关掉时菜单栏和程序坞还藏着
@@ -710,7 +728,10 @@ async fn set_secondary_standby(
     {
         link.send(winsvc::ipc::ToAgent::SetDisplayStandby {
             secondary_standby: Some(enabled),
+            borrow_active: None,
             ipad_warm_standby: None,
+            secondary_placement: None,
+            ipad_placement: None,
             width: 0,
             height: 0,
         });
@@ -731,7 +752,105 @@ async fn set_secondary_standby(
 #[tauri::command]
 fn set_secondary_borrow_active(state: tauri::State<'_, AppState>, active: bool) -> standby::StandbyStatus {
     standby::set_borrow_active(active);
+    #[cfg(windows)]
+    if state.service_mode
+        && let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host
+    {
+        link.send(winsvc::ipc::ToAgent::SetDisplayStandby {
+            secondary_standby: None,
+            borrow_active: Some(active),
+            ipad_warm_standby: None,
+            secondary_placement: None,
+            ipad_placement: None,
+            width: 0,
+            height: 0,
+        });
+    }
     standby::status(state.service_mode)
+}
+
+#[tauri::command]
+async fn get_display_arrangement() -> Result<display_topo::DisplayArrangementInfo, Problem> {
+    tauri::async_runtime::spawn_blocking(display_topo::get_display_arrangement)
+        .await
+        .map_err(Problem::failed)
+}
+
+#[tauri::command]
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn set_secondary_placement(
+    state: tauri::State<'_, AppState>,
+    placement: placement::RelativePlacement,
+) -> Result<display_topo::DisplayArrangementInfo, Problem> {
+    let clean = placement::set_secondary_placement_cached(placement);
+    let encoded = clean.encode();
+    let to_save = (!clean.is_default()).then(|| encoded.clone());
+    let service_mode = state.service_mode;
+    #[cfg(windows)]
+    if service_mode
+        && let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host
+    {
+        link.send(winsvc::ipc::ToAgent::SetDisplayStandby {
+            secondary_standby: None,
+            borrow_active: None,
+            ipad_warm_standby: None,
+            secondary_placement: Some(encoded),
+            ipad_placement: None,
+            width: 0,
+            height: 0,
+        });
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if !service_mode
+            && let Err(e) = config::save_secondary_placement(to_save.as_deref())
+        {
+            warn!("can't save secondary_placement: {e:#}");
+        }
+        let _ = display_topo::apply_secondary_placement(clean);
+        display_topo::get_display_arrangement()
+    })
+    .await
+    .map_err(Problem::failed)
+}
+
+#[tauri::command]
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn set_ipad_placement(
+    state: tauri::State<'_, AppState>,
+    placement: placement::RelativePlacement,
+) -> Result<display_topo::DisplayArrangementInfo, Problem> {
+    let clean = placement::set_ipad_placement_cached(placement);
+    let encoded = clean.encode();
+    let to_save = (!clean.is_default()).then(|| encoded.clone());
+    let service_mode = state.service_mode;
+    #[cfg(windows)]
+    if service_mode {
+        if let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host {
+            link.send(winsvc::ipc::ToAgent::SetDisplayStandby {
+                secondary_standby: None,
+                borrow_active: None,
+                ipad_warm_standby: None,
+                secondary_placement: None,
+                ipad_placement: Some(encoded),
+                width: 0,
+                height: 0,
+            });
+            // 等待 --agent 经命名管道执行 CCD 移位后再读最新拓扑坐标，避免返回移位前旧坐标
+            tokio::time::sleep(Duration::from_millis(140)).await;
+        }
+        return tauri::async_runtime::spawn_blocking(display_topo::get_display_arrangement)
+            .await
+            .map_err(Problem::failed);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(e) = config::save_ipad_placement(to_save.as_deref()) {
+            warn!("can't save ipad_placement: {e:#}");
+        }
+        let _ = host::vdisplay::reposition_active_virtual(clean);
+        display_topo::get_display_arrangement()
+    })
+    .await
+    .map_err(Problem::failed)
 }
 
 #[tauri::command]
@@ -751,7 +870,10 @@ async fn set_ipad_warm_standby(
         if let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host {
             link.send(winsvc::ipc::ToAgent::SetDisplayStandby {
                 secondary_standby: None,
+                borrow_active: None,
                 ipad_warm_standby: Some(enabled),
+                secondary_placement: None,
+                ipad_placement: None,
                 width: w,
                 height: h,
             });
@@ -892,6 +1014,9 @@ pub fn run() {
             set_secondary_standby,
             set_secondary_borrow_active,
             set_ipad_warm_standby,
+            get_display_arrangement,
+            set_secondary_placement,
+            set_ipad_placement,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -912,6 +1037,7 @@ pub fn run() {
                 Hosting::InProcess(HostService::start(hub.clone()))
             };
             app.state::<AppState>().services.lock().unwrap().host = Some(hosting);
+            placement::init_from_config();
             standby::init_from_config(&handle, service_mode);
             // 仅调试构建：方便开发时直接进入控制端
             let dev_controller =

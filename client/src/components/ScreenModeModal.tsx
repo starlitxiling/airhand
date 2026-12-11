@@ -1,12 +1,20 @@
 // 副屏借用、一套键鼠控两台电脑（带双屏方位示意图与 Windows 笔记本内置屏自动点亮）与 iPad 扫码无线副屏面板：
 import { useEffect, useRef, useState } from "react";
-import { api, type InputEvent, type KvmEdge, type MouseButton } from "../lib/api";
+import {
+  api,
+  type DisplayArrangementInfo,
+  type InputEvent,
+  type KvmEdge,
+  type MouseButton,
+  type RelativePlacement,
+} from "../lib/api";
 import { t, useT } from "../lib/i18n";
 import { physicalCode } from "../lib/input";
 import { errorText } from "../lib/messages";
 import { Popout } from "../lib/popout";
 import type { RemoteSession } from "../lib/session";
 import { useSession } from "../lib/store";
+import { DisplayArrangementEditor } from "./DisplayArrangementEditor";
 import { IconCheck, IconClose, IconDualScreen, IconKeyboard, IconMonitor, IconMouse, IconPopIn, IconWarn } from "./Icons";
 import { IpadDisplayPanel } from "./IpadDisplayModal";
 
@@ -67,6 +75,8 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
   const [matchRes, setMatchRes] = useState(false);
   const [secondaryStandby, setSecondaryStandby] = useState(false);
   const [standbyBusy, setStandbyBusy] = useState(false);
+  const [arrangement, setArrangement] = useState<DisplayArrangementInfo | null>(null);
+  const [secPlacementBusy, setSecPlacementBusy] = useState(false);
   const [borrowingBusy, setBorrowingBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -80,10 +90,32 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
         })
         .catch(() => {});
     }
+    if (api.getDisplayArrangement) {
+      void api
+        .getDisplayArrangement()
+        .then((arr) => {
+          if (alive) setArrangement(arr);
+        })
+        .catch(() => {});
+    }
     return () => {
       alive = false;
     };
   }, []);
+
+  const handleSecondaryPlacementCommit = async (next: RelativePlacement) => {
+    if (!api.setSecondaryPlacement) return;
+    setSecPlacementBusy(true);
+    setError(null);
+    try {
+      const updated = await api.setSecondaryPlacement(next);
+      setArrangement(updated);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setSecPlacementBusy(false);
+    }
+  };
 
   const toggleSecondaryStandby = async (next: boolean) => {
     setSecondaryStandby(next);
@@ -223,6 +255,30 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
                 </div>
               </div>
               <div className="sm-options">
+                {arrangement?.physicalSecondary && (
+                  <DisplayArrangementEditor
+                    title={t("arr.secondaryTitle")}
+                    primaryLabel={arrangement.primary?.name || t("arr.primaryFallback")}
+                    secondaryLabel={arrangement.physicalSecondary.name || t("arr.secondaryTile")}
+                    secondarySubLabel={
+                      arrangement.physicalSecondary.active
+                        ? t("arr.activeSub")
+                        : t("arr.sleepingSub")
+                    }
+                    primarySize={{
+                      width: arrangement.primary?.width ?? 1920,
+                      height: arrangement.primary?.height ?? 1080,
+                    }}
+                    secondarySize={{
+                      width: arrangement.physicalSecondary.width,
+                      height: arrangement.physicalSecondary.height,
+                    }}
+                    value={arrangement.secondaryPlacement}
+                    disabled={secPlacementBusy || borrowingBusy}
+                    dimSecondary={!arrangement.physicalSecondary.active}
+                    onCommit={(next) => void handleSecondaryPlacementCommit(next)}
+                  />
+                )}
                 {canVirtualDisplay && (
                   <div className="sm-mode-choice">
                     <span className="small muted">{t("sm.borrowTargetLabel")}</span>

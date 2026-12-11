@@ -70,6 +70,10 @@ pub struct VirtualDisplayReq {
     #[cbor(n(5), default, skip_if = "Option::is_none")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_warm: Option<bool>,
+    /// 虚拟扩展副屏相对于主屏的排列位置（如 `"bottom:0.50"` / `"left:0.35"`），为空时沿用被控端配置
+    #[cbor(n(6), default, skip_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<String>,
 }
 
 /// 被控端虚拟扩展副屏的当前状态

@@ -113,6 +113,10 @@ pub struct Settings {
     pub secondary_standby: bool,
     /// iPad / 虚拟扩展副屏热待命模式（`ipad_warm_standby`）：后台保持虚拟副屏挂载，闲时锁鼠标边缘，扫码秒连且主屏零闪烁
     pub ipad_warm_standby: bool,
+    /// 物理副屏相对于主大屏的排列位置（`secondary_placement`，如 `"bottom:0.50"`）
+    pub secondary_placement: Option<String>,
+    /// iPad / 虚拟扩展副屏相对于主大屏的排列位置（`ipad_placement`，如 `"bottom:0.50"`）
+    pub ipad_placement: Option<String>,
     /// 服务器分配的控制码和加密过的密钥（`[code]`），用 [`Settings::code`] 解开
     saved_code: Option<(i64, String)>,
 }
@@ -128,6 +132,8 @@ impl Default for Settings {
             auto_receive_dir: None,
             secondary_standby: false,
             ipad_warm_standby: false,
+            secondary_placement: None,
+            ipad_placement: None,
             saved_code: None,
         }
     }
@@ -262,6 +268,18 @@ fn parse(text: &str) -> Result<Settings> {
     }
     if let Some(v) = doc.get("ipad_warm_standby").and_then(|v| v.as_bool()) {
         s.ipad_warm_standby = v;
+    }
+    if let Some(v) = doc.get("secondary_placement").and_then(|v| v.as_str()) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            s.secondary_placement = Some(trimmed.to_string());
+        }
+    }
+    if let Some(v) = doc.get("ipad_placement").and_then(|v| v.as_str()) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            s.ipad_placement = Some(trimmed.to_string());
+        }
     }
     if let Some(t) = doc.get("code").and_then(|v| v.as_table_like()) {
         let code = t.get("code").and_then(|v| v.as_integer());
@@ -601,6 +619,22 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     if old.get("ipad_warm_standby").and_then(Item::as_bool) == Some(true) {
         put_ipad_warm_standby(&mut doc, true);
     }
+    if let Some(sp) = old
+        .get("secondary_placement")
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        put_secondary_placement(&mut doc, sp);
+    }
+    if let Some(ip) = old
+        .get("ipad_placement")
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        put_ipad_placement(&mut doc, ip);
+    }
     if let (Some(from), Some(to)) = (
         old.get("code").and_then(Item::as_table_like),
         doc.get_mut("code").and_then(Item::as_table_like_mut),
@@ -921,6 +955,62 @@ fn auto_receive_dir_note() -> String {
         "# macOS 自动接收远程剪贴板文件的保存目录：在托盘菜单里设置；删掉这一项恢复手动选择保存目录\n",
         "# Folder for automatically receiving remote clipboard files on macOS, set from the tray menu. Delete this line to pick a folder manually\n"
     )
+}
+
+/// 保存物理副屏相对位置（`None` 或默认 `"right:0.50"` 时从文件中移除）
+pub fn save_secondary_placement(val: Option<&str>) -> Result<()> {
+    edit(|doc| {
+        match val.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => put_secondary_placement(doc, v),
+            None => {
+                doc.remove("secondary_placement");
+            }
+        }
+        Ok(())
+    })
+}
+
+fn put_secondary_placement(doc: &mut DocumentMut, val: &str) {
+    put_setting(
+        doc,
+        "secondary_placement",
+        toml_edit::value(val),
+        || {
+            tr!(
+                "# 物理副屏相对于主大屏的排列位置（edge:align，如 bottom:0.50）\n",
+                "# Physical secondary display placement relative to primary (edge:align, e.g. bottom:0.50)\n"
+            )
+            .to_string()
+        },
+    );
+}
+
+/// 保存 iPad / 虚拟扩展副屏相对位置（`None` 或默认 `"right:0.50"` 时从文件中移除）
+pub fn save_ipad_placement(val: Option<&str>) -> Result<()> {
+    edit(|doc| {
+        match val.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => put_ipad_placement(doc, v),
+            None => {
+                doc.remove("ipad_placement");
+            }
+        }
+        Ok(())
+    })
+}
+
+fn put_ipad_placement(doc: &mut DocumentMut, val: &str) {
+    put_setting(
+        doc,
+        "ipad_placement",
+        toml_edit::value(val),
+        || {
+            tr!(
+                "# iPad 无线扩展副屏相对于主大屏的排列位置（edge:align，如 bottom:0.50）\n",
+                "# iPad virtual extended display placement relative to primary (edge:align, e.g. bottom:0.50)\n"
+            )
+            .to_string()
+        },
+    );
 }
 
 /// 保存物理副屏息屏待命开关（`false` 时从文件中移除该项，保持默认简洁）
