@@ -953,6 +953,10 @@ export class RemoteInput {
         const outgoing = this.outgoingCode(code);
         this.pressed.set(code, outgoing);
         events.push({ type: "key", code: outgoing, down: true });
+      } else if (code === "CapsLock") {
+        // Windows 物理长按 CapsLock 时需要持续透传重复 down，便于 macOS 被控端实时识别长按切换大写锁定
+        const outgoing = this.pressed.get(code) ?? this.outgoingCode(code);
+        events.push({ type: "key", code: outgoing, down: true });
       }
       if (events.length) this.enqueue(events, true);
     } else {

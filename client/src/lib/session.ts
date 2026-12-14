@@ -2590,6 +2590,17 @@ export class RemoteSession implements GamepadTarget {
     this.enqueue(evs, true);
   }
 
+  /** 按住单个按键指定时长后抬起（用于 macOS 长按 Caps Lock 切换系统级大写锁定） */
+  sendHoldKey(code: string, holdMs = 600) {
+    if (this.viewOnly || this.disposed || this.state !== "live") return;
+    this.enqueue([{ type: "key", code, down: true }], true);
+    const sid = this.sid;
+    setTimeout(() => {
+      if (this.disposed || this.viewOnly || this.state !== "live" || this.sid !== sid) return;
+      this.enqueue([{ type: "key", code, down: false }], true);
+    }, holdMs);
+  }
+
   /** 系统操作（对方是手机时的返回、主页……；只发对方在 hello 里列出的） */
   sendSystem(action: SystemAction) {
     if (this.viewOnly) return;

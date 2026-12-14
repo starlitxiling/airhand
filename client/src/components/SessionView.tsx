@@ -118,9 +118,10 @@ export function CanvasHost({
   );
 }
 
-type Combo = { label: MsgKey; keys: string[] };
+type Combo = { label: MsgKey; keys: string[]; holdMs?: number };
 
 const WINDOWS_COMBOS: Combo[] = [
+  { label: "combo.capsLock", keys: ["CapsLock"] },
   { label: "combo.winStart", keys: ["MetaLeft"] },
   { label: "combo.altTab", keys: ["AltLeft", "Tab"] },
   { label: "combo.winD", keys: ["MetaLeft", "KeyD"] },
@@ -134,6 +135,7 @@ const WINDOWS_COMBOS: Combo[] = [
 
 // Linux 桌面（GNOME / KDE 等）的常用快捷键
 const LINUX_COMBOS: Combo[] = [
+  { label: "combo.capsLock", keys: ["CapsLock"] },
   { label: "combo.super", keys: ["MetaLeft"] },
   { label: "combo.altTab", keys: ["AltLeft", "Tab"] },
   { label: "combo.superD", keys: ["MetaLeft", "KeyD"] },
@@ -144,8 +146,10 @@ const LINUX_COMBOS: Combo[] = [
   { label: "combo.printScreen", keys: ["PrintScreen"] },
 ];
 
-// macOS 的常用快捷键（Command 键在对方那边就是 MetaLeft）
+// macOS 的常用快捷键（Command 键在对方那边就是 MetaLeft；CapsLock 短按切中英、长按切大写锁定）
 const MAC_COMBOS: Combo[] = [
+  { label: "combo.capsSwitchIme", keys: ["CapsLock"] },
+  { label: "combo.capsLongLock", keys: ["CapsLock"], holdMs: 600 },
   { label: "combo.cmdTab", keys: ["MetaLeft", "Tab"] },
   { label: "combo.spotlight", keys: ["MetaLeft", "Space"] },
   { label: "combo.missionControl", keys: ["ControlLeft", "ArrowUp"] },
@@ -872,13 +876,14 @@ export function SessionView({ s }: { s: RemoteSession }) {
                 <IconKeyboard size={17} />
               </button>
               {menu === "keys" && (
-                <Dropdown onClose={closeMenu}>
+                <Dropdown onClose={closeMenu} className="keys-menu">
                   {combosFor(s.hostPlatform, s.hostOs).map((c) => (
                     <button
                       key={c.label}
                       className="dd-item"
                       onClick={() => {
-                        s.sendCombo(c.keys);
+                        if (c.holdMs && c.keys.length === 1) s.sendHoldKey(c.keys[0], c.holdMs);
+                        else s.sendCombo(c.keys);
                         closeMenu();
                         s.focus();
                       }}

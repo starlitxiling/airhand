@@ -29,8 +29,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT, VK_RWIN, VK_SHIFT,
-    VK_UP,
+    VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_DOWN, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT, VK_RWIN,
+    VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
@@ -42,6 +42,7 @@ use windows::core::PCWSTR;
 
 use crate::CONSOLE;
 
+const VK_CAPITAL_CODE: u32 = 0x14;
 const VK_LEFT_CODE: u32 = 0x25;
 const VK_UP_CODE: u32 = 0x26;
 const VK_RIGHT_CODE: u32 = 0x27;
@@ -52,6 +53,7 @@ const VK_RWIN_CODE: u32 = 0x5C;
 const VK_START_MENU_MASK: u16 = 0xFF;
 
 const _: () = {
+    assert!(VK_CAPITAL_CODE == VK_CAPITAL.0 as u32);
     assert!(VK_LEFT_CODE == VK_LEFT.0 as u32);
     assert!(VK_UP_CODE == VK_UP.0 as u32);
     assert!(VK_RIGHT_CODE == VK_RIGHT.0 as u32);
@@ -63,6 +65,7 @@ const _: () = {
 const MOD_LWIN: u8 = 1 << 0;
 const MOD_RWIN: u8 = 1 << 1;
 const MOD_OTHER: u8 = 1 << 2;
+const BIT_CAPS: u8 = 1 << 4;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -134,6 +137,42 @@ fn decide_key(
     capture_enabled: bool,
     swallowed: &AtomicU8,
 ) -> (bool, Option<NativeKeyEvent>) {
+    // 纯 CapsLock：远程操作期间吞掉本机 CapsLock（防止本机 Windows 灯态跟着翻转），
+    // 并保留按下 / 长按重复 / 抬起时序转发给远端（供 macOS 精准区分短按切中英 vs 长按切大写锁定）。
+    if vk_code == VK_CAPITAL_CODE {
+        if !down {
+            if (swallowed.fetch_and(!BIT_CAPS, Ordering::AcqRel) & BIT_CAPS) != 0 {
+                return (
+                    true,
+                    Some(NativeKeyEvent {
+                        code: "CapsLock",
+                        down: false,
+                        modifier: None,
+                    }),
+                );
+            }
+            return (false, None);
+        }
+        if !capture_enabled {
+            return (false, None);
+        }
+        if mods != 0 {
+            if (swallowed.load(Ordering::Acquire) & BIT_CAPS) != 0 {
+                return (true, None);
+            }
+            return (false, None);
+        }
+        swallowed.fetch_or(BIT_CAPS, Ordering::AcqRel);
+        return (
+            true,
+            Some(NativeKeyEvent {
+                code: "CapsLock",
+                down: true,
+                modifier: None,
+            }),
+        );
+    }
+
     let Some((bit, code)) = classify_arrow(vk_code) else {
         return (false, None);
     };
@@ -207,7 +246,7 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                 if update_win_state(kb.vkCode, down, &WIN_HELD) {
                     return unsafe { CallNextHookEx(None, code, wparam, lparam) };
                 }
-                if classify_arrow(kb.vkCode).is_some() {
+                if kb.vkCode == VK_CAPITAL_CODE || classify_arrow(kb.vkCode).is_some() {
                     let capture = WINDOW_FOCUSED.load(Ordering::Acquire)
                         && FRONTEND_ACTIVE.load(Ordering::Acquire);
                     let mods = if down && capture { read_modifiers() } else { 0 };
@@ -316,7 +355,7 @@ fn ensure_started(app: &AppHandle) {
         .name("airhand-win-keyemit".into())
         .spawn(move || {
             while let Ok(ev) = rx.recv() {
-                if ev.down {
+                if ev.down && ev.modifier.is_some() {
                     mask_start_menu();
                 }
                 if let Err(err) = handle.emit_to(CONSOLE, "mac-native-key", &ev) {
@@ -607,5 +646,56 @@ mod tests {
         assert_eq!(ki.dwFlags, KEYEVENTF_KEYUP);
         assert_eq!(ki.time, 0);
         assert_eq!(ki.dwExtraInfo, 0);
+    }
+
+    #[test]
+    fn intercepts_capslock_including_long_press_repeat_without_toggling_local_led() {
+        let swallowed = AtomicU8::new(0);
+        // 未激活远程捕获时放行
+        assert_eq!(
+            decide_key(VK_CAPITAL_CODE, true, 0, false, &swallowed),
+            (false, None)
+        );
+        // 激活时拦截纯 CapsLock 按下
+        assert_eq!(
+            decide_key(VK_CAPITAL_CODE, true, 0, true, &swallowed),
+            (
+                true,
+                Some(NativeKeyEvent {
+                    code: "CapsLock",
+                    down: true,
+                    modifier: None,
+                })
+            )
+        );
+        // 长按自动重复时仍吞掉本机并透传 down，让 macOS 侧实时识别长按 >=450ms
+        assert_eq!(
+            decide_key(VK_CAPITAL_CODE, true, 0, true, &swallowed),
+            (
+                true,
+                Some(NativeKeyEvent {
+                    code: "CapsLock",
+                    down: true,
+                    modifier: None,
+                })
+            )
+        );
+        // 松开时即使捕获已关也成对吞掉并转发 up
+        assert_eq!(
+            decide_key(VK_CAPITAL_CODE, false, 0, false, &swallowed),
+            (
+                true,
+                Some(NativeKeyEvent {
+                    code: "CapsLock",
+                    down: false,
+                    modifier: None,
+                })
+            )
+        );
+        // 再次收到孤立 up 放行
+        assert_eq!(
+            decide_key(VK_CAPITAL_CODE, false, 0, true, &swallowed),
+            (false, None)
+        );
     }
 }

@@ -339,6 +339,9 @@ const en: Record<MsgKey, Msg> = {
   "gamepad.noRumble": "(can't vibrate)",
   "gamepad.note": "Gamepads go to the connection you're viewing. Buttons of Xbox, PlayStation, Switch Pro and other gamepads map to the Xbox positions",
 
+  "combo.capsLock": "Toggle Caps Lock",
+  "combo.capsSwitchIme": "Caps Lock (Switch Input Source)",
+  "combo.capsLongLock": "Hold Caps Lock (Toggle Caps Lock)",
   "combo.winStart": "Start menu (Win)",
   "combo.altTab": "Switch windows (Alt + Tab)",
   "combo.winD": "Show desktop (Win + D)",

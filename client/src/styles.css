@@ -1071,9 +1071,14 @@ kbd {
 }
 .dropdown {
   min-width: 240px;
+  max-height: var(--pop-max-h, calc(100vh - 100px));
+  overflow-y: auto;
   padding: 5px;
   display: flex;
   flex-direction: column;
+}
+.keys-menu {
+  width: max-content;
 }
 .dd-item {
   display: flex;

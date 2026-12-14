@@ -8,6 +8,8 @@ mod evdev;
 #[cfg(windows)]
 mod keymap;
 #[cfg(target_os = "macos")]
+mod mac_caps;
+#[cfg(target_os = "macos")]
 mod mackeys;
 #[cfg(target_os = "macos")]
 mod macos;

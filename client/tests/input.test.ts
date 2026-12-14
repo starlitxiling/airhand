@@ -876,3 +876,22 @@ test("控 Android 手机鼠标快捷键：开启时映射为 back/home 且不重
 
   input.dispose();
 });
+
+test("injectNativeKey 透传 CapsLock 按下、长按重复与抬起（支持 macOS 短按切中英 / 长按切大写锁定）", async () => {
+  const batches: any[][] = [];
+  const { canvas } = fakeCanvas();
+  const input = new RemoteInput(canvas, () => true, (events) => batches.push(events));
+  input.interactive = true;
+
+  input.injectNativeKey("CapsLock", true, null);
+  input.injectNativeKey("CapsLock", true, null);
+  input.injectNativeKey("CapsLock", false, null);
+  await Promise.resolve();
+
+  assert.deepEqual(batches.flat(), [
+    { type: "key", code: "CapsLock", down: true },
+    { type: "key", code: "CapsLock", down: true },
+    { type: "key", code: "CapsLock", down: false },
+  ]);
+  input.dispose();
+});

@@ -16,6 +16,7 @@ use objc2_core_graphics::{
 };
 use tracing::warn;
 
+use super::mac_caps::{self, CapsTracker};
 use super::mackeys::{self, Modifier};
 use crate::host::macos::{self, Display};
 
@@ -73,8 +74,8 @@ pub struct MacInjector {
     /// 按下的键（虚拟键码）
     keys: HashSet<u16>,
     buttons: HashSet<MouseButton>,
-    /// Caps Lock 的锁定状态
-    caps: bool,
+    /// Caps Lock 短按（中/英输入法切换）与长按（真·大写锁定）状态机
+    caps: CapsTracker,
     pos: Option<CGPoint>,
     clicks: Option<Clicks>,
     /// 还不够一像素的滚动量 (水平, 垂直)
@@ -119,6 +120,20 @@ impl MacInjector {
                     let Some(kc) = mackeys::lookup(code) else {
                         continue;
                     };
+                    // macOS CapsLock（0x39）：不向 CGEvent 注入伪键事件，也不维护易失步的假 caps 布尔值；
+                    // 短按在中文/英文输入法间原生切换（或关闭当前大写锁定），长按 >=450ms 切换系统级大写锁定。
+                    if kc == 0x39 {
+                        let now = Instant::now();
+                        let action = if *down {
+                            let repeat = !self.keys.insert(kc);
+                            self.caps.on_down(now, repeat)
+                        } else {
+                            self.keys.remove(&kc);
+                            self.caps.on_up(now)
+                        };
+                        mac_caps::execute(action);
+                        continue;
+                    }
                     let repeat = if *down {
                         keys_down_in_batch.insert(kc);
                         !self.keys.insert(kc)
@@ -131,9 +146,6 @@ impl MacInjector {
                         // 没按下过的键不发送抬起，避免干扰本地用户
                         continue;
                     };
-                    if kc == 0x39 && *down && !repeat {
-                        self.caps = !self.caps;
-                    }
                     self.key(kc, *down, repeat);
                 }
                 InputEvent::Text { text } => self.type_text(text),
@@ -148,6 +160,8 @@ impl MacInjector {
     }
 
     pub fn release_all(&mut self) {
+        self.caps.reset();
+        self.keys.remove(&0x39);
         // 先抬起普通键，再抬起修饰键（修饰键抬起时 flags 跟着清掉）
         let mut keys: Vec<u16> = self.keys.iter().copied().collect();
         keys.sort_by_key(|&k| mackeys::modifier(k).is_some());
@@ -190,14 +204,14 @@ impl MacInjector {
         self.source.as_ref().map(|s| s.0.clone())
     }
 
-    /// 当前按住的修饰键对应的标志
+    /// 当前按住的修饰键对应的标志（CapsLock 始终读取 macOS 真实系统态，绝不误加 FLAG_CAPS）
     fn flags(&self) -> u64 {
         let mut f = self
             .keys
             .iter()
             .filter_map(|&k| mackeys::modifier(k))
             .fold(0, |f, (m, right)| f | modifier_flags(m, right));
-        if self.caps {
+        if mac_caps::is_system_caps_lock_on() {
             f |= FLAG_CAPS;
         }
         f
@@ -502,13 +516,19 @@ mod tests {
     #[test]
     fn modifiers_and_clicks() {
         let mut inj = MacInjector::default();
-        assert_eq!(inj.flags(), 0);
+        let base_caps = if mac_caps::is_system_caps_lock_on() {
+            FLAG_CAPS
+        } else {
+            0
+        };
+        assert_eq!(inj.flags(), base_caps);
         inj.keys.insert(0x38); // 左 Shift
         inj.keys.insert(0x36); // 右 Command
         inj.keys.insert(0x00);
-        assert_eq!(inj.flags(), FLAG_SHIFT | 0x02 | FLAG_COMMAND | 0x10);
-        inj.caps = true;
-        assert_eq!(inj.flags() & FLAG_CAPS, FLAG_CAPS);
+        assert_eq!(
+            inj.flags(),
+            base_caps | FLAG_SHIFT | 0x02 | FLAG_COMMAND | 0x10
+        );
 
         let p = CGPoint::new(100.0, 100.0);
         assert_eq!(inj.click_count(MouseButton::Left, p), 1);
