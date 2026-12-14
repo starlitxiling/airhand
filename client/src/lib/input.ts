@@ -135,6 +135,11 @@ export class RemoteInput {
    * 直接以真实 Control 发给被控端，以便触发 macOS 的 Spaces / Mission Control / App Exposé
    */
   shouldExemptCtrlArrowSwap: (() => boolean) | null = null;
+  /**
+   * macOS 控制 Windows / Linux 且开启 Ctrl / Command 互换时，纯 `Control + Space` 豁免互换：
+   * 直接以真实 Ctrl + Space 发给被控端切换中英文输入法（而非换成 Win + Space）
+   */
+  shouldExemptCtrlSpaceSwap: (() => boolean) | null = null;
   shouldInvertScroll: (() => boolean) | null = null;
   /** 鼠标滑入画面区域时自动夺取键盘焦点（副屏全屏借用 / 沉浸全屏模式下免点击即可打字） */
   hoverToFocus: (() => boolean) | null = null;
@@ -149,8 +154,43 @@ export class RemoteInput {
   private touchLongTimer: ReturnType<typeof setTimeout> | undefined;
   /** 一组按键全部松开前沿用按下时的映射，避免切换开关后松开了另一个键 */
   private swapForChord = false;
-  /** 当前组合键期间是否已按下过非修饰、非方向键（避免 Ctrl+A 后紧接方向键时中途翻转修饰键） */
-  private chordUsedNonArrow = false;
+  /** 当前组合键期间是否已按下过非修饰、非豁免键（避免 Ctrl+A 后紧接方向键/空格时中途翻转修饰键） */
+  private chordUsedNonExempt = false;
+  private isCtrlSwapExemptKey(code: string): boolean {
+    if (ARROW_KEYS.has(code) && (this.shouldExemptCtrlArrowSwap?.() ?? false)) return true;
+    if (code === "Space" && (this.shouldExemptCtrlSpaceSwap?.() ?? false)) return true;
+    return false;
+  }
+  /**
+   * 若当前按下的是豁免键且已按住的键全部是物理 Ctrl（先前被互换成了 Meta），把修饰键切回真实 Control。
+   * 对于 Windows/Linux 的 `Ctrl + Space`，先按真实 Control 再抬起 Meta，避免 Windows 将单独的 Win 按下/抬起识别为打开开始菜单。
+   */
+  private applyCtrlSwapExemption(code: string, events: InputEvent[]) {
+    if (
+      !this.swapForChord ||
+      this.chordUsedNonExempt ||
+      !this.isCtrlSwapExemptKey(code) ||
+      this.pressed.size === 0
+    ) {
+      return;
+    }
+    for (const held of this.pressed.keys()) {
+      if (!CTRL_KEYS.has(held)) return;
+    }
+    const ctrlBeforeMetaRelease = code === "Space";
+    for (const [physCtrl, prevOutgoing] of this.pressed) {
+      if (META_KEYS.has(prevOutgoing)) {
+        if (ctrlBeforeMetaRelease) {
+          events.push({ type: "key", code: physCtrl, down: true });
+          events.push({ type: "key", code: prevOutgoing, down: false });
+        } else {
+          events.push({ type: "key", code: prevOutgoing, down: false });
+          events.push({ type: "key", code: physCtrl, down: true });
+        }
+        this.pressed.set(physCtrl, physCtrl);
+      }
+    }
+  }
   private outgoingCode(code: string) {
     return this.swapForChord ? CTRL_COMMAND_SWAP.get(code) ?? code : code;
   }
@@ -294,7 +334,7 @@ export class RemoteInput {
     this.cancelPendingPaste();
     this.queue = [];
     this.pressed.clear();
-    this.chordUsedNonArrow = false;
+    this.chordUsedNonExempt = false;
     this.buttons = 0;
     this.wheel = { x: 0, y: 0 };
     this.lastPointer = null;
@@ -311,7 +351,7 @@ export class RemoteInput {
   releaseAll() {
     this.cancelPendingPaste();
     this.pressed.clear();
-    this.chordUsedNonArrow = false;
+    this.chordUsedNonExempt = false;
     this.buttons = 0;
     this.enqueue([{ type: "releaseAll" }], true);
     this.settleRemoteCursor();
@@ -645,12 +685,12 @@ export class RemoteInput {
       if (!code) return;
       if (!this.pressed.size) {
         this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
-        this.chordUsedNonArrow = false;
+        this.chordUsedNonExempt = false;
       }
       if (paste) {
         const outgoing = this.outgoingCode(code);
         this.pressed.set(code, outgoing);
-        this.chordUsedNonArrow = true;
+        this.chordUsedNonExempt = true;
         const gen = this.generation;
         const prev = this.pendingPaste.get(code);
         if (prev) clearTimeout(prev.timer);
@@ -699,31 +739,11 @@ export class RemoteInput {
         this.enqueue([{ type: "key", code: existing, down: true }], true);
         return;
       }
-      if (!MODIFIERS.has(code) && !ARROW_KEYS.has(code)) {
-        this.chordUsedNonArrow = true;
+      if (!MODIFIERS.has(code) && !this.isCtrlSwapExemptKey(code)) {
+        this.chordUsedNonExempt = true;
       }
       const events: InputEvent[] = [];
-      if (
-        ARROW_KEYS.has(code) &&
-        this.swapForChord &&
-        (this.shouldExemptCtrlArrowSwap?.() ?? false) &&
-        !this.chordUsedNonArrow &&
-        this.pressed.size > 0
-      ) {
-        let onlyCtrl = true;
-        for (const held of this.pressed.keys()) {
-          if (!CTRL_KEYS.has(held)) { onlyCtrl = false; break; }
-        }
-        if (onlyCtrl) {
-          for (const [physCtrl, prevOutgoing] of this.pressed) {
-            if (META_KEYS.has(prevOutgoing)) {
-              events.push({ type: "key", code: prevOutgoing, down: false });
-              events.push({ type: "key", code: physCtrl, down: true });
-              this.pressed.set(physCtrl, physCtrl);
-            }
-          }
-        }
-      }
+      this.applyCtrlSwapExemption(code, events);
       const outgoing = this.pressed.get(code) ?? this.outgoingCode(code);
       this.pressed.set(code, outgoing);
       events.push({ type: "key", code: outgoing, down: true });
@@ -750,7 +770,7 @@ export class RemoteInput {
         }
       }
       events.push({ type: "key", code: outgoing, down: false });
-      if (!this.pressed.size) this.chordUsedNonArrow = false;
+      if (!this.pressed.size) this.chordUsedNonExempt = false;
       this.enqueue(events, true);
     });
     on("blur", () => { this.cancelEscHold(); this.releaseAll(); });
@@ -933,10 +953,10 @@ export class RemoteInput {
     if (down) {
       if (!this.pressed.size) {
         this.swapForChord = this.shouldSwapCtrlCommand?.() ?? false;
-        this.chordUsedNonArrow = false;
+        this.chordUsedNonExempt = false;
       }
-      if (!MODIFIERS.has(code) && !ARROW_KEYS.has(code)) {
-        this.chordUsedNonArrow = true;
+      if (!MODIFIERS.has(code) && !this.isCtrlSwapExemptKey(code)) {
+        this.chordUsedNonExempt = true;
       }
       const events: InputEvent[] = [];
       if (modifier) {
@@ -944,11 +964,18 @@ export class RemoteInput {
         let held = false;
         for (const k of pair) if (this.pressed.has(k)) { held = true; break; }
         if (!held) {
-          const modOutgoing = this.outgoingCode(modifier);
+          const exemptMod =
+            this.swapForChord &&
+            !this.chordUsedNonExempt &&
+            this.isCtrlSwapExemptKey(code) &&
+            CTRL_KEYS.has(modifier) &&
+            this.pressed.size === 0;
+          const modOutgoing = exemptMod ? modifier : this.outgoingCode(modifier);
           this.pressed.set(modifier, modOutgoing);
           events.push({ type: "key", code: modOutgoing, down: true });
         }
       }
+      this.applyCtrlSwapExemption(code, events);
       if (!this.pressed.has(code)) {
         const outgoing = this.outgoingCode(code);
         this.pressed.set(code, outgoing);
@@ -963,7 +990,7 @@ export class RemoteInput {
       const outgoing = this.pressed.get(code);
       if (outgoing !== undefined) {
         this.pressed.delete(code);
-        if (!this.pressed.size) this.chordUsedNonArrow = false;
+        if (!this.pressed.size) this.chordUsedNonExempt = false;
         this.enqueue([{ type: "key", code: outgoing, down: false }], true);
       }
     }

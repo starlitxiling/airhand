@@ -350,6 +350,7 @@ export default {
   "gamepad.note": "手柄只给正在查看的连接；Xbox、PlayStation、Switch Pro 等手柄的按键都按 Xbox 的位置对应",
 
   // 快捷键
+  "combo.ctrlSpace": "Ctrl + Space 切换中/英输入法",
   "combo.capsLock": "Caps Lock 切换大小写",
   "combo.capsSwitchIme": "Caps Lock 切换中/英输入法",
   "combo.capsLongLock": "长按 Caps Lock 切换大写锁定",

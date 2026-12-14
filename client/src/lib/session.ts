@@ -508,6 +508,10 @@ export class RemoteSession implements GamepadTarget {
     };
     input.shouldSwapCtrlCommand = () => this.canSwapCtrlCommand && this.swapCtrlCommand;
     input.shouldExemptCtrlArrowSwap = () => OS !== "mac" && this.hostPlatform === "mac" && this.swapCtrlCommand;
+    input.shouldExemptCtrlSpaceSwap = () =>
+      OS === "mac" &&
+      (this.hostPlatform === "windows" || this.hostPlatform === "linux") &&
+      this.swapCtrlCommand;
     input.shouldInvertScroll = () => this.invertScroll;
     // 让对方"释放所有按键"时它也把手柄放回了原位：之后重新发一遍手柄现在的样子（按着不动的也得告诉它）
     input.onReleaseAll = () => {

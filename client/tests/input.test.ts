@@ -895,3 +895,96 @@ test("injectNativeKey 透传 CapsLock 按下、长按重复与抬起（支持 ma
   ]);
   input.dispose();
 });
+
+test("Mac → Windows 开启 Ctrl/Command 互换时，纯 Control+Space 豁免互换并避免误弹开始菜单", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const events: any[] = [];
+  const input = new RemoteInput(canvas, () => true, batch => events.push(...batch));
+  input.interactive = true;
+  input.shouldSwapCtrlCommand = () => true;
+  input.shouldExemptCtrlSpaceSwap = () => true;
+
+  const keyLog = () => events.splice(0).map(e => e.type === "key" ? `${e.code}${e.down ? "+" : "-"}` : e.type);
+  const down = (code: string, repeat = false) => fire("keydown", { code, repeat });
+  const up = (code: string) => fire("keyup", { code });
+
+  // 1) 聚焦后先按 ControlLeft（先发 MetaLeft+），再由原生 CGEventTap 注入 Space：
+  //    先按真实 ControlLeft 再抬 MetaLeft（抑制 Windows 开始菜单），随后发 Space，保持 ControlLeft 连续按 Space 也不回弹
+  down("ControlLeft");
+  input.injectNativeKey("Space", true, "ControlLeft");
+  input.injectNativeKey("Space", false, null);
+  input.injectNativeKey("Space", true, "ControlLeft");
+  input.injectNativeKey("Space", false, null);
+  up("ControlLeft");
+  await Promise.resolve();
+  assert.deepEqual(keyLog(), [
+    "MetaLeft+",
+    "ControlLeft+", "MetaLeft-", "Space+",
+    "Space-",
+    "Space+",
+    "Space-",
+    "ControlLeft-",
+  ]);
+
+  // 2) 聚焦前已按住 ControlLeft（pressed 为空）：直接补发真实 ControlLeft+，绝不触碰 MetaLeft
+  input.injectNativeKey("Space", true, "ControlLeft");
+  input.injectNativeKey("Space", false, null);
+  up("ControlLeft");
+  await Promise.resolve();
+  assert.deepEqual(keyLog(), [
+    "ControlLeft+", "Space+",
+    "Space-",
+    "ControlLeft-",
+  ]);
+
+  // 3) 网页版 / 无 CGEventTap 场景通过普通 keydown 触发纯 ControlRight + Space 同样豁免
+  down("ControlRight");
+  down("Space");
+  up("Space");
+  up("ControlRight");
+  await Promise.resolve();
+  assert.deepEqual(keyLog(), [
+    "MetaRight+",
+    "ControlRight+", "MetaRight-", "Space+",
+    "Space-",
+    "ControlRight-",
+  ]);
+
+  // 4) 同组合先按了非豁免键（ControlLeft + ArrowLeft = Win+Left 贴靠窗口）再按 Space，不中途翻转修饰键
+  down("ControlLeft");
+  input.injectNativeKey("ArrowLeft", true, "ControlLeft");
+  input.injectNativeKey("ArrowLeft", false, null);
+  input.injectNativeKey("Space", true, "ControlLeft");
+  input.injectNativeKey("Space", false, null);
+  up("ControlLeft");
+  await Promise.resolve();
+  assert.deepEqual(keyLog(), [
+    "MetaLeft+",
+    "ArrowLeft+", "ArrowLeft-",
+    "Space+", "Space-",
+    "MetaLeft-",
+  ]);
+
+  // 5) ControlLeft + ShiftLeft + Space 不豁免（保留 Win+Shift+Space）
+  down("ControlLeft");
+  down("ShiftLeft");
+  down("Space");
+  up("Space");
+  up("ShiftLeft");
+  up("ControlLeft");
+  await Promise.resolve();
+  assert.deepEqual(keyLog(), [
+    "MetaLeft+", "ShiftLeft+", "Space+",
+    "Space-", "ShiftLeft-", "MetaLeft-",
+  ]);
+
+  // 6) Command+C 照常互换为 Windows Ctrl+C
+  down("MetaLeft");
+  down("KeyC");
+  up("KeyC");
+  up("MetaLeft");
+  await Promise.resolve();
+  assert.deepEqual(keyLog(), ["ControlLeft+", "KeyC+", "KeyC-", "ControlLeft-"]);
+
+  input.dispose();
+});

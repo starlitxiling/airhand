@@ -1,15 +1,15 @@
 //! macOS 控制端系统快捷键拦截（`CGEventTap`）。
 //!
 //! macOS 桌面版的 WKWebView 不支持 Keyboard Lock API：
-//! * 按下 `Control + 方向键`（切换桌面空间 `Ctrl+←/→`、调度中心 `Ctrl+↑`、应用程序窗口 `Ctrl+↓`）时，
-//!   系统会先一步吞掉事件并操作本机桌面，控制端网页完全收不到 `keydown`；
+//! * 按下 `Control + 方向键`（切换桌面空间 `Ctrl+←/→`、调度中心 `Ctrl+↑`、应用程序窗口 `Ctrl+↓`）或
+//!   `Control + Space`（切换本机输入法）时，系统会先一步吞掉事件并操作本机桌面，控制端网页完全收不到 `keydown`；
 //! * 按下 `Command + W/Q/H/M` 时，系统/AppKit 会直接关闭、退出、隐藏或最小化本机 Airhand 控制台窗口。
 //!
 //! 这里在控制端窗口获得焦点且正在操作远程画面时，通过 `kCGHIDEventTap`（无权限时回退
 //! `kCGSessionEventTap`）在 WindowServer 符号热键与菜单快捷键之前拦下上述组合键，吞掉本机动作，
 //! 再经由异步通道把按键事件转发给控制台前端，从而发往被控端。
 //!
-//! * 仅拦截纯 `Control` + 方向键，以及纯 `Command` + `W / Q / H / M`，不干扰本机 `Cmd+Tab` / `Cmd+Space`；
+//! * 仅拦截纯 `Control` + 方向键 / `Space`，以及纯 `Command` + `W / Q / H / M`，不干扰本机 `Cmd+Tab` / `Cmd+Space`；
 //! * 记录被拦截的键位掩码，松开顺序为"先松修饰键、再松主键"时仍会正确匹配并吞掉孤立的 KeyUp；
 //! * 回调里只做原子读和无锁发通道，不在事件回调里触碰 Tauri IPC 锁，避免触发 macOS 超时停用；
 //! * 关闭控制台、切回被控端或退出程序时停止 RunLoop 并释放全部 CoreFoundation 对象。
@@ -106,7 +106,7 @@ struct TapContext {
 static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(false);
 static FRONTEND_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TAP_RUNNING: AtomicBool = AtomicBool::new(false);
-/// 位掩码：0=ArrowLeft, 1=ArrowRight, 2=ArrowDown, 3=ArrowUp, 4=KeyW, 5=KeyQ, 6=KeyH, 7=KeyM
+/// 位掩码：0=ArrowLeft, 1=ArrowRight, 2=ArrowDown, 3=ArrowUp, 4=KeyW, 5=KeyQ, 6=KeyH, 7=KeyM, 8=Space
 static SWALLOWED: AtomicU16 = AtomicU16::new(0);
 static FOCUSED_LABEL: Mutex<Option<String>> = Mutex::new(None);
 static RUN_LOOP: Mutex<Option<SendPtr>> = Mutex::new(None);
@@ -123,6 +123,7 @@ fn classify_key(keycode: u16) -> Option<(u16, &'static str, RequiredModifier)> {
         0x7C => Some((1 << 1, "ArrowRight", RequiredModifier::Control)),
         0x7D => Some((1 << 2, "ArrowDown", RequiredModifier::Control)),
         0x7E => Some((1 << 3, "ArrowUp", RequiredModifier::Control)),
+        0x31 => Some((1 << 8, "Space", RequiredModifier::Control)),
         0x0D => Some((1 << 4, "KeyW", RequiredModifier::Command)),
         0x0C => Some((1 << 5, "KeyQ", RequiredModifier::Command)),
         0x04 => Some((1 << 6, "KeyH", RequiredModifier::Command)),
@@ -591,5 +592,82 @@ mod tests {
         // 保持 Cmd+Tab (0x30) 和 Cmd+Space (0x31) 不拦截
         assert_eq!(decide_key(0x30, true, false, lcmd, true, &swallowed), (false, None));
         assert_eq!(decide_key(0x31, true, false, lcmd, true, &swallowed), (false, None));
+    }
+
+    #[test]
+    fn intercepts_ctrl_space_without_affecting_cmd_space() {
+        let swallowed = AtomicU16::new(0);
+        let lctl = FLAG_CONTROL | DEVICE_LCTL_MASK;
+        let rctl = FLAG_CONTROL | DEVICE_RCTL_MASK;
+        let lcmd = FLAG_COMMAND | DEVICE_LCMD_MASK;
+
+        // 未启用捕获时放行（允许切本机 Mac 输入法）
+        assert_eq!(decide_key(0x31, true, false, lctl, false, &swallowed), (false, None));
+        // 纯 Space 或 Cmd+Space（Spotlight）不拦截
+        assert_eq!(decide_key(0x31, true, false, 0, true, &swallowed), (false, None));
+        assert_eq!(decide_key(0x31, true, false, lcmd, true, &swallowed), (false, None));
+        // 带 Shift / Option / Command 的 Ctrl+Space 不拦截
+        assert_eq!(
+            decide_key(0x31, true, false, lctl | FLAG_SHIFT, true, &swallowed),
+            (false, None)
+        );
+        assert_eq!(
+            decide_key(0x31, true, false, lctl | FLAG_OPTION, true, &swallowed),
+            (false, None)
+        );
+        assert_eq!(
+            decide_key(0x31, true, false, lctl | FLAG_COMMAND, true, &swallowed),
+            (false, None)
+        );
+
+        // 左 Ctrl + Space 拦截、吞掉 repeat，先松 Ctrl 再松 Space 仍匹配吞掉 KeyUp
+        assert_eq!(
+            decide_key(0x31, true, false, lctl, true, &swallowed),
+            (
+                true,
+                Some(NativeKeyEvent {
+                    code: "Space",
+                    down: true,
+                    modifier: Some("ControlLeft"),
+                })
+            )
+        );
+        assert_eq!(decide_key(0x31, true, true, lctl, true, &swallowed), (true, None));
+        assert_eq!(
+            decide_key(0x31, false, false, 0, true, &swallowed),
+            (
+                true,
+                Some(NativeKeyEvent {
+                    code: "Space",
+                    down: false,
+                    modifier: None,
+                })
+            )
+        );
+        assert_eq!(decide_key(0x31, false, false, 0, true, &swallowed), (false, None));
+
+        // 右 Ctrl + Space
+        assert_eq!(
+            decide_key(0x31, true, false, rctl, true, &swallowed),
+            (
+                true,
+                Some(NativeKeyEvent {
+                    code: "Space",
+                    down: true,
+                    modifier: Some("ControlRight"),
+                })
+            )
+        );
+        assert_eq!(
+            decide_key(0x31, false, false, rctl, true, &swallowed),
+            (
+                true,
+                Some(NativeKeyEvent {
+                    code: "Space",
+                    down: false,
+                    modifier: None,
+                })
+            )
+        );
     }
 }

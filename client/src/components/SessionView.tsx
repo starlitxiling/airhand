@@ -121,6 +121,7 @@ export function CanvasHost({
 type Combo = { label: MsgKey; keys: string[]; holdMs?: number };
 
 const WINDOWS_COMBOS: Combo[] = [
+  { label: "combo.ctrlSpace", keys: ["ControlLeft", "Space"] },
   { label: "combo.capsLock", keys: ["CapsLock"] },
   { label: "combo.winStart", keys: ["MetaLeft"] },
   { label: "combo.altTab", keys: ["AltLeft", "Tab"] },
@@ -135,6 +136,7 @@ const WINDOWS_COMBOS: Combo[] = [
 
 // Linux 桌面（GNOME / KDE 等）的常用快捷键
 const LINUX_COMBOS: Combo[] = [
+  { label: "combo.ctrlSpace", keys: ["ControlLeft", "Space"] },
   { label: "combo.capsLock", keys: ["CapsLock"] },
   { label: "combo.super", keys: ["MetaLeft"] },
   { label: "combo.altTab", keys: ["AltLeft", "Tab"] },
