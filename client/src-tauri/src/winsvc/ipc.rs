@@ -276,7 +276,7 @@ impl Drop for OwnedWinHandle {
     }
 }
 
-fn token_user_buf(tok: HANDLE) -> Option<Vec<u64>> {
+pub(super) fn token_user_buf(tok: HANDLE) -> Option<Vec<u64>> {
     let mut len = 0u32;
     let _ = unsafe { GetTokenInformation(tok, TokenUser, None, 0, &mut len) };
     if (len as usize) < std::mem::size_of::<TOKEN_USER>() {
@@ -681,7 +681,7 @@ async fn run(
 }
 
 /// 管道的所有者是不是 SYSTEM 或管理员（被控端以 SYSTEM 运行；普通用户开的管道属于这个用户）
-fn owned_by_system(handle: HANDLE) -> bool {
+pub(super) fn owned_by_system(handle: HANDLE) -> bool {
     unsafe {
         let mut owner = PSID::default();
         let mut sd = PSECURITY_DESCRIPTOR::default();

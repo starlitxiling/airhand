@@ -305,7 +305,7 @@ impl EscEscapeHatch {
 }
 
 /// 通过 `ntdll.dll!RtlGetVersion` 读取真实的 Windows 版本号（不受兼容性 manifest 欺骗）。
-fn windows_version() -> Option<(u32, u32)> {
+pub(crate) fn windows_version() -> Option<(u32, u32)> {
     let ntdll = unsafe { GetModuleHandleW(w!("ntdll.dll")) }.ok()?;
     let proc = unsafe { GetProcAddress(ntdll, s!("RtlGetVersion")) }?;
     // SAFETY: `RtlGetVersion` 签名为 `NTSTATUS WINAPI RtlGetVersion(PRTL_OSVERSIONINFOW)`，

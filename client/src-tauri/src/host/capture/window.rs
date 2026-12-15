@@ -52,12 +52,31 @@ impl Drop for Runtime {
     }
 }
 
-pub(crate) fn supported() -> bool {
+/// 直接在当前进程检测 Windows Graphics Capture 可用性（供非服务普通用户进程和 `--wgc-helper` 使用）。
+pub(crate) fn supported_direct() -> bool {
     let Ok(_runtime) = Runtime::init() else {
         return false;
     };
     GraphicsCaptureSession::IsSupported().unwrap_or(false)
         && factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().is_ok()
+}
+
+/// Windows 10 1903 (Build 18362)+ 才具备 Windows Graphics Capture。
+pub(crate) fn supported() -> bool {
+    if crate::winsvc::is_agent() {
+        // 服务被控端以 NT AUTHORITY\SYSTEM 运行：Windows 10/11 的 WinRT CaptureService
+        // 按登录用户 LUID 隔离，在 SYSTEM 主令牌下调用 GraphicsCaptureSession::IsSupported()
+        // 会返回 ERROR_SERVICE_DOES_NOT_EXIST。实际采集时由 winsvc::wgc 以当前登录用户
+        // 令牌按需拉起 --wgc-helper；握手阶段仅核验 OS 版本，确保锁屏态可正常进入 Locked。
+        static AGENT_SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        return *AGENT_SUPPORTED.get_or_init(|| {
+            matches!(
+                crate::host::privacy::windows::windows_version(),
+                Some((major, build)) if major > 10 || (major == 10 && build >= 18362)
+            )
+        });
+    }
+    supported_direct()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,11 +87,19 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    pub(crate) fn from_parts(handle: usize, pid: u32, tid: u32) -> Self {
+        Self { handle, pid, tid }
+    }
+
+    pub(crate) fn parts(self) -> (usize, u32, u32) {
+        (self.handle, self.pid, self.tid)
+    }
+
     fn hwnd(self) -> HWND {
         HWND(self.handle as *mut _)
     }
 
-    fn identify(hwnd: HWND) -> Self {
+    pub(crate) fn identify(hwnd: HWND) -> Self {
         let mut pid = 0;
         let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         Self {
@@ -80,6 +107,10 @@ impl Window {
             pid,
             tid,
         }
+    }
+
+    pub(crate) fn identify_raw(handle: usize) -> Self {
+        Self::identify(HWND(handle as *mut _))
     }
 
     fn visible(self) -> bool {
@@ -223,6 +254,18 @@ impl Target {
         self.ready.load(Ordering::Acquire)
     }
 
+    pub(crate) fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
     pub(crate) fn state(&self) -> ApplicationState {
         if !desktop::user_desktop() {
             ApplicationState::Locked
@@ -268,7 +311,17 @@ impl Target {
 
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
-pub(super) struct WindowCapture {
+pub(super) fn open_capturer(target: Arc<Target>) -> Result<Box<dyn Capturer>> {
+    if crate::winsvc::is_agent() {
+        Ok(Box::new(crate::winsvc::wgc::BridgedWindowCapture::open(
+            target,
+        )?))
+    } else {
+        Ok(Box::new(WindowCapture::open(target)?))
+    }
+}
+
+pub(crate) struct WindowCapture {
     target: Arc<Target>,
     item: GraphicsCaptureItem,
     stream: CaptureStream,
@@ -281,7 +334,7 @@ pub(super) struct WindowCapture {
 }
 
 impl WindowCapture {
-    pub(super) fn open(target: Arc<Target>) -> Result<Self> {
+    pub(crate) fn open(target: Arc<Target>) -> Result<Self> {
         let runtime = Runtime::init()?;
         let factory = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         ensure!(
@@ -364,7 +417,7 @@ impl CaptureStream {
     }
 }
 
-fn check_size(size: SizeInt32) -> Result<()> {
+pub(crate) fn check_size(size: SizeInt32) -> Result<()> {
     ensure!(
         (1..=16384).contains(&size.Width)
             && (1..=16384).contains(&size.Height)

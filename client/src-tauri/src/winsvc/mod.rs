@@ -25,6 +25,7 @@ mod agent;
 pub mod clip;
 pub mod ipc;
 mod service;
+pub(crate) mod wgc;
 
 /// 本进程是服务里的被控端（`--agent`，SYSTEM）
 static AGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -93,6 +94,7 @@ pub fn cli() -> Option<i32> {
             AGENT.store(true, std::sync::atomic::Ordering::Relaxed);
             return Some(agent::run(&args[1..]));
         }
+        "--wgc-helper" => return Some(wgc::run_helper(&args[1..])),
         "--install" => {
             init_console_logging();
             install()

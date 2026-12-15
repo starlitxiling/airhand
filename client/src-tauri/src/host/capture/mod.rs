@@ -439,7 +439,7 @@ impl SlotState {
     }
 }
 
-trait Capturer {
+pub(crate) trait Capturer {
     /// 获取下一次更新；超时（画面无变化）时返回空更新。出错时调用方会重建采集器。
     ///
     /// `draw`：有订阅者要带光标的画面（见模块说明）。要的时候除了原始画面，还要在光标移动、换形状、原始画面变了的时候
@@ -484,7 +484,7 @@ impl Source {
         match self {
             Self::Display(i) => open(*i, fps, max_short, draw, chroma_444),
             #[cfg(windows)]
-            Self::Window(target) => Ok(Box::new(window::WindowCapture::open(target.clone())?)),
+            Self::Window(target) => window::open_capturer(target.clone()),
         }
     }
 
