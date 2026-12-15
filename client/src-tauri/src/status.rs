@@ -58,6 +58,9 @@ pub struct HostStatus {
     pub server: ServerState,
     /// 控制码（已连接时有效）
     pub code: Option<u32>,
+    /// 本机被控端公钥（64 位十六进制，非敏感；供本机 MCP 回环连接校验身份）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<String>,
     /// 正在控制本机的控制端
     pub controllers: Vec<Controller>,
     /// 配对码（6 位数字，见 `airhand_proto::handshake` 的"配对"）。`None`：还不知道（被控端还没启动、托盘还没连上服务里的被控端）
@@ -85,6 +88,7 @@ impl Default for HostStatus {
         Self {
             server: ServerState::Connecting,
             code: None,
+            host_key: None,
             controllers: Vec::new(),
             pairing: None,
             pairing_locked: false,

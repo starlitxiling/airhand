@@ -6,7 +6,7 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "airhand_list_devices",
-            "description": "List paired/saved remote computers from Airhand's local device book, including alias, hostname, OS, whether Wake-on-LAN MAC and local unlock credentials are configured, and whether an MCP session is currently connected.",
+            "description": "List paired/saved remote computers plus this local computer itself (`is_local_self: true`, connectable via `\"self\"`, `\"local\"`, or its 6-digit code), including alias, hostname, OS, Wake-on-LAN MAC, local unlock credential status, and active MCP session status.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -37,13 +37,13 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "airhand_connect",
-            "description": "Connect passwordlessly to a paired remote computer using its saved ResumeToken and E2EE host_key. Presence-aware by default on 0.3.9+ hosts: auto-enables privacy curtain and speaker mute ONLY when the remote computer is locked or unattended (>=120s idle with 0 human controllers), and stays non-intrusive (privacy=false, mute_host=false) when a human is actively using it or when read_only=true.",
+            "description": "Connect passwordlessly to a paired remote computer OR this local computer itself (`device: \"self\"`, `\"local\"`, or its own 6-digit code — useful when the local OS screen is locked or requires privacy-curtain control). Presence-aware by default on 0.3.9+ hosts: auto-enables privacy curtain and speaker mute ONLY when the target computer is locked or unattended (>=120s idle with 0 human controllers), and stays non-intrusive (privacy=false, mute_host=false) when a human is actively using it or when read_only=true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device": {
                         "type": "string",
-                        "description": "Device alias, hostname, or 6-digit control code."
+                        "description": "Device alias, hostname, 6-digit control code, or `\"self\"` / `\"local\"` for this computer itself."
                     },
                     "read_only": {
                         "type": "boolean",

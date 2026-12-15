@@ -59,11 +59,11 @@ pub fn cli() -> Option<i32> {
 fn usage_text() -> &'static str {
     "Usage:
   airhand mcp [serve]                  Run stdio JSON-RPC 2.0 MCP server
-  airhand mcp list-devices             List paired devices and local unlock status
-  airhand mcp set-unlock <device>      Prompt (echo-off) and store OS unlock PIN/password in local Keychain
+  airhand mcp list-devices             List paired devices (including local self) and unlock status
+  airhand mcp set-unlock <device>      Prompt (echo-off) and store OS unlock PIN/password in local Keychain (use `self` for this computer)
   airhand mcp set-unlock <device> --stdin
                                        Read unlock PIN/password from stdin (one line)
-  airhand mcp clear-unlock <device>    Delete stored unlock PIN/password from local Keychain"
+  airhand mcp clear-unlock <device>    Delete stored unlock PIN/password from local Keychain (use `self` for this computer)"
 }
 
 fn cli_println(msg: &str) {
@@ -108,16 +108,33 @@ fn attach_parent_console_once() {
 }
 
 fn resolve_device_code(target: &str) -> Result<(String, String)> {
-    if let Ok((dev, _)) = McpManager::find_saved_device(target) {
-        let label = dev.alias.unwrap_or(dev.name);
-        return Ok((dev.code, label));
+    match session::resolve_target_offline(target) {
+        Ok(session::ResolvedTarget::SavedRemote { dev, .. }) => {
+            let label = dev.alias.unwrap_or(dev.name);
+            return Ok((dev.code, label));
+        }
+        Ok(session::ResolvedTarget::LocalSelf(local)) => {
+            let label = local
+                .saved_prefs
+                .and_then(|d| d.alias)
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| {
+                    if local.hostname.is_empty() {
+                        "local self".to_string()
+                    } else {
+                        local.hostname
+                    }
+                });
+            return Ok((local.code, label));
+        }
+        Err(_) => {}
     }
     let digits: String = target.chars().filter(|c| c.is_ascii_digit()).collect();
     if crate::devices::valid_code(&digits) {
         return Ok((digits.clone(), digits));
     }
     bail!(
-        "no saved device matched {target:?} (and it is not a valid 6-digit control code); run `airhand mcp list-devices` first"
+        "no saved device matched {target:?} (and it is not `self` or a valid 6-digit control code); run `airhand mcp list-devices` first"
     )
 }
 
@@ -164,21 +181,8 @@ fn cmd_clear_unlock(args: &[String]) -> Result<()> {
 
 fn cmd_list_devices() -> Result<()> {
     let devices = crate::devices::load();
-    let list: Vec<Value> = devices
-        .into_iter()
-        .map(|d| {
-            json!({
-                "code": d.code,
-                "name": d.name,
-                "alias": d.alias,
-                "os": d.os,
-                "has_resume": d.resume.is_some(),
-                "has_host_key": d.host_key.is_some(),
-                "mac": d.mac,
-                "has_unlock_secret": store::has_unlock_secret(&d.code),
-            })
-        })
-        .collect();
+    let local_self = session::load_local_self_offline(None);
+    let list = session::build_device_entries(devices, local_self, &[]);
     cli_println(&serde_json::to_string_pretty(&list)?);
     Ok(())
 }

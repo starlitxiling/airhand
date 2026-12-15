@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use airhand_link::controller::{
-    Command, ConnectOptions, ControllerService, Frontend, SessionEvent, SessionUi, UiClosed,
+    Command, ConnectOptions, ControllerService, Frontend, NoticeView, SessionEvent, SessionUi,
+    UiClosed,
 };
 use airhand_link::{Problem, ServerState};
 use airhand_proto::media::{self, VideoHeader};
@@ -17,7 +18,8 @@ use airhand_proto::session::{
     ImageFormat, Platform, PrivacyState, QualitySettings, ScreenshotReply, ScreenshotRequest,
     SystemStatusReply, WindowEntry,
 };
-use anyhow::{Result, anyhow, bail};
+use airhand_proto::signal::ResumeToken;
+use anyhow::{Context, Result, anyhow, bail};
 use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
 use openh264::formats::YUVSource;
@@ -62,6 +64,7 @@ pub struct SessionState {
     pub mcp_capable: bool,
     pub mcp_version: u16,
     pub read_only: bool,
+    pub privacy_wanted: bool,
     pub hello_received: bool,
     pub privacy_state: PrivacyState,
     pub privacy_detail: Option<String>,
@@ -238,6 +241,11 @@ impl SessionUi for McpUi {
                 st.privacy_state = state;
                 st.privacy_detail = detail;
             }
+            SessionEvent::Notice {
+                notice: NoticeView::PrivacyLocalExit,
+            } => {
+                self.session.state.lock().unwrap().privacy_wanted = false;
+            }
             SessionEvent::HostMute { state, detail } => {
                 let mut st = self.session.state.lock().unwrap();
                 st.host_mute_state = state;
@@ -360,6 +368,8 @@ pub struct McpManager {
     runtime: tokio::sync::Mutex<Option<ClientRuntime>>,
     sessions: Mutex<HashMap<u32, Arc<ActiveSession>>>,
     failed_unlocks: Mutex<HashSet<(String, [u8; 32])>>,
+    /// 本机回环连接缓存的 `(own_code, ResumeToken)`，避免重复连接触发中转限速；控制码变动或被踢后自动作废
+    self_resume: Mutex<Option<(String, ResumeToken)>>,
 }
 
 impl Default for McpManager {
@@ -368,8 +378,273 @@ impl Default for McpManager {
             runtime: tokio::sync::Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
             failed_unlocks: Mutex::new(HashSet::new()),
+            self_resume: Mutex::new(None),
         }
     }
+}
+
+/// 本机回环直控目标信息（由本机配置或 Windows 系统服务 IPC 动态聚合）
+#[derive(Debug, Clone)]
+pub(super) struct LocalSelfTarget {
+    pub code: String,
+    pub hostname: String,
+    pub os: String,
+    pub host_key: Option<String>,
+    pub pairing: Option<String>,
+    pub pairing_locked: bool,
+    pub already_paired: bool,
+    pub saved_prefs: Option<Device>,
+}
+
+/// 统一的设备目标解析结果（供 MCP 工具与 `airhand mcp` CLI 共用）
+#[derive(Debug, Clone)]
+pub(super) enum ResolvedTarget {
+    SavedRemote { dev: Device, all: Vec<Device> },
+    LocalSelf(LocalSelfTarget),
+}
+
+fn is_self_keyword(s: &str) -> bool {
+    s.eq_ignore_ascii_case("self")
+        || s.eq_ignore_ascii_case("local")
+        || s.eq_ignore_ascii_case("localhost")
+        || s == "127.0.0.1"
+}
+
+pub(super) fn format_code(code: u32) -> String {
+    format!("{code:06}")
+}
+
+/// 纯同步读取本机回环信息（用于 CLI `list-devices` / `set-unlock` / `clear-unlock` 离线场景）。
+pub(super) fn load_local_self_offline(my_pub_hex: Option<&str>) -> Option<LocalSelfTarget> {
+    let code_u32 = crate::config::current_local_code()?;
+    let code = format_code(code_u32);
+    let (hostname, os) = crate::sysinfo::host_identity();
+    let saved_prefs = crate::devices::load()
+        .into_iter()
+        .find(|d| airhand_proto::parse_code(&d.code) == Some(code_u32));
+
+    #[cfg(not(windows))]
+    let (host_key, pairing, pairing_locked, already_paired) = {
+        let sec = crate::config::host_security();
+        let host_key = sec.key.map(|k| {
+            let id = airhand_link::secure::Identity::from_private(k);
+            airhand_link::secure::hex(id.public())
+        });
+        let already_paired = my_pub_hex.is_some_and(|pk| {
+            sec.pairing
+                .paired
+                .iter()
+                .any(|p| p.key.eq_ignore_ascii_case(pk))
+        });
+        let pairing = (!sec.pairing.code.is_empty()).then_some(sec.pairing.code);
+        (host_key, pairing, sec.pairing.locked, already_paired)
+    };
+
+    #[cfg(windows)]
+    let (host_key, pairing, pairing_locked, already_paired) = {
+        // 离线态不调用 host_security()，避免 Windows 普通用户解密 SYSTEM DPAPI 刷警告
+        let already_paired = my_pub_hex.is_some_and(crate::config::is_paired_controller);
+        (None, None, false, already_paired)
+    };
+
+    Some(LocalSelfTarget {
+        code,
+        hostname,
+        os,
+        host_key,
+        pairing,
+        pairing_locked,
+        already_paired,
+        saved_prefs,
+    })
+}
+
+/// 异步读取最新本机回环信息（Windows 优先走本地命名管道 IPC 取实时控制码/公钥/配对码，离线回退 `config.toml`）。
+pub(super) async fn load_local_self(my_pub_hex: Option<&str>) -> Option<LocalSelfTarget> {
+    #[cfg(windows)]
+    {
+        let live = crate::winsvc::ipc::query_local_host_status().await;
+        let code_u32 = live
+            .as_ref()
+            .and_then(|st| st.code)
+            .or_else(crate::config::current_local_code)?;
+        let code = format_code(code_u32);
+        let (hostname, os) = crate::sysinfo::host_identity();
+        let saved_prefs = crate::devices::load()
+            .into_iter()
+            .find(|d| airhand_proto::parse_code(&d.code) == Some(code_u32));
+        let already_paired = my_pub_hex.is_some_and(crate::config::is_paired_controller);
+        let (host_key, pairing, pairing_locked) = match live {
+            Some(st) => (st.host_key, st.pairing, st.pairing_locked),
+            None => (None, None, false),
+        };
+        return Some(LocalSelfTarget {
+            code,
+            hostname,
+            os,
+            host_key,
+            pairing,
+            pairing_locked,
+            already_paired,
+            saved_prefs,
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        load_local_self_offline(my_pub_hex)
+    }
+}
+
+/// 按严格优先级解析目标设备，避免 `find_saved_device` 的子串匹配误命中 `.local` 远端主机或本机重名：
+/// 1. 保留关键字（`self` / `local` / `localhost` / `127.0.0.1`）或精确本机 6 位码 -> `LocalSelf`
+/// 2. 已保存远端设备（排除本机码）的精确控制码 / 别名 / 主机名 -> `SavedRemote`
+/// 3. 精确本机主机名 -> `LocalSelf`
+/// 4. 已保存远端设备（排除本机码）的子串模糊匹配 -> `SavedRemote`
+pub(super) fn resolve_target_from(
+    target: &str,
+    all_saved: Vec<Device>,
+    local_self: Option<LocalSelfTarget>,
+) -> Result<ResolvedTarget> {
+    let needle = target.trim();
+    if needle.is_empty() {
+        bail!("device target cannot be empty");
+    }
+    let parsed_code = airhand_proto::parse_code(needle).map(format_code);
+    let own_code = local_self.as_ref().map(|s| s.code.as_str());
+
+    if is_self_keyword(needle)
+        || own_code.is_some_and(|c| parsed_code.as_deref() == Some(c))
+    {
+        return local_self.map(ResolvedTarget::LocalSelf).ok_or_else(|| {
+            anyhow!(
+                "local Airhand host has no control code yet; start Airhand on this computer first"
+            )
+        });
+    }
+
+    let remotes: Vec<Device> = all_saved
+        .iter()
+        .filter(|d| own_code != Some(d.code.as_str()))
+        .cloned()
+        .collect();
+
+    if let Some(dev) = remotes.iter().find(|d| {
+        parsed_code.as_deref() == Some(d.code.as_str())
+            || d.alias
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(needle))
+            || d.name.eq_ignore_ascii_case(needle)
+    }) {
+        return Ok(ResolvedTarget::SavedRemote {
+            dev: dev.clone(),
+            all: all_saved,
+        });
+    }
+
+    if let Some(ref local) = local_self
+        && !local.hostname.is_empty()
+        && local.hostname.eq_ignore_ascii_case(needle)
+    {
+        return Ok(ResolvedTarget::LocalSelf(local.clone()));
+    }
+
+    let lower = needle.to_lowercase();
+    if let Some(dev) = remotes.iter().find(|d| {
+        d.alias
+            .as_deref()
+            .is_some_and(|a| a.to_lowercase().contains(&lower))
+            || d.name.to_lowercase().contains(&lower)
+    }) {
+        return Ok(ResolvedTarget::SavedRemote {
+            dev: dev.clone(),
+            all: all_saved,
+        });
+    }
+
+    bail!(
+        "no saved device matched {needle:?}; call `airhand_list_devices` to inspect available devices (or pass `\"self\"` for this computer)"
+    )
+}
+
+pub(super) async fn resolve_target(
+    target: &str,
+    my_pub_hex: Option<&str>,
+) -> Result<ResolvedTarget> {
+    let saved = crate::devices::load();
+    let local = load_local_self(my_pub_hex).await;
+    resolve_target_from(target, saved, local)
+}
+
+pub(super) fn resolve_target_offline(target: &str) -> Result<ResolvedTarget> {
+    let saved = crate::devices::load();
+    let local = load_local_self_offline(None);
+    resolve_target_from(target, saved, local)
+}
+
+/// 生成去重后的统一设备列表（含本机回环条目），供 `airhand_list_devices` 与 `airhand mcp list-devices` 共用。
+pub(super) fn build_device_entries(
+    saved: Vec<Device>,
+    local_self: Option<LocalSelfTarget>,
+    active: &[Arc<ActiveSession>],
+) -> Vec<serde_json::Value> {
+    use serde_json::json;
+
+    let mut items = Vec::new();
+    let own_code = local_self.as_ref().map(|s| s.code.clone());
+
+    if let Some(local) = local_self {
+        let matched = active.iter().find(|s| s.code == local.code);
+        let sid = matched.map(|s| s.sid());
+        let read_only = matched.map(|s| s.state.lock().unwrap().read_only);
+        let prefs = local.saved_prefs.as_ref();
+        items.push(json!({
+            "code": local.code,
+            "name": if local.hostname.is_empty() { "localhost".to_string() } else { local.hostname },
+            "alias": prefs.and_then(|d| d.alias.clone()),
+            "self_aliases": ["self", "local"],
+            "os": local.os,
+            "is_local_self": true,
+            "has_resume": true,
+            "has_host_key": local.host_key.is_some(),
+            "has_mac": prefs.is_some_and(|d| d.mac.is_some()),
+            "mac": prefs.and_then(|d| d.mac.clone()),
+            "has_unlock_secret": super::store::has_unlock_secret(&local.code),
+            "auto_privacy": prefs.and_then(|d| d.auto_privacy),
+            "mute_host_audio": prefs.and_then(|d| d.mute_host_audio),
+            "lock_on_disconnect": prefs.and_then(|d| d.lock_on_disconnect),
+            "connected_session_id": sid,
+            "read_only": read_only,
+        }));
+    }
+
+    for d in saved {
+        if own_code.as_deref() == Some(d.code.as_str()) {
+            continue;
+        }
+        let matched = active.iter().find(|s| s.code == d.code);
+        let sid = matched.map(|s| s.sid());
+        let read_only = matched.map(|s| s.state.lock().unwrap().read_only);
+        let has_unlock = super::store::has_unlock_secret(&d.code);
+        items.push(json!({
+            "code": d.code,
+            "name": d.name,
+            "alias": d.alias,
+            "os": d.os,
+            "is_local_self": false,
+            "has_resume": d.resume.is_some(),
+            "has_host_key": d.host_key.is_some(),
+            "has_mac": d.mac.is_some(),
+            "mac": d.mac,
+            "has_unlock_secret": has_unlock,
+            "auto_privacy": d.auto_privacy,
+            "mute_host_audio": d.mute_host_audio,
+            "lock_on_disconnect": d.lock_on_disconnect,
+            "connected_session_id": sid,
+            "read_only": read_only,
+        }));
+    }
+
+    items
 }
 
 impl McpManager {
@@ -401,6 +676,9 @@ impl McpManager {
     }
 
     /// 获取已连接上中转服务器的 `ControllerService`（首次或切换控制器密钥时启动，最多等待 8s 连上中转）。
+    ///
+    /// 先获取 `self.runtime` 互斥锁再加载/落盘 `controller_identity()`，防止首次并发生成两把随机密钥，
+    /// 且必须确认落盘成功后才允许进入后续配对流程（防止未持久化的临时密钥反复挤爆 `[[paired]]`）。
     pub async fn ensure_service(
         &self,
     ) -> Result<(
@@ -408,16 +686,26 @@ impl McpManager {
         Arc<Mutex<Option<Arc<ControllerService>>>>,
         broadcast::Receiver<u32>,
     )> {
-        let (identity, unsaved) = crate::config::controller_identity();
-        if unsaved.is_some() {
-            bail!(
-                "local controller identity is not initialized yet; please open the Airhand console once and pair your target computer first"
-            );
-        }
-        let pub_key = *identity.public();
         let mut guard = self.runtime.lock().await;
-        let need_new = guard.as_ref().is_none_or(|rt| rt.public_key != pub_key);
-        if need_new {
+        if guard.is_none() {
+            let (identity, unsaved) = crate::config::controller_identity();
+            if let Some(sealed) = unsaved {
+                #[cfg(not(windows))]
+                {
+                    crate::config::save_controller_key(&sealed).context(
+                        "failed to persist local controller identity to config.toml; open the Airhand console once first",
+                    )?;
+                }
+                #[cfg(windows)]
+                {
+                    crate::winsvc::ipc::save_controller_key_via_pipe(&sealed)
+                        .await
+                        .context(
+                            "failed to persist local controller identity via Airhand service; ensure the Airhand service is running or open the Airhand console once first",
+                        )?;
+                }
+            }
+            let pub_key = *identity.public();
             let (server_tx, server_rx) = watch::channel(ServerState::Connecting);
             let (online_tx, _) = broadcast::channel(32);
             let online_cb = online_tx.clone();
@@ -460,39 +748,14 @@ impl McpManager {
         ))
     }
 
-    /// 查找匹配 `target`（别名、主机名或 6 位控制码，忽略大小写与空格）的已保存设备。
-    pub fn find_saved_device(target: &str) -> Result<(Device, Vec<Device>)> {
-        let all = crate::devices::load();
-        let needle = target.trim();
-        if needle.is_empty() {
-            bail!("device target cannot be empty");
-        }
-        let digits: String = needle.chars().filter(|c| c.is_ascii_digit()).collect();
-        let found = all
-            .iter()
-            .find(|d| {
-                d.code == digits
-                    || d.alias
-                        .as_deref()
-                        .is_some_and(|a| a.eq_ignore_ascii_case(needle))
-                    || d.name.eq_ignore_ascii_case(needle)
-            })
-            .or_else(|| {
-                let lower = needle.to_lowercase();
-                all.iter().find(|d| {
-                    d.alias
-                        .as_deref()
-                        .is_some_and(|a| a.to_lowercase().contains(&lower))
-                        || d.name.to_lowercase().contains(&lower)
-                })
-            })
-            .cloned();
-        let Some(dev) = found else {
-            bail!(
-                "no saved device matched {needle:?}; call `airhand_list_devices` to inspect available saved devices"
-            );
-        };
-        Ok((dev, all))
+    pub(super) async fn controller_public_key_hex(&self) -> Result<String> {
+        let _ = self.ensure_service().await?;
+        let guard = self.runtime.lock().await;
+        let pk = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("controller runtime not initialized"))?
+            .public_key;
+        Ok(airhand_link::secure::hex(&pk))
     }
 
     pub fn get_session(&self, sid: Option<u32>) -> Result<Arc<ActiveSession>> {
@@ -536,13 +799,142 @@ impl McpManager {
         &self,
         dev: &Device,
     ) -> std::result::Result<Arc<ActiveSession>, Problem> {
+        let (sess, _) = self
+            .connect_endpoint_raw(
+                &dev.code,
+                &dev.name,
+                &dev.os,
+                dev.resume,
+                dev.host_key.clone(),
+                None,
+            )
+            .await?;
+        Ok(sess)
+    }
+
+    /// 回环连接本机正在运行的 Airhand 被控端（自动复用缓存的 `ResumeToken`，并在 KickAll/ForgetPaired/NewCode 后自动刷新重试一次）。
+    pub(super) async fn connect_local_self(
+        &self,
+        initial: &LocalSelfTarget,
+        my_pub_hex: &str,
+    ) -> Result<Arc<ActiveSession>> {
+        if let Some(existing) = self
+            .list_active_sessions()
+            .into_iter()
+            .find(|s| s.code == initial.code)
+        {
+            return Ok(existing);
+        }
+
+        let mut target = initial.clone();
+        let mut cached_resume = {
+            let mut guard = self.self_resume.lock().unwrap();
+            match guard.as_ref() {
+                Some((code, tok)) if code == &target.code => Some(*tok),
+                Some(_) => {
+                    *guard = None;
+                    None
+                }
+                None => None,
+            }
+        };
+
+        let mut tried_fresh_pairing = false;
+        let mut tried_without_resume = cached_resume.is_none();
+
+        loop {
+            // 严禁在缺少本机公钥时降级为无公钥钉扎的 TOFU（Pattern::First）
+            let Some(host_key) = target.host_key.clone() else {
+                bail!(
+                    "local Airhand host ({}) E2EE public key is unavailable; make sure Airhand is running on this computer (macOS: `open -a Airhand`, Windows: `Start-Service Airhand`)",
+                    target.code
+                );
+            };
+            let pairing = if target.already_paired && !tried_fresh_pairing {
+                None
+            } else {
+                if target.pairing_locked {
+                    bail!(
+                        "local Airhand host ({}) has pairing temporarily locked after repeated failures; refresh the pairing code in the Airhand tray menu first",
+                        target.code
+                    );
+                }
+                match target.pairing.clone() {
+                    Some(p) if !p.is_empty() => Some(p),
+                    _ => bail!(
+                        "local Airhand host ({}) pairing code is unavailable; make sure Airhand is running on this computer (macOS: `open -a Airhand`, Windows: `Start-Service Airhand`)",
+                        target.code
+                    ),
+                }
+            };
+
+            match self
+                .connect_endpoint_raw(
+                    &target.code,
+                    &target.hostname,
+                    &target.os,
+                    cached_resume,
+                    Some(host_key),
+                    pairing,
+                )
+                .await
+            {
+                Ok((sess, maybe_resume)) => {
+                    if let Some(resume_tok) = maybe_resume {
+                        *self.self_resume.lock().unwrap() = Some((target.code.clone(), resume_tok));
+                    }
+                    return Ok(sess);
+                }
+                Err(Problem::Kicked) if !tried_without_resume => {
+                    *self.self_resume.lock().unwrap() = None;
+                    cached_resume = None;
+                    tried_without_resume = true;
+                }
+                Err(Problem::PairingRequired | Problem::HostKeyChanged)
+                    if !tried_fresh_pairing =>
+                {
+                    tried_fresh_pairing = true;
+                    *self.self_resume.lock().unwrap() = None;
+                    cached_resume = None;
+                    tried_without_resume = true;
+                    if let Some(refreshed) = load_local_self(Some(my_pub_hex)).await {
+                        target = refreshed;
+                    }
+                    target.already_paired = false;
+                }
+                Err(Problem::CodeNotFound | Problem::HostOffline) => {
+                    bail!(
+                        "local Airhand host daemon appears offline (code {}); start Airhand on this computer first (macOS: `open -a Airhand`, Windows: `Start-Service Airhand`)",
+                        target.code
+                    );
+                }
+                Err(other) => {
+                    bail!(
+                        "connecting to local Airhand host {} ({}) failed: {other}",
+                        target.hostname,
+                        target.code
+                    );
+                }
+            }
+        }
+    }
+
+    async fn connect_endpoint_raw(
+        &self,
+        code: &str,
+        hostname: &str,
+        os: &str,
+        resume: Option<ResumeToken>,
+        host_key: Option<String>,
+        pairing: Option<String>,
+    ) -> std::result::Result<(Arc<ActiveSession>, Option<ResumeToken>), Problem> {
         // Reuse existing live session to the same device code if already connected
         if let Some(existing) = self
             .list_active_sessions()
             .into_iter()
-            .find(|s| s.code == dev.code)
+            .find(|s| s.code == code)
         {
-            return Ok(existing);
+            return Ok((existing, resume));
         }
 
         let (svc, holder, _) = self
@@ -551,12 +943,12 @@ impl McpManager {
             .map_err(|e| Problem::failed(e.to_string()))?;
         let active = Arc::new(ActiveSession {
             sid: AtomicU32::new(0),
-            code: dev.code.clone(),
+            code: code.to_string(),
             state: Mutex::new(SessionState {
                 sid: 0,
-                code: dev.code.clone(),
-                hostname: dev.name.clone(),
-                os: dev.os.clone(),
+                code: code.to_string(),
+                hostname: hostname.to_string(),
+                os: os.to_string(),
                 version: String::new(),
                 platform: Platform::Windows,
                 displays: Vec::new(),
@@ -564,6 +956,7 @@ impl McpManager {
                 mcp_capable: false,
                 mcp_version: 0,
                 read_only: false,
+                privacy_wanted: false,
                 hello_received: false,
                 privacy_state: PrivacyState::Off,
                 privacy_detail: None,
@@ -584,9 +977,9 @@ impl McpManager {
 
         // Start with lightweight 5fps 720p H.264; if the host sends McpReady, McpUi immediately pauses video!
         let opts = ConnectOptions {
-            resume: dev.resume,
-            host_key: dev.host_key.clone(),
-            pairing: None,
+            resume,
+            host_key,
+            pairing,
             settings: QualitySettings {
                 fps: 5,
                 bitrate_kbps: 800,
@@ -636,7 +1029,7 @@ impl McpManager {
 
         let info = svc
             .connect(
-                &dev.code,
+                code,
                 opts,
                 Arc::new(DeferredUi {
                     session: ui_session,
@@ -689,7 +1082,7 @@ impl McpManager {
             }
         }
         self.sessions.lock().unwrap().insert(info.sid, active.clone());
-        Ok(active)
+        Ok((active, Some(info.resume)))
     }
 
     /// 同步更新会话只读观测锁状态，并在切换为 `read_only: true` 时立即通知被控端释放已持有的黑屏/静音/按键租约。
@@ -701,6 +1094,9 @@ impl McpManager {
         let (sid, mcp_ver) = {
             let mut st = sess.state.lock().unwrap();
             st.read_only = read_only;
+            if read_only {
+                st.privacy_wanted = false;
+            }
             (st.sid, st.mcp_version)
         };
         let (svc, _, _) = self.ensure_service().await?;
@@ -989,5 +1385,106 @@ impl McpManager {
                 .map_err(|e| anyhow!("{e}"))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_dev(code: &str, name: &str, alias: Option<&str>) -> Device {
+        Device {
+            code: code.to_string(),
+            name: name.to_string(),
+            alias: alias.map(str::to_string),
+            os: "macOS".to_string(),
+            last_used: 0,
+            quality: None,
+            mouse: None,
+            swap_ctrl_command: None,
+            invert_scroll: None,
+            auto_privacy: None,
+            lock_on_disconnect: None,
+            mute_host_audio: None,
+            auto_unlock: None,
+            mac: None,
+            resume: None,
+            host_key: None,
+        }
+    }
+
+    fn mk_self(code: &str, hostname: &str) -> LocalSelfTarget {
+        LocalSelfTarget {
+            code: code.to_string(),
+            hostname: hostname.to_string(),
+            os: "macOS 27.0".to_string(),
+            host_key: Some("aa".repeat(32)),
+            pairing: Some("123456".to_string()),
+            pairing_locked: false,
+            already_paired: false,
+            saved_prefs: None,
+        }
+    }
+
+    #[test]
+    fn resolve_target_precedence_avoids_local_substring_collision() {
+        let saved = vec![
+            mk_dev("111111", "studio.local", Some("studio-local")),
+            mk_dev("222222", "MacBook-Pro", Some("work-mac")),
+            mk_dev("931258", "self-duplicate", Some("my-self")),
+        ];
+        let local = Some(mk_self("931258", "MacBook-Pro"));
+
+        // 1. 保留关键字与精确本机码永远解析为 LocalSelf，不被 studio.local 劫持
+        for kw in ["self", "SELF", "local", "localhost", "127.0.0.1", "931258", "931 258"] {
+            match resolve_target_from(kw, saved.clone(), local.clone()).unwrap() {
+                ResolvedTarget::LocalSelf(t) => assert_eq!(t.code, "931258", "kw={kw}"),
+                other => panic!("expected LocalSelf for {kw}, got {other:?}"),
+            }
+        }
+
+        // 2. 精确远端主机名优先于本机重名（MacBook-Pro 同时是远端设备名时优先匹配远端）
+        match resolve_target_from("MacBook-Pro", saved.clone(), local.clone()).unwrap() {
+            ResolvedTarget::SavedRemote { dev, .. } => assert_eq!(dev.code, "222222"),
+            other => panic!("expected SavedRemote for MacBook-Pro, got {other:?}"),
+        }
+
+        // 3. 精确远端 .local 主机名正常命中远端
+        match resolve_target_from("studio.local", saved.clone(), local.clone()).unwrap() {
+            ResolvedTarget::SavedRemote { dev, .. } => assert_eq!(dev.code, "111111"),
+            other => panic!("expected SavedRemote for studio.local, got {other:?}"),
+        }
+
+        // 4. 若无远端同名，则精确本机主机名命中 LocalSelf
+        let local_unique = Some(mk_self("931258", "mac-xiling"));
+        match resolve_target_from("mac-xiling", saved.clone(), local_unique.clone()).unwrap() {
+            ResolvedTarget::LocalSelf(t) => assert_eq!(t.code, "931258"),
+            other => panic!("expected LocalSelf for mac-xiling, got {other:?}"),
+        }
+
+        // 5. 子串模糊匹配命中远端，不会把已保存在 devices.toml 里的本机重复条目当远端返回
+        match resolve_target_from("studio", saved.clone(), local_unique.clone()).unwrap() {
+            ResolvedTarget::SavedRemote { dev, .. } => assert_eq!(dev.code, "111111"),
+            other => panic!("expected SavedRemote for studio, got {other:?}"),
+        }
+        assert!(resolve_target_from("self-duplicate", saved, local_unique).is_err());
+    }
+
+    #[test]
+    fn build_device_entries_deduplicates_self_code() {
+        let mut prefs = mk_dev("931258", "old-name", Some("my-xiling"));
+        prefs.auto_privacy = Some(false);
+        let saved = vec![prefs.clone(), mk_dev("620796", "DESKTOP-OSQF7E8", None)];
+        let mut local = mk_self("931258", "starlitxiling的MacBook Air");
+        local.saved_prefs = Some(prefs);
+
+        let entries = build_device_entries(saved, Some(local), &[]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["code"], "931258");
+        assert_eq!(entries[0]["is_local_self"], true);
+        assert_eq!(entries[0]["alias"], "my-xiling");
+        assert_eq!(entries[0]["auto_privacy"], false);
+        assert_eq!(entries[1]["code"], "620796");
+        assert_eq!(entries[1]["is_local_self"], false);
     }
 }

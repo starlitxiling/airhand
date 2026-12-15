@@ -1275,6 +1275,47 @@ fn paired_comment() -> String {
     )
 }
 
+/// 实时读取 `config.toml` 里 `[code].code` 的明文 6 位控制码，不解密 `[code].secret`。
+///
+/// 供本机 MCP 回环识别自己使用：
+/// * 避免 `settings()` `LazyLock` 在更换控制码或后台 `Airhand.app` 晚启动后永久陈旧；
+/// * 避免 Windows 普通用户进程尝试解密 `SYSTEM` 的 DPAPI `secret` 而失败。
+pub(crate) fn current_local_code() -> Option<u32> {
+    let text = read_text()?;
+    current_local_code_in(&text)
+}
+
+fn current_local_code_in(text: &str) -> Option<u32> {
+    let doc = text.parse::<DocumentMut>().ok()?;
+    let n = doc.get("code")?.as_table_like()?.get("code")?.as_integer()?;
+    let code = u32::try_from(n).ok()?;
+    (100_000..=999_999).contains(&code).then_some(code)
+}
+
+/// 仅检查 `config.toml` 的 `[[paired]]` 列表里是否已包含指定控制端公钥（64 位十六进制），
+/// 不触碰 `[host].key` / `[host].pairing` 密文（避免 Windows 普通用户进程触发无效 DPAPI 警告）。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_paired_controller(pub_hex: &str) -> bool {
+    let Some(text) = read_text() else {
+        return false;
+    };
+    is_paired_controller_in(&text, pub_hex)
+}
+
+fn is_paired_controller_in(text: &str, pub_hex: &str) -> bool {
+    let Ok(doc) = text.parse::<DocumentMut>() else {
+        return false;
+    };
+    let Some(arr) = doc.get("paired").and_then(Item::as_array_of_tables) else {
+        return false;
+    };
+    arr.iter().any(|t| {
+        t.get("key")
+            .and_then(Item::as_str)
+            .is_some_and(|k| k.trim().eq_ignore_ascii_case(pub_hex))
+    })
+}
+
 /// 本机作为被控端的端到端状态（每次重新读文件）。密钥解不开（例如配置文件是从别的电脑拷来的）当作没有
 pub fn host_security() -> HostSecurity {
     let Some(doc) = read_text().and_then(|t| t.parse::<DocumentMut>().ok()) else {
@@ -2185,5 +2226,30 @@ mod tests {
         apply_auto_receive_dir(&mut doc, Some("/tmp/airhand-recv-3"));
         apply_auto_receive_dir(&mut doc, Some("   "));
         assert_eq!(parse(&doc.to_string()).unwrap().auto_receive_dir, None);
+    }
+
+    #[test]
+    fn current_local_code_and_paired_controller_read_plaintext_without_dpapi() {
+        let toml = r#"
+[code]
+code = 931258
+secret = "not-decryptable-by-other-user"
+
+[host]
+key = "not-decryptable"
+pairing = "not-decryptable"
+
+[[paired]]
+key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+name = "mac-xiling (MCP)"
+"#;
+        assert_eq!(current_local_code_in(toml), Some(931258));
+        assert!(is_paired_controller_in(
+            toml,
+            "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+        ));
+        assert!(!is_paired_controller_in(toml, "ffffffff"));
+        assert_eq!(current_local_code_in("[code]\ncode = 42\n"), None);
+        assert_eq!(current_local_code_in(""), None);
     }
 }

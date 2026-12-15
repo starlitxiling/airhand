@@ -75,7 +75,11 @@ impl DesktopGate {
         };
         let pairing = Pairing::new(Some(saved.pairing), ConfigStore(hub.clone()));
         let state = pairing.state();
-        info!(key = %hex(identity.public()), paired = state.paired.len(), "host identity loaded");
+        let pub_hex = hex(identity.public());
+        info!(key = %pub_hex, paired = state.paired.len(), "host identity loaded");
+        hub.send_modify(|s| {
+            s.host.host_key = Some(pub_hex.clone());
+        });
         publish(&hub, &state);
         Arc::new(Self {
             identity,

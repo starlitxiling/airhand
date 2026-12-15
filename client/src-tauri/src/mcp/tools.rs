@@ -19,7 +19,10 @@ use serde_json::{Value, json};
 
 use super::human;
 use super::keys;
-use super::session::{ActiveSession, McpManager};
+use super::session::{
+    ActiveSession, McpManager, ResolvedTarget, build_device_entries, load_local_self,
+    resolve_target,
+};
 use super::store;
 
 pub async fn dispatch_tool(mgr: &Arc<McpManager>, name: &str, args: Value) -> Result<Value> {
@@ -80,35 +83,8 @@ fn ensure_writable(sess: &Arc<ActiveSession>, tool_name: &str) -> Result<()> {
 async fn tool_list_devices(mgr: &Arc<McpManager>) -> Result<Value> {
     let devices = crate::devices::load();
     let active = mgr.list_active_sessions();
-    let local_code = crate::config::settings().code().map(|r| r.code);
-    let items: Vec<Value> = devices
-        .into_iter()
-        .map(|d| {
-            let matched = active.iter().find(|s| s.code == d.code);
-            let sid = matched.map(|s| s.sid());
-            let read_only = matched.map(|s| s.state.lock().unwrap().read_only);
-            let is_local_self =
-                local_code.is_some_and(|own| airhand_proto::parse_code(&d.code) == Some(own));
-            let has_unlock = store::has_unlock_secret(&d.code);
-            json!({
-                "code": d.code,
-                "name": d.name,
-                "alias": d.alias,
-                "os": d.os,
-                "is_local_self": is_local_self,
-                "has_resume": d.resume.is_some(),
-                "has_host_key": d.host_key.is_some(),
-                "has_mac": d.mac.is_some(),
-                "mac": d.mac,
-                "has_unlock_secret": has_unlock,
-                "auto_privacy": d.auto_privacy,
-                "mute_host_audio": d.mute_host_audio,
-                "lock_on_disconnect": d.lock_on_disconnect,
-                "connected_session_id": sid,
-                "read_only": read_only,
-            })
-        })
-        .collect();
+    let local_self = load_local_self(None).await;
+    let items = build_device_entries(devices, local_self, &active);
     Ok(text_content(json!({ "devices": items })))
 }
 
@@ -123,7 +99,16 @@ async fn tool_wake(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
         .unwrap_or(90)
         .min(180);
 
-    let (dev, all) = McpManager::find_saved_device(target)?;
+    let (dev, all) = match resolve_target(target, None).await? {
+        ResolvedTarget::SavedRemote { dev, all } => (dev, all),
+        ResolvedTarget::LocalSelf(local) => {
+            bail!(
+                "cannot Wake-on-LAN this computer itself ({} / {}): it is already running",
+                local.hostname,
+                local.code
+            );
+        }
+    };
     let Some(mac_str) = dev.mac.as_deref() else {
         bail!(
             "device {} ({}) has no saved Wake-on-LAN MAC address; connect to it once so Airhand records its primary NIC MAC",
@@ -221,25 +206,6 @@ async fn tool_connect(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
         .get("device")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("`device` is required"))?;
-    let (dev, _) = McpManager::find_saved_device(target)?;
-    if let (Some(target_code), Some(own_code)) = (
-        airhand_proto::parse_code(&dev.code),
-        crate::config::settings().code().map(|r| r.code),
-    ) && target_code == own_code
-    {
-        bail!(
-            "refusing to connect Airhand MCP to this computer itself ({} / {}); use local tools directly instead of remote-controlling localhost",
-            dev.name,
-            dev.code
-        );
-    }
-    if dev.resume.is_none() || dev.host_key.is_none() {
-        bail!(
-            "device {} ({}) does not have both a saved ResumeToken and E2EE host_key; pair it once in the Airhand console first",
-            dev.name,
-            dev.code
-        );
-    }
 
     let read_only = args
         .get("read_only")
@@ -265,7 +231,28 @@ async fn tool_connect(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     }
 
     let (svc, _, _) = mgr.ensure_service().await?;
-    let sess = mgr.connect_device(&dev).await?;
+    let my_pub_hex = mgr.controller_public_key_hex().await?;
+    let resolved = resolve_target(target, Some(&my_pub_hex)).await?;
+
+    let (sess, saved_auto_privacy, saved_mute_host_audio, is_local_self) = match resolved {
+        ResolvedTarget::SavedRemote { dev, .. } => {
+            if dev.resume.is_none() || dev.host_key.is_none() {
+                bail!(
+                    "device {} ({}) does not have both a saved ResumeToken and E2EE host_key; pair it once in the Airhand console first",
+                    dev.name,
+                    dev.code
+                );
+            }
+            let sess = mgr.connect_device(&dev).await?;
+            (sess, dev.auto_privacy, dev.mute_host_audio, false)
+        }
+        ResolvedTarget::LocalSelf(local) => {
+            let ap = local.saved_prefs.as_ref().and_then(|d| d.auto_privacy);
+            let mh = local.saved_prefs.as_ref().and_then(|d| d.mute_host_audio);
+            let sess = mgr.connect_local_self(&local, &my_pub_hex).await?;
+            (sess, ap, mh, true)
+        }
+    };
     let sid = sess.sid();
 
     // 1. Register MCP session identity & read_only flag BEFORE querying SystemStatus
@@ -284,13 +271,13 @@ async fn tool_connect(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
         let default_priv = if human_present {
             false
         } else {
-            dev.auto_privacy.unwrap_or(true)
+            saved_auto_privacy.unwrap_or(true)
         };
         let priv_val = explicit_privacy.unwrap_or(default_priv);
         let default_mute = if human_present {
             false
         } else {
-            dev.mute_host_audio.unwrap_or(priv_val)
+            saved_mute_host_audio.unwrap_or(priv_val)
         };
         let mute_val = explicit_mute.unwrap_or(default_mute);
         let lod_val = explicit_lod.unwrap_or(false);
@@ -303,6 +290,8 @@ async fn tool_connect(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
         };
         (priv_val, mute_val, lod_val, mode)
     };
+
+    sess.state.lock().unwrap().privacy_wanted = privacy;
 
     if !read_only {
         let _ = svc.command(Command::LockOnDisconnect {
@@ -327,6 +316,9 @@ async fn tool_connect(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
         match perform_unlock(mgr, &svc, &sess).await {
             Ok(v) => {
                 status = mgr.query_system_status(&sess).await.unwrap_or(status);
+                if !status.locked {
+                    ensure_privacy_after_unlock(&svc, &sess).await;
+                }
                 unlock_result = Some(v);
             }
             Err(e) => {
@@ -341,6 +333,7 @@ async fn tool_connect(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     let snap = session_snapshot(&sess, Some(status));
     Ok(text_content(json!({
         "session": snap,
+        "is_local_self": is_local_self,
         "read_only": read_only,
         "presence_mode": presence_mode,
         "privacy_requested": privacy,
@@ -445,12 +438,33 @@ fn session_snapshot(
     })
 }
 
+/// macOS 锁屏/熄屏期间预开启隐私屏可能因 `NSScreen::screens` 为空或 `SCShareableContent` 看不到
+/// `loginwindow` 下的用户窗而进入 `Failed`；解锁进入桌面后若会话仍请求隐私屏，立即补发一次 `Privacy(true)` 盖上黑幕。
+async fn ensure_privacy_after_unlock(svc: &ControllerService, sess: &Arc<ActiveSession>) {
+    let (sid, need_retry) = {
+        let st = sess.state.lock().unwrap();
+        (
+            st.sid,
+            st.privacy_wanted
+                && !st.read_only
+                && st.privacy_state != airhand_proto::session::PrivacyState::On,
+        )
+    };
+    if need_retry {
+        let _ = svc.command(Command::Privacy { sid, enabled: true });
+        tokio::time::sleep(Duration::from_millis(180)).await;
+    }
+}
+
 async fn tool_unlock(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     let sid_arg = opt_u32(&args, "session_id")?;
     let sess = mgr.get_session(sid_arg)?;
     ensure_writable(&sess, "airhand_unlock")?;
     let (svc, _, _) = mgr.ensure_service().await?;
     let res = perform_unlock(mgr, &svc, &sess).await?;
+    if res.get("status").and_then(Value::as_str) == Some("unlocked") {
+        ensure_privacy_after_unlock(&svc, &sess).await;
+    }
     Ok(text_content(res))
 }
 
@@ -1328,6 +1342,7 @@ async fn tool_power_and_privacy(mgr: &Arc<McpManager>, args: Value) -> Result<Va
     }
 
     if let Some(enabled) = args.get("privacy").and_then(Value::as_bool) {
+        sess.state.lock().unwrap().privacy_wanted = enabled;
         svc.command(Command::Privacy { sid, enabled })
             .map_err(|e| anyhow!("{e}"))?;
         changed = true;
