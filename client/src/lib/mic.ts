@@ -6,15 +6,25 @@
 // 不会再被麦克风录回去。
 import workletUrl from "./mic-worklet?worker&url";
 import { MIC_CONFIG } from "./mic-encoder";
-import type { MicControl } from "./mic-worklet";
+import type { MicControl, MicLevel } from "./mic-worklet";
+import { filterMicDevices, normalizeMicLevel, type MicDevice } from "./mic-logic";
 
 /** 本机为什么采集不了：浏览器不支持、没允许、没有麦克风、别的原因 */
 export type MicError = "unsupported" | "denied" | "noDevice" | "failed";
 
+export type { MicDevice };
+
+/** 实际打开的本机麦克风信息（若指定设备已拔出并回退到系统默认，fellBackToDefault 为 true） */
+export type MicStartResult = {
+  deviceId: string;
+  label: string;
+  fellBackToDefault: boolean;
+};
+
 let support: Promise<boolean> | null = null;
 
-/** 这个浏览器 / WebView 能不能采集并编码麦克风（getUserMedia、AudioWorklet、WebCodecs 的 Opus 编码） */
-export function micSupported(): Promise<boolean> {
+/** Checks whether this browser/WebView supports getUserMedia + AudioWorklet + WebCodecs Opus. */
+function micSupported(): Promise<boolean> {
   support ??= (async () => {
     if (!navigator.mediaDevices?.getUserMedia || typeof AudioWorkletNode === "undefined") return false;
     if (typeof AudioEncoder === "undefined") return false;
@@ -27,22 +37,68 @@ export function micSupported(): Promise<boolean> {
   return support;
 }
 
+/** Lists real audio input devices (excluding browser pseudo-entries "default"/"communications"). */
+export async function listMicDevices(): Promise<MicDevice[]> {
+  if (!navigator.mediaDevices?.enumerateDevices) return [];
+  try {
+    return filterMicDevices(await navigator.mediaDevices.enumerateDevices());
+  } catch {
+    return [];
+  }
+}
+
 function errorOf(e: unknown): MicError {
-  const name = e instanceof DOMException ? e.name : "";
+  const name = e instanceof DOMException ? e.name : (e as { name?: string } | null)?.name ?? "";
   if (name === "NotAllowedError" || name === "SecurityError") return "denied";
   if (name === "NotFoundError" || name === "OverconstrainedError") return "noDevice";
   return "failed";
 }
 
+function isDeviceConstraintMissing(e: unknown): boolean {
+  const name = e instanceof DOMException ? e.name : (e as { name?: string } | null)?.name ?? "";
+  return name === "NotFoundError" || name === "OverconstrainedError";
+}
+
+function stopStream(stream: MediaStream | null) {
+  for (const t of stream?.getTracks() ?? []) t.stop();
+}
+
+type PendingCapture = {
+  gen: number;
+  stream: MediaStream | null;
+  ctx: AudioContext | null;
+  node: AudioWorkletNode | null;
+};
+
+function disposePending(p: PendingCapture) {
+  if (p.node) {
+    p.node.port.onmessage = null;
+    p.node.port.postMessage({ port: null } satisfies MicControl);
+    p.node.disconnect();
+    p.node = null;
+  }
+  if (p.ctx) {
+    void p.ctx.close().catch(() => {});
+    p.ctx = null;
+  }
+  if (p.stream) {
+    stopStream(p.stream);
+    p.stream = null;
+  }
+}
+
 export class MicCapture {
-  /** 麦克风没了（拔掉了、被系统收回了）：采集已经停了 */
+  /** Fired when the active microphone track ends unexpectedly (unplugged or revoked). */
   onEnded: (() => void) | null = null;
+  /** Real-time normalized input level (0..1, ~60ms cadence; emits 0 on stop). */
+  onLevel: ((level: number) => void) | null = null;
 
   private gen = 0;
   private stream: MediaStream | null = null;
   private ctx: AudioContext | null = null;
   private node: AudioWorkletNode | null = null;
-  /** 把采集到的声音接到 Worker 上；null = 停止 */
+  private pending: PendingCapture | null = null;
+  private currentResult: MicStartResult | null = null;
   private readonly attach: (port: MessagePort | null) => void;
 
   constructor(attach: (port: MessagePort | null) => void) {
@@ -53,68 +109,139 @@ export class MicCapture {
     return this.node !== null;
   }
 
-  /** 开始采集（第一次会请用户允许使用麦克风）。失败时抛出 MicError；中途被 stop 了就什么也不做 */
-  async start(): Promise<void> {
-    if (this.running) return;
+  /** Starts local mic capture. Returns null if superseded by stop()/restart(); throws MicError on failure. */
+  async start(deviceId?: string | null): Promise<MicStartResult | null> {
+    if (this.running) return this.currentResult;
     const gen = ++this.gen;
-    if (!(await micSupported())) throw "unsupported" satisfies MicError;
+    const supported = await micSupported();
+    if (gen !== this.gen) return null;
+    if (!supported) throw "unsupported" satisfies MicError;
+
+    const base: MediaTrackConstraints = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      channelCount: 1,
+    };
+    const requested = deviceId?.trim() || null;
     let stream: MediaStream;
+    let fellBackToDefault = false;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+        audio: requested ? { ...base, deviceId: { exact: requested } } : base,
       });
     } catch (e) {
-      throw errorOf(e);
+      if (gen !== this.gen) return null;
+      if (requested && isDeviceConstraintMissing(e)) {
+        fellBackToDefault = true;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: base });
+        } catch (fallbackErr) {
+          if (gen !== this.gen) return null;
+          throw errorOf(fallbackErr);
+        }
+      } else {
+        throw errorOf(e);
+      }
     }
     if (gen !== this.gen) {
-      for (const t of stream.getTracks()) t.stop();
-      return;
+      stopStream(stream);
+      return null;
     }
-    // 不指定采样率：有的浏览器不允许把麦克风接到采样率不一样的 AudioContext 上，换成 48 kHz 由音频线程做
-    const ctx = new AudioContext({ latencyHint: "interactive" });
+
+    // Register cancellable pending handle immediately so stop() during addModule/resume
+    // synchronously releases the hardware mic track and AudioContext without waiting.
+    const pending: PendingCapture = { gen, stream, ctx: null, node: null };
+    this.pending = pending;
+    const track = stream.getAudioTracks()[0];
+    let endedEarly = false;
+    const onTrackEnded = () => {
+      endedEarly = true;
+      if (gen !== this.gen) return;
+      this.stop();
+      this.onEnded?.();
+    };
+    track?.addEventListener("ended", onTrackEnded);
+
     try {
+      const ctx = new AudioContext({ latencyHint: "interactive" });
+      pending.ctx = ctx;
       await ctx.audioWorklet.addModule(workletUrl);
-      if (gen !== this.gen) throw new Error("stopped");
+      if (gen !== this.gen) throw new Error("superseded");
       const node = new AudioWorkletNode(ctx, "airhand-mic", {
         numberOfInputs: 1,
         numberOfOutputs: 1,
         outputChannelCount: [1],
       });
+      pending.node = node;
       ctx.createMediaStreamSource(stream).connect(node);
-      // 输出的是静音：接上扬声器只是为了让音频线程一直处理它
+      // Output is silent; connecting destination keeps the audio rendering graph alive.
       node.connect(ctx.destination);
+      await ctx.resume();
+      if (gen !== this.gen) throw new Error("superseded");
+      if (endedEarly || (track && track.readyState !== "live")) {
+        throw "noDevice" satisfies MicError;
+      }
+
       const pipe = new MessageChannel();
+      node.port.onmessage = (ev: MessageEvent<MicLevel>) => {
+        if (gen !== this.gen) return;
+        const data = ev.data;
+        if (data && typeof data.rms === "number" && typeof data.peak === "number") {
+          this.onLevel?.(normalizeMicLevel(data));
+        }
+      };
       node.port.postMessage({ port: pipe.port2 } satisfies MicControl, [pipe.port2]);
+      // Commit to Worker and instance state only after all async setup succeeds on matching gen.
+      if (this.pending === pending) this.pending = null;
       this.attach(pipe.port1);
-      await ctx.resume().catch(() => {});
       this.stream = stream;
       this.ctx = ctx;
       this.node = node;
     } catch (e) {
-      for (const t of stream.getTracks()) t.stop();
-      void ctx.close().catch(() => {});
-      if (gen !== this.gen) return;
+      if (this.pending === pending) this.pending = null;
+      disposePending(pending);
+      if (gen !== this.gen) return null;
+      if (e === "noDevice" || e === "denied" || e === "unsupported") throw e;
       console.warn("can't start the microphone", e);
       throw "failed" satisfies MicError;
     }
-    stream.getAudioTracks()[0]?.addEventListener("ended", () => {
-      if (gen !== this.gen) return;
-      this.stop();
-      this.onEnded?.();
-    });
+
+    const settings = typeof track?.getSettings === "function" ? track.getSettings() : undefined;
+    const result: MicStartResult = {
+      deviceId: settings?.deviceId ?? "",
+      label: track?.label ?? "",
+      fellBackToDefault,
+    };
+    this.currentResult = result;
+    return result;
+  }
+
+  /** Hot-switches local input device without tearing down the remote virtual microphone lease. */
+  async restart(deviceId?: string | null): Promise<MicStartResult | null> {
+    this.stop();
+    return this.start(deviceId);
   }
 
   stop() {
     this.gen++;
+    this.currentResult = null;
+    if (this.pending) {
+      const p = this.pending;
+      this.pending = null;
+      disposePending(p);
+    }
     if (this.node) {
       this.attach(null);
+      this.node.port.onmessage = null;
       this.node.port.postMessage({ port: null } satisfies MicControl);
       this.node.disconnect();
       this.node = null;
     }
     void this.ctx?.close().catch(() => {});
     this.ctx = null;
-    for (const t of this.stream?.getTracks() ?? []) t.stop();
+    stopStream(this.stream);
     this.stream = null;
+    this.onLevel?.(0);
   }
 }

@@ -854,9 +854,16 @@ mod macos {
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
+        fn CGGetOnlineDisplayList(
+            max_displays: u32,
+            online_displays: *mut u32,
+            display_count: *mut u32,
+        ) -> i32;
+        fn CGDisplayMirrorsDisplay(display: u32) -> u32;
         fn CGDisplayVendorNumber(display: u32) -> u32;
         fn CGDisplayModelNumber(display: u32) -> u32;
         fn CGBeginDisplayConfiguration(config: *mut *mut c_void) -> i32;
+        fn CGConfigureDisplayMirrorOfDisplay(config: *mut c_void, display: u32, master: u32) -> i32;
         fn CGConfigureDisplayOrigin(config: *mut c_void, display: u32, x: i32, y: i32) -> i32;
         fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
         fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
@@ -869,10 +876,52 @@ mod macos {
         }
     }
 
+    /// Inspects the unfiltered online display list (which includes mirror slaves excluded by
+    /// `host::macos::displays()`). If `display_id` is currently mirroring another display, breaks
+    /// the mirror relationship so WindowServer promotes it into an independent extended display.
+    fn ensure_unmirrored(display_id: u32) -> bool {
+        unsafe {
+            let mut ids = [0u32; 32];
+            let mut count = 0u32;
+            if CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) != 0 {
+                return false;
+            }
+            let online = &ids[..(count as usize).min(ids.len())];
+            if !online.contains(&display_id) {
+                return false;
+            }
+            let master = CGDisplayMirrorsDisplay(display_id);
+            if master == 0 {
+                return true;
+            }
+            let mut cfg: *mut c_void = std::ptr::null_mut();
+            if CGBeginDisplayConfiguration(&mut cfg) != 0 || cfg.is_null() {
+                tracing::warn!(display_id, master, "CGBeginDisplayConfiguration failed while unmirroring virtual display");
+                return false;
+            }
+            let rc_mirror = CGConfigureDisplayMirrorOfDisplay(cfg, display_id, 0);
+            if rc_mirror != 0 {
+                let _ = CGCancelDisplayConfiguration(cfg);
+                tracing::warn!(display_id, master, rc_mirror, "CGConfigureDisplayMirrorOfDisplay failed");
+                return false;
+            }
+            let rc_complete = CGCompleteDisplayConfiguration(cfg, K_CG_CONFIGURE_FOR_SESSION);
+            if rc_complete != 0 {
+                // CoreGraphics invalidates `cfg` upon CGCompleteDisplayConfiguration regardless
+                // of return code; never call CGCancelDisplayConfiguration after Complete.
+                tracing::warn!(display_id, master, rc_complete, "CGCompleteDisplayConfiguration failed while unmirroring virtual display");
+                return false;
+            }
+            tracing::info!(display_id, former_master = master, "broke cached macOS mirror relationship on virtual display");
+            true
+        }
+    }
+
     pub fn position_virtual_display(
         display_id: u32,
         placement: crate::placement::RelativePlacement,
     ) -> bool {
+        let _ = ensure_unmirrored(display_id);
         let list = crate::host::macos::displays();
         let Some(me) = list.iter().find(|d| d.id == display_id) else {
             return false;
@@ -913,12 +962,17 @@ mod macos {
             if CGBeginDisplayConfiguration(&mut cfg) != 0 || cfg.is_null() {
                 return false;
             }
+            // Explicitly break any cached mirror relationship so the virtual display always acts
+            // as an independent extended desktop rather than mirroring the primary monitor.
+            if CGConfigureDisplayMirrorOfDisplay(cfg, display_id, 0) != 0 {
+                let _ = CGCancelDisplayConfiguration(cfg);
+                return false;
+            }
             if CGConfigureDisplayOrigin(cfg, display_id, tx, ty) != 0 {
                 let _ = CGCancelDisplayConfiguration(cfg);
                 return false;
             }
             if CGCompleteDisplayConfiguration(cfg, K_CG_CONFIGURE_FOR_SESSION) != 0 {
-                let _ = CGCancelDisplayConfiguration(cfg);
                 return false;
             }
         }
@@ -1026,22 +1080,10 @@ mod macos {
                     let m1 = Retained::from_raw(m1_raw)
                         .ok_or_else(|| "failed to create logical display mode".to_string())?;
 
-                    let modes_vec: Vec<Retained<AnyObject>> = if use_hidpi {
-                        let m2_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
-                        let m2_raw: *mut AnyObject = msg_send![
-                            m2_alloc,
-                            initWithWidth: mode_max_w,
-                            height: mode_max_h,
-                            refreshRate: hz
-                        ];
-                        if let Some(m2) = Retained::from_raw(m2_raw) {
-                            vec![m1, m2]
-                        } else {
-                            vec![m1]
-                        }
-                    } else {
-                        vec![m1]
-                    };
+                    // With hiDPI=1, CGVirtualDisplayMode specifies logical points (macOS renders
+                    // at 2x backing pixels). Passing a second doubled mode causes macOS 26 to
+                    // promote the doubled size to 2x logical (e.g. 4776x3336) and stall encoding.
+                    let modes_vec: Vec<Retained<AnyObject>> = vec![m1];
                     let refs: Vec<&AnyObject> = modes_vec.iter().map(|r| &**r).collect();
                     let modes_arr = NSArray::from_slice(&refs);
 
@@ -1078,6 +1120,10 @@ mod macos {
             let mut appeared = false;
             let mut repulsed = 0u8;
             while Instant::now() < deadline {
+                // If macOS attached the newly created virtual display as a mirror slave, break
+                // mirroring via the unfiltered online display list BEFORE checking `displays()`
+                // (which intentionally filters out mirror slaves).
+                let _ = ensure_unmirrored(display_id);
                 let list = crate::host::macos::displays();
                 if list.iter().any(|d| d.id == display_id) {
                     appeared = true;
@@ -1138,6 +1184,7 @@ mod macos {
             let logical_h = req.height.clamp(480, 3200) & !1;
             let use_hidpi = req.hi_dpi && logical_w <= 3840 && logical_h <= 2400;
             let placement = crate::placement::ipad_placement();
+            let _ = ensure_unmirrored(self._display_id);
             if self.width == logical_w && self.height == logical_h && self.hi_dpi == use_hidpi {
                 if position_virtual_display(self._display_id, placement) {
                     crate::placement::bump_arrangement_generation();
@@ -1174,22 +1221,10 @@ mod macos {
                     let Some(m1) = Retained::from_raw(m1_raw) else {
                         return false;
                     };
-                    let modes_vec: Vec<Retained<AnyObject>> = if use_hidpi {
-                        let m2_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
-                        let m2_raw: *mut AnyObject = msg_send![
-                            m2_alloc,
-                            initWithWidth: mode_max_w,
-                            height: mode_max_h,
-                            refreshRate: hz
-                        ];
-                        if let Some(m2) = Retained::from_raw(m2_raw) {
-                            vec![m1, m2]
-                        } else {
-                            vec![m1]
-                        }
-                    } else {
-                        vec![m1]
-                    };
+                    // With hiDPI=1, CGVirtualDisplayMode specifies logical points (macOS renders
+                    // at 2x backing pixels). Passing a second doubled mode causes macOS 26 to
+                    // promote the doubled size to 2x logical (e.g. 4776x3336) and stall encoding.
+                    let modes_vec: Vec<Retained<AnyObject>> = vec![m1];
                     let refs: Vec<&AnyObject> = modes_vec.iter().map(|r| &**r).collect();
                     let modes_arr = NSArray::from_slice(&refs);
                     let settings: Option<Retained<AnyObject>> = msg_send![settings_cls, new];
@@ -1207,6 +1242,7 @@ mod macos {
             }
             let deadline = Instant::now() + Duration::from_millis(320);
             while Instant::now() < deadline {
+                let _ = ensure_unmirrored(self._display_id);
                 let list = crate::host::macos::displays();
                 if list.iter().any(|d| {
                     d.id == self._display_id

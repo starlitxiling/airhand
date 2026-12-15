@@ -2,21 +2,35 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ConnectView } from "./components/ConnectView";
 import { GridView } from "./components/GridView";
+import { IconExpand } from "./components/Icons";
 import { IpadReconnectOverlay, type IpadOverlayMode } from "./components/IpadReconnectOverlay";
 import { Popouts } from "./components/PopoutView";
 import { SessionView } from "./components/SessionView";
 import { TitleBar } from "./components/TitleBar";
 import { WebUnsupported, webUnsupported } from "./components/WebUnsupported";
-import { allowClose, applyFullscreen, closeTab, loadDevices, openSession, reopenLast } from "./lib/actions";
+import {
+  allowClose,
+  applyFullscreen,
+  canWebFullscreen,
+  closeTab,
+  isWebFullscreen,
+  loadDevices,
+  openSession,
+  reopenLast,
+} from "./lib/actions";
 import { api } from "./lib/api";
 import {
   exitIpadMode,
   fetchIpadLaunch,
   getIpadToken,
   getLegacyIpadLaunchParams,
+  IpadDisplaySizeSync,
   isIpadMode,
+  isStandaloneDisplayMode,
   pairIpadPin,
+  resolveImmersiveOnFullscreenChange,
   setIpadToken,
+  shouldShowIpadFullscreenPill,
   type IpadLaunchParams,
 } from "./lib/ipad-launch";
 import { bestCodec, supportedChroma444, supportedDecoders } from "./lib/codec";
@@ -99,14 +113,19 @@ function Console() {
       if (api.kind === "web" && store.get().sessions.length > 0) e.preventDefault();
     };
     window.addEventListener("beforeunload", confirmLeave);
-    // 全屏被系统退出（长按 Esc、系统快捷键……）时同步状态
+    // Sync fullscreen state across standard and Safari WebKit fullscreen events.
     const exitImmersive = () => {
       if (store.get().immersive) store.setImmersive(false);
     };
     const onFullscreenChange = () => {
-      if (!document.fullscreenElement) exitImmersive();
+      const fs = isWebFullscreen();
+      setWebFullscreen(fs);
+      const curImmersive = store.get().immersive;
+      const nextImmersive = resolveImmersiveOnFullscreenChange(fs, isIpadMode(), curImmersive);
+      if (nextImmersive !== curImmersive) store.setImmersive(nextImmersive);
     };
     document.addEventListener("fullscreenchange", onFullscreenChange);
+    document.addEventListener("webkitfullscreenchange", onFullscreenChange);
     const unWinFs = api.onWindowFullscreenExit(exitImmersive);
     return () => {
       unVisibility();
@@ -119,19 +138,27 @@ function Console() {
       window.removeEventListener("contextmenu", noMenu);
       window.removeEventListener("beforeunload", confirmLeave);
       document.removeEventListener("fullscreenchange", onFullscreenChange);
+      document.removeEventListener("webkitfullscreenchange", onFullscreenChange);
     };
   }, []);
 
   // iPad / 平板 Safari 无线扩展副屏零重扫引导、自动重连与重连后自动重挂虚拟扩展屏（M8 + N1 + N3）
   const [ipadActive, setIpadActive] = useState(() => api.kind === "web" && isIpadMode());
+  const [webFullscreen, setWebFullscreen] = useState(() => isWebFullscreen());
+  const [ipadFsDismissed, setIpadFsDismissed] = useState(false);
   const [ipadOverlayMode, setIpadOverlayMode] = useState<IpadOverlayMode>("connecting");
   const [ipadBusy, setIpadBusy] = useState(false);
   const [ipadError, setIpadError] = useState<string | null>(null);
   const [ipadHostName, setIpadHostName] = useState<string | null>(null);
   const ipadExtendRef = useRef(true);
   const ipadConnectingRef = useRef(false);
-  const ipadLastSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const ipadSizeSyncRef = useRef(new IpadDisplaySizeSync());
   const ipadMountInFlight = useRef(new WeakSet<RemoteSession>());
+
+  const readIpadViewport = () => ({
+    w: Math.max(640, Math.round(window.innerWidth) & ~1),
+    h: Math.max(480, Math.round(window.innerHeight) & ~1),
+  });
 
   const mountIpadVirtualDisplay = useCallback(async (sess: RemoteSession, extendDisplay: boolean) => {
     if (!extendDisplay || ipadMountInFlight.current.has(sess)) return;
@@ -139,23 +166,46 @@ function Console() {
     try {
       const deadline = performance.now() + 8000;
       while (performance.now() < deadline) {
-        if (sess.state === "closed") return;
+        if (sess.state === "closed") {
+          ipadSizeSyncRef.current.clear(sess.id);
+          return;
+        }
         if (sess.state === "live" && sess.virtualDisplay && sess.virtualDisplay.state !== "unsupported") {
-          const vpW = Math.max(640, Math.round(window.innerWidth) & ~1);
-          const vpH = Math.max(480, Math.round(window.innerHeight) & ~1);
+          const initial = readIpadViewport();
           const hiDpi = window.devicePixelRatio >= 1.5;
-          ipadLastSizeRef.current = { w: vpW, h: vpH };
-          sess.configureVirtualDisplay(true, vpW, vpH, hiDpi, 60);
+          ipadSizeSyncRef.current.beginSession(sess.id, initial);
+          sess.configureVirtualDisplay(true, initial.w, initial.h, hiDpi, 60);
           const vdDeadline = performance.now() + 7000;
           while (performance.now() < vdDeadline) {
             await new Promise((r) => setTimeout(r, 80));
-            if (sess.state !== "live") return;
-            if (sess.virtualDisplay?.state === "active" && sess.virtualDisplay.displayIndex !== null) {
-              sess.selectDisplay(sess.virtualDisplay.displayIndex);
+            if (sess.state !== "live") {
+              ipadSizeSyncRef.current.clear(sess.id);
               return;
             }
-            if (sess.virtualDisplay?.state === "failed") return;
+            if (sess.virtualDisplay?.state === "active" && sess.virtualDisplay.displayIndex !== null) {
+              sess.selectDisplay(sess.virtualDisplay.displayIndex);
+              // Single-sender handoff: flush any fullscreen/rotation change observed during cold
+              // mount against the initial Active receipt, then unlock post-mount debounce syncs.
+              const reported =
+                sess.virtualDisplay.width > 0 && sess.virtualDisplay.height > 0
+                  ? { w: sess.virtualDisplay.width, h: sess.virtualDisplay.height }
+                  : null;
+              const due = ipadSizeSyncRef.current.finishMount(
+                sess.id,
+                reported,
+                readIpadViewport(),
+              );
+              if (due) {
+                sess.configureVirtualDisplay(true, due.w, due.h, window.devicePixelRatio >= 1.5, 60);
+              }
+              return;
+            }
+            if (sess.virtualDisplay?.state === "failed") {
+              ipadSizeSyncRef.current.clear(sess.id);
+              return;
+            }
           }
+          ipadSizeSyncRef.current.clear(sess.id);
           return;
         }
         await new Promise((r) => setTimeout(r, 120));
@@ -268,42 +318,41 @@ function Console() {
     void connectIpadSession();
   }, [ipadActive, connectIpadSession]);
 
-  // N1：iPad 横竖屏旋转 / 窗口尺寸变化防抖 350ms 自动同步虚拟扩展副屏分辨率
+  // Sync virtual display resolution on iPad rotation, resize, or Safari fullscreen entry/exit.
   useEffect(() => {
     if (!ipadActive) return;
     let timer: number | undefined;
-    const onResize = () => {
+    const scheduleSync = (forceExact: boolean) => {
+      const st = store.get();
+      const cur = st.sessions.find((s) => s.id === st.view);
+      if (cur && cur.state === "live" && ipadExtendRef.current) {
+        ipadSizeSyncRef.current.noteViewport(cur.id, readIpadViewport(), forceExact);
+      }
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        const st = store.get();
-        const cur = st.sessions.find((s) => s.id === st.view);
-        if (
-          !cur ||
-          cur.state !== "live" ||
-          !ipadExtendRef.current ||
-          !cur.virtualDisplay ||
-          cur.virtualDisplay.state !== "active"
-        ) {
-          return;
-        }
-        const vpW = Math.max(640, Math.round(window.innerWidth) & ~1);
-        const vpH = Math.max(480, Math.round(window.innerHeight) & ~1);
-        if (
-          Math.abs(vpW - ipadLastSizeRef.current.w) < 20 &&
-          Math.abs(vpH - ipadLastSizeRef.current.h) < 20
-        ) {
-          return;
-        }
-        ipadLastSizeRef.current = { w: vpW, h: vpH };
-        cur.configureVirtualDisplay(true, vpW, vpH, window.devicePixelRatio >= 1.5, 60);
-      }, 350);
+        const latest = store.get();
+        const sess = latest.sessions.find((s) => s.id === latest.view);
+        if (!sess || sess.state !== "live" || !ipadExtendRef.current) return;
+        const isActive = sess.virtualDisplay?.state === "active";
+        // Re-record latest dimensions right before flushing while preserving accumulated forceExact.
+        ipadSizeSyncRef.current.noteViewport(sess.id, readIpadViewport(), false);
+        const due = ipadSizeSyncRef.current.takeDueSync(sess.id, isActive);
+        if (!due) return;
+        sess.configureVirtualDisplay(true, due.w, due.h, window.devicePixelRatio >= 1.5, 60);
+      }, forceExact ? 160 : 350);
     };
+    const onResize = () => scheduleSync(false);
+    const onFsSync = () => scheduleSync(true);
     window.addEventListener("resize", onResize);
     window.addEventListener("orientationchange", onResize);
+    document.addEventListener("fullscreenchange", onFsSync);
+    document.addEventListener("webkitfullscreenchange", onFsSync);
     return () => {
       window.clearTimeout(timer);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("orientationchange", onResize);
+      document.removeEventListener("fullscreenchange", onFsSync);
+      document.removeEventListener("webkitfullscreenchange", onFsSync);
     };
   }, [ipadActive]);
 
@@ -318,6 +367,14 @@ function Console() {
   useSession(active);
 
   const showIpadOverlay = ipadActive && (!active || active.state !== "live");
+  const showIpadFsPill = shouldShowIpadFullscreenPill({
+    ipadActive,
+    sessionLive: active?.state === "live",
+    standalone: isStandaloneDisplayMode(),
+    canFullscreen: canWebFullscreen(),
+    inFullscreen: webFullscreen,
+    dismissed: ipadFsDismissed,
+  });
   const effectiveIpadOverlayMode: IpadOverlayMode =
     ipadOverlayMode === "needs_pin" || ipadOverlayMode === "not_ready"
       ? ipadOverlayMode
@@ -337,6 +394,29 @@ function Console() {
           <ConnectView />
         )}
       </main>
+      {showIpadFsPill && (
+        <div className="ipad-fs-pill" role="region" aria-label={t("ipad.fullscreenTap")}>
+          <button
+            type="button"
+            className="ipad-fs-pill-btn"
+            onClick={() => {
+              store.setImmersive(true);
+              void applyFullscreen(true);
+            }}
+          >
+            <IconExpand size={14} />
+            <span>{t("ipad.fullscreenTap")}</span>
+          </button>
+          <button
+            type="button"
+            className="ipad-fs-pill-close"
+            aria-label={t("session.close")}
+            onClick={() => setIpadFsDismissed(true)}
+          >
+            ×
+          </button>
+        </div>
+      )}
       {showIpadOverlay && (
         <IpadReconnectOverlay
           mode={effectiveIpadOverlayMode}

@@ -61,6 +61,7 @@ pub fn run(args: &[String]) -> i32 {
         warn!("can't create config.toml: {e:#}");
     }
     config::keep_file();
+    crate::host::mic::init_deferred_recovery();
     let hub = status::new_hub();
     let host = HostService::start(hub.clone());
     crate::standby::init_agent_warm_standby();
@@ -85,6 +86,10 @@ pub fn run(args: &[String]) -> i32 {
     info!("stopping the host");
     // 中止被控端：断开所有会话、关闭到服务器的连接（给 QUIC 一点时间把关闭帧发出去）
     drop(host);
+    // 同步回收虚拟麦克风线程并恢复原默认输入设备，避免服务退出时遗留默认麦克风切换态
+    if let Err(e) = crate::host::mic::shutdown() {
+        warn!("stopping the virtual microphone on agent exit: {e:#}");
+    }
     // 兜底撤下隐私屏黑幕与热待命虚拟副屏，避免服务退出时遗留窗口或设备节点
     crate::host::privacy::disable_all_local();
     crate::host::vdisplay::shutdown_warm_standby();

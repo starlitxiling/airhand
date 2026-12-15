@@ -147,3 +147,33 @@ export function hitTest(
     y: clamp((y - r.top) / Math.max(1, r.height)),
   };
 }
+
+export type StreamCanvasDecision = {
+  /** Whether this stream slot needs a fresh canvas handed to the worker decoder. */
+  replace: boolean;
+  /**
+   * Whether the caller must explicitly request a targeted keyframe for this exact stream
+   * (true when an existing stream's canvas is replaced while keeping the SAME host display, e.g.
+   * popping out or returning a static secondary display where the host reuses its pipeline).
+   */
+  requestTargetedKeyframe: boolean;
+};
+
+/**
+ * Decides per stream whether to keep or replace its canvas and whether to request a targeted
+ * keyframe on that exact stream.
+ */
+export function decideStreamCanvasReplacement(
+  hasCanvas: boolean,
+  prevDisplay: number | undefined,
+  nextDisplay: number,
+  homeChanged: boolean,
+  forceReplace: boolean,
+): StreamCanvasDecision {
+  const displayChanged = prevDisplay !== undefined && prevDisplay !== nextDisplay;
+  if (!forceReplace && hasCanvas && !homeChanged && !displayChanged) {
+    return { replace: false, requestTargetedKeyframe: false };
+  }
+  const requestTargetedKeyframe = hasCanvas && !displayChanged && (forceReplace || homeChanged);
+  return { replace: true, requestTargetedKeyframe };
+}

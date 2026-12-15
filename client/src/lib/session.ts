@@ -53,6 +53,7 @@ import { download as downloadFiles, LocalFiles, type TransferProgress } from "./
 import * as media from "./media";
 import { AudioOutput } from "./audio";
 import { MicCapture, type MicError } from "./mic";
+import { applyMicCaptureCompleted } from "./mic-logic";
 import { ConnectionAttempt } from "./connection-attempt";
 import { isUnicastMac, normalizeMac } from "./devices";
 import { RemoteInput, type DisplayShortcutAction } from "./input";
@@ -66,7 +67,14 @@ import { CODEC_LABEL } from "./presets";
 import { store } from "./store";
 import { fitSize, viewMaxShort } from "./fit";
 import { renderPlan, type Area, type EnhanceLevel } from "./enhance";
-import { hitTest, layoutTiles, placeDisplays, type LayoutTileMode, type Rect } from "./screens";
+import {
+  decideStreamCanvasReplacement,
+  hitTest,
+  layoutTiles,
+  placeDisplays,
+  type LayoutTileMode,
+  type Rect,
+} from "./screens";
 import { Popout } from "./popout";
 import { ViewScroll } from "./scroll-style";
 
@@ -141,6 +149,26 @@ let nextId = 1;
 const ALL_DISPLAYS_FIT_KEY = "airhand:allDisplaysFit";
 const EDGE_SWITCH_KEY = "airhand:edgeSwitch";
 const PHONE_SHORTCUTS_KEY = "airhand:phoneMouseShortcuts";
+
+const MIC_DEVICE_KEY = "airhand.mic.deviceId";
+
+function readSessionPref(key: string): string | null {
+  try {
+    return typeof sessionStorage !== "undefined" ? sessionStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionPref(key: string, val: string) {
+  try {
+    if (typeof sessionStorage === "undefined") return;
+    if (val) sessionStorage.setItem(key, val);
+    else sessionStorage.removeItem(key);
+  } catch {
+    // 忽略无痕/受限环境写入错误
+  }
+}
 
 function readPref(key: string): string | null {
   try {
@@ -227,6 +255,14 @@ export class RemoteSession implements GamepadTarget {
   micEnabled = false;
   /** 本机采集不了麦克风的原因（用户再打开时清掉） */
   micError: MicError | null = null;
+  /** Preferred local input device ID for this console window (empty string = system default). */
+  micDeviceId: string = readSessionPref(MIC_DEVICE_KEY) ?? "";
+  /** Actual active track deviceId returned by getUserMedia (may differ from micDeviceId on fallback). */
+  micActiveDeviceId: string | null = null;
+  /** Actual active track label returned by getUserMedia. */
+  micActiveLabel: string | null = null;
+  /** True when preferred micDeviceId was unavailable and capture fell back to system default. */
+  micFallbackNotice = false;
   /** 对方能不能开启防窥隐私屏（hello 之后对方会说）；旧版本还没说时为 null：不显示按钮 */
   privacyState: PrivacyState | null = null;
   /** 对方开启防窥隐私屏失败的原因（英文技术信息） */
@@ -332,6 +368,8 @@ export class RemoteSession implements GamepadTarget {
   private readonly canvases: HTMLCanvasElement[] = [];
   /** 每一路画面的 canvas 在哪个窗口里（第 i 项是第 i 路；null = 主窗口，见 placeCanvases） */
   private readonly canvasHome: (Popout | null)[] = [];
+  /** Display index currently bound to each canvas stream slot (replaced only when changed). */
+  private readonly canvasDisplay: (number | undefined)[] = [];
   /** 放到单独窗口里的显示器（按名字：对方插拔显示器时序号可能变）。正在打开、还没准备好的在 opening 里 */
   private readonly popouts = new Map<string, Detached>();
   private readonly opening = new Map<string, Popout>();
@@ -374,6 +412,12 @@ export class RemoteSession implements GamepadTarget {
   private micOn = false;
   /** 在采集本机的麦克风（打开中也算） */
   private micCapturing = false;
+  /** 本机麦克风已完成打开并真正开始向对端送音 */
+  private micCapturingReady = false;
+  /** 每次启动或热切换本机麦克风递增，防止过期的 Promise 拒绝误关新采集 */
+  private micStartGen = 0;
+  /** 麦克风菜单打开时订阅的实时输入电平监听（菜单关闭时 0 订阅、0 React 重绘） */
+  private micLevelListeners = new Set<(level: number) => void>();
   /** 本机的手柄现在交给这个会话（GamepadHub 认它） */
   private gamepadClaimed = false;
   /** 这次连接里已经提示过对方接不了手柄 */
@@ -512,6 +556,9 @@ export class RemoteSession implements GamepadTarget {
     };
     // 本机的麦克风没了（拔掉了）：关掉，再打开时重新找
     this.mic.onEnded = () => this.micFailed("noDevice");
+    this.mic.onLevel = (level) => {
+      for (const l of this.micLevelListeners) l(level);
+    };
     shortcutSessions.add(this);
   }
 
@@ -619,6 +666,10 @@ export class RemoteSession implements GamepadTarget {
     this.micState = null;
     this.micDetail = null;
     this.micOn = false;
+    this.micCapturingReady = false;
+    this.micActiveDeviceId = null;
+    this.micActiveLabel = null;
+    this.micFallbackNotice = false;
     this.privacyState = null;
     this.privacyDetail = null;
     this.autoPrivacyApplied = false;
@@ -1570,17 +1621,35 @@ export class RemoteSession implements GamepadTarget {
     if (!allowAllPopped && n > 0 && displays.slice(0, n).every((d) => this.homeOf(d))) {
       this.dropPopout(this.displays[displays[0]].name);
     }
+    const targetedKeyframes: number[] = [];
     for (let i = 0; i < n; i++) {
       const home = this.homeOf(displays[i]);
-      if (!replace && this.canvases[i] && this.canvasHome[i] === home) continue;
+      const decision = decideStreamCanvasReplacement(
+        Boolean(this.canvases[i]),
+        this.canvasDisplay[i],
+        displays[i],
+        this.canvasHome[i] !== home,
+        replace,
+      );
+      if (!decision.replace) {
+        this.canvasDisplay[i] = displays[i];
+        continue;
+      }
+      if (decision.requestTargetedKeyframe) {
+        targetedKeyframes.push(i);
+      }
       if (this.application) this.appReady = false;
       this.canvases[i]?.remove();
       const c = this.newCanvas(home);
       this.canvases[i] = c;
       this.canvasHome[i] = home;
-      // Worker 里是新的解码器：怎么显示要重新告诉它
+      this.canvasDisplay[i] = displays[i];
+      // Worker has a fresh decoder for this stream: re-send layout on next render pass.
       this.sentLayouts[i] = "";
       this.view.addCanvas(i, c, this.appFirstSeq);
+    }
+    for (const stream of targetedKeyframes) {
+      this.view.requestKeyframe(stream);
     }
   }
 
@@ -1681,15 +1750,17 @@ export class RemoteSession implements GamepadTarget {
     this.viewTimer = undefined;
     const sent = this.sentView;
     if (sent && sameView(sent, want)) return;
+    const moved = !sent || sent.length !== want.length || sent.some((s, i) => s.display !== want[i].display);
     const apply = () => {
       this.viewTimer = undefined;
       if (this.sid === null) return;
-      // 对方开始发这几路之前，Worker 里就要有画它们的 canvas（放在各自的窗口里）
+      // Per-stream canvas replacement inside placeCanvases replaces only streams whose display or
+      // target window actually changed, preserving static untouched streams across multi-display
+      // add/remove while clearing stale frames on single-stream display switches.
       this.placeCanvases(want.map((v) => v.display));
       this.sentView = want;
       this.command({ cmd: "view", sid: this.sid, streams: want });
     };
-    const moved = !sent || sent.length !== want.length || sent.some((s, i) => s.display !== want[i].display);
     const t = performance.now();
     const quiet = t - this.viewAt >= VIEW_LIMIT_DELAY_MS;
     this.viewAt = t;
@@ -2187,9 +2258,57 @@ export class RemoteSession implements GamepadTarget {
     this.emit();
   }
 
-  /** 正在把本机麦克风发给对方 */
+  /** 正在把本机麦克风发给对方（本机已真正打开采集且对方就绪） */
   get micLive(): boolean {
-    return this.micCapturing && this.micState === "ready";
+    return this.micCapturingReady && this.micState === "ready";
+  }
+
+  /** 订阅本机麦克风实时输入电平（0..1），仅在麦克风菜单展开时挂接，关闭即注销 */
+  subscribeMicLevel(fn: (level: number) => void): () => void {
+    this.micLevelListeners.add(fn);
+    return () => {
+      this.micLevelListeners.delete(fn);
+    };
+  }
+
+  /** Switches preferred local input device (empty = system default); hot-restarts capture if active. */
+  setMicDeviceId(deviceId: string, force = false) {
+    const next = deviceId.trim();
+    const mismatchAfterFallback =
+      this.micCapturing && next !== "" && this.micActiveDeviceId !== null && this.micActiveDeviceId !== next;
+    if (!force && !this.micFallbackNotice && !mismatchAfterFallback && this.micDeviceId === next) return;
+    this.micDeviceId = next;
+    writeSessionPref(MIC_DEVICE_KEY, next);
+    this.micFallbackNotice = false;
+    this.micError = null;
+    if (!this.micCapturing) {
+      this.emit();
+      return;
+    }
+    const startGen = ++this.micStartGen;
+    this.micCapturingReady = false;
+    this.micActiveDeviceId = null;
+    this.micActiveLabel = null;
+    this.emit();
+    this.mic
+      .restart(next || null)
+      .then((res) => {
+        const applied = applyMicCaptureCompleted(
+          startGen === this.micStartGen,
+          this.micCapturing,
+          res,
+        );
+        if (!applied) return;
+        this.micCapturingReady = applied.ready;
+        this.micActiveDeviceId = applied.activeDeviceId;
+        this.micActiveLabel = applied.activeLabel;
+        this.micFallbackNotice = applied.fallbackNotice;
+        this.emit();
+      })
+      .catch((e: unknown) => {
+        if (startGen !== this.micStartGen || !this.micCapturing) return;
+        this.micFailed(typeof e === "string" ? (e as MicError) : "failed");
+      });
   }
 
   /**
@@ -2206,17 +2325,48 @@ export class RemoteSession implements GamepadTarget {
     if (capture === this.micCapturing) return;
     this.micCapturing = capture;
     if (!capture) {
+      this.micStartGen++;
+      this.micCapturingReady = false;
+      this.micActiveDeviceId = null;
+      this.micActiveLabel = null;
+      this.micFallbackNotice = false;
       this.mic.stop();
       return;
     }
-    this.mic.start().catch((e: unknown) => {
-      if (this.micCapturing) this.micFailed(typeof e === "string" ? (e as MicError) : "failed");
-    });
+    const startGen = ++this.micStartGen;
+    this.micCapturingReady = false;
+    this.micActiveDeviceId = null;
+    this.micActiveLabel = null;
+    this.micFallbackNotice = false;
+    this.mic
+      .start(this.micDeviceId || null)
+      .then((res) => {
+        const applied = applyMicCaptureCompleted(
+          startGen === this.micStartGen,
+          this.micCapturing,
+          res,
+        );
+        if (!applied) return;
+        this.micCapturingReady = applied.ready;
+        this.micActiveDeviceId = applied.activeDeviceId;
+        this.micActiveLabel = applied.activeLabel;
+        this.micFallbackNotice = applied.fallbackNotice;
+        this.emit();
+      })
+      .catch((e: unknown) => {
+        if (startGen !== this.micStartGen || !this.micCapturing) return;
+        this.micFailed(typeof e === "string" ? (e as MicError) : "failed");
+      });
   }
 
   /** 本机采集不了麦克风：关掉开关（原因显示在麦克风的菜单里），用户再打开时重试 */
   private micFailed(e: MicError) {
+    this.micStartGen++;
     this.micCapturing = false;
+    this.micCapturingReady = false;
+    this.micActiveDeviceId = null;
+    this.micActiveLabel = null;
+    this.micFallbackNotice = false;
     this.mic.stop();
     this.micError = e;
     this.micEnabled = false;

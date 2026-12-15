@@ -11,6 +11,8 @@
 //!   丢包补偿盖过去），抖动缓冲（[`Playout`]）攒够 [`TARGET_MS`] 再开始放，换成设备的格式（[`Format`]）写进去。
 //!   没有声音的时候写静音；网络卡住、积压太多时丢掉旧的，延迟不会越积越多。
 
+mod default_input;
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -22,11 +24,13 @@ pub(crate) use native::cleanup as cleanup_stale;
 mod steam;
 #[cfg(windows)]
 pub(crate) mod wasapi;
+#[cfg(windows)]
+pub(crate) use wasapi::cleanup_stale;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -107,6 +111,263 @@ static WORKERS: Mutex<Workers> = Mutex::new(Workers {
     last: None,
 });
 
+/// Serializes all default-input mutations and background recovery checks so background retries
+/// can never race with an active or finishing microphone worker.
+static DEFAULT_INPUT_LOCK: Mutex<()> = Mutex::new(());
+/// Number of live microphone playback workers (from spawn until `render()` and
+/// `restore_default_before_drop()` finish). Using a refcount rather than a boolean guarantees
+/// that a retiring worker finishing inside `drop(previous)` never clears the live flag for its
+/// successor worker.
+static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+fn has_active_worker() -> bool {
+    ACTIVE_WORKERS.load(Ordering::Acquire) > 0
+}
+
+struct WorkerLiveGuard;
+impl WorkerLiveGuard {
+    fn acquire() -> Self {
+        ACTIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for WorkerLiveGuard {
+    fn drop(&mut self) {
+        ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+struct DeferredRecoveryState {
+    pending: bool,
+    stop: bool,
+}
+
+/// Condvar-driven background recovery coordinator with a strict lock hierarchy:
+/// - Control path (`schedule_with` / `stop`): acquires `thread` -> `state.0`, NEVER acquires
+///   `DEFAULT_INPUT_LOCK`, and ALWAYS releases `thread` before calling `JoinHandle::join()`.
+/// - Worker loop: acquires `state.0` briefly, releases it before invoking `run_attempt` (which
+///   may acquire `DEFAULT_INPUT_LOCK` -> `state.0`).
+#[cfg(any(target_os = "macos", windows))]
+struct DeferredRecoveryController {
+    state: Arc<(Mutex<DeferredRecoveryState>, Condvar)>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+impl DeferredRecoveryController {
+    fn new() -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(DeferredRecoveryState {
+                    pending: false,
+                    stop: false,
+                }),
+                Condvar::new(),
+            )),
+            thread: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_stopped(&self) -> bool {
+        self.state.0.lock().unwrap().stop
+    }
+
+    /// Arms a retry attempt and lazily spawns the background worker if not already running.
+    /// Must NEVER be called while holding `DEFAULT_INPUT_LOCK`.
+    fn schedule_with<F>(&self, retry_interval: Duration, mut run_attempt: F)
+    where
+        F: FnMut(&Arc<(Mutex<DeferredRecoveryState>, Condvar)>) -> bool + Send + 'static,
+    {
+        {
+            let mut handle = self.thread.lock().unwrap();
+            {
+                let mut st = self.state.0.lock().unwrap();
+                if st.stop {
+                    return;
+                }
+                st.pending = true;
+            }
+            if handle.is_none() {
+                let state = Arc::clone(&self.state);
+                if let Ok(t) = std::thread::Builder::new()
+                    .name("airhand-mic-recover".into())
+                    .spawn(move || {
+                        let (lock, cv) = &*state;
+                        loop {
+                            {
+                                let mut st = lock.lock().unwrap();
+                                while !st.stop && !st.pending {
+                                    st = cv.wait(st).unwrap();
+                                }
+                                if st.stop {
+                                    return;
+                                }
+                            }
+                            if !retry_interval.is_zero() {
+                                let st = lock.lock().unwrap();
+                                let (st, _) = cv.wait_timeout(st, retry_interval).unwrap();
+                                if st.stop {
+                                    return;
+                                }
+                                if !st.pending {
+                                    continue;
+                                }
+                            }
+                            // Consume `pending` BEFORE running the attempt so any concurrent
+                            // `schedule_with()` arriving while `run_attempt` executes sets
+                            // `pending = true` and is NEVER overwritten by an older `false` result.
+                            {
+                                let mut st = lock.lock().unwrap();
+                                if st.stop {
+                                    return;
+                                }
+                                if !st.pending {
+                                    continue;
+                                }
+                                st.pending = false;
+                            }
+                            let still_pending = run_attempt(&state);
+                            let mut st = lock.lock().unwrap();
+                            if st.stop {
+                                return;
+                            }
+                            st.pending |= still_pending;
+                        }
+                    })
+                {
+                    *handle = Some(t);
+                }
+            }
+        }
+        self.state.1.notify_all();
+    }
+
+    /// Permanently stops the controller and joins the worker thread with NO locks held.
+    fn stop(&self) {
+        let handle = {
+            let mut thread_guard = self.thread.lock().unwrap();
+            {
+                let mut st = self.state.0.lock().unwrap();
+                st.stop = true;
+                st.pending = false;
+            }
+            thread_guard.take()
+        };
+        self.state.1.notify_all();
+        if let Some(t) = handle {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+static DEFERRED_RECOVERY: LazyLock<DeferredRecoveryController> =
+    LazyLock::new(DeferredRecoveryController::new);
+
+/// Serializes macOS virtual microphone publication against deferred recovery teardown.
+#[cfg(target_os = "macos")]
+pub(super) fn publish_serialized<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = DEFAULT_INPUT_LOCK.lock().unwrap();
+    f()
+}
+
+/// Runs macOS HAL virtual microphone teardown only while holding `DEFAULT_INPUT_LOCK` and
+/// confirmed idle (`!has_active_worker() && OWNER.is_none()`).
+#[cfg(target_os = "macos")]
+fn run_macos_deferred_teardown_if_idle<F: FnOnce()>(teardown: F) -> bool {
+    if !has_active_worker() && OWNER.borrow().is_none() {
+        teardown();
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn schedule_deferred_recovery() {
+    if cfg!(test) {
+        return;
+    }
+    DEFERRED_RECOVERY.schedule_with(Duration::from_secs(3), |state| {
+        if state.0.lock().unwrap().stop {
+            return false;
+        }
+        // Serialize strictly with active leases and finishing workers.
+        let _guard = DEFAULT_INPUT_LOCK.lock().unwrap();
+        if state.0.lock().unwrap().stop {
+            return false;
+        }
+        if has_active_worker() || OWNER.borrow().is_some() {
+            return true;
+        }
+        let mut store = default_input::FileRestoreStore::production();
+        if !store.has_any_pending() {
+            return false;
+        }
+        let Some(mut backend) = default_input_backend() else {
+            return false;
+        };
+        match default_input::recover_stale(backend.as_mut(), &mut store) {
+            Ok(
+                default_input::RestoreOutcome::Resolved
+                | default_input::RestoreOutcome::NothingPending,
+            ) if !store.has_any_pending() => {
+                #[cfg(target_os = "macos")]
+                run_macos_deferred_teardown_if_idle(|| {
+                    if let Err(e) = native::cleanup_device_only() {
+                        debug!("cleaning up macOS virtual microphone after deferred recovery: {e}");
+                    }
+                });
+                false
+            }
+            Ok(_) => true,
+            Err(e) => {
+                debug!("deferred default microphone recovery retry failed: {e}");
+                true
+            }
+        }
+    });
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn stop_deferred_recovery() {
+    DEFERRED_RECOVERY.stop();
+}
+
+/// Runs startup stale recovery and arms the condvar-driven deferred recovery thread if any
+/// pending restore files remain (e.g. boot before interactive Windows logon or unplugged USB mic).
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn init_deferred_recovery() {
+    let still_pending = {
+        let _guard = DEFAULT_INPUT_LOCK.lock().unwrap();
+        #[cfg(windows)]
+        {
+            match wasapi::try_recover_pending() {
+                Ok(pending) => pending,
+                Err(e) => {
+                    warn!("recovering stale default microphone on startup: {e:#}");
+                    wasapi::has_pending_restore()
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            match native::try_recover_pending_startup() {
+                Ok(pending) => pending,
+                Err(e) => {
+                    warn!("recovering stale macOS default microphone on startup: {e:#}");
+                    default_input::FileRestoreStore::production().has_any_pending()
+                }
+            }
+        }
+    };
+    if still_pending {
+        schedule_deferred_recovery();
+    }
+}
+
 pub(super) fn supported() -> bool {
     #[cfg(windows)]
     {
@@ -120,18 +381,27 @@ pub(super) fn supported() -> bool {
     false
 }
 
-/// Stop publication before normal exit or uninstall. Dropping HostService cancels its sessions
-/// asynchronously, so signal and join the actual output thread and disallow later opens here.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// Stop publication before normal exit or uninstall. Seals new leases and joins any active
+/// playback worker first, then stops and joins the deferred recovery worker (with no locks held),
+/// and finally sweeps any remaining stale restore state.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) fn shutdown() -> Result<()> {
-    let mut workers = WORKERS.lock().unwrap();
-    if workers.stopping {
-        return Ok(());
+    let last = {
+        let mut workers = WORKERS.lock().unwrap();
+        if workers.stopping {
+            return Ok(());
+        }
+        workers.stopping = true;
+        workers.last.take()
+    };
+    let joined = last.map(|mut w| w.finish());
+    #[cfg(any(target_os = "macos", windows))]
+    stop_deferred_recovery();
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let _guard = DEFAULT_INPUT_LOCK.lock().unwrap();
+        cleanup_stale()?;
     }
-    workers.stopping = true;
-    let joined = workers.last.take().map(|mut w| w.finish());
-    #[cfg(target_os = "macos")]
-    cleanup_stale()?;
     if matches!(joined, Some(Err(_))) {
         bail!("microphone thread panicked");
     }
@@ -218,9 +488,11 @@ fn open_with(
     let (status_tx, status) = watch::channel(initial);
     let previous = workers.last.take();
     let thread_stop = stop.clone();
+    let live_guard = WorkerLiveGuard::acquire();
     let spawned = std::thread::Builder::new()
         .name("airhand-mic".into())
         .spawn(move || {
+            let _live_guard = live_guard;
             drop(previous);
             if !thread_stop.load(Ordering::Acquire) {
                 play(rx, &thread_stop, &status_tx);
@@ -412,10 +684,11 @@ impl Playout {
         })
     }
 
-    /// 一个声音包（头 + Opus 包，已经按先后排好、去掉了副本）。前面丢了几包的话先用丢包补偿补上
-    pub fn push(&mut self, packet: &[u8]) {
+    /// Decodes an incoming audio packet (header + Opus payload) with PLC for small gaps.
+    /// Returns `true` when at least one valid Opus frame was decoded into the playout buffer.
+    pub fn push(&mut self, packet: &[u8]) -> bool {
         let (Some(h), Some(data)) = (AudioHeader::decode(packet), media::payload(packet)) else {
-            return;
+            return false;
         };
         // 停顿之后的第一包（控制端刚打开麦克风）前面没有丢什么
         if let Some(last) = self.last
@@ -424,11 +697,11 @@ impl Playout {
             let lost = h.seq.wrapping_sub(last).wrapping_sub(1);
             if (1..=MAX_CONCEAL).contains(&lost) {
                 for _ in 0..lost {
-                    self.decode(&[]);
+                    let _ = self.decode(&[]);
                 }
             }
         }
-        self.decode(data);
+        let decoded = self.decode(data);
         self.last = Some(h.seq);
         if self.queue.len() > MAX {
             let extra = self.queue.len() - TARGET;
@@ -438,18 +711,26 @@ impl Playout {
                 "the microphone fell behind, skipping ahead"
             );
         }
+        decoded
     }
 
-    /// 解一包（空的：丢包补偿，补一包的长度）
-    fn decode(&mut self, data: &[u8]) {
+    /// Decodes a single Opus frame (empty slice triggers PLC). Returns true if PCM samples were produced.
+    fn decode(&mut self, data: &[u8]) -> bool {
         let out = if data.is_empty() {
             &mut self.pcm[..FRAME]
         } else {
             &mut self.pcm[..]
         };
         match self.decoder.decode_float(data, out, false) {
-            Ok(n) => self.queue.extend(&self.pcm[..n]),
-            Err(e) => debug!("can't decode a microphone packet: {e}"),
+            Ok(n) if n > 0 => {
+                self.queue.extend(&self.pcm[..n]);
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                debug!("can't decode a microphone packet: {e}");
+                false
+            }
         }
     }
 
@@ -518,6 +799,64 @@ pub(crate) trait Output {
     fn buffered(&mut self) -> Result<(usize, usize)>;
     /// 写 `frames` 帧：`fill` 按 [`Output::format`] 填好这些字节
     fn write(&mut self, frames: usize, fill: &mut dyn FnMut(&mut [u8])) -> Result<()>;
+    /// Virtual microphone identifier used for temporary OS default-input switching
+    /// (macOS CoreAudio UID or Windows WASAPI endpoint ID).
+    fn virtual_input_id(&self) -> Option<String> {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn default_input_backend() -> Option<Box<dyn default_input::InputDeviceBackend>> {
+    Some(Box::new(native::MacInputBackend))
+}
+
+#[cfg(windows)]
+fn default_input_backend() -> Option<Box<dyn default_input::InputDeviceBackend>> {
+    Some(Box::new(wasapi::WinInputBackend))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn default_input_backend() -> Option<Box<dyn default_input::InputDeviceBackend>> {
+    None
+}
+
+fn restore_default_before_drop(
+    switch_state: &mut default_input::LeaseSwitchState,
+    attempted_switch: &mut bool,
+    saw_voice_packet: &mut bool,
+    out: &mut Option<(Box<dyn Output>, Resampler)>,
+) {
+    let needs_retry = if !cfg!(test)
+        && *attempted_switch
+        && let Some(mut backend) = default_input_backend()
+    {
+        let _guard = DEFAULT_INPUT_LOCK.lock().unwrap();
+        let mut store = default_input::FileRestoreStore::production();
+        match switch_state.restore(backend.as_mut(), &mut store) {
+            Ok(
+                default_input::RestoreOutcome::PartialPending
+                | default_input::RestoreOutcome::OwnerMismatch,
+            ) => true,
+            Ok(_) => false,
+            Err(e) => {
+                warn!("restoring previous default microphone failed: {e}");
+                true
+            }
+        }
+    } else {
+        false
+    };
+    // Schedule AFTER releasing DEFAULT_INPUT_LOCK to preserve lock hierarchy and prevent shutdown deadlock.
+    #[cfg(any(target_os = "macos", windows))]
+    if needs_retry {
+        schedule_deferred_recovery();
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = needs_retry;
+    *attempted_switch = false;
+    *saw_voice_packet = false;
+    *out = None;
 }
 
 /// 打开播放端：`Ok(None)` 是没有虚拟麦克风
@@ -550,15 +889,25 @@ pub(crate) fn render(
     let mut out: Option<(Box<dyn Output>, Resampler)> = None;
     let mut retry = Instant::now();
     let mut failures = 0u32;
-    while !stop.load(Ordering::Acquire) {
+    let mut switch_state = default_input::LeaseSwitchState::new();
+    let mut saw_voice_packet = false;
+    let mut attempted_switch = false;
+    'render: while !stop.load(Ordering::Acquire) {
         match rx.recv_timeout(Duration::from_millis(5)) {
             Ok(p) => {
-                playout.push(&p);
+                // Only count decoded voice packets while the output device is open so stale
+                // in-flight packets drained during the 200ms reopen retry window cannot trigger
+                // auto-switching before fresh post-reopen audio arrives.
+                if playout.push(&p) && out.is_some() {
+                    saw_voice_packet = true;
+                }
                 while let Ok(p) = rx.try_recv() {
                     if stop.load(Ordering::Acquire) {
-                        return;
+                        break 'render;
                     }
-                    playout.push(&p);
+                    if playout.push(&p) && out.is_some() {
+                        saw_voice_packet = true;
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -588,16 +937,50 @@ pub(crate) fn render(
                 }
             }
         }
+        if !cfg!(test)
+            && saw_voice_packet
+            && !attempted_switch
+            && !stop.load(Ordering::Acquire)
+            && let Some((o, _)) = &out
+            && let Some(virtual_id) = o.virtual_input_id()
+            && let Some(mut backend) = default_input_backend()
+        {
+            attempted_switch = true;
+            let _guard = DEFAULT_INPUT_LOCK.lock().unwrap();
+            let mut store = default_input::FileRestoreStore::production();
+            if let Err(e) = switch_state.activate(
+                backend.as_mut(),
+                &mut store,
+                &virtual_id,
+                &|| stop.load(Ordering::Acquire),
+            ) {
+                warn!(
+                    "auto-switching default microphone failed (manual selection still works): {e}"
+                );
+            }
+        }
         if let Some((o, resampler)) = &mut out
             && let Err(e) = feed(o.as_mut(), resampler, &mut playout)
         {
-            // 设备没了、被拔掉了（驱动卸载）：重新找
+            // Device disappeared or driver reset: restore default input before dropping output,
+            // and require fresh valid Opus voice frames before auto-switching again after reopen.
             info!("the virtual microphone stopped, reopening: {e:#}");
             set((MicState::Failed, Some(super::capture::wire_detail(&e))));
-            out = None;
+            restore_default_before_drop(
+                &mut switch_state,
+                &mut attempted_switch,
+                &mut saw_voice_packet,
+                &mut out,
+            );
             retry = Instant::now() + Duration::from_millis(200);
         }
     }
+    restore_default_before_drop(
+        &mut switch_state,
+        &mut attempted_switch,
+        &mut saw_voice_packet,
+        &mut out,
+    );
 }
 
 /// 把设备里排着的补到 [`AHEAD_MS`]（没有声音的时候是静音）
@@ -982,5 +1365,172 @@ pub(crate) mod tests {
         input.packet(vec![1, 2, 3]);
         drop(b);
         assert!(input.tx.lock().unwrap().is_none());
+    }
+
+    /// Regression test (Codex R3 P1 #1): verifies that concurrent `schedule_with`, a worker
+    /// blocked on an external mutex (`DEFAULT_INPUT_LOCK`-equivalent), and `stop()` never
+    /// deadlock and never spawn a replacement thread after `stop()` begins.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn deferred_recovery_stop_and_reschedule_never_deadlock() {
+        use std::sync::Barrier;
+
+        let ctrl = Arc::new(DeferredRecoveryController::new());
+        let shared_lock = Arc::new(Mutex::new(()));
+        let worker_entered = Arc::new(Barrier::new(2));
+        let hold_guard = shared_lock.lock().unwrap();
+
+        let lock_for_worker = Arc::clone(&shared_lock);
+        let entered_for_worker = Arc::clone(&worker_entered);
+        let entered_once = Arc::new(AtomicBool::new(false));
+        let entered_flag = Arc::clone(&entered_once);
+
+        ctrl.schedule_with(Duration::from_millis(1), move |state| {
+            if !entered_flag.swap(true, Ordering::AcqRel) {
+                entered_for_worker.wait();
+            }
+            let _g = lock_for_worker.lock().unwrap();
+            !state.0.lock().unwrap().stop
+        });
+
+        // Wait until the deferred worker is actively running and about to block on `shared_lock`.
+        worker_entered.wait();
+
+        // Spawn a concurrent `stop()` thread while `shared_lock` is still held (reproducing the
+        // 3-thread cycle from R3 P1 #1).
+        let ctrl_for_stop = Arc::clone(&ctrl);
+        let stopper = std::thread::spawn(move || {
+            ctrl_for_stop.stop();
+        });
+
+        // Wait until `stop()` has set the stop flag and moved to joining without holding locks.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ctrl.is_stopped() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(ctrl.is_stopped(), "stop() did not set stop flag promptly");
+
+        // Release `shared_lock` BEFORE rescheduling (matching `restore_default_before_drop`),
+        // then attempt a concurrent `schedule_with` after stop has begun.
+        drop(hold_guard);
+        ctrl.schedule_with(Duration::from_millis(1), |_| true);
+
+        stopper.join().expect("stopper thread panicked");
+        assert!(ctrl.is_stopped());
+        assert!(
+            ctrl.thread.lock().unwrap().is_none(),
+            "post-stop schedule must not spawn a new worker thread"
+        );
+    }
+
+    /// Regression test (Codex R4 P2 #3): a `schedule_with()` arriving while an earlier attempt
+    /// is still executing and about to return `false` MUST NOT be lost — the worker must run a
+    /// second attempt automatically without requiring a third notification.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn deferred_recovery_preserves_reschedule_during_attempt() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Barrier;
+
+        let ctrl = Arc::new(DeferredRecoveryController::new());
+        let in_attempt1 = Arc::new(Barrier::new(2));
+        let allow_finish1 = Arc::new(Barrier::new(2));
+        let attempt2_done = Arc::new(Barrier::new(2));
+        let count = Arc::new(AtomicUsize::new(0));
+
+        let b_in = Arc::clone(&in_attempt1);
+        let b_fin = Arc::clone(&allow_finish1);
+        let b_done2 = Arc::clone(&attempt2_done);
+        let c = Arc::clone(&count);
+
+        ctrl.schedule_with(Duration::ZERO, move |_| {
+            let n = c.fetch_add(1, Ordering::AcqRel) + 1;
+            if n == 1 {
+                b_in.wait();
+                b_fin.wait();
+                // Older attempt reports "resolved" (false) AFTER a new schedule arrived.
+                false
+            } else {
+                if n == 2 {
+                    b_done2.wait();
+                }
+                false
+            }
+        });
+
+        // Wait until attempt 1 is mid-execution, then schedule a new recovery BEFORE attempt 1 returns false.
+        in_attempt1.wait();
+        ctrl.schedule_with(Duration::ZERO, |_| false);
+        allow_finish1.wait();
+
+        // Attempt 2 must fire automatically with no third schedule call.
+        attempt2_done.wait();
+        assert_eq!(count.load(Ordering::Acquire), 2);
+        ctrl.stop();
+    }
+
+    /// Regression test (Codex R4 P1 #1 & R5 P2 #4): exercises the REAL production
+    /// `DEFAULT_INPUT_LOCK`, `WORKER_LIVE`, `run_macos_deferred_teardown_if_idle`, and
+    /// `publish_serialized` boundaries with a barrier — removing the lock in `publish_serialized`
+    /// or removing the `WORKER_LIVE` check in `run_macos_deferred_teardown_if_idle` causes this
+    /// test to fail immediately.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_deferred_cleanup_skips_device_teardown_when_new_lease_opens() {
+        use std::sync::Barrier;
+
+        let torn_down = Arc::new(AtomicBool::new(false));
+        let in_deferred_cs = Arc::new(AtomicBool::new(false));
+        let overlapped = Arc::new(AtomicBool::new(false));
+
+        let ready_to_teardown = Arc::new(Barrier::new(2));
+        let lease_marked_live = Arc::new(Barrier::new(2));
+
+        let td1 = Arc::clone(&torn_down);
+        let in_cs1 = Arc::clone(&in_deferred_cs);
+        let b_ready = Arc::clone(&ready_to_teardown);
+        let b_live = Arc::clone(&lease_marked_live);
+
+        let deferred = std::thread::spawn(move || {
+            let _g = DEFAULT_INPUT_LOCK.lock().unwrap();
+            in_cs1.store(true, Ordering::Release);
+            b_ready.wait();
+            b_live.wait();
+            run_macos_deferred_teardown_if_idle(|| {
+                td1.store(true, Ordering::Release);
+            });
+            in_cs1.store(false, Ordering::Release);
+        });
+
+        // Wait until deferred worker holds the real DEFAULT_INPUT_LOCK and is poised before teardown.
+        ready_to_teardown.wait();
+        // Simulate new lease opening: acquire real WorkerLiveGuard and attempt serialized publication.
+        let _live_guard = WorkerLiveGuard::acquire();
+
+        let in_cs2 = Arc::clone(&in_deferred_cs);
+        let ov2 = Arc::clone(&overlapped);
+        let publisher = std::thread::spawn(move || {
+            publish_serialized(|| {
+                if in_cs2.load(Ordering::Acquire) {
+                    ov2.store(true, Ordering::Release);
+                }
+            });
+        });
+
+        // Give publisher a brief window to contend on DEFAULT_INPUT_LOCK before releasing deferred.
+        std::thread::sleep(Duration::from_millis(15));
+        lease_marked_live.wait();
+
+        deferred.join().unwrap();
+        publisher.join().unwrap();
+
+        assert!(
+            !overlapped.load(Ordering::Acquire),
+            "publish_serialized must mutually exclude deferred cleanup under DEFAULT_INPUT_LOCK"
+        );
+        assert!(
+            !torn_down.load(Ordering::Acquire),
+            "run_macos_deferred_teardown_if_idle must skip teardown once WORKER_LIVE is set"
+        );
     }
 }

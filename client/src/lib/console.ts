@@ -64,8 +64,8 @@ export interface MediaView {
   setMic(port: MessagePort | null): void;
   /** 声音时钟（见 avsync.ts）：`localMs` 是主线程 performance.now() 的时基 */
   audioClock(hostUs: number, localMs: number, appliedMs: number): void;
-  /** 请被控端给每一路画面编一个关键帧（例如刚切回这个会话）。和解码出错时 Worker 自己要的一起限流 */
-  requestKeyframe(): void;
+  /** Request a keyframe for one specific stream (when provided) or all active streams. */
+  requestKeyframe(stream?: number): void;
   /** 第 stream 路画面（多屏）画在 canvas 上：要看这一路之前交过去（之后主线程不能再画它） */
   addCanvas(stream: number, canvas: HTMLCanvasElement, firstSeq?: number): void;
   /** 第 stream 路画面怎么显示：显示区域（设备像素；null = 1:1 显示）、画面增强的强度（见 enhance.ts） */
@@ -454,7 +454,7 @@ export class ConsoleLink {
       // Worker 的 performance.now() 从它自己创建时算起：换成绝对时间交过去
       audioClock: (hostUs, localMs, appliedMs) =>
         this.post({ t: "clock", id, hostUs, at: performance.timeOrigin + localMs, appliedMs }),
-      requestKeyframe: () => this.post({ t: "keyframe", id }),
+      requestKeyframe: (stream?: number) => this.post({ t: "keyframe", id, stream }),
       addCanvas: (stream, canvas, firstSeq) => {
         const offscreen = canvas.transferControlToOffscreen();
         this.post({ t: "canvas", id, stream, canvas: offscreen, firstSeq }, [offscreen]);

@@ -34,7 +34,7 @@ const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
 const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_40cf_9c74_4d21007538cd);
 
-struct PolicyConfig(IUnknown);
+pub(crate) struct PolicyConfig(IUnknown);
 
 #[repr(C)]
 struct IPolicyConfigVtbl {
@@ -47,7 +47,7 @@ struct IPolicyConfigVtbl {
 }
 
 impl PolicyConfig {
-    unsafe fn create() -> windows::core::Result<Self> {
+    pub(crate) unsafe fn create() -> windows::core::Result<Self> {
         let unknown: IUnknown =
             unsafe { CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)? };
         let mut raw: *mut c_void = std::ptr::null_mut();
@@ -58,7 +58,7 @@ impl PolicyConfig {
         Ok(Self(unsafe { IUnknown::from_raw(raw) }))
     }
 
-    unsafe fn set_default_endpoint(
+    pub(crate) unsafe fn set_default_endpoint(
         &self,
         device_id: &str,
         role: ERole,

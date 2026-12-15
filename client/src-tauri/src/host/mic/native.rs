@@ -17,6 +17,25 @@ unsafe extern "C" {
         error: *mut c_char,
         len: usize,
     ) -> c_int;
+    #[cfg(target_os = "macos")]
+    fn ah_mic_get_default_input_uid(
+        buf: *mut c_char,
+        len: usize,
+        error: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    #[cfg(target_os = "macos")]
+    fn ah_mic_input_device_exists(
+        uid: *const c_char,
+        error: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    #[cfg(target_os = "macos")]
+    fn ah_mic_set_default_input_uid(
+        uid: *const c_char,
+        error: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
     #[cfg(target_os = "linux")]
     fn ah_mic_probe(error: *mut c_char, len: usize) -> c_int;
     fn ah_mic_open(
@@ -88,7 +107,85 @@ fn message(buf: &[c_char]) -> String {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn cleanup() -> Result<()> {
+pub(super) struct MacInputBackend;
+
+#[cfg(target_os = "macos")]
+impl super::default_input::InputDeviceBackend for MacInputBackend {
+    fn roles(&self) -> &'static [super::default_input::AudioRole] {
+        super::default_input::AudioRole::MACOS
+    }
+
+    fn owner_id(&self) -> std::result::Result<String, String> {
+        Ok(format!("uid:{}", unsafe { libc::getuid() }))
+    }
+
+    fn get_default(
+        &self,
+        _role: super::default_input::AudioRole,
+    ) -> std::result::Result<Option<String>, String> {
+        if !supported() {
+            return Err("macOS 14.2+ required".into());
+        }
+        let mut buf = [0 as c_char; 512];
+        let mut error = [0 as c_char; 256];
+        let rc = unsafe {
+            ah_mic_get_default_input_uid(buf.as_mut_ptr(), buf.len(), error.as_mut_ptr(), error.len())
+        };
+        match rc {
+            1 => Ok(Some(message(&buf))),
+            0 => Ok(None),
+            _ => Err(message(&error)),
+        }
+    }
+
+    fn set_default(
+        &mut self,
+        _role: super::default_input::AudioRole,
+        device_id: &str,
+    ) -> std::result::Result<(), String> {
+        if !supported() {
+            return Err("macOS 14.2+ required".into());
+        }
+        let c_uid = CString::new(device_id).map_err(|_| "invalid device UID".to_string())?;
+        let mut error = [0 as c_char; 256];
+        let rc =
+            unsafe { ah_mic_set_default_input_uid(c_uid.as_ptr(), error.as_mut_ptr(), error.len()) };
+        if rc == 0 {
+            // CoreAudio default-device property updates can propagate asynchronously; wait
+            // briefly so immediate readback observes the settled device when available.
+            for _ in 0..6 {
+                if matches!(self.get_default(_role), Ok(Some(ref cur)) if cur == device_id) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(())
+        } else {
+            Err(message(&error))
+        }
+    }
+
+    fn device_exists(&self, device_id: &str) -> std::result::Result<bool, String> {
+        if !supported() {
+            return Err("macOS 14.2+ required".into());
+        }
+        let Ok(c_uid) = CString::new(device_id) else {
+            return Ok(false);
+        };
+        let mut error = [0 as c_char; 256];
+        let rc =
+            unsafe { ah_mic_input_device_exists(c_uid.as_ptr(), error.as_mut_ptr(), error.len()) };
+        match rc {
+            1 => Ok(true),
+            0 => Ok(false),
+            _ => Err(message(&error)),
+        }
+    }
+}
+
+/// Destroys only the CoreAudio HAL aggregate/tap objects without touching the default-input WAL.
+#[cfg(target_os = "macos")]
+pub(crate) fn cleanup_device_only() -> Result<()> {
     if !supported() {
         return Ok(());
     }
@@ -100,12 +197,76 @@ pub(crate) fn cleanup() -> Result<()> {
     Ok(())
 }
 
+/// Startup stale recovery on macOS: restores any saved default input first, and only destroys the
+/// stale virtual microphone HAL device once recovery is resolved or no pending record remains.
+/// If the original mic is transiently offline (e.g. USB/dock enumerating after reboot), returns
+/// `Ok(true)` so the deferred recovery worker keeps retrying before tearing down the HAL object
+/// and causing CoreAudio to fall back to a different device.
+#[cfg(target_os = "macos")]
+pub(crate) fn try_recover_pending_startup() -> Result<bool> {
+    if !supported() {
+        return Ok(false);
+    }
+    if !cfg!(test) {
+        let mut backend = MacInputBackend;
+        let mut store = super::default_input::FileRestoreStore::production();
+        match super::default_input::recover_stale(&mut backend, &mut store) {
+            Ok(
+                super::default_input::RestoreOutcome::PartialPending
+                | super::default_input::RestoreOutcome::OwnerMismatch,
+            ) => return Ok(true),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("recovering stale macOS default input on startup failed: {e}");
+                if store.has_any_pending() {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    cleanup_device_only()?;
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn cleanup() -> Result<()> {
+    if !supported() {
+        return Ok(());
+    }
+    if !cfg!(test) {
+        let mut backend = MacInputBackend;
+        let mut store = super::default_input::FileRestoreStore::production();
+        if let Err(e) = super::default_input::recover_stale(&mut backend, &mut store) {
+            tracing::warn!("recovering stale macOS default input before cleanup: {e}");
+        }
+    }
+    cleanup_device_only()
+}
+
 struct Device {
     handle: NonNull<c_void>,
+    #[cfg(target_os = "macos")]
+    uid: String,
     scratch: Vec<u8>,
 }
 
 pub(super) fn open() -> Result<Option<Box<dyn Output>>> {
+    // Serialize macOS stale cleanup + HAL virtual mic publication with deferred recovery
+    // (`DEFAULT_INPUT_LOCK`) via `publish_serialized` so a background recovery pass can never
+    // destroy a newly published aggregate/tap object created for a new lease.
+    #[cfg(target_os = "macos")]
+    {
+        super::publish_serialized(open_inner)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        open_inner()
+    }
+}
+
+fn open_inner() -> Result<Option<Box<dyn Output>>> {
+    #[cfg(target_os = "macos")]
+    cleanup()?;
     let (uid, tap) = identifiers();
     let mut error = [0; 256];
     let name = if cfg!(test) {
@@ -123,8 +284,33 @@ pub(super) fn open() -> Result<Option<Box<dyn Output>>> {
         )
     };
     let handle = NonNull::new(ptr).ok_or_else(|| anyhow!(message(&error)))?;
+    #[cfg(target_os = "macos")]
+    let uid_str = {
+        use super::default_input::InputDeviceBackend;
+        let s = uid.to_string_lossy().into_owned();
+        if !cfg!(test) {
+            let backend = MacInputBackend;
+            let mut ready = false;
+            for _ in 0..8 {
+                if matches!(backend.device_exists(&s), Ok(true)) {
+                    ready = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            if !ready {
+                tracing::debug!(
+                    uid = %s,
+                    "Airhand Microphone did not report input-ready within 200ms; proceeding with manual availability"
+                );
+            }
+        }
+        s
+    };
     Ok(Some(Box::new(Device {
         handle,
+        #[cfg(target_os = "macos")]
+        uid: uid_str,
         scratch: Vec::new(),
     })))
 }
@@ -137,6 +323,11 @@ impl Output for Device {
             rate: 48_000,
             block_align: 4,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn virtual_input_id(&self) -> Option<String> {
+        Some(self.uid.clone())
     }
 
     fn buffered(&mut self) -> Result<(usize, usize)> {

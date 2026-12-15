@@ -188,3 +188,149 @@ export async function pairIpadPin(
     return { ok: false, error: "offline" };
   }
 }
+
+/** Returns true when launched as an iPadOS/PWA standalone/fullscreen Home Screen Web App. */
+export function isStandaloneDisplayMode(): boolean {
+  if (typeof window === "undefined") return false;
+  const nav = navigator as Navigator & { standalone?: boolean };
+  if (nav.standalone === true) return true;
+  return Boolean(
+    window.matchMedia?.("(display-mode: fullscreen)").matches ||
+      window.matchMedia?.("(display-mode: standalone)").matches,
+  );
+}
+
+/** Pure visibility decision for the iPad Safari tap-to-fullscreen pill. */
+export function shouldShowIpadFullscreenPill(opts: {
+  ipadActive: boolean;
+  sessionLive: boolean;
+  standalone: boolean;
+  canFullscreen: boolean;
+  inFullscreen: boolean;
+  dismissed: boolean;
+}): boolean {
+  return (
+    opts.ipadActive &&
+    opts.sessionLive &&
+    !opts.standalone &&
+    opts.canFullscreen &&
+    !opts.inFullscreen &&
+    !opts.dismissed
+  );
+}
+
+/**
+ * Pure threshold check deciding whether the iPad viewport size changed enough to re-configure
+ * the remote virtual display (`forceExact` is used on fullscreen transitions).
+ */
+export function shouldSyncIpadDisplaySize(
+  prev: { w: number; h: number },
+  next: { w: number; h: number },
+  forceExact: boolean,
+): boolean {
+  const threshold = forceExact ? 2 : 20;
+  return Math.abs(next.w - prev.w) >= threshold || Math.abs(next.h - prev.h) >= threshold;
+}
+
+/**
+ * Resolves the desired `.app.immersive` flag on a fullscreenchange transition:
+ * - Entering fullscreen always restores immersive mode (recovers after toolbar exit -> pill tap).
+ * - Exiting Safari fullscreen keeps immersive mode while in iPad wireless display mode.
+ */
+export function resolveImmersiveOnFullscreenChange(
+  inFullscreen: boolean,
+  ipadMode: boolean,
+  currentImmersive: boolean,
+): boolean {
+  if (inFullscreen) return true;
+  return ipadMode ? currentImmersive : false;
+}
+
+/**
+ * Per-session iPad virtual-display viewport synchronizer (single-sender during cold mount):
+ * - Binds pending resize/fullscreen intents to a specific `sessionId` (invalidated on reconnect).
+ * - While `mountInFlight` is true, `takeDueSync` defers to `finishMount` so cold-mount polling
+ *   and debounce timers never race, duplicate sends, or roll `lastSent` backwards with stale
+ *   `Active(A)` receipts.
+ * - Accumulates `forceExact` across a debounce window so a trailing normal `resize` never
+ *   downgrades a `fullscreenchange` exact sync.
+ */
+export class IpadDisplaySizeSync {
+  private sessionId: string | null = null;
+  private mountInFlight = false;
+  private lastSent: { w: number; h: number } = { w: 0, h: 0 };
+  private pendingSize: { w: number; h: number } | null = null;
+  private pendingForceExact = false;
+
+  /** Starts tracking a fresh cold mount for `sessionId` at its initial configured dimensions. */
+  beginSession(sessionId: string, initial: { w: number; h: number }): void {
+    this.sessionId = sessionId;
+    this.mountInFlight = true;
+    this.lastSent = { w: initial.w, h: initial.h };
+    this.pendingSize = null;
+    this.pendingForceExact = false;
+  }
+
+  /** Invalidates pending sync state when a session disconnects, fails, or exits. */
+  clear(sessionId?: string): void {
+    if (sessionId !== undefined && this.sessionId !== sessionId) return;
+    this.sessionId = null;
+    this.mountInFlight = false;
+    this.pendingSize = null;
+    this.pendingForceExact = false;
+  }
+
+  /** Records a viewport resize or fullscreen change for `sessionId`, preserving exact-sync intent. */
+  noteViewport(sessionId: string, next: { w: number; h: number }, forceExact: boolean): void {
+    if (this.sessionId !== sessionId) return;
+    this.pendingSize = { w: next.w, h: next.h };
+    this.pendingForceExact = this.pendingForceExact || forceExact;
+  }
+
+  /**
+   * Completes the cold-mount phase once the host reports `Active`, releasing single-sender
+   * ownership and emitting at most one follow-up target if the viewport changed during mount.
+   */
+  finishMount(
+    sessionId: string,
+    reportedActiveSize: { w: number; h: number } | null,
+    liveViewport: { w: number; h: number },
+  ): { w: number; h: number } | null {
+    if (this.sessionId !== sessionId || !this.mountInFlight) return null;
+    this.mountInFlight = false;
+    if (reportedActiveSize && reportedActiveSize.w > 0 && reportedActiveSize.h > 0) {
+      this.lastSent = { w: reportedActiveSize.w, h: reportedActiveSize.h };
+    }
+    const force =
+      this.pendingForceExact ||
+      liveViewport.w !== this.lastSent.w ||
+      liveViewport.h !== this.lastSent.h;
+    this.pendingSize = null;
+    this.pendingForceExact = false;
+    if (!shouldSyncIpadDisplaySize(this.lastSent, liveViewport, force)) {
+      return null;
+    }
+    this.lastSent = { w: liveViewport.w, h: liveViewport.h };
+    return this.lastSent;
+  }
+
+  /**
+   * Called by the debounce timer. Defers while `mountInFlight` is true or host is not yet
+   * `Active`; once post-mount, compares pending viewport against `lastSent` (never overwritten by
+   * stale host receipts).
+   */
+  takeDueSync(sessionId: string, isActive: boolean): { w: number; h: number } | null {
+    if (this.sessionId !== sessionId || this.mountInFlight || !isActive || !this.pendingSize) {
+      return null;
+    }
+    const candidate = this.pendingSize;
+    const forceExact = this.pendingForceExact;
+    this.pendingSize = null;
+    this.pendingForceExact = false;
+    if (!shouldSyncIpadDisplaySize(this.lastSent, candidate, forceExact)) {
+      return null;
+    }
+    this.lastSent = candidate;
+    return candidate;
+  }
+}

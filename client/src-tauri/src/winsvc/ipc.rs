@@ -276,7 +276,7 @@ impl Drop for OwnedWinHandle {
     }
 }
 
-pub(super) fn token_user_buf(tok: HANDLE) -> Option<Vec<u64>> {
+pub(crate) fn token_user_buf(tok: HANDLE) -> Option<Vec<u64>> {
     let mut len = 0u32;
     let _ = unsafe { GetTokenInformation(tok, TokenUser, None, 0, &mut len) };
     if (len as usize) < std::mem::size_of::<TOKEN_USER>() {

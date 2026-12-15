@@ -324,15 +324,68 @@ const keyboardApi = () => (navigator as Navigator & { keyboard?: KeyboardLock })
 // 而且 WebKit 会把网页挪进它自己的全屏窗口，再加上窗口全屏就成了两个全屏空间
 const WEB_FULLSCREEN = !(api.frame && OS === "mac");
 
+// Safari/iPadOS WebKit Fullscreen compatibility helpers.
+type WebkitDocument = Document & {
+  webkitFullscreenElement?: Element | null;
+  webkitFullscreenEnabled?: boolean;
+  webkitExitFullscreen?: () => Promise<void> | void;
+};
+type WebkitElement = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+};
+
+/** Returns whether the browser currently has an active fullscreen element (standard or WebKit). */
+export function isWebFullscreen(): boolean {
+  if (typeof document === "undefined") return false;
+  const doc = document as WebkitDocument;
+  return Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+}
+
+/**
+ * Returns whether this document supports and allows entering HTML fullscreen (standard or WebKit),
+ * honoring `document.fullscreenEnabled` / `webkitFullscreenEnabled`.
+ */
+export function canWebFullscreen(): boolean {
+  if (typeof document === "undefined") return false;
+  const doc = document as WebkitDocument;
+  if (doc.fullscreenEnabled === false || doc.webkitFullscreenEnabled === false) return false;
+  const el = document.documentElement as WebkitElement;
+  return typeof el.requestFullscreen === "function" || typeof el.webkitRequestFullscreen === "function";
+}
+
 /** 进入 / 退出全屏（网页全屏 + 键盘锁定 + 窗口全屏）。可以重复调用 */
 export async function applyFullscreen(on: boolean) {
   if (WEB_FULLSCREEN && on) {
-    // 先进入网页全屏（Keyboard Lock 的前提），再让窗口全屏
-    if (!document.fullscreenElement) await document.documentElement.requestFullscreen?.().catch(() => {});
+    // 先进入网页全屏（Keyboard Lock 的前提），再让窗口全屏；同时兼容 iPadOS Safari webkitRequestFullscreen
+    if (!isWebFullscreen()) {
+      const el = document.documentElement as WebkitElement;
+      const req = el.requestFullscreen
+        ? () => el.requestFullscreen()
+        : el.webkitRequestFullscreen
+          ? () => el.webkitRequestFullscreen!()
+          : null;
+      if (req) {
+        try {
+          await req();
+        } catch {}
+      }
+    }
     await keyboardApi()?.lock?.().catch(() => {});
   } else if (WEB_FULLSCREEN) {
     keyboardApi()?.unlock?.();
-    if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
+    if (isWebFullscreen()) {
+      const doc = document as WebkitDocument;
+      const exit = doc.exitFullscreen
+        ? () => doc.exitFullscreen()
+        : doc.webkitExitFullscreen
+          ? () => doc.webkitExitFullscreen!()
+          : null;
+      if (exit) {
+        try {
+          await exit();
+        } catch {}
+      }
+    }
   }
   await api.setWindowFullscreen(on).catch(() => {});
 }

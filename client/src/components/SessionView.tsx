@@ -18,6 +18,8 @@ import { CODEC_LABEL } from "../lib/presets";
 import { findAdjacentDisplay, type DisplayEdge } from "../lib/screens";
 import { SCROLL_STYLES } from "../lib/scroll-style";
 import { SCALE_MODES, ZOOM_LEVELS, type RemoteSession } from "../lib/session";
+import { listMicDevices, type MicDevice } from "../lib/mic";
+import { MicLevelTracker } from "../lib/mic-logic";
 import { store, useSession, useSessionTitle, useStore } from "../lib/store";
 import {
   IconAppWindow,
@@ -1093,19 +1095,8 @@ export function SessionView({ s }: { s: RemoteSession }) {
                 {micProblem(s) ? <span className="tb-dot warn" /> : s.micLive && <span className="tb-dot" />}
               </button>
               {menu === "mic" && (
-                <Dropdown onClose={closeMenu} className="audio-menu">
-                  <label className="dd-item toggle">
-                    <span>
-                      {t("mic.send")}
-                      <span className="muted small block">{micHint(s)}</span>
-                    </span>
-                    <input
-                      type="checkbox"
-                      className="switch"
-                      checked={s.micEnabled}
-                      onChange={(e) => s.setMicEnabled(e.target.checked)}
-                    />
-                  </label>
+                <Dropdown onClose={closeMenu} className="audio-menu mic-menu">
+                  <MicMenuContent session={s} />
                 </Dropdown>
               )}
             </div>
@@ -1982,10 +1973,161 @@ function micHint(s: RemoteSession): string {
     case "failed":
       return t("mic.failed", { device, detail: s.micDetail ?? "—" });
     default: {
-      const hint = t(s.micLive ? "mic.live" : "mic.ready", { device });
+      const autoSwitch = s.hostPlatform === "mac" || s.hostPlatform === "windows";
+      const key = autoSwitch
+        ? s.micLive
+          ? "mic.liveAuto"
+          : "mic.readyAuto"
+        : s.micLive
+          ? "mic.live"
+          : "mic.ready";
+      const hint = t(key, { device });
       return s.hostPlatform === "mac" ? `${hint} ${t("mic.macPermission")}` : hint;
     }
   }
+}
+
+/** Isolated mic popover content: subscribes to live audio levels only while mounted. */
+function MicMenuContent({ session: s }: { session: RemoteSession }) {
+  const [devices, setDevices] = useState<MicDevice[]>([]);
+  const [level, setLevel] = useState(0);
+  const [silentWarn, setSilentWarn] = useState(false);
+
+  // Refresh local input device list on open, after permission grant, and on hot-plug.
+  // Monotonic reqSeq prevents slower concurrent enumerations from overwriting newer results.
+  useEffect(() => {
+    let alive = true;
+    let reqSeq = 0;
+    const refresh = () => {
+      const seq = ++reqSeq;
+      void listMicDevices().then((list) => {
+        if (alive && seq === reqSeq) setDevices(list);
+      });
+    };
+    refresh();
+    const md = navigator.mediaDevices;
+    md?.addEventListener?.("devicechange", refresh);
+    return () => {
+      alive = false;
+      md?.removeEventListener?.("devicechange", refresh);
+    };
+  }, [s.micLive]);
+
+  // Subscribe to live PCM levels (~60ms cadence), decay stalled meters after 500ms, and flag
+  // 3 seconds of consecutive silence or missing frames while live via MicLevelTracker.
+  useEffect(() => {
+    if (!s.micLive) {
+      setLevel(0);
+      setSilentWarn(false);
+      return;
+    }
+    const tracker = new MicLevelTracker(performance.now());
+    setSilentWarn(false);
+    const apply = (st: { level: number; silentWarn: boolean }) => {
+      setLevel(st.level);
+      setSilentWarn(st.silentWarn);
+    };
+    const unsub = s.subscribeMicLevel((v) => apply(tracker.onLevel(v, performance.now())));
+    const timer = window.setInterval(() => apply(tracker.onTick(performance.now())), 500);
+    return () => {
+      window.clearInterval(timer);
+      unsub();
+    };
+  }, [s, s.micLive, s.micDeviceId, s.micActiveDeviceId]);
+
+  const effectiveActiveId = s.micFallbackNotice ? "" : s.micDeviceId;
+  const knownSelected = effectiveActiveId && devices.some((d) => d.deviceId === effectiveActiveId);
+  const selectValue = knownSelected ? effectiveActiveId : "";
+  const defaultOptionLabel =
+    (!s.micDeviceId || s.micFallbackNotice) && s.micActiveLabel
+      ? t("mic.defaultWithName", { name: s.micActiveLabel })
+      : t("mic.defaultDevice");
+  const preferredReplugged =
+    s.micFallbackNotice && s.micDeviceId && devices.some((d) => d.deviceId === s.micDeviceId);
+  const pct = Math.round(level * 100);
+  const meterStatus = !s.micLive
+    ? t("mic.levelStarting")
+    : level >= 0.02
+      ? t("mic.levelActive")
+      : t("mic.levelQuiet");
+
+  return (
+    <>
+      <label className="dd-item toggle">
+        <span>
+          {t("mic.send")}
+          <span className="muted small block">{micHint(s)}</span>
+        </span>
+        <input
+          type="checkbox"
+          className="switch"
+          checked={s.micEnabled}
+          onChange={(e) => s.setMicEnabled(e.target.checked)}
+        />
+      </label>
+      <div className="dd-sep" />
+      <div className="mic-section">
+        <div className="mic-section-head">
+          <span className="mic-label">{t("mic.inputDevice")}</span>
+        </div>
+        <select
+          className="mic-select"
+          aria-label={t("mic.inputDevice")}
+          value={selectValue}
+          onChange={(e) => s.setMicDeviceId(e.target.value)}
+        >
+          <option value="">{defaultOptionLabel}</option>
+          {devices.map((d, idx) => (
+            <option key={d.deviceId} value={d.deviceId}>
+              {d.label || t("mic.unnamedDevice", { n: idx + 1 })}
+            </option>
+          ))}
+        </select>
+        {s.micFallbackNotice && (
+          <div className="mic-note warn">
+            <span>{t("mic.fallbackDefault")}</span>
+            <div className="mic-note-actions">
+              {preferredReplugged && (
+                <button
+                  type="button"
+                  className="mic-note-btn"
+                  onClick={() => s.setMicDeviceId(s.micDeviceId, true)}
+                >
+                  {t("mic.retryPreferred")}
+                </button>
+              )}
+              <button
+                type="button"
+                className="mic-note-btn"
+                onClick={() => s.setMicDeviceId("", true)}
+              >
+                {t("mic.keepDefault")}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+      {s.micEnabled && (
+        <div className="mic-section mic-meter-block">
+          <div className="mic-section-head">
+            <span className="mic-label">{t("mic.inputLevel")}</span>
+            <span className={`mic-level-tag ${s.micLive && level >= 0.02 ? "active" : ""}`}>
+              {meterStatus}
+            </span>
+          </div>
+          <div className="mic-meter-track" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}>
+            <div
+              className={`mic-meter-fill ${level > 0.85 ? "hot" : ""}`}
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+          {silentWarn && s.micLive && (
+            <div className="mic-note warn">{t("mic.silentHint")}</div>
+          )}
+        </div>
+      )}
+    </>
+  );
 }
 
 function syncHint(s: RemoteSession): string {

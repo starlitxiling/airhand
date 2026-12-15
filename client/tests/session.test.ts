@@ -9,7 +9,13 @@ import { renderPlan } from "../src/lib/enhance.ts";
 import { download as downloadFiles } from "../src/lib/files.ts";
 import { fitSize, stricter, viewMaxShort } from "../src/lib/fit.ts";
 import * as media from "../src/lib/media.ts";
-import { hitTest, layoutTiles, placeDisplays } from "../src/lib/screens.ts";
+import { applyMicCaptureCompleted } from "../src/lib/mic-logic.ts";
+import {
+  decideStreamCanvasReplacement,
+  hitTest,
+  layoutTiles,
+  placeDisplays,
+} from "../src/lib/screens.ts";
 import { RemoteInput } from "../src/lib/input.ts";
 
 /** 沙箱里建的对象原型不同，按 JSON 比较 */
@@ -57,7 +63,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
   const storeState: any = { enhance: "off", decoders: ["h264"], chroma444Decoder: false };
   const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, AbortController, ConnectionAttempt,
     isUnicastMac, normalizeMac,
-    downloadFiles, fitSize, stricter, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, OS: localOs, devicePixelRatio: 1,
+    downloadFiles, fitSize, stricter, viewMaxShort, renderPlan, media, applyMicCaptureCompleted, decideStreamCanvasReplacement, hitTest, layoutTiles, placeDisplays, RemoteInput, OS: localOs, devicePixelRatio: 1,
     codecUsable: () => true, bestCodec: () => "h264",
     store: {
       get: () => storeState,
@@ -100,10 +106,10 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
     sentView: null, viewAt: -Infinity, viewport: null, displays: [], currentDisplay: 0,
     shown: [0], maxStreams: 1, allDisplays: false, wantName: null, sentLayouts: [],
     // 第 0 路的 canvas（构造函数里建的）；之后要的假的 canvas 由 newCanvas 建（记着它在哪个窗口里）
-    canvases: [fakeCanvas()], canvasHome: [null], screen: { style: {}, getBoundingClientRect: () => ({ left: 0, top: 0 }) },
+    canvases: [fakeCanvas()], canvasHome: [null], canvasDisplay: [], screen: { style: {}, getBoundingClientRect: () => ({ left: 0, top: 0 }) },
     newCanvas(home: any) { const c: any = fakeCanvas(); c.home = home; return c; },
     popouts: new Map(), opening: new Map(), cursorCss: new WeakMap(),
-    view: { setSync() {}, setAudio() {}, setLayout() {}, dispose() {}, addCanvas() {}, requestKeyframe() { calls.push(["keyframe"]); } }, frames: [{ w: 16, h: 9 }],
+    view: { setSync() {}, setAudio() {}, setLayout() {}, dispose() {}, addCanvas() {}, requestKeyframe(stream?: number) { calls.push(stream === undefined ? ["keyframe"] : ["keyframe", stream]); } }, frames: [{ w: 16, h: 9 }],
     input: { reset() {} },
     cursorSlots: new Map(), resume: null, hostKey: null, safety: null, pairing: null,
     onlineAt: -1, attemptAt: 0, retries: 0,
@@ -611,7 +617,9 @@ test("麦克风：对方说了能接、开关打开、正在查看时才告诉�
   let refuse: string | null = null;
   Object.assign(s, {
     sid: 7, foreground: true, micEnabled: false, micState: null, micDetail: null, micError: null,
-    micOn: false, micCapturing: false,
+    micDeviceId: "", micActiveDeviceId: null, micActiveLabel: null, micFallbackNotice: false,
+    micOn: false, micCapturing: false, micCapturingReady: false, micStartGen: 0,
+    micLevelListeners: new Set(),
     mic: {
       start: async () => {
         capture.push("start");
@@ -638,7 +646,7 @@ test("麦克风：对方说了能接、开关打开、正在查看时才告诉�
   // 设备有了：开始采集，不用再告诉对方
   s.onEvent({ type: "mic", state: "ready", detail: null });
   assert.deepEqual(capture, ["start"]);
-  assert.equal(s.micLive, true);
+  assert.equal(s.micCapturing, true);
   assert.deepEqual(mics(), [true]);
   // 对方打不开了：停止采集，对方还开着（它在重试）
   s.onEvent({ type: "mic", state: "failed", detail: "0x8889000A" });
@@ -663,7 +671,7 @@ test("麦克风：对方说了能接、开关打开、正在查看时才告诉�
   refuse = null;
   s.setMicEnabled(true);
   assert.equal(s.micError, null);
-  assert.equal(s.micLive, true);
+  assert.equal(s.micCapturing, true);
   // 会话断了：停止采集，不用告诉（对方已经不在了）；对方不支持时什么也不发
   const sent = mics().length;
   s.sid = null;

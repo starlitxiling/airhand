@@ -55,6 +55,139 @@ static int cleanup(const char *uid, const char *uuid, char *error, size_t size) 
     return result;
 }
 
+static int ah_mic_check_input_device(AudioObjectID dev, char *error, size_t err_size) {
+    AudioObjectPropertyAddress streamProp = {kAudioDevicePropertyStreamConfiguration,
+                                             kAudioDevicePropertyScopeInput,
+                                             kAudioObjectPropertyElementMain};
+    UInt32 dataSize = 0;
+    OSStatus status = AudioObjectGetPropertyDataSize(dev, &streamProp, 0, NULL, &dataSize);
+    if (status != noErr) {
+        return failure(error, err_size, "query input stream configuration size", status);
+    }
+    if (dataSize < sizeof(AudioBufferList)) {
+        return 0;
+    }
+    AudioBufferList *list = (AudioBufferList *)malloc(dataSize);
+    if (!list) {
+        snprintf(error, err_size, "out of memory querying input stream configuration");
+        return -1;
+    }
+    status = AudioObjectGetPropertyData(dev, &streamProp, 0, NULL, &dataSize, list);
+    UInt32 channels = 0;
+    if (status == noErr) {
+        for (UInt32 i = 0; i < list->mNumberBuffers; ++i) {
+            channels += list->mBuffers[i].mNumberChannels;
+        }
+    }
+    free(list);
+    if (status != noErr) {
+        return failure(error, err_size, "query input stream configuration", status);
+    }
+    if (channels == 0) {
+        return 0;
+    }
+    AudioObjectPropertyAddress canDefaultProp = {kAudioDevicePropertyDeviceCanBeDefaultDevice,
+                                                 kAudioDevicePropertyScopeInput,
+                                                 kAudioObjectPropertyElementMain};
+    if (AudioObjectHasProperty(dev, &canDefaultProp)) {
+        UInt32 canDefault = 0;
+        UInt32 canSize = sizeof(canDefault);
+        status = AudioObjectGetPropertyData(dev, &canDefaultProp, 0, NULL, &canSize, &canDefault);
+        if (status != noErr) {
+            return failure(error, err_size, "query device can be default input", status);
+        }
+        if (canDefault == 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int ah_mic_get_default_input_uid(char *buf, size_t size, char *error, size_t err_size) API_AVAILABLE(macos(14.2)) {
+    @autoreleasepool {
+        AudioObjectPropertyAddress prop = {kAudioHardwarePropertyDefaultInputDevice,
+                                           kAudioObjectPropertyScopeGlobal,
+                                           kAudioObjectPropertyElementMain};
+        AudioObjectID dev = kAudioObjectUnknown;
+        UInt32 bytes = sizeof(dev);
+        OSStatus status = AudioObjectGetPropertyData(kAudioObjectSystemObject, &prop, 0, NULL, &bytes, &dev);
+        if (status != noErr) {
+            return failure(error, err_size, "get default input device", status);
+        }
+        if (dev == kAudioObjectUnknown) {
+            return 0;
+        }
+        AudioObjectPropertyAddress uidProp = {kAudioDevicePropertyDeviceUID,
+                                              kAudioObjectPropertyScopeGlobal,
+                                              kAudioObjectPropertyElementMain};
+        CFStringRef uid = NULL;
+        UInt32 uidBytes = sizeof(uid);
+        status = AudioObjectGetPropertyData(dev, &uidProp, 0, NULL, &uidBytes, &uid);
+        if (status != noErr || !uid) {
+            if (uid) CFRelease(uid);
+            return failure(error, err_size, "get default input device UID", status);
+        }
+        Boolean ok = CFStringGetCString(uid, buf, (CFIndex)size, kCFStringEncodingUTF8);
+        CFRelease(uid);
+        if (!ok || buf[0] == '\0') {
+            snprintf(error, err_size, "default input device UID buffer too small or empty");
+            return -1;
+        }
+        return 1;
+    }
+}
+
+int ah_mic_input_device_exists(const char *uid, char *error, size_t err_size) API_AVAILABLE(macos(14.2)) {
+    @autoreleasepool {
+        if (!uid || uid[0] == '\0') return 0;
+        NSString *nsUid = @(uid);
+        CFStringRef key = (__bridge CFStringRef)nsUid;
+        AudioObjectID dev = kAudioObjectUnknown;
+        OSStatus status = translate(kAudioHardwarePropertyTranslateUIDToDevice, sizeof(key), &key, &dev);
+        if (status != noErr) {
+            return failure(error, err_size, "translate input device UID", status);
+        }
+        if (dev == kAudioObjectUnknown) {
+            return 0;
+        }
+        return ah_mic_check_input_device(dev, error, err_size);
+    }
+}
+
+int ah_mic_set_default_input_uid(const char *uid, char *error, size_t err_size) API_AVAILABLE(macos(14.2)) {
+    @autoreleasepool {
+        if (!uid || uid[0] == '\0') {
+            snprintf(error, err_size, "empty input device UID");
+            return -1;
+        }
+        NSString *nsUid = @(uid);
+        CFStringRef key = (__bridge CFStringRef)nsUid;
+        AudioObjectID dev = kAudioObjectUnknown;
+        OSStatus status = translate(kAudioHardwarePropertyTranslateUIDToDevice, sizeof(key), &key, &dev);
+        if (status != noErr) {
+            return failure(error, err_size, "translate input device UID", status);
+        }
+        if (dev == kAudioObjectUnknown) {
+            snprintf(error, err_size, "input device not found");
+            return -1;
+        }
+        int valid = ah_mic_check_input_device(dev, error, err_size);
+        if (valid < 0) return -1;
+        if (valid == 0) {
+            snprintf(error, err_size, "device cannot be default input");
+            return -1;
+        }
+        AudioObjectPropertyAddress prop = {kAudioHardwarePropertyDefaultInputDevice,
+                                           kAudioObjectPropertyScopeGlobal,
+                                           kAudioObjectPropertyElementMain};
+        status = AudioObjectSetPropertyData(kAudioObjectSystemObject, &prop, 0, NULL, sizeof(dev), &dev);
+        if (status != noErr) {
+            return failure(error, err_size, "set default input device", status);
+        }
+        return 0;
+    }
+}
+
 // The Rust entry points check objc2::available!(macos = 14.2) before entering these APIs.
 int ah_mic_cleanup(const char *uid, const char *uuid, char *error, size_t size) API_AVAILABLE(macos(14.2)) {
     @autoreleasepool { return cleanup(uid, uuid, error, size); }
@@ -90,7 +223,7 @@ static bool startEngine(AHMicOutput *output, char *error, size_t size) {
 }
 
 static void *openOutput(const char *uid, const char *uuid, const char *name, char *error, size_t size) API_AVAILABLE(macos(14.2)) {
-    if (cleanup(uid, uuid, error, size) < 0) return NULL;
+    // Rust native::open() runs default_input::recover_stale() + ah_mic_cleanup() before opening.
     AHMicOutput *output = [AHMicOutput new];
     @try {
         if (!startEngine(output, error, size)) return NULL;

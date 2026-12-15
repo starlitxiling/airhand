@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { findAdjacentDisplay, hitTest, layoutTiles, placeDisplays } from "../src/lib/screens.ts";
+import {
+  decideStreamCanvasReplacement,
+  findAdjacentDisplay,
+  hitTest,
+  layoutTiles,
+  placeDisplays,
+} from "../src/lib/screens.ts";
 
 const d = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
 
@@ -110,4 +116,38 @@ test("findAdjacentDisplay：支持左右、上下、带间距选最近邻，无�
   // 单屏或不存在的序号
   assert.equal(findAdjacentDisplay([row[0]], 0, "right"), null);
   assert.equal(findAdjacentDisplay(row, 99, "right"), null);
+});
+
+test("decideStreamCanvasReplacement preserves untouched streams, replaces on display switch, and requests targeted keyframe on static popout/return", () => {
+  // Initial bind of existing stream 0 canvas -> display 0: keep canvas, no keyframe needed.
+  assert.deepEqual(decideStreamCanvasReplacement(true, undefined, 0, false, false), {
+    replace: false,
+    requestTargetedKeyframe: false,
+  });
+  // Adding secondary stream 1 (no canvas yet): create canvas, host starts stream 1 with keyframe.
+  assert.deepEqual(decideStreamCanvasReplacement(false, undefined, 1, false, false), {
+    replace: true,
+    requestTargetedKeyframe: false,
+  });
+  // Stream 0 kept on display 0 while display 1 is added or removed: preserve canvas.
+  assert.deepEqual(decideStreamCanvasReplacement(true, 0, 0, false, false), {
+    replace: false,
+    requestTargetedKeyframe: false,
+  });
+  // Switching stream 0 from display 0 -> display 1: replace canvas (no stale frame), host reconfigures pipeline.
+  assert.deepEqual(decideStreamCanvasReplacement(true, 0, 1, false, false), {
+    replace: true,
+    requestTargetedKeyframe: false,
+  });
+  // Moving static secondary display B (stream 1) to a popout window or back home (same display 1, homeChanged=true):
+  // replace canvas AND request a targeted keyframe on stream 1 so static display B paints immediately.
+  assert.deepEqual(decideStreamCanvasReplacement(true, 1, 1, true, false), {
+    replace: true,
+    requestTargetedKeyframe: true,
+  });
+  // Forced replacement on same display (e.g. decoder recovery): also requests targeted keyframe.
+  assert.deepEqual(decideStreamCanvasReplacement(true, 1, 1, false, true), {
+    replace: true,
+    requestTargetedKeyframe: true,
+  });
 });

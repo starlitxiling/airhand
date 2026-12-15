@@ -49,7 +49,7 @@ export type ToWorker =
   /** 声音时钟：被控端 hostUs 采集的声音在 at（performance.timeOrigin 时基的绝对时间，毫秒）被听到 */
   | { t: "clock"; id: number; hostUs: number; at: number; appliedMs: number }
   /** 主线程要关键帧（例如刚切回这个会话）：每一路 */
-  | { t: "keyframe"; id: number };
+  | { t: "keyframe"; id: number; stream?: number };
 
 /** Worker → 主线程 */
 export type FromWorker =
@@ -376,7 +376,11 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
       view.updateSync();
       return;
     case "keyframe":
-      for (const [stream, s] of view.screens) if (stream === 0 || s.seen) view.requestKeyframe(stream);
+      if (m.stream !== undefined) {
+        view.requestKeyframe(m.stream);
+      } else {
+        for (const [stream, s] of view.screens) if (stream === 0 || s.seen) view.requestKeyframe(stream);
+      }
       return;
     case "layout":
       view.screens.get(m.stream)?.video.setLayout(m.area, m.enhance);

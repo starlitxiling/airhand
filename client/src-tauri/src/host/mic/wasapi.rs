@@ -11,20 +11,31 @@
 //! 设备按接口名（"Steam Streaming Microphone"）找，不按显示名：显示名前面的"扬声器""麦克风"随系统语言变。
 //! 两个端点都可用才算就绪，缺少端点时由 [`super::steam`] 检查驱动来源。
 
-use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::PROPERTYKEY;
+use anyhow::{Context, Result, anyhow, bail};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_NOT_FOUND, HANDLE, HLOCAL, LocalFree, PROPERTYKEY, RPC_E_CHANGED_MODE,
+    S_FALSE, S_OK,
+};
 use windows::Win32::Media::Audio::*;
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, STGM_READ,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize, STGM_READ,
 };
+use windows::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken};
 use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
-use windows::core::GUID;
+use windows::core::{GUID, HRESULT, HSTRING, Interface, PWSTR};
 
 use airhand_proto::media::AUDIO_SAMPLE_RATE;
 use airhand_proto::session::MicState;
 
+use super::default_input::{self, AudioRole, FileRestoreStore, InputDeviceBackend, RestoreOutcome};
 use super::{Format, Output, Sample, Status, steam};
 
 /// 设备的接口名（`PKEY_DeviceInterface_FriendlyName`，不随系统语言变）
@@ -41,9 +52,212 @@ const EXCLUSIVE_BUFFER_HNS: i64 = 400_000;
 /// 找到的一对设备
 struct Pair {
     render: IMMDevice,
+    capture_id: String,
     /// 两边的设备格式（`WAVEFORMATEX` 的字节）
     render_format: Vec<u8>,
     capture_format: Vec<u8>,
+}
+
+const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
+
+/// RAII guard for per-thread COM initialization. Pairs `CoUninitialize` only when
+/// `CoInitializeEx` returned `S_OK` or `S_FALSE`; allows already-initialized STA threads
+/// (`RPC_E_CHANGED_MODE`) without uninitializing them.
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init_mta() -> std::result::Result<Self, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(format!("CoInitializeEx failed: 0x{:08x}", hr.0 as u32))
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn to_erole(role: AudioRole) -> ERole {
+    match role {
+        AudioRole::Console => eConsole,
+        AudioRole::Multimedia => eMultimedia,
+        AudioRole::Communications => eCommunications,
+    }
+}
+
+unsafe fn endpoint_id(device: &IMMDevice) -> windows::core::Result<String> {
+    let raw: PWSTR = unsafe { device.GetId()? };
+    let s = unsafe { raw.to_string() }.unwrap_or_default();
+    unsafe { CoTaskMemFree(Some(raw.0.cast())) };
+    Ok(s)
+}
+
+unsafe fn token_user_sid(token: HANDLE) -> std::result::Result<String, String> {
+    let buf = crate::winsvc::ipc::token_user_buf(token)
+        .ok_or_else(|| "GetTokenInformation(TokenUser) failed".to_string())?;
+    let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    let mut sid_pwstr = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_pwstr) }
+        .map_err(|e| format!("ConvertSidToStringSidW: {e}"))?;
+    let sid = unsafe { sid_pwstr.to_string() }.unwrap_or_default();
+    let _ = unsafe { LocalFree(Some(HLOCAL(sid_pwstr.0.cast()))) };
+    if sid.is_empty() {
+        Err("ConvertSidToStringSidW returned empty SID".into())
+    } else {
+        Ok(sid)
+    }
+}
+
+fn active_user_sid() -> std::result::Result<String, String> {
+    unsafe {
+        let mut proc_token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut proc_token)
+            .map_err(|e| format!("OpenProcessToken: {e}"))?;
+        let proc_sid = token_user_sid(proc_token);
+        let _ = CloseHandle(proc_token);
+        let proc_sid = proc_sid?;
+        if proc_sid != LOCAL_SYSTEM_SID {
+            return Ok(proc_sid);
+        }
+        // In Windows Service --agent mode (LocalSystem), bind to the active console session user
+        // and verify our agent process actually belongs to that console session.
+        let console_session = WTSGetActiveConsoleSessionId();
+        if console_session == u32::MAX {
+            return Err("no active console session".into());
+        }
+        let mut my_session = 0u32;
+        if ProcessIdToSessionId(GetCurrentProcessId(), &mut my_session).is_ok()
+            && my_session != console_session
+        {
+            return Err(format!(
+                "agent session {my_session} does not match active console session {console_session}"
+            ));
+        }
+        let mut user_token = HANDLE::default();
+        WTSQueryUserToken(console_session, &mut user_token)
+            .map_err(|e| format!("WTSQueryUserToken(session {console_session}): {e}"))?;
+        let user_sid = token_user_sid(user_token);
+        let _ = CloseHandle(user_token);
+        user_sid
+    }
+}
+
+pub(super) struct WinInputBackend;
+
+impl InputDeviceBackend for WinInputBackend {
+    fn roles(&self) -> &'static [AudioRole] {
+        AudioRole::WINDOWS
+    }
+
+    fn owner_id(&self) -> std::result::Result<String, String> {
+        active_user_sid()
+    }
+
+    fn get_default(&self, role: AudioRole) -> std::result::Result<Option<String>, String> {
+        let _com = ComGuard::init_mta()?;
+        unsafe {
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|e| format!("MMDeviceEnumerator: 0x{:08x}", e.code().0 as u32))?;
+            match en.GetDefaultAudioEndpoint(eCapture, to_erole(role)) {
+                Ok(dev) => {
+                    let id = endpoint_id(&dev)
+                        .map_err(|e| format!("GetId: 0x{:08x}", e.code().0 as u32))?;
+                    Ok((!id.is_empty()).then_some(id))
+                }
+                Err(e) if e.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) => Ok(None),
+                Err(e) => Err(format!(
+                    "GetDefaultAudioEndpoint({role:?}): 0x{:08x}",
+                    e.code().0 as u32
+                )),
+            }
+        }
+    }
+
+    fn set_default(&mut self, role: AudioRole, device_id: &str) -> std::result::Result<(), String> {
+        let _com = ComGuard::init_mta()?;
+        unsafe {
+            let policy = crate::host::audio::mute::windows::PolicyConfig::create()
+                .map_err(|e| format!("IPolicyConfig: 0x{:08x}", e.code().0 as u32))?;
+            policy
+                .set_default_endpoint(device_id, to_erole(role))
+                .map_err(|e| format!("SetDefaultEndpoint({role:?}): 0x{:08x}", e.code().0 as u32))
+        }
+    }
+
+    fn device_exists(&self, device_id: &str) -> std::result::Result<bool, String> {
+        if device_id.is_empty() {
+            return Ok(false);
+        }
+        let _com = ComGuard::init_mta()?;
+        unsafe {
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|e| format!("MMDeviceEnumerator: 0x{:08x}", e.code().0 as u32))?;
+            let wide = HSTRING::from(device_id);
+            let dev = match en.GetDevice(&wide) {
+                Ok(d) => d,
+                Err(e) if e.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) => return Ok(false),
+                Err(e) => return Err(format!("GetDevice: 0x{:08x}", e.code().0 as u32)),
+            };
+            let state = dev
+                .GetState()
+                .map_err(|e| format!("GetState: 0x{:08x}", e.code().0 as u32))?;
+            if state != DEVICE_STATE_ACTIVE {
+                return Ok(false);
+            }
+            let ep: IMMEndpoint = dev
+                .cast()
+                .map_err(|e| format!("QueryInterface(IMMEndpoint): 0x{:08x}", e.code().0 as u32))?;
+            let flow = ep
+                .GetDataFlow()
+                .map_err(|e| format!("GetDataFlow: 0x{:08x}", e.code().0 as u32))?;
+            Ok(flow == eCapture)
+        }
+    }
+}
+
+pub(crate) fn has_pending_restore() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    FileRestoreStore::production().has_any_pending()
+}
+
+/// Attempts stale recovery for the currently logged-in console user.
+/// Returns `Ok(true)` if pending restore files still remain on disk (e.g. boot before user login
+/// or temporarily unplugged USB mic), `Ok(false)` once cleanly resolved or nothing is pending.
+pub(crate) fn try_recover_pending() -> Result<bool> {
+    if cfg!(test) {
+        return Ok(false);
+    }
+    let mut store = FileRestoreStore::production();
+    if !store.has_any_pending() {
+        return Ok(false);
+    }
+    let mut backend = WinInputBackend;
+    let outcome = default_input::recover_stale(&mut backend, &mut store).map_err(|e| anyhow!(e))?;
+    Ok(matches!(
+        outcome,
+        RestoreOutcome::PartialPending | RestoreOutcome::OwnerMismatch
+    ) || store.has_any_pending())
+}
+
+pub(crate) fn cleanup_stale() -> Result<()> {
+    try_recover_pending().map(|_| ())
 }
 
 /// 有没有 Steam Streaming Microphone（不打开）
@@ -73,9 +287,9 @@ pub fn open() -> Result<Option<Box<dyn Output>>> {
         && render.rate == capture.rate;
     unsafe {
         let out = if same {
-            shared(&pair.render)?
+            shared(&pair.render, pair.capture_id)?
         } else {
-            exclusive(&pair.render, &pair.capture_format, capture)?
+            exclusive(&pair.render, &pair.capture_format, capture, pair.capture_id)?
         };
         out.client.Start()?;
         tracing::info!(
@@ -94,13 +308,15 @@ fn find() -> Result<Option<Pair>> {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
             .context("can't create MMDeviceEnumerator")?;
-        let (Some((render, render_format)), Some((_, capture_format))) =
+        let (Some((render, render_format)), Some((capture_dev, capture_format))) =
             (find_flow(&en, eRender)?, find_flow(&en, eCapture)?)
         else {
             return Ok(None);
         };
+        let capture_id = endpoint_id(&capture_dev).context("Steam Streaming Microphone capture ID")?;
         Ok(Some(Pair {
             render,
+            capture_id,
             render_format,
             capture_format,
         }))
@@ -174,13 +390,14 @@ unsafe fn blob_prop(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<Vec<u8>
 struct Wasapi {
     client: IAudioClient,
     render: IAudioRenderClient,
+    capture_id: String,
     /// 缓冲多少帧
     size: u32,
     fmt: Format,
 }
 
 /// 共享模式：交给系统的是 48 kHz 单声道 float，系统换成设备格式
-unsafe fn shared(device: &IMMDevice) -> Result<Wasapi> {
+unsafe fn shared(device: &IMMDevice, capture_id: String) -> Result<Wasapi> {
     unsafe {
         let fmt = Format {
             sample: Sample::F32,
@@ -208,12 +425,17 @@ unsafe fn shared(device: &IMMDevice) -> Result<Wasapi> {
                 None,
             )
             .context("can't open Steam Streaming Microphone (shared)")?;
-        finish(client, fmt)
+        finish(client, fmt, capture_id)
     }
 }
 
 /// 独占模式：按录音端的设备格式（`wave`，解析出来是 `fmt`）直接写进播放端
-unsafe fn exclusive(device: &IMMDevice, wave: &[u8], fmt: Format) -> Result<Wasapi> {
+unsafe fn exclusive(
+    device: &IMMDevice,
+    wave: &[u8],
+    fmt: Format,
+    capture_id: String,
+) -> Result<Wasapi> {
     unsafe {
         let ptr = wave.as_ptr().cast::<WAVEFORMATEX>();
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
@@ -245,11 +467,11 @@ unsafe fn exclusive(device: &IMMDevice, wave: &[u8], fmt: Format) -> Result<Wasa
             }
             Err(e) => return Err(e).context("can't open Steam Streaming Microphone (exclusive)"),
         };
-        finish(client, fmt)
+        finish(client, fmt, capture_id)
     }
 }
 
-unsafe fn finish(client: IAudioClient, fmt: Format) -> Result<Wasapi> {
+unsafe fn finish(client: IAudioClient, fmt: Format, capture_id: String) -> Result<Wasapi> {
     unsafe {
         let size = client.GetBufferSize()?;
         tracing::debug!(frames = size, rate = fmt.rate, "virtual microphone buffer");
@@ -257,6 +479,7 @@ unsafe fn finish(client: IAudioClient, fmt: Format) -> Result<Wasapi> {
         Ok(Wasapi {
             client,
             render,
+            capture_id,
             size,
             fmt,
         })
@@ -266,6 +489,10 @@ unsafe fn finish(client: IAudioClient, fmt: Format) -> Result<Wasapi> {
 impl Output for Wasapi {
     fn format(&self) -> Format {
         self.fmt
+    }
+
+    fn virtual_input_id(&self) -> Option<String> {
+        (!self.capture_id.is_empty()).then(|| self.capture_id.clone())
     }
 
     fn buffered(&mut self) -> Result<(usize, usize)> {

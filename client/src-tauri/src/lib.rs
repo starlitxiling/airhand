@@ -1117,8 +1117,17 @@ pub fn run() {
     // 先清理上次残留的目录，再创建本次的（同一个前缀）
     ephemeral::sweep_stale();
     #[cfg(target_os = "macos")]
-    if let Err(e) = host::mic::cleanup_stale() {
-        warn!("removing a stale virtual microphone: {e}");
+    host::mic::init_deferred_recovery();
+    #[cfg(windows)]
+    if !service_mode {
+        // Run WASAPI/COM startup recovery on a dedicated worker thread so the main UI thread stays
+        // clean for WebView2 STA initialization, and arm deferred retries if any record stays pending.
+        if std::thread::spawn(host::mic::init_deferred_recovery)
+            .join()
+            .is_err()
+        {
+            warn!("recovering stale default microphone panicked");
+        }
     }
     #[cfg(any(target_os = "macos", windows))]
     if let Err(e) = host::audio::mute::cleanup_stale() {
@@ -1306,6 +1315,12 @@ pub fn run() {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Err(e) = host::mic::shutdown() {
                 warn!("stopping the virtual microphone: {e}");
+            }
+            #[cfg(windows)]
+            if !state.service_mode
+                && let Err(e) = host::mic::shutdown()
+            {
+                warn!("stopping the virtual microphone: {e:#}");
             }
             // Linux：托盘图标、GStreamer 缓存所在的目录（内存盘 XDG_RUNTIME_DIR 里），退出时删掉
             #[cfg(target_os = "linux")]
