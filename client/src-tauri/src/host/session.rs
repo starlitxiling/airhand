@@ -16,8 +16,8 @@ use airhand_link::host::{
 use airhand_link::tunnel::HostTunnels;
 use airhand_proto::MAX_STREAMS;
 use airhand_proto::session::{
-    DisplayInfo, HostHello, HostMsg, HostMuteState, InputEvent, MicState, Notice, PowerAction,
-    PrivacyState, QualitySettings, StreamView, stricter_short,
+    DisplayInfo, HostHello, HostMsg, HostMuteState, InputEvent, McpInterruptReason, MicState,
+    Notice, PowerAction, PrivacyState, QualitySettings, StreamView, stricter_short,
 };
 use airhand_proto::tools::{
     TunnelCtrlMsg, TunnelHostMsg, VirtualDisplayReply, VirtualDisplayState,
@@ -196,6 +196,14 @@ struct Desktop {
     is_mcp: bool,
     mcp_read_only: bool,
     mcp_mode_confirmed: bool,
+    /// 双击物理 `Esc` 触发的硬急停锁存：普通 `SetMcpSession { read_only: false, clear_emergency: false }` 绝不可绕过，
+    /// 必须由人工明确恢复（`clear_emergency: true`）才解除。
+    emergency_stopped: bool,
+    /// 物理鼠标移动/常规按键触发的软中断截止时刻：短时拦截在途旧输入（v4 下一轮显式动作可立即清除；旧版 v0.4.17 控制端 1.5s 后自动恢复而不永久失能）。
+    soft_interrupted_until: Option<std::time::Instant>,
+    /// 仅当本 MCP 会话处于可写状态时持有的本机物理输入监听租约。
+    guard_lease: Option<super::automation::guard::GuardLease>,
+    guard_rx: tokio::sync::broadcast::Receiver<super::automation::guard::InterruptEvent>,
     /// 控制端开启了观看模式（旁观防误触只读锁）
     view_only: bool,
     out: Outbox,
@@ -407,6 +415,8 @@ enum Tick {
     Gamepad,
     /// 该再看一下能不能接手柄了（装好驱动了没有）
     GamepadCheck,
+    /// 本机物理键鼠接管或双击 Esc 硬急停中断（仅活跃可写 MCP 会话订阅）
+    GuardInterrupt(super::automation::guard::InterruptEvent),
 }
 
 impl Desktop {
@@ -445,6 +455,10 @@ impl Desktop {
             is_mcp,
             mcp_read_only: false,
             mcp_mode_confirmed: false,
+            emergency_stopped: false,
+            soft_interrupted_until: None,
+            guard_lease: None,
+            guard_rx: super::automation::guard::subscribe(),
             view_only: false,
             out: senders.out.clone(),
             video: senders.video,
@@ -514,7 +528,98 @@ impl Desktop {
     }
 
     fn is_read_only(&self) -> bool {
-        self.mcp_read_only || self.view_only
+        self.mcp_read_only || self.view_only || self.emergency_stopped
+    }
+
+    fn is_soft_interrupted(&self) -> bool {
+        self.soft_interrupted_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    /// 进入只读 / 硬急停时的统一资源回收路径（取消注入、撤标注、撤黑屏/静音/无头屏/麦克风租约、清除断开锁屏）。
+    async fn release_writable_leases(&mut self) -> Result<()> {
+        self.soft_interrupted_until = None;
+        self.guard_lease = None;
+        self.gate.set_mcp_session(self.session_id, true);
+        self.injector.abort_and_release_all();
+        self.gamepads.handle(&[InputEvent::ReleaseAll]);
+        let sid = self.session_id;
+        let _ = tokio::task::spawn_blocking(move || {
+            super::automation::overlay::clear_session(sid);
+        })
+        .await;
+        self.release_headless_lease_async().await;
+        self.lock_on_disconnect = false;
+        self.privacy.lease.set_active(false);
+        self.privacy.worker.set(false);
+        self.host_mute.lease.set_active(false);
+        #[cfg(target_os = "macos")]
+        {
+            self.host_mute.retry_on_unlock = false;
+        }
+        self.host_mute.worker.set(false);
+        if self.mic.wanted || self.mic.lease.is_some() {
+            self.mic.wanted = false;
+            self.mic.lease = None;
+            let status = mic::probe(self.session_id).await;
+            self.send_mic(status)?;
+        }
+        Ok(())
+    }
+
+    /// 触发物理双击 Esc 硬急停：立即取消输入、锁存只读、复用只读清理回收全部租约并通知控制端。
+    async fn engage_emergency_stop(&mut self, seq: u64) -> Result<()> {
+        self.emergency_stopped = true;
+        self.mcp_read_only = true;
+        // 立即发送急停通知与取消注入，再回收隐私/静音/无头屏租约
+        self.injector.abort_and_release_all();
+        self.gamepads.handle(&[InputEvent::ReleaseAll]);
+        info!(session_id = self.session_id, seq, "MCP emergency stop engaged (Double-Esc)");
+        let _ = self.out.send(&HostMsg::McpInterrupt {
+            reason: McpInterruptReason::DoubleEsc,
+            seq,
+            read_only_engaged: true,
+        });
+        self.release_writable_leases().await
+    }
+
+    /// 清空已积压的物理接管事件（仅在已持监听租约且未显式 `clear_emergency` 时调用）；
+    /// 若积压队列中存在 `DoubleEsc`，绝不吞掉而是立即触发硬急停。
+    async fn drain_guard_rx(&mut self) -> Result<bool> {
+        let mut saw_double_esc: Option<u64> = None;
+        loop {
+            match self.guard_rx.try_recv() {
+                Ok(ev) => {
+                    if ev.reason == McpInterruptReason::DoubleEsc {
+                        saw_double_esc = Some(ev.seq);
+                    }
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        if let Some(seq) = saw_double_esc {
+            self.engage_emergency_stop(seq).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// 尝试获取本机物理输入监听租约；首次挂载前先重新订阅广播丢弃历史陈旧事件。
+    fn arm_guard_lease(&mut self) {
+        if self.guard_lease.is_some() {
+            return;
+        }
+        self.guard_rx = super::automation::guard::subscribe();
+        match super::automation::guard::GuardLease::acquire() {
+            Ok(lease) => self.guard_lease = Some(lease),
+            Err(e) => {
+                warn!(
+                    session_id = self.session_id,
+                    "MCP human-takeover guard hook unavailable (will retry on next writable command): {e}"
+                );
+            }
+        }
     }
 
     /// S3：在专用阻塞线程池上释放无头兜底虚拟主屏租约（避免阻塞 Tokio 工作线程）；
@@ -851,7 +956,7 @@ impl Platform for Desktop {
             mac,
             chroma_444,
         }))?;
-        self.out.send(&HostMsg::McpReady { version: 3 })?;
+        self.out.send(&HostMsg::McpReady { version: 4 })?;
         let vd_init = self.vdisplay.lock().unwrap().initial_reply();
         self.out.send(&HostMsg::VirtualDisplay(vd_init))?;
         if self.displays.is_empty() {
@@ -899,7 +1004,7 @@ impl Platform for Desktop {
             // 晚到太久的输入已经换成了"释放所有按键"。交给注入线程就返回：在这里等它注入完的话，
             // 这期间 Pong、画面的确认、本机用户的断开都处理不了（见 input::thread）
             Request::Input(mut events) => {
-                if self.is_read_only() {
+                if self.is_read_only() || (self.is_mcp && self.is_soft_interrupted()) {
                     events.retain(|e| matches!(e, InputEvent::GamepadRemoved { .. }));
                     if !events.is_empty() {
                         self.gamepads.handle(&events);
@@ -1138,69 +1243,131 @@ impl Platform for Desktop {
                     );
                 });
             }
-            Request::SetMcpSession { read_only } => {
+            Request::SetMcpSession {
+                read_only,
+                clear_emergency,
+            } => {
                 self.is_mcp = true;
-                self.mcp_read_only = read_only;
                 self.mcp_mode_confirmed = true;
-                self.gate.set_mcp_session(self.session_id, read_only);
                 if read_only {
-                    self.release_headless_lease_async().await;
-                    self.injector.release_all();
-                    self.gamepads.handle(&[InputEvent::ReleaseAll]);
-                    self.lock_on_disconnect = false;
-                    self.privacy.lease.set_active(false);
-                    self.privacy.worker.set(false);
-                    self.host_mute.lease.set_active(false);
-                    #[cfg(target_os = "macos")]
-                    {
-                        self.host_mute.retry_on_unlock = false;
-                    }
-                    self.host_mute.worker.set(false);
-                    if self.mic.wanted || self.mic.lease.is_some() {
-                        self.mic.wanted = false;
-                        self.mic.lease = None;
-                        let status = mic::probe(self.session_id).await;
-                        self.send_mic(status)?;
-                    }
-                } else if self.displays.is_empty()
-                    && self.headless_lease.is_none()
-                    && !self.view_only
-                    && super::vdisplay::is_supported()
-                {
-                    let sid = self.session_id;
-                    let max_short = self.start_max_short;
-                    let (lease, now) = tokio::task::spawn_blocking(move || {
-                        match super::vdisplay::acquire_headless(sid, max_short) {
-                            Ok(l) => (Some(l), capture::displays()),
-                            Err(e) => {
-                                tracing::warn!(session_id = sid, "MCP headless virtual display fallback failed: {e}");
-                                (None, Vec::new())
-                            }
+                    self.mcp_read_only = true;
+                    self.release_writable_leases().await?;
+                } else {
+                    if self.emergency_stopped {
+                        if clear_emergency {
+                            info!(
+                                session_id = self.session_id,
+                                "MCP emergency stop explicitly cleared by controller"
+                            );
+                            self.emergency_stopped = false;
+                            // 人工显式恢复后重新订阅广播，丢弃恢复前的历史陈旧 DoubleEsc
+                            self.guard_rx = super::automation::guard::subscribe();
+                        } else {
+                            self.mcp_read_only = true;
+                            self.guard_lease = None;
+                            self.gate.set_mcp_session(self.session_id, true);
+                            let _ = self.out.send(&HostMsg::McpInterrupt {
+                                reason: McpInterruptReason::DoubleEsc,
+                                seq: 0,
+                                read_only_engaged: true,
+                            });
+                            return Ok(());
                         }
-                    })
-                    .await
-                    .unwrap_or((None, Vec::new()));
-                    self.headless_lease = lease;
-                    if !now.is_empty() && now != self.displays {
-                        let next = follow_view(&self.displays, &self.view, &now);
-                        self.displays = now;
-                        self.apply_view(next).await;
-                        self.out.send(&self.displays_msg())?;
-                        let _ = tokio::task::spawn_blocking(privacy::sync_displays).await;
+                    }
+                    if !clear_emergency
+                        && self.guard_lease.is_some()
+                        && self.drain_guard_rx().await?
+                    {
+                        return Ok(());
+                    }
+                    self.mcp_read_only = false;
+                    self.soft_interrupted_until = None;
+                    self.gate.set_mcp_session(self.session_id, false);
+                    if !self.view_only {
+                        self.arm_guard_lease();
+                    }
+                    if self.displays.is_empty()
+                        && self.headless_lease.is_none()
+                        && !self.view_only
+                        && super::vdisplay::is_supported()
+                    {
+                        let sid = self.session_id;
+                        let max_short = self.start_max_short;
+                        let (lease, now) = tokio::task::spawn_blocking(move || {
+                            match super::vdisplay::acquire_headless(sid, max_short) {
+                                Ok(l) => (Some(l), capture::displays()),
+                                Err(e) => {
+                                    tracing::warn!(session_id = sid, "MCP headless virtual display fallback failed: {e}");
+                                    (None, Vec::new())
+                                }
+                            }
+                        })
+                        .await
+                        .unwrap_or((None, Vec::new()));
+                        self.headless_lease = lease;
+                        if !now.is_empty() && now != self.displays {
+                            let next = follow_view(&self.displays, &self.view, &now);
+                            self.displays = now;
+                            self.apply_view(next).await;
+                            self.out.send(&self.displays_msg())?;
+                            let _ = tokio::task::spawn_blocking(privacy::sync_displays).await;
+                        }
                     }
                 }
             }
+            Request::Annotate(req) => {
+                if self.is_read_only() && !req.items.is_empty() {
+                    let _ = self.out.send(&HostMsg::AnnotateResult {
+                        req_id: req.req_id,
+                        ok: false,
+                        detail: Some("session is in read_only / emergency-stopped mode".into()),
+                    });
+                    return Ok(());
+                }
+                let sid = self.session_id;
+                let displays = self.displays.clone();
+                let out = self.out.clone();
+                let req_id = req.req_id;
+                tokio::task::spawn_blocking(move || {
+                    let (ok, detail) =
+                        match super::automation::overlay::apply(sid, &req, &displays) {
+                            Ok(()) => (true, None),
+                            Err(e) => (false, Some(e)),
+                        };
+                    let stop = std::sync::atomic::AtomicBool::new(false);
+                    let _ = super::automation::send_reply(
+                        &out,
+                        &stop,
+                        &HostMsg::AnnotateResult { req_id, ok, detail },
+                    );
+                });
+            }
+            Request::QueryUiTree(req) => {
+                let displays = self.displays.clone();
+                let out = self.out.clone();
+                tokio::task::spawn_blocking(move || {
+                    let reply = super::automation::ui_tree::query(&req, &displays);
+                    let stop = std::sync::atomic::AtomicBool::new(false);
+                    let _ = super::automation::send_reply(&out, &stop, &HostMsg::UiTree(reply));
+                });
+            }
             Request::TransientClipboard(text) => {
-                if !self.is_read_only() {
+                if !self.is_read_only() && !(self.is_mcp && self.is_soft_interrupted()) {
                     clipboard::apply_transient_mcp(text);
                 }
             }
             Request::SetViewOnly(view_only) => {
                 self.view_only = view_only;
                 if view_only {
+                    self.guard_lease = None;
                     self.release_headless_lease_async().await;
-                    self.injector.release_all();
+                    self.injector.abort_and_release_all();
                     self.gamepads.handle(&[InputEvent::ReleaseAll]);
+                    let sid = self.session_id;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        super::automation::overlay::clear_session(sid);
+                    })
+                    .await;
                     self.terms.clear();
                     self.tunnels.close();
                     if self.mic.wanted || self.mic.lease.is_some() {
@@ -1209,6 +1376,8 @@ impl Platform for Desktop {
                         let status = mic::probe(self.session_id).await;
                         self.send_mic(status)?;
                     }
+                } else if self.is_mcp && !self.is_read_only() {
+                    self.arm_guard_lease();
                 }
             }
             Request::VirtualDisplay(req) => {
@@ -1313,6 +1482,7 @@ impl Platform for Desktop {
     }
 
     async fn next_event(&mut self) -> Tick {
+        let guard_active = self.is_mcp && !self.is_read_only() && self.guard_lease.is_some();
         tokio::select! {
             _ = self.clip_tick.tick() => Tick::Clipboard,
             // 声音采集打不开 / 恢复了（只在控制端开着声音时）
@@ -1331,6 +1501,7 @@ impl Platform for Desktop {
             _ = self.gamepad_tick.tick(), if self.gamepad_sent.as_ref().is_some_and(gamepad::missing) => {
                 Tick::GamepadCheck
             }
+            ev = guard_interrupt(&mut self.guard_rx, guard_active) => Tick::GuardInterrupt(ev),
         }
     }
 
@@ -1523,6 +1694,24 @@ impl Platform for Desktop {
             Tick::GamepadCheck => {
                 let _ = tokio::task::spawn_blocking(gamepad::probe).await;
             }
+            Tick::GuardInterrupt(ev) => {
+                if !self.is_mcp || self.is_read_only() {
+                    return Ok(());
+                }
+                if ev.reason == McpInterruptReason::DoubleEsc {
+                    self.engage_emergency_stop(ev.seq).await?;
+                } else {
+                    self.soft_interrupted_until =
+                        Some(std::time::Instant::now() + Duration::from_millis(1_500));
+                    self.injector.abort_and_release_all();
+                    self.gamepads.handle(&[InputEvent::ReleaseAll]);
+                    let _ = self.out.send(&HostMsg::McpInterrupt {
+                        reason: ev.reason,
+                        seq: ev.seq,
+                        read_only_engaged: false,
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -1541,7 +1730,14 @@ impl Platform for Desktop {
     }
 
     async fn stop(mut self) {
+        self.guard_lease = None;
+        self.injector.abort_and_release_all();
         self.injector.cancel();
+        let sid = self.session_id;
+        let _ = tokio::task::spawn_blocking(move || {
+            super::automation::overlay::clear_session(sid);
+        })
+        .await;
         self.terms.clear();
         self.tunnels.close();
         self.vdisplay.lock().unwrap().clear();
@@ -1587,6 +1783,8 @@ impl Platform for Desktop {
 
 impl Drop for Desktop {
     fn drop(&mut self) {
+        self.guard_lease = None;
+        super::automation::overlay::clear_session(self.session_id);
         self.gate.session_ended(self.session_id);
         if std::mem::take(&mut self.host_internal_active) {
             let _ = std::thread::Builder::new()
@@ -1613,6 +1811,24 @@ impl Drop for Desktop {
                 })
             {
                 warn!(session_id, "can't spawn disconnect-lock thread: {e}");
+            }
+        }
+    }
+}
+
+async fn guard_interrupt(
+    rx: &mut tokio::sync::broadcast::Receiver<super::automation::guard::InterruptEvent>,
+    active: bool,
+) -> super::automation::guard::InterruptEvent {
+    if !active {
+        return std::future::pending().await;
+    }
+    loop {
+        match rx.recv().await {
+            Ok(ev) => return ev,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                return std::future::pending().await;
             }
         }
     }

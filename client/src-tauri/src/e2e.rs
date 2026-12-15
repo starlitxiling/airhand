@@ -450,6 +450,9 @@ async fn e2e_roundtrip() {
             | HostMsg::WindowsList { .. }
             | HostMsg::FocusWindowResult { .. }
             | HostMsg::ClipboardContent { .. }
+            | HostMsg::McpInterrupt { .. }
+            | HostMsg::AnnotateResult { .. }
+            | HostMsg::UiTree(_)
             | HostMsg::VirtualDisplay(_)
             | HostMsg::Term(_)
             | HostMsg::Tunnel(_)

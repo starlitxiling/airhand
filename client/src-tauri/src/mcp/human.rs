@@ -14,7 +14,63 @@ use anyhow::{Result, anyhow, bail};
 use rand::Rng;
 
 use super::keys;
-use super::session::{ActiveSession, McpManager};
+use super::session::{ActiveSession, InterruptInfo, McpManager};
+
+/// 本机人类在 AI 动作执行期间物理触碰键鼠或双击 `Esc` 触发的即时让权中断。
+#[derive(Debug, Clone, Copy)]
+pub struct InterruptedByHuman(pub InterruptInfo);
+
+impl std::fmt::Display for InterruptedByHuman {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "interrupted by human ({:?}, seq={}, read_only_engaged={})",
+            self.0.reason, self.0.seq, self.0.read_only_engaged
+        )
+    }
+}
+
+impl std::error::Error for InterruptedByHuman {}
+
+#[inline]
+pub fn check_interrupt(sess: &ActiveSession) -> Result<()> {
+    if let Some(info) = sess.peek_interrupt() {
+        return Err(anyhow::Error::new(InterruptedByHuman(info)));
+    }
+    Ok(())
+}
+
+/// 可被本机物理人类接管即时唤醒的等待（先注册 `notified()` 再检查状态，零唤醒丢失竞态）。
+pub async fn sleep_interruptible(sess: &ActiveSession, dur: Duration) -> Result<()> {
+    let notified = sess.interrupt_notify.notified();
+    tokio::pin!(notified);
+    check_interrupt(sess)?;
+    if dur.is_zero() {
+        return Ok(());
+    }
+    tokio::select! {
+        biased;
+        _ = &mut notified => check_interrupt(sess),
+        _ = tokio::time::sleep(dur) => check_interrupt(sess),
+    }
+}
+
+#[inline]
+fn check_opt(sess: Option<&ActiveSession>) -> Result<()> {
+    if let Some(s) = sess {
+        check_interrupt(s)?;
+    }
+    Ok(())
+}
+
+async fn sleep_opt(sess: Option<&ActiveSession>, dur: Duration) -> Result<()> {
+    if let Some(s) = sess {
+        sleep_interruptible(s, dur).await
+    } else {
+        tokio::time::sleep(dur).await;
+        Ok(())
+    }
+}
 
 #[inline]
 fn rand_ms(min_ms: u64, max_ms: u64) -> Duration {
@@ -125,6 +181,7 @@ pub async fn move_cursor(
     };
 
     if (start.0 - tx).abs() > 0.001 || (start.1 - ty).abs() > 0.001 {
+        check_interrupt(sess)?;
         send_one(
             svc,
             sid,
@@ -134,11 +191,12 @@ pub async fn move_cursor(
                 stream: 0,
             },
         )?;
-        tokio::time::sleep(rand_ms(8, 14)).await;
+        sleep_interruptible(sess, rand_ms(8, 14)).await?;
     }
 
     let path = build_bezier_path(start.0, start.1, tx, ty);
     for (px, py) in path {
+        check_interrupt(sess)?;
         send_one(
             svc,
             sid,
@@ -148,7 +206,7 @@ pub async fn move_cursor(
                 stream: 0,
             },
         )?;
-        tokio::time::sleep(rand_ms(8, 15)).await;
+        sleep_interruptible(sess, rand_ms(8, 15)).await?;
     }
 
     sess.state.lock().unwrap().last_cursor = Some((display, tx, ty));
@@ -166,9 +224,13 @@ pub async fn click(
 ) -> Result<()> {
     let sid = sess.sid();
     move_cursor(svc, sess, display, tx, ty).await?;
-    tokio::time::sleep(rand_ms(38, 82)).await;
+    sleep_interruptible(sess, rand_ms(38, 82)).await?;
+    check_interrupt(sess)?;
     send_one(svc, sid, InputEvent::MouseButton { button, down: true })?;
-    tokio::time::sleep(rand_ms(48, 102)).await;
+    if let Err(e) = sleep_interruptible(sess, rand_ms(48, 102)).await {
+        let _ = send_one(svc, sid, InputEvent::ReleaseAll);
+        return Err(e);
+    }
     send_one(
         svc,
         sid,
@@ -177,7 +239,7 @@ pub async fn click(
             down: false,
         },
     )?;
-    tokio::time::sleep(rand_ms(26, 55)).await;
+    sleep_interruptible(sess, rand_ms(26, 55)).await?;
     Ok(())
 }
 
@@ -191,8 +253,9 @@ pub async fn double_click(
 ) -> Result<()> {
     let sid = sess.sid();
     move_cursor(svc, sess, display, tx, ty).await?;
-    tokio::time::sleep(rand_ms(38, 78)).await;
+    sleep_interruptible(sess, rand_ms(38, 78)).await?;
 
+    check_interrupt(sess)?;
     send_one(
         svc,
         sid,
@@ -201,7 +264,10 @@ pub async fn double_click(
             down: true,
         },
     )?;
-    tokio::time::sleep(rand_ms(42, 76)).await;
+    if let Err(e) = sleep_interruptible(sess, rand_ms(42, 76)).await {
+        let _ = send_one(svc, sid, InputEvent::ReleaseAll);
+        return Err(e);
+    }
     send_one(
         svc,
         sid,
@@ -211,8 +277,9 @@ pub async fn double_click(
         },
     )?;
 
-    tokio::time::sleep(rand_ms(72, 128)).await;
+    sleep_interruptible(sess, rand_ms(72, 128)).await?;
 
+    check_interrupt(sess)?;
     send_one(
         svc,
         sid,
@@ -221,7 +288,10 @@ pub async fn double_click(
             down: true,
         },
     )?;
-    tokio::time::sleep(rand_ms(46, 84)).await;
+    if let Err(e) = sleep_interruptible(sess, rand_ms(46, 84)).await {
+        let _ = send_one(svc, sid, InputEvent::ReleaseAll);
+        return Err(e);
+    }
     send_one(
         svc,
         sid,
@@ -230,7 +300,7 @@ pub async fn double_click(
             down: false,
         },
     )?;
-    tokio::time::sleep(rand_ms(30, 60)).await;
+    sleep_interruptible(sess, rand_ms(30, 60)).await?;
     Ok(())
 }
 
@@ -246,7 +316,8 @@ pub async fn drag(
 ) -> Result<()> {
     let sid = sess.sid();
     move_cursor(svc, sess, display, sx, sy).await?;
-    tokio::time::sleep(rand_ms(45, 85)).await;
+    sleep_interruptible(sess, rand_ms(45, 85)).await?;
+    check_interrupt(sess)?;
     send_one(
         svc,
         sid,
@@ -255,10 +326,17 @@ pub async fn drag(
             down: true,
         },
     )?;
-    tokio::time::sleep(rand_ms(65, 115)).await;
+    if let Err(e) = sleep_interruptible(sess, rand_ms(65, 115)).await {
+        let _ = send_one(svc, sid, InputEvent::ReleaseAll);
+        return Err(e);
+    }
 
     let path = build_bezier_path(sx, sy, ex, ey);
     for (px, py) in path {
+        if let Err(e) = check_interrupt(sess) {
+            let _ = send_one(svc, sid, InputEvent::ReleaseAll);
+            return Err(e);
+        }
         send_one(
             svc,
             sid,
@@ -268,11 +346,17 @@ pub async fn drag(
                 stream: 0,
             },
         )?;
-        tokio::time::sleep(rand_ms(10, 17)).await;
+        if let Err(e) = sleep_interruptible(sess, rand_ms(10, 17)).await {
+            let _ = send_one(svc, sid, InputEvent::ReleaseAll);
+            return Err(e);
+        }
     }
     sess.state.lock().unwrap().last_cursor = Some((display, ex, ey));
 
-    tokio::time::sleep(rand_ms(48, 90)).await;
+    if let Err(e) = sleep_interruptible(sess, rand_ms(48, 90)).await {
+        let _ = send_one(svc, sid, InputEvent::ReleaseAll);
+        return Err(e);
+    }
     send_one(
         svc,
         sid,
@@ -281,33 +365,46 @@ pub async fn drag(
             down: false,
         },
     )?;
-    tokio::time::sleep(rand_ms(30, 60)).await;
+    sleep_interruptible(sess, rand_ms(30, 60)).await?;
     Ok(())
 }
 
 /// 拟人化滚轮（分小段平滑滚动，不单帧灌入巨量滚轮计数）。
-pub async fn scroll(svc: &ControllerService, sid: u32, dx: i16, dy: i16) -> Result<()> {
+pub async fn scroll(
+    svc: &ControllerService,
+    sid: u32,
+    sess: Option<&ActiveSession>,
+    dx: i16,
+    dy: i16,
+) -> Result<()> {
     let steps = ((dx.unsigned_abs().max(dy.unsigned_abs()) / 120).clamp(1, 6)) as i16;
     let sx = dx / steps;
     let sy = dy / steps;
     let rx = dx - sx * (steps - 1);
     let ry = dy - sy * (steps - 1);
     for i in 0..steps {
+        check_opt(sess)?;
         let cur_x = if i == steps - 1 { rx } else { sx };
         let cur_y = if i == steps - 1 { ry } else { sy };
         if cur_x != 0 || cur_y != 0 {
             send_one(svc, sid, InputEvent::Wheel { dx: cur_x, dy: cur_y })?;
             if steps > 1 {
-                tokio::time::sleep(rand_ms(22, 45)).await;
+                sleep_opt(sess, rand_ms(22, 45)).await?;
             }
         }
     }
-    tokio::time::sleep(rand_ms(30, 60)).await;
+    sleep_opt(sess, rand_ms(30, 60)).await?;
     Ok(())
 }
 
 /// 拟人化单键敲击（物理扫描码按下 → 随机驻留 `48~96ms` → 抬起）。
-pub async fn key_press(svc: &ControllerService, sid: u32, code: &str) -> Result<()> {
+pub async fn key_press(
+    svc: &ControllerService,
+    sid: u32,
+    sess: Option<&ActiveSession>,
+    code: &str,
+) -> Result<()> {
+    check_opt(sess)?;
     send_one(
         svc,
         sid,
@@ -316,7 +413,10 @@ pub async fn key_press(svc: &ControllerService, sid: u32, code: &str) -> Result<
             down: true,
         },
     )?;
-    tokio::time::sleep(rand_ms(48, 96)).await;
+    if let Err(e) = sleep_opt(sess, rand_ms(48, 96)).await {
+        let _ = send_one(svc, sid, InputEvent::ReleaseAll);
+        return Err(e);
+    }
     send_one(
         svc,
         sid,
@@ -325,17 +425,26 @@ pub async fn key_press(svc: &ControllerService, sid: u32, code: &str) -> Result<
             down: false,
         },
     )?;
-    tokio::time::sleep(rand_ms(35, 75)).await;
+    sleep_opt(sess, rand_ms(35, 75)).await?;
     Ok(())
 }
 
 /// 拟人化组合快捷键（修饰键依次按下并错开 `32~68ms` → 主键驻留 `50~94ms` → 逆序错开释放）。
-pub async fn hotkey(svc: &ControllerService, sid: u32, codes: &[String]) -> Result<()> {
+pub async fn hotkey(
+    svc: &ControllerService,
+    sid: u32,
+    sess: Option<&ActiveSession>,
+    codes: &[String],
+) -> Result<()> {
     if codes.is_empty() {
         return Ok(());
     }
     let mut pressed: Vec<String> = Vec::with_capacity(codes.len());
     for (idx, c) in codes.iter().enumerate() {
+        if let Err(e) = check_opt(sess) {
+            let _ = send_one(svc, sid, InputEvent::ReleaseAll);
+            return Err(e);
+        }
         if let Err(e) = send_one(
             svc,
             sid,
@@ -350,12 +459,18 @@ pub async fn hotkey(svc: &ControllerService, sid: u32, codes: &[String]) -> Resu
             return Err(e);
         }
         pressed.push(c.clone());
-        if idx + 1 < codes.len() {
-            tokio::time::sleep(rand_ms(34, 68)).await;
+        if idx + 1 < codes.len()
+            && let Err(e) = sleep_opt(sess, rand_ms(34, 68)).await
+        {
+            let _ = send_one(svc, sid, InputEvent::ReleaseAll);
+            return Err(e);
         }
     }
 
-    tokio::time::sleep(rand_ms(50, 94)).await;
+    if let Err(e) = sleep_opt(sess, rand_ms(50, 94)).await {
+        let _ = send_one(svc, sid, InputEvent::ReleaseAll);
+        return Err(e);
+    }
 
     for (idx, p) in pressed.iter().rev().enumerate() {
         send_one(
@@ -366,34 +481,56 @@ pub async fn hotkey(svc: &ControllerService, sid: u32, codes: &[String]) -> Resu
                 down: false,
             },
         )?;
-        if idx + 1 < pressed.len() {
-            tokio::time::sleep(rand_ms(24, 52)).await;
+        if idx + 1 < pressed.len()
+            && let Err(e) = sleep_opt(sess, rand_ms(24, 52)).await
+        {
+            let _ = send_one(svc, sid, InputEvent::ReleaseAll);
+            return Err(e);
         }
     }
-    tokio::time::sleep(rand_ms(45, 85)).await;
+    sleep_opt(sess, rand_ms(45, 85)).await?;
     Ok(())
 }
 
 /// 对纯 ASCII 字符逐键发送真实硬件扫描码（带 Shift 错位按抬、自然驻留与键间抖动），
 /// 不依赖 `McpManager`，供 MCP 与桌面控制台锁屏解锁共同复用。
 pub async fn type_ascii_scancodes(svc: &ControllerService, sid: u32, text: &str) -> Result<()> {
+    type_ascii_scancodes_inner(svc, sid, None, text).await
+}
+
+async fn type_ascii_scancodes_inner(
+    svc: &ControllerService,
+    sid: u32,
+    sess: Option<&ActiveSession>,
+    text: &str,
+) -> Result<()> {
     for ch in text.chars() {
+        check_opt(sess)?;
         let evs = keys::char_to_key_events(ch);
         let split = evs.len() / 2;
         for ev in &evs[..split] {
             send_one(svc, sid, ev.clone())?;
-            if split > 1 {
-                tokio::time::sleep(rand_ms(22, 45)).await;
+            if split > 1
+                && let Err(e) = sleep_opt(sess, rand_ms(22, 45)).await
+            {
+                let _ = send_one(svc, sid, InputEvent::ReleaseAll);
+                return Err(e);
             }
         }
-        tokio::time::sleep(rand_ms(45, 92)).await;
+        if let Err(e) = sleep_opt(sess, rand_ms(45, 92)).await {
+            let _ = send_one(svc, sid, InputEvent::ReleaseAll);
+            return Err(e);
+        }
         for ev in &evs[split..] {
             send_one(svc, sid, ev.clone())?;
-            if split > 1 {
-                tokio::time::sleep(rand_ms(18, 38)).await;
+            if split > 1
+                && let Err(e) = sleep_opt(sess, rand_ms(18, 38)).await
+            {
+                let _ = send_one(svc, sid, InputEvent::ReleaseAll);
+                return Err(e);
             }
         }
-        tokio::time::sleep(rand_ms(62, 138)).await;
+        sleep_opt(sess, rand_ms(62, 138)).await?;
     }
     Ok(())
 }
@@ -438,11 +575,13 @@ pub async fn type_text(
     };
 
     if use_scancode {
-        return type_ascii_scancodes(svc, sid, text).await;
+        return type_ascii_scancodes_inner(svc, sid, Some(sess.as_ref()), text).await;
     }
 
+    check_interrupt(sess)?;
     // Snapshot remote clipboard before paste so we never clobber copied text, screenshots, or staged files
     let prev_clip = mgr.read_clipboard_full(sess).await.ok();
+    check_interrupt(sess)?;
     if raw_mode == "auto"
         && let Some((
             ClipboardKind::Files
@@ -454,9 +593,10 @@ pub async fn type_text(
     {
         // Protect user's copied files / screenshot on clipboard: avoid overwriting clipboard altogether!
         if text.is_ascii() {
-            return type_ascii_scancodes(svc, sid, text).await;
+            return type_ascii_scancodes_inner(svc, sid, Some(sess.as_ref()), text).await;
         }
         for ch in text.chars() {
+            check_interrupt(sess)?;
             send_one(
                 svc,
                 sid,
@@ -464,41 +604,83 @@ pub async fn type_text(
                     text: ch.to_string(),
                 },
             )?;
-            tokio::time::sleep(rand_ms(42, 84)).await;
+            sleep_interruptible(sess, rand_ms(42, 84)).await?;
         }
-        tokio::time::sleep(rand_ms(140, 240)).await;
+        sleep_interruptible(sess, rand_ms(140, 240)).await?;
         return Ok(());
     }
 
     // Non-destructive clipboard + humanized physical Ctrl+V / Cmd+V paste (zero VK_PACKET, zero IME interference)
+    check_interrupt(sess)?;
     mgr.write_transient_clipboard(sess, Some(text.to_string()))
         .await?;
-    tokio::time::sleep(rand_ms(95, 155)).await;
+    // TransientClipboard 走 Bulk 通道而粘贴按键走 Control 通道：轮询确认远端剪贴板已落盘后再触发 Ctrl+V/Cmd+V，
+    // 防止网络拥塞或异步剪贴板线程未完成时误贴旧内容。
+    let mcp_ver = sess.state.lock().unwrap().mcp_version;
+    if mcp_ver >= 2 {
+        let mut confirmed = false;
+        for attempt in 0..8 {
+            sleep_interruptible(
+                sess,
+                if attempt == 0 {
+                    Duration::from_millis(25)
+                } else {
+                    Duration::from_millis(45)
+                },
+            )
+            .await?;
+            if let Ok((ClipboardKind::Text | ClipboardKind::Legacy, cur)) =
+                mgr.read_clipboard_full(sess).await
+                && cur == text
+            {
+                confirmed = true;
+                break;
+            }
+        }
+        if !confirmed {
+            bail!("timed out confirming remote clipboard write before paste; aborted to avoid pasting stale clipboard content");
+        }
+    } else {
+        sleep_interruptible(sess, rand_ms(95, 155)).await?;
+    }
 
     let mod_key = if platform == Platform::Mac {
         "MetaLeft"
     } else {
         "ControlLeft"
     };
-    hotkey(svc, sid, &[mod_key.to_string(), "KeyV".to_string()]).await?;
+    hotkey(
+        svc,
+        sid,
+        Some(sess.as_ref()),
+        &[mod_key.to_string(), "KeyV".to_string()],
+    )
+    .await?;
     // Allow target app to finish reading WM_PASTE / NSPasteboard before restoring previous clipboard
-    tokio::time::sleep(rand_ms(125, 175)).await;
+    sleep_interruptible(sess, rand_ms(125, 175)).await?;
 
-    match prev_clip {
-        Some((ClipboardKind::Text, prev)) => {
-            let _ = mgr.write_transient_clipboard(sess, Some(prev)).await;
+    // 仅当远端剪贴板内容仍等于刚刚写入的临时文本时才恢复旧剪贴板，避免覆盖用户或目标应用期间复制的新内容
+    let still_ours = match mgr.read_clipboard_full(sess).await {
+        Ok((ClipboardKind::Text | ClipboardKind::Legacy, cur)) => cur == text,
+        _ => false,
+    };
+    if still_ours && sess.peek_interrupt().is_none() {
+        match prev_clip {
+            Some((ClipboardKind::Text, prev)) => {
+                let _ = mgr.write_transient_clipboard(sess, Some(prev)).await;
+            }
+            Some((ClipboardKind::Empty, _)) => {
+                let _ = mgr.write_transient_clipboard(sess, None).await;
+            }
+            Some((ClipboardKind::Legacy, prev)) if !prev.is_empty() => {
+                let _ = mgr.write_transient_clipboard(sess, Some(prev)).await;
+            }
+            _ => {}
         }
-        Some((ClipboardKind::Empty, _)) => {
-            let _ = mgr.write_transient_clipboard(sess, None).await;
-        }
-        Some((ClipboardKind::Legacy, prev)) if !prev.is_empty() => {
-            let _ = mgr.write_transient_clipboard(sess, Some(prev)).await;
-        }
-        _ => {}
     }
 
     // Remaining human reading/confirmation settle pause after pasting text
-    tokio::time::sleep(rand_ms(85, 155)).await;
+    sleep_interruptible(sess, rand_ms(85, 155)).await?;
     Ok(())
 }
 

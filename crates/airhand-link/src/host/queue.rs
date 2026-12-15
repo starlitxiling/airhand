@@ -95,7 +95,10 @@ impl Place {
             | HostMsg::Term(_)
             | HostMsg::Tunnel(_)
             | HostMsg::Fs(_)
-            | HostMsg::Applications { .. } => queued(None),
+            | HostMsg::Applications { .. }
+            | HostMsg::McpInterrupt { .. }
+            | HostMsg::AnnotateResult { .. }
+            | HostMsg::UiTree(_) => queued(None),
         }
     }
 

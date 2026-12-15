@@ -13,7 +13,7 @@
 //!   注入器（[`TEXT_PIECE`]），每段之间看一眼会话是不是结束了：本机用户断开控制端之后，最多再输入一小段。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use airhand_proto::session::{DisplayInfo, InputEvent};
@@ -52,6 +52,8 @@ enum Job {
         displays: Vec<DisplayInfo>,
         /// 这一批的 [`cost`]
         cost: usize,
+        /// 提交时的取消代次；若 `shared.epoch` 已推进，注入线程立刻跳过剩余事件。
+        epoch: u64,
     },
     ReleaseAll,
 }
@@ -62,6 +64,8 @@ struct Shared {
     queued: AtomicUsize,
     /// 会话结束了：排着的不再注入
     closed: AtomicBool,
+    /// 人工接管 / 双击 Esc 急停推进的代次：所有旧代次的排队与在途事件立即失效（含 Windows 底层注入线程）
+    epoch: Arc<AtomicU64>,
 }
 
 /// 一个会话的注入线程（见模块说明）。丢掉时松开所有按键
@@ -75,7 +79,7 @@ pub struct InjectorThread {
 
 impl InjectorThread {
     pub fn new() -> Self {
-        Self::spawn(Injector::new)
+        Self::spawn_with_epoch(Injector::with_cancel_epoch)
     }
 
     #[cfg(windows)]
@@ -85,15 +89,21 @@ impl InjectorThread {
 
     /// `make` 在注入线程上调用：注入器不用能在线程之间传
     fn spawn<I: Inject>(make: impl FnOnce() -> I + Send + 'static) -> Self {
+        Self::spawn_with_epoch(move |_| make())
+    }
+
+    fn spawn_with_epoch<I: Inject>(make: impl FnOnce(Arc<AtomicU64>) -> I + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
+        let epoch = Arc::new(AtomicU64::new(0));
         let shared = Arc::new(Shared {
             queued: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
+            epoch: epoch.clone(),
         });
         let sh = shared.clone();
         let spawned = std::thread::Builder::new()
             .name("airhand-inject".into())
-            .spawn(move || run(make(), rx, &sh));
+            .spawn(move || run(make(epoch), rx, &sh));
         if let Err(e) = &spawned {
             warn!("can't start the input thread, this controller's input will be ignored: {e}");
         }
@@ -126,17 +136,26 @@ impl InjectorThread {
             }
             return;
         }
+        let epoch = self.shared.epoch.load(Ordering::Acquire);
         self.dropping = false;
         self.shared.queued.fetch_add(cost, Ordering::AcqRel);
         self.send(Job::Input {
             events,
             displays: displays.to_vec(),
             cost,
+            epoch,
         });
     }
 
     /// 排在前面的输入都注入完之后，松开所有按着的键
     pub fn release_all(&mut self) {
+        self.send(Job::ReleaseAll);
+    }
+
+    /// 立即作废当前正在注入和排队中的全部旧批次，并在注入线程中优先释放所有按住的键鼠按键（不断开线程）。
+    pub fn abort_and_release_all(&mut self) {
+        self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+        self.dropping = false;
         self.send(Job::ReleaseAll);
     }
 
@@ -189,8 +208,11 @@ fn run<I: Inject>(mut injector: I, jobs: mpsc::Receiver<Job>, shared: &Shared) {
                 events,
                 displays,
                 cost,
+                epoch,
             } => {
-                inject(&mut injector, &events, &displays, shared);
+                if shared.epoch.load(Ordering::Acquire) == epoch {
+                    inject(&mut injector, &events, &displays, shared, epoch);
+                }
                 shared.queued.fetch_sub(cost, Ordering::AcqRel);
             }
             Job::ReleaseAll => injector.release_all(),
@@ -209,15 +231,19 @@ fn display_for<'a>(event: &InputEvent, displays: &'a [DisplayInfo]) -> &'a Displ
     displays.get(stream).unwrap_or(&displays[0])
 }
 
-/// 注入一批输入。太长的文字（见 [`TEXT_PIECE`]）分成小段，会话结束了就不再往下输
+/// 注入一批输入。太长的文字（见 [`TEXT_PIECE`]）分成小段，会话结束或人工接管推进代次后不再往下输
 fn inject<I: Inject>(
     injector: &mut I,
     events: &[InputEvent],
     displays: &[DisplayInfo],
     shared: &Shared,
+    epoch: u64,
 ) {
+    let aborted = || {
+        shared.closed.load(Ordering::Acquire) || shared.epoch.load(Ordering::Acquire) != epoch
+    };
     for event in events {
-        if shared.closed.load(Ordering::Acquire) {
+        if aborted() {
             return;
         }
         let display = display_for(event, displays);
@@ -227,7 +253,7 @@ fn inject<I: Inject>(
         };
         let mut rest = text.as_str();
         while !rest.is_empty() {
-            if shared.closed.load(Ordering::Acquire) {
+            if aborted() {
                 return;
             }
             let end = rest
@@ -470,5 +496,33 @@ mod tests {
         probe.permit(1);
         assert_eq!(probe.next(), Call::ReleaseAll);
         assert!(probe.ended());
+    }
+
+    /// 人工物理接管/双击 Esc 急停调用 `abort_and_release_all()` 时：
+    /// 已排队的同代事件必须立即丢弃并释放所有按键，且注入线程保持存活可承接后续新代次输入。
+    #[test]
+    fn abort_and_release_all_drops_queued_events_and_keeps_thread_alive() {
+        let (mut thread, probe) = start();
+        let d = display();
+        // 排入一批包含多个按键的输入，先只放行第 1 个按键
+        thread.handle(
+            vec![
+                key("ShiftLeft", true),
+                key("KeyA", true),
+                key("KeyB", true),
+                key("ShiftLeft", false),
+            ],
+            std::slice::from_ref(&d),
+        );
+        assert_eq!(probe.next(), Call::Input(vec![key("ShiftLeft", true)]));
+        // 人类触碰物理键鼠触发急停：推进 epoch 并排入 ReleaseAll
+        thread.abort_and_release_all();
+        // 放行被阻塞的第一个事件后，同批次剩余旧代次按键应全部被跳过，直接收到 ReleaseAll
+        probe.permit(1);
+        assert_eq!(probe.next(), Call::ReleaseAll);
+        assert!(probe.idle());
+        // 之后恢复控制发送新代次输入，线程仍正常工作
+        thread.handle(vec![key("KeyZ", true)], std::slice::from_ref(&d));
+        assert_eq!(probe.next(), Call::Input(vec![key("KeyZ", true)]));
     }
 }

@@ -9,7 +9,9 @@ use airhand_link::Problem;
 use airhand_link::controller::{Command, ControllerService};
 use airhand_link::files::LocalFs;
 use airhand_proto::session::{
-    CropRect, ImageFormat, MAX_CLIPBOARD_TEXT, MouseButton, Platform, PowerAction, WindowEntry,
+    AnnotationItem, AnnotationKind, AnnotationRequest, CropRect, ImageFormat, InputEvent,
+    MAX_ANNOTATIONS, MAX_ANNOTATION_TTL_MS, MAX_CLIPBOARD_TEXT, MAX_UI_DEPTH, MAX_UI_NODES,
+    McpInterruptReason, MouseButton, Platform, PowerAction, UiTreeRequest, WindowEntry,
 };
 use airhand_proto::signal::WolRelayPeer;
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,8 +22,8 @@ use serde_json::{Value, json};
 use super::human;
 use super::keys;
 use super::session::{
-    ActiveSession, McpManager, ResolvedTarget, build_device_entries, load_local_self,
-    resolve_target,
+    ActiveSession, InterruptInfo, McpManager, ResolvedTarget, ScreenshotOptions,
+    build_device_entries, load_local_self, resolve_target,
 };
 use super::store;
 
@@ -35,6 +37,8 @@ pub async fn dispatch_tool(mgr: &Arc<McpManager>, name: &str, args: Value) -> Re
         "airhand_unlock" => tool_unlock(mgr, args).await,
         "airhand_screenshot" => tool_screenshot(mgr, args).await,
         "airhand_action" => tool_action(mgr, args).await,
+        "airhand_annotate" => tool_annotate(mgr, args).await,
+        "airhand_ui_tree" => tool_ui_tree(mgr, args).await,
         "airhand_windows" => tool_windows(mgr, args).await,
         "airhand_clipboard_get" => tool_clipboard_get(mgr, args).await,
         "airhand_clipboard_set" => tool_clipboard_set(mgr, args).await,
@@ -70,6 +74,13 @@ const HUMAN_YIELD_THRESHOLD_MS: u64 = 1_500;
 
 fn ensure_writable(sess: &Arc<ActiveSession>, tool_name: &str) -> Result<()> {
     let st = sess.state.lock().unwrap();
+    if st.emergency_stopped {
+        bail!(
+            "`{tool_name}` is blocked because session {} ({}) was emergency-stopped by physical Double-Esc; wait for human confirmation and call `airhand_power_and_privacy` with `{{\"read_only\": false}}` to explicitly resume control",
+            st.sid,
+            st.code
+        );
+    }
     if st.read_only {
         bail!(
             "`{tool_name}` is blocked because session {} ({}) is in `read_only: true` observation mode; call `airhand_power_and_privacy` with `{{\"read_only\": false}}` or reconnect with `read_only: false` to allow control actions",
@@ -256,7 +267,7 @@ async fn tool_connect(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     let sid = sess.sid();
 
     // 1. Register MCP session identity & read_only flag BEFORE querying SystemStatus
-    mgr.set_session_read_only(&sess, read_only).await?;
+    mgr.set_session_read_only(&sess, read_only, false).await?;
 
     // 2. Query SystemStatus first so we never flash a black screen onto an active human's monitor
     let mut status = mgr.query_system_status(&sess).await?;
@@ -427,6 +438,7 @@ fn session_snapshot(
         "mcp_capable": st.mcp_capable,
         "mcp_version": st.mcp_version,
         "read_only": st.read_only,
+        "emergency_stopped": st.emergency_stopped,
         "shown_display": st.shown_display_0,
         "displays": st.displays,
         "privacy_state": st.privacy_state,
@@ -469,11 +481,11 @@ async fn tool_unlock(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
 }
 
 async fn send_key_tap(svc: &ControllerService, sid: u32, code: &str) -> Result<()> {
-    human::key_press(svc, sid, code).await
+    human::key_press(svc, sid, None, code).await
 }
 
 async fn send_chord(svc: &ControllerService, sid: u32, codes: &[String]) -> Result<()> {
-    human::hotkey(svc, sid, codes).await
+    human::hotkey(svc, sid, None, codes).await
 }
 
 async fn perform_unlock(
@@ -730,20 +742,42 @@ async fn ensure_stream0_display(
     Ok(())
 }
 
-fn resolve_step_coords(
+async fn resolve_step_target(
+    mgr: &Arc<McpManager>,
     sess: &Arc<ActiveSession>,
     step: &Value,
     default_obs_id: Option<&str>,
+    default_el_ref: Option<&str>,
     x_key: &str,
     y_key: &str,
 ) -> Result<(u8, f32, f32)> {
+    if x_key == "x"
+        && let Some(el_ref) = step
+            .get("element_ref")
+            .and_then(Value::as_str)
+            .or(default_el_ref)
+    {
+        let (disp, nx, ny, hwnd, explicit_hwnd, _) = sess.resolve_element_ref(el_ref)?;
+        // 若该 element_ref 来自显式指定后台窗口的 UI 树，操作前强制拉起到前台并校验成功，防止误点/误输入到遮挡窗口
+        if explicit_hwnd && hwnd != 0 {
+            let (ok, detail) = mgr.focus_window(sess, hwnd).await?;
+            if !ok {
+                bail!(
+                    "target window {hwnd} for `{el_ref}` could not be focused ({}); refresh `airhand_ui_tree` before acting",
+                    detail.as_deref().unwrap_or("window unavailable")
+                );
+            }
+            human::sleep_interruptible(sess, Duration::from_millis(80)).await?;
+        }
+        return Ok((disp, nx, ny));
+    }
     let obs_id = step
         .get("observation_id")
         .and_then(Value::as_str)
         .or(default_obs_id)
         .ok_or_else(|| {
             anyhow!(
-                "coordinate action requires `observation_id` from a recent `airhand_screenshot`"
+                "coordinate action requires `observation_id` from a recent `airhand_screenshot` (or `element_ref` from `airhand_ui_tree`)"
             )
         })?;
     let x = step
@@ -757,6 +791,31 @@ fn resolve_step_coords(
     let obs = sess.resolve_observation(obs_id)?;
     let (nx, ny) = obs.map_to_normalized(x, y)?;
     Ok((obs.display, nx, ny))
+}
+
+fn interrupt_reason_str(reason: McpInterruptReason) -> &'static str {
+    match reason {
+        McpInterruptReason::HumanMouse => "human_mouse",
+        McpInterruptReason::HumanKey => "human_key",
+        McpInterruptReason::DoubleEsc => "double_esc",
+        McpInterruptReason::Unknown(_) => "unknown",
+    }
+}
+
+fn interrupted_payload(info: InterruptInfo, executed: usize) -> Value {
+    let msg = if info.read_only_engaged {
+        "Human triggered emergency stop (Double-Esc). All queued inputs were aborted, keys released, overlays cleared, and the session is now latched read-only until explicitly resumed via airhand_power_and_privacy { read_only: false }."
+    } else {
+        "Human physically moved the mouse or pressed a key. Aborted remaining action steps immediately and yielded control to the human."
+    };
+    text_content(json!({
+        "status": "interrupted_by_human",
+        "reason": interrupt_reason_str(info.reason),
+        "seq": info.seq,
+        "steps_executed": executed,
+        "read_only_engaged": info.read_only_engaged,
+        "message": msg,
+    }))
 }
 
 async fn await_human_idle_window(
@@ -787,7 +846,9 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     let sess = mgr.get_session(sid_arg)?;
     ensure_writable(&sess, "airhand_action")?;
     let sid = sess.sid();
+    let mcp_version = sess.state.lock().unwrap().mcp_version;
     let default_obs_id = args.get("observation_id").and_then(Value::as_str);
+    let default_el_ref = args.get("element_ref").and_then(Value::as_str);
     let top_typing_mode = args.get("typing_mode").and_then(Value::as_str);
     let yield_to_human = args
         .get("yield_to_human")
@@ -797,6 +858,21 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
         .get("observe_after")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let return_frame = match args.get("return_frame").and_then(Value::as_str) {
+        Some("changed") => "changed",
+        Some("full") => "full",
+        Some("none") => "none",
+        Some(other) => {
+            bail!("unsupported `return_frame` {other:?}; expected \"changed\", \"full\", or \"none\"")
+        }
+        None => {
+            if observe_after {
+                "full"
+            } else {
+                "none"
+            }
+        }
+    };
 
     let steps: Vec<Value> = if let Some(seq) = args.get("sequence").filter(|v| !v.is_null()) {
         let arr = seq
@@ -813,18 +889,77 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
     };
 
     let (svc, _, _) = mgr.ensure_service().await?;
-    let mut touched_display: Option<u8> = None;
+
+    // 在 v4 被控端开始新一轮显式动作前清除旧软中断（绝不绕过 Double-Esc 硬急停）
+    if mcp_version >= 4 {
+        mgr.set_session_read_only(&sess, false, false).await?;
+    } else {
+        sess.clear_soft_interrupt();
+    }
+
+    // 预推断本轮目标显示器，并在需要 changed 差帧或 wait_change 时于动作前预存基线帧
+    let initial_display: Option<u8> = steps.iter().find_map(|s| {
+        if let Some(el) = s.get("element_ref").and_then(Value::as_str).or(default_el_ref)
+            && let Ok((d, _, _, _, _, _)) = sess.resolve_element_ref(el)
+        {
+            return Some(d);
+        }
+        if let Some(obs_id) = s
+            .get("observation_id")
+            .and_then(Value::as_str)
+            .or(default_obs_id)
+            && let Ok(obs) = sess.resolve_observation(obs_id)
+        {
+            return Some(obs.display);
+        }
+        None
+    });
+    let has_wait_change = steps
+        .iter()
+        .any(|s| s.get("action").and_then(Value::as_str) == Some("wait_change"));
+    let mut baseline_ready = false;
+    if mcp_version >= 4 && (return_frame == "changed" || has_wait_change) {
+        baseline_ready = mgr
+            .capture_screenshot_v2(
+                &sess,
+                ScreenshotOptions {
+                    display: initial_display,
+                    crop: None,
+                    max_long: 1568,
+                    format: ImageFormat::Jpeg,
+                    quality: 84,
+                    draw_cursor: false,
+                    diff_only: false,
+                    wait_change_ms: 0,
+                    baseline_only: 1,
+                },
+            )
+            .await
+            .is_ok();
+    }
+
+    let mut touched_display: Option<u8> = initial_display;
     let mut executed = 0usize;
     let mut prev_was_text = false;
     let mut last_yield_check: Option<Instant> = None;
+    let mut wait_change_results: Vec<Value> = Vec::new();
 
     for step in &steps {
+        if let Some(info) = sess.take_interrupt() {
+            let _ = svc.command(Command::Input {
+                sid,
+                events: vec![InputEvent::ReleaseAll],
+            });
+            return Ok(interrupted_payload(info, executed));
+        }
+
         let action = step
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("step is missing `action`"))?;
         if yield_to_human
             && action != "wait_ms"
+            && action != "wait_change"
             && last_yield_check.is_none_or(|t| t.elapsed() >= Duration::from_millis(600))
         {
             if let Some(busy) = await_human_idle_window(mgr, &sess).await? {
@@ -836,7 +971,7 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
                     "human_controllers": busy.human_controllers,
                     "message": "Human operator is actively moving mouse or typing (< 1.5s idle); yielded without injecting input so cursor/focus was not hijacked. Wait briefly before retrying, or set yield_to_human=false only if simultaneous input is explicitly desired.",
                 });
-                if observe_after {
+                if return_frame != "none" {
                     let max_long = opt_u32(&args, "screenshot_max_long")?
                         .unwrap_or(1568)
                         .clamp(256, 3840) as u16;
@@ -874,137 +1009,407 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
             }
             last_yield_check = Some(Instant::now());
         }
-        match action {
-            "move" => {
-                let (disp, nx, ny) = resolve_step_coords(&sess, step, default_obs_id, "x", "y")?;
-                ensure_stream0_display(&svc, &sess, disp).await?;
-                touched_display = Some(disp);
-                human::move_cursor(&svc, &sess, disp, nx, ny).await?;
-                prev_was_text = false;
-            }
-            "click" | "right_click" | "middle_click" => {
-                let (disp, nx, ny) = resolve_step_coords(&sess, step, default_obs_id, "x", "y")?;
-                ensure_stream0_display(&svc, &sess, disp).await?;
-                touched_display = Some(disp);
-                let button = match action {
-                    "right_click" => MouseButton::Right,
-                    "middle_click" => MouseButton::Middle,
-                    _ => MouseButton::Left,
-                };
-                human::click(&svc, &sess, disp, nx, ny, button).await?;
-                prev_was_text = false;
-            }
-            "double_click" => {
-                let (disp, nx, ny) = resolve_step_coords(&sess, step, default_obs_id, "x", "y")?;
-                ensure_stream0_display(&svc, &sess, disp).await?;
-                touched_display = Some(disp);
-                human::double_click(&svc, &sess, disp, nx, ny).await?;
-                prev_was_text = false;
-            }
-            "drag" => {
-                let (disp1, sx, sy) = resolve_step_coords(&sess, step, default_obs_id, "x", "y")?;
-                let (disp2, ex, ey) =
-                    resolve_step_coords(&sess, step, default_obs_id, "to_x", "to_y")?;
-                if disp1 != disp2 {
-                    bail!("drag start and destination must be on the same display");
-                }
-                ensure_stream0_display(&svc, &sess, disp1).await?;
-                touched_display = Some(disp1);
-                human::drag(&svc, &sess, disp1, sx, sy, ex, ey).await?;
-                prev_was_text = false;
-            }
-            "scroll" => {
-                if step.get("x").is_some() && step.get("y").is_some() {
-                    let (disp, nx, ny) =
-                        resolve_step_coords(&sess, step, default_obs_id, "x", "y")?;
+
+        let step_el_ref = if steps.len() == 1 {
+            default_el_ref
+        } else {
+            None
+        };
+        let step_res: Result<()> = async {
+            match action {
+                "move" => {
+                    let (disp, nx, ny) = resolve_step_target(
+                        mgr,
+                        &sess,
+                        step,
+                        default_obs_id,
+                        step_el_ref,
+                        "x",
+                        "y",
+                    )
+                    .await?;
                     ensure_stream0_display(&svc, &sess, disp).await?;
                     touched_display = Some(disp);
                     human::move_cursor(&svc, &sess, disp, nx, ny).await?;
+                    prev_was_text = false;
                 }
-                let dx = if let Some(cx) = step.get("clicks_x").and_then(Value::as_f64) {
-                    (cx * 120.0).round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
-                } else {
-                    step.get("dx")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
-                };
-                let dy = if let Some(cy) = step.get("clicks_y").and_then(Value::as_f64) {
-                    (cy * 120.0).round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
-                } else {
-                    step.get("dy")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
-                };
-                human::scroll(&svc, sid, dx, dy).await?;
-                prev_was_text = false;
-            }
-            "type_text" => {
-                let text = step
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("`type_text` requires `text`"))?;
-                let mode = step
-                    .get("typing_mode")
-                    .and_then(Value::as_str)
-                    .or(top_typing_mode);
-                human::type_text(&svc, mgr, &sess, text, mode).await?;
-                prev_was_text = true;
-            }
-            "key_press" => {
-                let raw = step
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("`key_press` requires `key`"))?;
-                let code = keys::normalize_key_code(raw)?;
-                if prev_was_text && code == "Enter" {
-                    // Extra natural reaction pause before submitting a chat message
-                    tokio::time::sleep(Duration::from_millis(160)).await;
+                "click" | "right_click" | "middle_click" => {
+                    let (disp, nx, ny) = resolve_step_target(
+                        mgr,
+                        &sess,
+                        step,
+                        default_obs_id,
+                        step_el_ref,
+                        "x",
+                        "y",
+                    )
+                    .await?;
+                    ensure_stream0_display(&svc, &sess, disp).await?;
+                    touched_display = Some(disp);
+                    let button = match action {
+                        "right_click" => MouseButton::Right,
+                        "middle_click" => MouseButton::Middle,
+                        _ => MouseButton::Left,
+                    };
+                    human::click(&svc, &sess, disp, nx, ny, button).await?;
+                    prev_was_text = false;
                 }
-                human::key_press(&svc, sid, &code).await?;
-                prev_was_text = false;
-            }
-            "hotkey" => {
-                let arr = step
-                    .get("keys")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| anyhow!("`hotkey` requires `keys` array"))?;
-                if arr.is_empty() || arr.len() > 6 {
-                    bail!("`hotkey` `keys` must have 1..=6 key names");
+                "double_click" => {
+                    let (disp, nx, ny) = resolve_step_target(
+                        mgr,
+                        &sess,
+                        step,
+                        default_obs_id,
+                        step_el_ref,
+                        "x",
+                        "y",
+                    )
+                    .await?;
+                    ensure_stream0_display(&svc, &sess, disp).await?;
+                    touched_display = Some(disp);
+                    human::double_click(&svc, &sess, disp, nx, ny).await?;
+                    prev_was_text = false;
                 }
-                let mut codes = Vec::with_capacity(arr.len());
-                for v in arr {
-                    let s = v
-                        .as_str()
-                        .ok_or_else(|| anyhow!("each item in `keys` must be a string"))?;
-                    codes.push(keys::normalize_key_code(s)?);
+                "drag" => {
+                    let (disp1, sx, sy) = resolve_step_target(
+                        mgr,
+                        &sess,
+                        step,
+                        default_obs_id,
+                        step_el_ref,
+                        "x",
+                        "y",
+                    )
+                    .await?;
+                    let (disp2, ex, ey) = resolve_step_target(
+                        mgr,
+                        &sess,
+                        step,
+                        default_obs_id,
+                        None,
+                        "to_x",
+                        "to_y",
+                    )
+                    .await?;
+                    if disp1 != disp2 {
+                        bail!("drag start and destination must be on the same display");
+                    }
+                    ensure_stream0_display(&svc, &sess, disp1).await?;
+                    touched_display = Some(disp1);
+                    human::drag(&svc, &sess, disp1, sx, sy, ex, ey).await?;
+                    prev_was_text = false;
                 }
-                human::hotkey(&svc, sid, &codes).await?;
-                prev_was_text = false;
+                "scroll" => {
+                    let has_target = step.get("element_ref").is_some()
+                        || step_el_ref.is_some()
+                        || (step.get("x").is_some() && step.get("y").is_some());
+                    if has_target {
+                        let (disp, nx, ny) = resolve_step_target(
+                            mgr,
+                            &sess,
+                            step,
+                            default_obs_id,
+                            step_el_ref,
+                            "x",
+                            "y",
+                        )
+                        .await?;
+                        ensure_stream0_display(&svc, &sess, disp).await?;
+                        touched_display = Some(disp);
+                        human::move_cursor(&svc, &sess, disp, nx, ny).await?;
+                    }
+                    let dx = if let Some(cx) = step.get("clicks_x").and_then(Value::as_f64) {
+                        (cx * 120.0)
+                            .round()
+                            .clamp(f64::from(i16::MIN), f64::from(i16::MAX))
+                            as i16
+                    } else {
+                        step.get("dx")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            .clamp(i64::from(i16::MIN), i64::from(i16::MAX))
+                            as i16
+                    };
+                    let dy = if let Some(cy) = step.get("clicks_y").and_then(Value::as_f64) {
+                        (cy * 120.0)
+                            .round()
+                            .clamp(f64::from(i16::MIN), f64::from(i16::MAX))
+                            as i16
+                    } else {
+                        step.get("dy")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            .clamp(i64::from(i16::MIN), i64::from(i16::MAX))
+                            as i16
+                    };
+                    human::scroll(&svc, sid, Some(sess.as_ref()), dx, dy).await?;
+                    prev_was_text = false;
+                }
+                "type_text" => {
+                    let has_target = step.get("element_ref").is_some()
+                        || step_el_ref.is_some()
+                        || (step.get("x").is_some() && step.get("y").is_some());
+                    if has_target {
+                        let (disp, nx, ny) = resolve_step_target(
+                            mgr,
+                            &sess,
+                            step,
+                            default_obs_id,
+                            step_el_ref,
+                            "x",
+                            "y",
+                        )
+                        .await?;
+                        ensure_stream0_display(&svc, &sess, disp).await?;
+                        touched_display = Some(disp);
+                        human::click(&svc, &sess, disp, nx, ny, MouseButton::Left).await?;
+                    }
+                    let text = step
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("`type_text` requires `text`"))?;
+                    let mode = step
+                        .get("typing_mode")
+                        .and_then(Value::as_str)
+                        .or(top_typing_mode);
+                    human::type_text(&svc, mgr, &sess, text, mode).await?;
+                    prev_was_text = true;
+                }
+                "key_press" => {
+                    let raw = step
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("`key_press` requires `key`"))?;
+                    let code = keys::normalize_key_code(raw)?;
+                    if prev_was_text && code == "Enter" {
+                        human::sleep_interruptible(&sess, Duration::from_millis(160)).await?;
+                    }
+                    human::key_press(&svc, sid, Some(sess.as_ref()), &code).await?;
+                    prev_was_text = false;
+                }
+                "hotkey" => {
+                    let arr = step
+                        .get("keys")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| anyhow!("`hotkey` requires `keys` array"))?;
+                    if arr.is_empty() || arr.len() > 6 {
+                        bail!("`hotkey` `keys` must have 1..=6 key names");
+                    }
+                    let mut codes = Vec::with_capacity(arr.len());
+                    for v in arr {
+                        let s = v
+                            .as_str()
+                            .ok_or_else(|| anyhow!("each item in `keys` must be a string"))?;
+                        codes.push(keys::normalize_key_code(s)?);
+                    }
+                    human::hotkey(&svc, sid, Some(sess.as_ref()), &codes).await?;
+                    prev_was_text = false;
+                }
+                "wait_ms" => {
+                    let ms = step
+                        .get("ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(200)
+                        .min(10_000);
+                    human::sleep_interruptible(&sess, Duration::from_millis(ms)).await?;
+                    prev_was_text = false;
+                }
+                "wait_change" => {
+                    let timeout_ms = step
+                        .get("timeout_ms")
+                        .or_else(|| step.get("ms"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(3_000)
+                        .clamp(100, 10_000) as u16;
+                    if mcp_version >= 4 {
+                        let notified = sess.interrupt_notify.notified();
+                        tokio::pin!(notified);
+                        human::check_interrupt(&sess)?;
+                        let fut = mgr.capture_screenshot_v2(
+                            &sess,
+                            ScreenshotOptions {
+                                display: touched_display,
+                                crop: None,
+                                max_long: 1568,
+                                format: ImageFormat::Jpeg,
+                                quality: 84,
+                                draw_cursor: false,
+                                diff_only: true,
+                                wait_change_ms: timeout_ms,
+                                baseline_only: 2,
+                            },
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = &mut notified => {
+                                human::check_interrupt(&sess)?;
+                            }
+                            res = fut => {
+                                let (rep, _) = res?;
+                                wait_change_results.push(json!({
+                                    "step_index": executed,
+                                    "changed": rep.changed.unwrap_or(false),
+                                    "diff_ratio_pct": rep.diff_ratio_pct.unwrap_or(0),
+                                }));
+                            }
+                        }
+                    } else {
+                        human::sleep_interruptible(
+                            &sess,
+                            Duration::from_millis(u64::from(timeout_ms).min(500)),
+                        )
+                        .await?;
+                    }
+                    prev_was_text = false;
+                }
+                other => bail!("unknown step action: {other:?}"),
             }
-            "wait_ms" => {
-                let ms = step
-                    .get("ms")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(200)
-                    .min(10_000);
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-                prev_was_text = false;
+            Ok(())
+        }
+        .await;
+
+        if let Err(e) = step_res {
+            if let Some(interrupted) = e.downcast_ref::<human::InterruptedByHuman>() {
+                let info = sess.take_interrupt().unwrap_or(interrupted.0);
+                let _ = svc.command(Command::Input {
+                    sid,
+                    events: vec![InputEvent::ReleaseAll],
+                });
+                return Ok(interrupted_payload(info, executed));
             }
-            other => bail!("unknown step action: {other:?}"),
+            return Err(e);
         }
         executed += 1;
     }
 
-    if observe_after {
+    if let Some(info) = sess.take_interrupt() {
+        let _ = svc.command(Command::Input {
+            sid,
+            events: vec![InputEvent::ReleaseAll],
+        });
+        return Ok(interrupted_payload(info, executed));
+    }
+
+    let effective_return = if return_frame == "changed" && (mcp_version < 4 || !baseline_ready) {
+        "full"
+    } else {
+        return_frame
+    };
+
+    if effective_return == "changed" {
         let settle_ms = args
             .get("screenshot_after_ms")
             .and_then(Value::as_u64)
             .unwrap_or(350)
             .min(5_000);
-        if settle_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+        let pre_wait = settle_ms.min(140);
+        if pre_wait > 0
+            && let Err(e) =
+                human::sleep_interruptible(&sess, Duration::from_millis(pre_wait)).await
+            && let Some(interrupted) = e.downcast_ref::<human::InterruptedByHuman>()
+        {
+            let info = sess.take_interrupt().unwrap_or(interrupted.0);
+            return Ok(interrupted_payload(info, executed));
+        }
+        let detect_ms = if settle_ms == 0 {
+            0u16
+        } else {
+            settle_ms.saturating_sub(pre_wait).clamp(180, 4_800) as u16
+        };
+        let max_long = opt_u32(&args, "screenshot_max_long")?
+            .unwrap_or(1568)
+            .clamp(256, 3840) as u16;
+        let (rep, obs) = mgr
+            .capture_screenshot_v2(
+                &sess,
+                ScreenshotOptions {
+                    display: touched_display,
+                    crop: None,
+                    max_long,
+                    format: ImageFormat::Jpeg,
+                    quality: 84,
+                    draw_cursor: false,
+                    diff_only: true,
+                    wait_change_ms: detect_ms,
+                    baseline_only: 0,
+                },
+            )
+            .await?;
+
+        if let Some(obs) = obs {
+            let b64 = BASE64.encode(&rep.data);
+            let img_block = json!({
+                "type": "image",
+                "data": b64,
+                "mimeType": rep.mime,
+            });
+            let mut meta = json!({
+                "status": "ok",
+                "steps_executed": executed,
+                "return_frame": "changed",
+                "changed": rep.changed.unwrap_or(true),
+                "diff_ratio_pct": rep.diff_ratio_pct,
+                "observation_id": obs.id,
+                "session_id": sess.sid(),
+                "display": rep.display,
+                "display_width": rep.display_width,
+                "display_height": rep.display_height,
+                "crop": rep.crop,
+                "image_width": rep.image_width,
+                "image_height": rep.image_height,
+                "mime": rep.mime,
+                "bytes": rep.data.len(),
+                "coordinate_space": "pixel coordinates (x, y) within [0..image_width, 0..image_height) of this cropped delta observation (auto-mapped to full display)",
+            });
+            if !wait_change_results.is_empty()
+                && let Some(obj) = meta.as_object_mut()
+            {
+                obj.insert("wait_change_results".into(), json!(wait_change_results));
+            }
+            return Ok(json!({
+                "content": [
+                    img_block,
+                    {
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&meta)?
+                    }
+                ]
+            }));
+        }
+
+        let mut meta = json!({
+            "status": "ok",
+            "steps_executed": executed,
+            "return_frame": "changed",
+            "changed": false,
+            "diff_ratio_pct": rep.diff_ratio_pct.unwrap_or(0),
+            "session_id": sess.sid(),
+            "display": rep.display,
+            "display_width": rep.display_width,
+            "display_height": rep.display_height,
+            "message": "No visible screen change detected after action; omitted redundant image. Reuse previous observation_id or call airhand_screenshot if a full refresh is needed.",
+        });
+        if !wait_change_results.is_empty()
+            && let Some(obj) = meta.as_object_mut()
+        {
+            obj.insert("wait_change_results".into(), json!(wait_change_results));
+        }
+        return Ok(text_content(meta));
+    }
+
+    if effective_return == "full" {
+        let settle_ms = args
+            .get("screenshot_after_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(350)
+            .min(5_000);
+        if settle_ms > 0
+            && let Err(e) =
+                human::sleep_interruptible(&sess, Duration::from_millis(settle_ms)).await
+            && let Some(interrupted) = e.downcast_ref::<human::InterruptedByHuman>()
+        {
+            let info = sess.take_interrupt().unwrap_or(interrupted.0);
+            return Ok(interrupted_payload(info, executed));
         }
         let max_long = opt_u32(&args, "screenshot_max_long")?
             .unwrap_or(1568)
@@ -1022,6 +1427,13 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
         .await?;
         if let Some(obj) = meta.as_object_mut() {
             obj.insert("steps_executed".into(), json!(executed));
+            obj.insert("return_frame".into(), json!("full"));
+            if return_frame == "changed" && mcp_version >= 4 && !baseline_ready {
+                obj.insert("baseline_fallback".into(), json!(true));
+            }
+            if !wait_change_results.is_empty() {
+                obj.insert("wait_change_results".into(), json!(wait_change_results));
+            }
         }
         return Ok(json!({
             "content": [
@@ -1034,9 +1446,250 @@ async fn tool_action(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
         }));
     }
 
-    Ok(text_content(json!({
+    let mut out = json!({
         "status": "ok",
         "steps_executed": executed,
+        "return_frame": "none",
+    });
+    if !wait_change_results.is_empty()
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("wait_change_results".into(), json!(wait_change_results));
+    }
+    Ok(text_content(out))
+}
+
+async fn tool_annotate(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
+    let sid_arg = opt_u32(&args, "session_id")?;
+    let sess = mgr.get_session(sid_arg)?;
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("show");
+    let display_arg = opt_u32(&args, "display")?.map(|d| d as u8);
+    let default_disp = sess.state.lock().unwrap().shown_display_0;
+
+    if action == "clear" {
+        let req = AnnotationRequest {
+            req_id: 0,
+            display: display_arg.unwrap_or(default_disp),
+            clear: true,
+            ttl_ms: 0,
+            items: Vec::new(),
+        };
+        let (ok, detail) = mgr.annotate(&sess, req).await?;
+        return Ok(text_content(json!({
+            "action": "clear",
+            "ok": ok,
+            "detail": detail,
+        })));
+    }
+    if action != "show" {
+        bail!("unsupported `action` {action:?}; expected \"show\" or \"clear\"");
+    }
+
+    ensure_writable(&sess, "airhand_annotate")?;
+
+    let obs = match args.get("observation_id").and_then(Value::as_str) {
+        Some(id) => Some(sess.resolve_observation(id)?),
+        None => None,
+    };
+    let target_display = display_arg
+        .or_else(|| obs.as_ref().map(|o| o.display))
+        .unwrap_or(default_disp);
+    let ttl_ms = opt_u32(&args, "ttl_ms")?
+        .unwrap_or(3_500)
+        .min(MAX_ANNOTATION_TTL_MS);
+
+    let raw_items = args
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("`items` array is required when `action` is \"show\""))?;
+    if raw_items.is_empty() || raw_items.len() > MAX_ANNOTATIONS {
+        bail!("`items` must contain between 1 and {MAX_ANNOTATIONS} shapes");
+    }
+
+    let mut items = Vec::with_capacity(raw_items.len());
+    for raw in raw_items {
+        let kind = match raw.get("kind").and_then(Value::as_str) {
+            Some("circle") => AnnotationKind::Circle,
+            Some("rect") => AnnotationKind::Rect,
+            Some("arrow") => AnnotationKind::Arrow,
+            Some("text") => AnnotationKind::Text,
+            Some("badge") => AnnotationKind::Badge,
+            other => bail!("unsupported annotation `kind`: {other:?}"),
+        };
+        let x_in = raw
+            .get("x")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| anyhow!("annotation item missing numeric `x`"))?;
+        let y_in = raw
+            .get("y")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| anyhow!("annotation item missing numeric `y`"))?;
+        let w_in = raw.get("w").and_then(Value::as_f64).unwrap_or(0.0);
+        let h_in = raw.get("h").and_then(Value::as_f64).unwrap_or(0.0);
+        let x2_in = raw.get("x2").and_then(Value::as_f64);
+        let y2_in = raw.get("y2").and_then(Value::as_f64);
+
+        let (nx, ny, ax2, ay2) = if let Some(ref o) = obs {
+            let (nx0, ny0) = o.map_to_normalized(x_in, y_in)?;
+            let scale_x = (f64::from(o.crop.width) / f64::from(o.image_width.max(1)))
+                / f64::from(o.display_width.max(1));
+            let scale_y = (f64::from(o.crop.height) / f64::from(o.image_height.max(1)))
+                / f64::from(o.display_height.max(1));
+            let (ax2, ay2) = match kind {
+                AnnotationKind::Arrow => {
+                    let tx = x2_in.unwrap_or(x_in);
+                    let ty = y2_in.unwrap_or(y_in);
+                    o.map_to_normalized(tx, ty)?
+                }
+                AnnotationKind::Circle => {
+                    let short_disp = f64::from(o.display_width.min(o.display_height).max(1));
+                    let r_px = w_in.max(0.0)
+                        * (f64::from(o.crop.width) / f64::from(o.image_width.max(1)));
+                    let r_norm = (r_px / short_disp).clamp(0.008, 0.45) as f32;
+                    (r_norm, 0.0)
+                }
+                _ => (
+                    (w_in.max(0.0) * scale_x).clamp(0.0, 1.0) as f32,
+                    (h_in.max(0.0) * scale_y).clamp(0.0, 1.0) as f32,
+                ),
+            };
+            (nx0, ny0, ax2, ay2)
+        } else {
+            let (ax2, ay2) = match kind {
+                AnnotationKind::Arrow => (
+                    x2_in.unwrap_or(x_in).clamp(0.0, 1.0) as f32,
+                    y2_in.unwrap_or(y_in).clamp(0.0, 1.0) as f32,
+                ),
+                AnnotationKind::Circle => {
+                    let r = if w_in > 0.0 { w_in } else { 0.03 };
+                    (r.clamp(0.008, 0.45) as f32, 0.0)
+                }
+                _ => (
+                    w_in.clamp(0.0, 1.0) as f32,
+                    h_in.clamp(0.0, 1.0) as f32,
+                ),
+            };
+            (
+                x_in.clamp(0.0, 1.0) as f32,
+                y_in.clamp(0.0, 1.0) as f32,
+                ax2,
+                ay2,
+            )
+        };
+
+        items.push(AnnotationItem {
+            kind,
+            x: nx,
+            y: ny,
+            x2: ax2,
+            y2: ay2,
+            label: raw.get("label").and_then(Value::as_str).map(String::from),
+            color: raw.get("color").and_then(Value::as_str).map(String::from),
+        });
+    }
+
+    let count = items.len();
+    let req = AnnotationRequest {
+        req_id: 0,
+        display: target_display,
+        clear: true,
+        ttl_ms,
+        items,
+    };
+    let (ok, detail) = mgr.annotate(&sess, req).await?;
+    Ok(text_content(json!({
+        "action": "show",
+        "ok": ok,
+        "detail": detail,
+        "display": target_display,
+        "count": count,
+        "ttl_ms": ttl_ms,
+    })))
+}
+
+async fn tool_ui_tree(mgr: &Arc<McpManager>, args: Value) -> Result<Value> {
+    let sid_arg = opt_u32(&args, "session_id")?;
+    let sess = mgr.get_session(sid_arg)?;
+    let hwnd = args.get("hwnd").and_then(Value::as_u64).filter(|&h| h != 0);
+    let max_depth = opt_u32(&args, "max_depth")?
+        .unwrap_or(6)
+        .clamp(1, u32::from(MAX_UI_DEPTH)) as u8;
+    let max_nodes = opt_u32(&args, "max_nodes")?
+        .unwrap_or(120)
+        .clamp(1, u32::from(MAX_UI_NODES)) as u16;
+    let interactive_only = args
+        .get("interactive_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let rep = mgr
+        .query_ui_tree(
+            &sess,
+            UiTreeRequest {
+                req_id: 0,
+                hwnd,
+                max_depth,
+                max_nodes,
+                interactive_only,
+                query,
+            },
+        )
+        .await?;
+
+    if let Some(err) = &rep.error {
+        bail!("remote UI tree query failed: {err}");
+    }
+
+    let generation = sess.record_ui_tree(&rep, hwnd.is_some());
+    let nodes: Vec<Value> = rep
+        .nodes
+        .iter()
+        .map(|n| {
+            let mut obj = json!({
+                "element_ref": format!("el_{}_{}", generation, n.id),
+                "id": n.id,
+                "parent_id": n.parent_id,
+                "role": n.role,
+                "name": n.name,
+                "x": n.x,
+                "y": n.y,
+                "width": n.width,
+                "height": n.height,
+                "cx": n.x + (n.width as i32) / 2,
+                "cy": n.y + (n.height as i32) / 2,
+                "enabled": n.enabled,
+                "focused": n.focused,
+                "selected": n.selected,
+            });
+            if let Some(v) = &n.value
+                && let Some(m) = obj.as_object_mut()
+            {
+                m.insert("value".into(), json!(v));
+            }
+            obj
+        })
+        .collect();
+
+    Ok(text_content(json!({
+        "session_id": sess.sid(),
+        "tree_generation": generation,
+        "window_title": rep.window_title,
+        "process_name": rep.process_name,
+        "window_hwnd": rep.window_hwnd,
+        "display": rep.display,
+        "display_width": rep.display_width,
+        "display_height": rep.display_height,
+        "node_count": nodes.len(),
+        "truncated": rep.truncated,
+        "nodes": nodes,
     })))
 }
 
@@ -1328,7 +1981,7 @@ async fn tool_power_and_privacy(mgr: &Arc<McpManager>, args: Value) -> Result<Va
 
     let mut changed = false;
     if let Some(ro) = args.get("read_only").and_then(Value::as_bool) {
-        mgr.set_session_read_only(&sess, ro).await?;
+        mgr.set_session_read_only(&sess, ro, !ro).await?;
         changed = true;
     }
 

@@ -549,7 +549,10 @@ fn mcp_v2_co_control_messages_roundtrip_and_preserve_038_compat() {
         other => panic!("unexpected decode: {other:?}"),
     }
 
-    let set_mcp = ControllerMsg::SetMcpSession { read_only: true };
+    let set_mcp = ControllerMsg::SetMcpSession {
+        read_only: true,
+        clear_emergency: false,
+    };
     assert_eq!(set_mcp.lane(), SessionLane::Control);
     let trans_clip = ControllerMsg::TransientClipboard {
         text: Some("paste".into()),
@@ -901,6 +904,203 @@ fn application_session_messages_roundtrip() {
             assert_eq!(first_seq, 12);
             assert_eq!(windows.len(), 1);
             assert_eq!(windows[0].title, "Test");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn mcp_v4_delta_screenshot_interrupt_annotate_and_ui_tree_compat() {
+    use airhand_proto::session::{
+        AnnotationItem, AnnotationKind, AnnotationRequest, CropRect, ImageFormat,
+        McpInterruptReason, ScreenshotReply, ScreenshotRequest, UiNode, UiTreeReply, UiTreeRequest,
+    };
+
+    // 0.4.17 legacy 7-element ScreenshotRequest wire compatibility
+    #[derive(minicbor::Encode, minicbor::Decode, Debug, PartialEq, Eq)]
+    struct LegacyShotReq {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        display: Option<u8>,
+        #[n(2)]
+        crop: Option<CropRect>,
+        #[n(3)]
+        max_long: u16,
+        #[n(4)]
+        format: ImageFormat,
+        #[n(5)]
+        quality: u8,
+        #[n(6)]
+        draw_cursor: bool,
+    }
+    let old_req = LegacyShotReq {
+        req_id: 42,
+        display: Some(0),
+        crop: None,
+        max_long: 1568,
+        format: ImageFormat::Jpeg,
+        quality: 84,
+        draw_cursor: false,
+    };
+    let old_bytes = minicbor::to_vec(&old_req).unwrap();
+    let new_req: ScreenshotRequest = minicbor::decode(&old_bytes).unwrap();
+    assert_eq!(new_req.req_id, 42);
+    assert!(!new_req.diff_only);
+    assert_eq!(new_req.wait_change_ms, 0);
+    assert_eq!(new_req.baseline_only, 0);
+    // Default trailing fields must encode identically to 0.4.17 wire bytes
+    assert_eq!(minicbor::to_vec(&new_req).unwrap(), old_bytes);
+
+    // 0.4.18 -> 0.4.17 forward compat for ScreenshotReply
+    #[derive(minicbor::Encode, minicbor::Decode, Debug, PartialEq, Eq)]
+    struct LegacyShotRep {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        display: u8,
+        #[n(2)]
+        display_width: u32,
+        #[n(3)]
+        display_height: u32,
+        #[n(4)]
+        crop: CropRect,
+        #[n(5)]
+        image_width: u32,
+        #[n(6)]
+        image_height: u32,
+        #[n(7)]
+        mime: String,
+        #[cbor(n(8), with = "minicbor::bytes")]
+        data: Vec<u8>,
+        #[n(9)]
+        error: Option<String>,
+    }
+    let v4_rep = ScreenshotReply {
+        req_id: 42,
+        display: 0,
+        display_width: 1920,
+        display_height: 1080,
+        crop: CropRect { x: 10, y: 20, width: 200, height: 100 },
+        image_width: 200,
+        image_height: 100,
+        mime: "image/png".into(),
+        data: vec![1, 2, 3],
+        error: None,
+        changed: Some(true),
+        diff_ratio_pct: Some(5),
+    };
+    let v4_bytes = minicbor::to_vec(&v4_rep).unwrap();
+    let old_rep: LegacyShotRep = minicbor::decode(&v4_bytes).unwrap();
+    assert_eq!(old_rep.req_id, 42);
+    assert_eq!(old_rep.data, vec![1, 2, 3]);
+
+    // SetMcpSession backward compat (1-field old -> 2-field new)
+    let set_old_wire = framing::to_vec(&ControllerMsg::SetMcpSession {
+        read_only: true,
+        clear_emergency: false,
+    });
+    match framing::decode_known::<ControllerMsg>(&set_old_wire).unwrap() {
+        ControllerMsg::SetMcpSession {
+            read_only,
+            clear_emergency,
+        } => {
+            assert!(read_only);
+            assert!(!clear_emergency);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // Lane routing and roundtrip for new v4 messages
+    let intr = HostMsg::McpInterrupt {
+        reason: McpInterruptReason::DoubleEsc,
+        seq: 7,
+        read_only_engaged: true,
+    };
+    assert_eq!(intr.lane(), SessionLane::Control);
+    let intr_wire = framing::to_vec(&intr);
+    match framing::decode_known::<HostMsg>(&intr_wire).unwrap() {
+        HostMsg::McpInterrupt {
+            reason,
+            seq,
+            read_only_engaged,
+        } => {
+            assert_eq!(reason, McpInterruptReason::DoubleEsc);
+            assert_eq!(seq, 7);
+            assert!(read_only_engaged);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    let ann = ControllerMsg::Annotate(AnnotationRequest {
+        req_id: 5,
+        display: 0,
+        clear: true,
+        ttl_ms: 4000,
+        items: vec![AnnotationItem {
+            kind: AnnotationKind::Circle,
+            x: 0.5,
+            y: 0.5,
+            x2: 0.05,
+            y2: 0.05,
+            label: Some("Click here".into()),
+            color: Some("red".into()),
+        }],
+    });
+    assert_eq!(ann.lane(), SessionLane::Control);
+    assert!(matches!(
+        framing::decode_known::<ControllerMsg>(&framing::to_vec(&ann)).unwrap(),
+        ControllerMsg::Annotate(_)
+    ));
+
+    let ann_res = HostMsg::AnnotateResult {
+        req_id: 5,
+        ok: true,
+        detail: None,
+    };
+    assert_eq!(ann_res.lane(), SessionLane::Control);
+
+    let ui_req = ControllerMsg::QueryUiTree(UiTreeRequest {
+        req_id: 9,
+        hwnd: None,
+        max_nodes: 80,
+        max_depth: 6,
+        interactive_only: true,
+        query: Some("Save".into()),
+    });
+    assert_eq!(ui_req.lane(), SessionLane::Control);
+
+    let ui_rep = HostMsg::UiTree(UiTreeReply {
+        req_id: 9,
+        window_title: "Notes".into(),
+        process_name: "Notes".into(),
+        window_hwnd: 123,
+        display: 0,
+        display_width: 2940,
+        display_height: 1912,
+        nodes: vec![UiNode {
+            id: 1,
+            parent_id: None,
+            role: "button".into(),
+            name: "Save".into(),
+            value: None,
+            x: 100,
+            y: 200,
+            width: 80,
+            height: 32,
+            enabled: true,
+            focused: false,
+            selected: false,
+        }],
+        truncated: false,
+        error: None,
+    });
+    assert_eq!(ui_rep.lane(), SessionLane::Bulk);
+    match framing::decode_known::<HostMsg>(&framing::to_vec(&ui_rep)).unwrap() {
+        HostMsg::UiTree(r) => {
+            assert_eq!(r.req_id, 9);
+            assert_eq!(r.nodes.len(), 1);
+            assert_eq!(r.nodes[0].role, "button");
         }
         other => panic!("unexpected: {other:?}"),
     }

@@ -213,6 +213,55 @@ unsafe impl Sync for ActiveVideo {}
 
 static VIDEO_STREAMS: LazyLock<Mutex<Vec<Weak<ActiveVideo>>>> = LazyLock::new(Default::default);
 
+/// SCK 窗口排除列表归属方：隐私屏与屏幕透明标注互不覆盖，始终以并集应用到所有活动流。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ExclusionOwner {
+    Privacy,
+    Annotation,
+}
+
+static EXCLUSIONS: LazyLock<Mutex<std::collections::HashMap<ExclusionOwner, Vec<u32>>>> =
+    LazyLock::new(Default::default);
+static FILTER_UPDATE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+fn union_excluded_ids(map: &std::collections::HashMap<ExclusionOwner, Vec<u32>>) -> Vec<u32> {
+    let mut out = Vec::new();
+    for ids in map.values() {
+        for &id in ids {
+            if id != 0 && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// 返回当前所有归属方合并去重后的 SCK 排除窗口 ID 列表。
+pub(crate) fn all_excluded_window_ids() -> Vec<u32> {
+    let guard = EXCLUSIONS.lock().unwrap();
+    union_excluded_ids(&guard)
+}
+
+/// 更新指定归属方的排除窗口列表，并串行将全部归属方的并集应用到所有活动 SCK 视频流。
+pub(crate) fn set_excluded_windows(
+    owner: ExclusionOwner,
+    ids: Vec<u32>,
+    required_window_ids: &[u32],
+) -> Result<()> {
+    let _serial = FILTER_UPDATE_LOCK.lock().unwrap();
+    let union = {
+        let mut guard = EXCLUSIONS.lock().unwrap();
+        if ids.is_empty() {
+            guard.remove(&owner);
+        } else {
+            guard.insert(owner, ids);
+        }
+        union_excluded_ids(&guard)
+    };
+    exclude_windows_on_all_video_streams(&union, required_window_ids)
+}
+
 /// 为全部活动视频采集流更新 `SCContentFilter`，排除 `exclude_window_ids` 中的窗口。
 ///
 /// 当 `required_window_ids` 非空时，先校验 `SCShareableContent` 已枚举到全部指定窗口再更新各路流，
@@ -325,7 +374,18 @@ impl Stream {
         on_sample: impl Fn(&CMSampleBuffer, SCStreamOutputType) + Send + Sync + 'static,
         on_stop: impl Fn(String) + Send + Sync + 'static,
     ) -> Result<Self> {
-        let initial_excluded = crate::host::privacy::macos::excluded_window_ids();
+        // 串行化新流建立与 set_excluded_windows，并在过滤器复核确认前阻塞样本入队，杜绝新流首帧泄漏标注或隐私屏。
+        let _serial = FILTER_UPDATE_LOCK.lock().unwrap();
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_cb = ready.clone();
+        let gated_sample = move |sb: &CMSampleBuffer, kind: SCStreamOutputType| {
+            if !ready_cb.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            on_sample(sb, kind);
+        };
+
+        let initial_excluded = all_excluded_window_ids();
         let content = shareable_content(false)?;
         let (filter, initial_matched) = build_filter(&content, display_id, &initial_excluded)?;
         let stream = Self::start_with_filter(
@@ -334,37 +394,33 @@ impl Stream {
             &[SCStreamOutputType::Screen],
             label,
             Some(display_id),
-            on_sample,
+            gated_sample,
             on_stop,
         )?;
-        // 登记完成后再复核一次排除列表，消除两类竞态窗口：
-        // 1) 建流瞬间隐私屏刚开启/关闭或热插拔更换了黑屏窗口 ID；
-        // 2) 建流初扫时新黑屏窗口尚未发布到 SCShareableContent（initial_matched < 去重后的排除 ID 数）。
-        let current_excluded = crate::host::privacy::macos::excluded_window_ids();
+        let current_excluded = all_excluded_window_ids();
         if start_video_needs_filter_refresh(&initial_excluded, initial_matched, &current_excluded) {
-            match shareable_content(false)
-                .and_then(|c| build_filter(&c, display_id, &current_excluded))
-            {
-                Ok((updated, _)) => {
-                    if let Err(e) = wait(|done| unsafe {
-                        stream
-                            .stream
-                            .updateContentFilter_completionHandler(&updated, Some(done))
-                    }) {
-                        tracing::debug!(
-                            display_id,
-                            "refreshing SCContentFilter after stream start failed: {e}"
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::debug!(
-                        display_id,
-                        "rebuilding SCContentFilter after stream start failed: {e:#}"
-                    );
-                }
+            let content2 = shareable_content(false)?;
+            let (updated, matched2) = build_filter(&content2, display_id, &current_excluded)?;
+            if !current_excluded.is_empty() && matched2 < current_excluded.len() {
+                tracing::warn!(
+                    display_id,
+                    matched = matched2,
+                    expected = current_excluded.len(),
+                    "SCContentFilter verification incomplete for excluded windows; stopping stream fail-closed"
+                );
+                drop(stream);
+                anyhow::bail!("SCContentFilter could not verify all excluded windows");
             }
+            wait(|done| unsafe {
+                stream
+                    .stream
+                    .updateContentFilter_completionHandler(&updated, Some(done))
+            })
+            .map_err(|e| {
+                anyhow::anyhow!("refreshing SCContentFilter after stream start failed: {e}")
+            })?;
         }
+        ready.store(true, std::sync::atomic::Ordering::Release);
         Ok(stream)
     }
 

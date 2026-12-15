@@ -447,7 +447,13 @@ mod tests {
         let tools = list_resp["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 14);
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"airhand_annotate"));
+        assert!(names.contains(&"airhand_ui_tree"));
         for t in tools {
             assert!(t["name"].as_str().unwrap().starts_with("airhand_"));
             assert_eq!(t["inputSchema"]["type"], "object");

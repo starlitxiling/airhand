@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -14,9 +14,10 @@ use airhand_link::controller::{
 use airhand_link::{Problem, ServerState};
 use airhand_proto::media::{self, VideoHeader};
 use airhand_proto::session::{
-    ClipboardKind, Codec, ControllerMsg, CropRect, DisplayInfo, HostMsg, HostMuteState,
-    ImageFormat, Platform, PrivacyState, QualitySettings, ScreenshotReply, ScreenshotRequest,
-    SystemStatusReply, WindowEntry,
+    AnnotationRequest, ClipboardKind, Codec, ControllerMsg, CropRect, DisplayInfo, HostMsg,
+    HostMuteState, ImageFormat, McpInterruptReason, Platform, PrivacyState, QualitySettings,
+    ScreenshotReply, ScreenshotRequest, SystemStatusReply, UiNode, UiTreeReply, UiTreeRequest,
+    WindowEntry,
 };
 use airhand_proto::signal::ResumeToken;
 use anyhow::{Context, Result, anyhow, bail};
@@ -28,6 +29,42 @@ use tokio::sync::{Notify, broadcast, oneshot, watch};
 
 use super::keys::{MAX_OBSERVATIONS, Observation};
 use crate::devices::Device;
+
+#[derive(Debug, Clone, Copy)]
+pub struct InterruptInfo {
+    pub reason: McpInterruptReason,
+    pub seq: u64,
+    pub read_only_engaged: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UiTreeSnapshot {
+    pub generation: u64,
+    pub window_hwnd: u64,
+    pub explicit_hwnd: bool,
+    pub display: u8,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub nodes: Vec<UiNode>,
+    pub created_at: Instant,
+}
+
+const MAX_UI_TREE_SNAPSHOTS: usize = 4;
+const UI_TREE_TTL: Duration = Duration::from_secs(120);
+/// 跨会话全局单调递增的 UI 树世代号，杜绝不同会话或重连之间 `el_<gen>_<id>` 碰撞。
+static NEXT_UI_TREE_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub struct ScreenshotOptions {
+    pub display: Option<u8>,
+    pub crop: Option<CropRect>,
+    pub max_long: u16,
+    pub format: ImageFormat,
+    pub quality: u8,
+    pub draw_cursor: bool,
+    pub diff_only: bool,
+    pub wait_change_ms: u16,
+    pub baseline_only: u8,
+}
 
 #[derive(Default)]
 struct PendingReplies {
@@ -44,6 +81,8 @@ struct PendingReplies {
             Option<(u32, u32)>,
         )>,
     >,
+    annotate: HashMap<u32, oneshot::Sender<(bool, Option<String>)>>,
+    ui_tree: HashMap<u32, oneshot::Sender<UiTreeReply>>,
 }
 
 pub struct LegacyFrame {
@@ -64,6 +103,8 @@ pub struct SessionState {
     pub mcp_capable: bool,
     pub mcp_version: u16,
     pub read_only: bool,
+    pub emergency_stopped: bool,
+    pub pending_interrupt: Option<InterruptInfo>,
     pub privacy_wanted: bool,
     pub hello_received: bool,
     pub privacy_state: PrivacyState,
@@ -74,6 +115,7 @@ pub struct SessionState {
     pub closed_reason: Option<String>,
     pub observations: VecDeque<Observation>,
     pub next_obs_seq: u64,
+    pub ui_tree_snapshots: VecDeque<UiTreeSnapshot>,
     pub legacy_frame: Option<LegacyFrame>,
     pub last_cursor: Option<(u8, f32, f32)>,
 }
@@ -83,6 +125,7 @@ pub struct ActiveSession {
     pub code: String,
     pub state: Mutex<SessionState>,
     pub hello_notify: Notify,
+    pub interrupt_notify: Notify,
     pending: Mutex<PendingReplies>,
     next_req_id: AtomicU32,
     legacy_decoder: Mutex<Option<openh264::decoder::Decoder>>,
@@ -153,6 +196,118 @@ impl ActiveSession {
             );
         }
         Ok(obs)
+    }
+
+    pub fn peek_interrupt(&self) -> Option<InterruptInfo> {
+        self.state.lock().unwrap().pending_interrupt
+    }
+
+    pub fn take_interrupt(&self) -> Option<InterruptInfo> {
+        let mut st = self.state.lock().unwrap();
+        let info = st.pending_interrupt;
+        if let Some(i) = info
+            && !i.read_only_engaged
+        {
+            st.pending_interrupt = None;
+        }
+        info
+    }
+
+    pub fn clear_soft_interrupt(&self) {
+        let mut st = self.state.lock().unwrap();
+        if st
+            .pending_interrupt
+            .is_some_and(|i| !i.read_only_engaged)
+        {
+            st.pending_interrupt = None;
+        }
+    }
+
+    pub fn record_ui_tree(&self, rep: &UiTreeReply, explicit_hwnd: bool) -> u64 {
+        let mut st = self.state.lock().unwrap();
+        st.ui_tree_snapshots
+            .retain(|s| s.created_at.elapsed() < UI_TREE_TTL);
+        let generation = NEXT_UI_TREE_GEN.fetch_add(1, Ordering::Relaxed);
+        st.ui_tree_snapshots.push_back(UiTreeSnapshot {
+            generation,
+            window_hwnd: rep.window_hwnd,
+            explicit_hwnd,
+            display: rep.display,
+            display_width: rep.display_width,
+            display_height: rep.display_height,
+            nodes: rep.nodes.clone(),
+            created_at: Instant::now(),
+        });
+        while st.ui_tree_snapshots.len() > MAX_UI_TREE_SNAPSHOTS {
+            st.ui_tree_snapshots.pop_front();
+        }
+        generation
+    }
+
+    /// 解析 `el_<gen>_<id>` 为 `(display, nx, ny, window_hwnd, explicit_hwnd, role)`，严格校验快照世代与当前显示器几何一致。
+    pub fn resolve_element_ref(&self, el_ref: &str) -> Result<(u8, f32, f32, u64, bool, String)> {
+        let parts: Vec<&str> = el_ref.trim().split('_').collect();
+        if parts.len() != 3 || parts[0] != "el" {
+            bail!("invalid `element_ref` {el_ref:?}; expected format `el_<gen>_<id>` from `airhand_ui_tree`");
+        }
+        let generation: u64 = parts[1]
+            .parse()
+            .map_err(|_| anyhow!("invalid generation in `element_ref` {el_ref:?}"))?;
+        let node_id: u32 = parts[2]
+            .parse()
+            .map_err(|_| anyhow!("invalid node id in `element_ref` {el_ref:?}"))?;
+
+        let mut st = self.state.lock().unwrap();
+        st.ui_tree_snapshots
+            .retain(|s| s.created_at.elapsed() < UI_TREE_TTL);
+        let Some(snap) = st
+            .ui_tree_snapshots
+            .iter()
+            .find(|s| s.generation == generation)
+            .cloned()
+        else {
+            bail!(
+                "element_ref {el_ref:?} expired or belongs to another session; call `airhand_ui_tree` again"
+            );
+        };
+        if snap.display_width == 0 || snap.display_height == 0 {
+            bail!("ui tree snapshot for {el_ref:?} has empty display geometry");
+        }
+        let disp = st
+            .displays
+            .iter()
+            .find(|d| d.index == snap.display)
+            .or_else(|| st.displays.get(snap.display as usize));
+        if let Some(d) = disp
+            && (d.width != snap.display_width || d.height != snap.display_height)
+        {
+            bail!(
+                "display {} resolution changed ({}x{} -> {}x{}) since `airhand_ui_tree`; refresh the UI tree",
+                snap.display,
+                snap.display_width,
+                snap.display_height,
+                d.width,
+                d.height
+            );
+        }
+        let Some(node) = snap.nodes.iter().find(|n| n.id == node_id) else {
+            bail!("node {node_id} not found in ui tree generation {generation}");
+        };
+        if node.width == 0 || node.height == 0 {
+            bail!("element {el_ref:?} ({}) has zero visible bounds", node.role);
+        }
+        let cx = f64::from(node.x) + f64::from(node.width) * 0.5;
+        let cy = f64::from(node.y) + f64::from(node.height) * 0.5;
+        let nx = (cx / f64::from(snap.display_width)).clamp(0.0, 1.0) as f32;
+        let ny = (cy / f64::from(snap.display_height)).clamp(0.0, 1.0) as f32;
+        Ok((
+            snap.display,
+            nx,
+            ny,
+            snap.window_hwnd,
+            snap.explicit_hwnd,
+            node.role.clone(),
+        ))
     }
 }
 
@@ -229,6 +384,7 @@ impl SessionUi for McpUi {
                 let mut st = self.session.state.lock().unwrap();
                 if st.displays != displays {
                     st.observations.clear();
+                    st.ui_tree_snapshots.clear();
                 }
                 st.displays = displays;
                 st.shown_display_0 = shown.first().copied().unwrap_or(current);
@@ -256,6 +412,7 @@ impl SessionUi for McpUi {
                 st.closed_reason = Some(reason.to_string());
                 drop(st);
                 self.session.hello_notify.notify_waiters();
+                self.session.interrupt_notify.notify_waiters();
             }
             _ => {}
         }
@@ -348,6 +505,50 @@ impl SessionUi for McpUi {
                     .remove(&req_id)
                 {
                     let _ = tx.send((kind, text, error, image_dims));
+                }
+            }
+            HostMsg::McpInterrupt {
+                reason,
+                seq,
+                read_only_engaged,
+            } => {
+                {
+                    let mut st = self.session.state.lock().unwrap();
+                    if read_only_engaged {
+                        st.read_only = true;
+                        st.emergency_stopped = true;
+                        st.privacy_wanted = false;
+                    }
+                    st.pending_interrupt = Some(InterruptInfo {
+                        reason,
+                        seq,
+                        read_only_engaged,
+                    });
+                }
+                self.session.interrupt_notify.notify_waiters();
+            }
+            HostMsg::AnnotateResult { req_id, ok, detail } => {
+                if let Some(tx) = self
+                    .session
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .annotate
+                    .remove(&req_id)
+                {
+                    let _ = tx.send((ok, detail));
+                }
+            }
+            HostMsg::UiTree(rep) => {
+                if let Some(tx) = self
+                    .session
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .ui_tree
+                    .remove(&rep.req_id)
+                {
+                    let _ = tx.send(rep);
                 }
             }
             _ => {}
@@ -956,6 +1157,8 @@ impl McpManager {
                 mcp_capable: false,
                 mcp_version: 0,
                 read_only: false,
+                emergency_stopped: false,
+                pending_interrupt: None,
                 privacy_wanted: false,
                 hello_received: false,
                 privacy_state: PrivacyState::Off,
@@ -966,10 +1169,12 @@ impl McpManager {
                 closed_reason: None,
                 observations: VecDeque::new(),
                 next_obs_seq: 0,
+                ui_tree_snapshots: VecDeque::new(),
                 legacy_frame: None,
                 last_cursor: None,
             }),
             hello_notify: Notify::new(),
+            interrupt_notify: Notify::new(),
             pending: Mutex::new(PendingReplies::default()),
             next_req_id: AtomicU32::new(1),
             legacy_decoder: Mutex::new(None),
@@ -1088,23 +1293,48 @@ impl McpManager {
     }
 
     /// 同步更新会话只读观测锁状态，并在切换为 `read_only: true` 时立即通知被控端释放已持有的黑屏/静音/按键租约。
+    /// 若此前由物理双击 `Esc` 触发了硬急停，必须显式传 `clear_emergency: true` 才能恢复可写。
     pub async fn set_session_read_only(
         &self,
         sess: &Arc<ActiveSession>,
         read_only: bool,
+        clear_emergency: bool,
     ) -> Result<()> {
         let (sid, mcp_ver) = {
             let mut st = sess.state.lock().unwrap();
+            if !read_only && st.emergency_stopped {
+                if clear_emergency {
+                    st.emergency_stopped = false;
+                    st.pending_interrupt = None;
+                } else {
+                    bail!(
+                        "session {} ({}) is emergency-stopped by physical Double-Esc; call `airhand_power_and_privacy` with `{{\"read_only\": false}}` to explicitly resume control",
+                        st.sid,
+                        st.code
+                    );
+                }
+            }
             st.read_only = read_only;
             if read_only {
                 st.privacy_wanted = false;
+            } else if st
+                .pending_interrupt
+                .is_some_and(|i| !i.read_only_engaged)
+            {
+                st.pending_interrupt = None;
             }
             (st.sid, st.mcp_version)
         };
         let (svc, _, _) = self.ensure_service().await?;
         if mcp_ver >= 2 {
-            svc.send_control(sid, ControllerMsg::SetMcpSession { read_only })
-                .map_err(|e| anyhow!("{e}"))?;
+            svc.send_control(
+                sid,
+                ControllerMsg::SetMcpSession {
+                    read_only,
+                    clear_emergency,
+                },
+            )
+            .map_err(|e| anyhow!("{e}"))?;
         } else if read_only {
             let _ = svc.command(Command::LockOnDisconnect {
                 sid,
@@ -1162,21 +1392,17 @@ impl McpManager {
         Ok(rep)
     }
 
-    pub async fn capture_screenshot(
+    pub async fn capture_screenshot_v2(
         &self,
         sess: &Arc<ActiveSession>,
-        display: Option<u8>,
-        crop: Option<CropRect>,
-        max_long: u16,
-        format: ImageFormat,
-        quality: u8,
-        draw_cursor: bool,
-    ) -> Result<(ScreenshotReply, Observation)> {
-        let (sid, mcp_capable, default_disp, displays) = {
+        opts: ScreenshotOptions,
+    ) -> Result<(ScreenshotReply, Option<Observation>)> {
+        let (sid, mcp_capable, mcp_ver, default_disp, displays) = {
             let st = sess.state.lock().unwrap();
             (
                 st.sid,
                 st.mcp_capable,
+                st.mcp_version,
                 st.shown_display_0,
                 st.displays.clone(),
             )
@@ -1187,24 +1413,49 @@ impl McpManager {
             let req_id = sess.next_req();
             let (tx, rx) = oneshot::channel();
             sess.pending.lock().unwrap().screenshots.insert(req_id, tx);
-            svc.send_control(
+            let diff_only = mcp_ver >= 4 && opts.diff_only;
+            let wait_change_ms = if mcp_ver >= 4 {
+                opts.wait_change_ms.min(10_000)
+            } else {
+                0
+            };
+            let baseline_only = if mcp_ver >= 4 { opts.baseline_only } else { 0 };
+            if let Err(e) = svc.send_control(
                 sid,
                 ControllerMsg::CaptureScreenshot(ScreenshotRequest {
                     req_id,
-                    display,
-                    crop,
-                    max_long,
-                    format,
-                    quality,
-                    draw_cursor,
+                    display: opts.display,
+                    crop: opts.crop,
+                    max_long: opts.max_long,
+                    format: opts.format,
+                    quality: opts.quality,
+                    draw_cursor: opts.draw_cursor,
+                    diff_only,
+                    wait_change_ms,
+                    baseline_only,
                 }),
-            )
-            .map_err(|e| anyhow!("{e}"))?;
-            let rep = tokio::time::timeout(Duration::from_secs(10), rx)
-                .await
-                .map_err(|_| anyhow!("timed out waiting for Screenshot reply"))??;
+            ) {
+                sess.pending.lock().unwrap().screenshots.remove(&req_id);
+                return Err(anyhow!("{e}"));
+            }
+            let rpc_timeout =
+                Duration::from_secs(10) + Duration::from_millis(u64::from(wait_change_ms));
+            let rep = match tokio::time::timeout(rpc_timeout, rx).await {
+                Ok(Ok(rep)) => rep,
+                Ok(Err(e)) => {
+                    sess.pending.lock().unwrap().screenshots.remove(&req_id);
+                    return Err(e.into());
+                }
+                Err(_) => {
+                    sess.pending.lock().unwrap().screenshots.remove(&req_id);
+                    bail!("timed out waiting for Screenshot reply");
+                }
+            };
             if let Some(err) = &rep.error {
                 bail!("remote screenshot failed: {err}");
+            }
+            if baseline_only != 0 || rep.data.is_empty() || rep.changed == Some(false) {
+                return Ok((rep, None));
             }
             let obs = sess.record_observation(
                 rep.display,
@@ -1214,11 +1465,11 @@ impl McpManager {
                 rep.image_width,
                 rep.image_height,
             );
-            return Ok((rep, obs));
+            return Ok((rep, Some(obs)));
         }
 
         // Legacy 0.3.6 fallback: request keyframe if no decoded frame yet and encode JPEG from legacy_frame
-        if let Some(d) = display
+        if let Some(d) = opts.display
             && d != default_disp
         {
             let _ = svc.command(Command::Display { sid, index: d });
@@ -1237,14 +1488,14 @@ impl McpManager {
         let Some(frame) = &st.legacy_frame else {
             bail!("no video frame received from legacy 0.3.6 host yet");
         };
-        let disp_idx = display.unwrap_or(st.shown_display_0);
+        let disp_idx = opts.display.unwrap_or(st.shown_display_0);
         let (dw, dh) = displays
             .iter()
             .find(|d| d.index == disp_idx)
             .map(|d| (d.width, d.height))
             .unwrap_or((frame.width, frame.height));
         let mut jpg = Cursor::new(Vec::new());
-        JpegEncoder::new_with_quality(&mut jpg, quality.clamp(50, 92))
+        JpegEncoder::new_with_quality(&mut jpg, opts.quality.clamp(50, 92))
             .encode(&frame.rgb, frame.width, frame.height, ExtendedColorType::Rgb8)?;
         let full_crop = CropRect {
             x: 0,
@@ -1263,6 +1514,8 @@ impl McpManager {
             mime: "image/jpeg".into(),
             data: jpg.into_inner(),
             error: None,
+            changed: Some(true),
+            diff_ratio_pct: Some(100),
         };
         drop(st);
         let obs = sess.record_observation(
@@ -1273,7 +1526,105 @@ impl McpManager {
             rep.image_width,
             rep.image_height,
         );
+        Ok((rep, Some(obs)))
+    }
+
+    pub async fn capture_screenshot(
+        &self,
+        sess: &Arc<ActiveSession>,
+        display: Option<u8>,
+        crop: Option<CropRect>,
+        max_long: u16,
+        format: ImageFormat,
+        quality: u8,
+        draw_cursor: bool,
+    ) -> Result<(ScreenshotReply, Observation)> {
+        let (rep, obs) = self
+            .capture_screenshot_v2(
+                sess,
+                ScreenshotOptions {
+                    display,
+                    crop,
+                    max_long,
+                    format,
+                    quality,
+                    draw_cursor,
+                    diff_only: false,
+                    wait_change_ms: 0,
+                    baseline_only: 0,
+                },
+            )
+            .await?;
+        let obs = obs.ok_or_else(|| anyhow!("screenshot returned empty image data"))?;
         Ok((rep, obs))
+    }
+
+    pub async fn annotate(
+        &self,
+        sess: &Arc<ActiveSession>,
+        mut req: AnnotationRequest,
+    ) -> Result<(bool, Option<String>)> {
+        let (sid, mcp_ver) = {
+            let st = sess.state.lock().unwrap();
+            (st.sid, st.mcp_version)
+        };
+        if mcp_ver < 4 {
+            bail!("remote host is running an older Airhand version (mcp_version={mcp_ver} < 4) without screen annotation support; upgrade remote Airhand to >= 0.4.18");
+        }
+        let (svc, _, _) = self.ensure_service().await?;
+        let req_id = sess.next_req();
+        req.req_id = req_id;
+        let (tx, rx) = oneshot::channel();
+        sess.pending.lock().unwrap().annotate.insert(req_id, tx);
+        if let Err(e) = svc.send_control(sid, ControllerMsg::Annotate(req)) {
+            sess.pending.lock().unwrap().annotate.remove(&req_id);
+            return Err(anyhow!("{e}"));
+        }
+        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+            Ok(Ok(res)) => Ok(res),
+            Ok(Err(e)) => {
+                sess.pending.lock().unwrap().annotate.remove(&req_id);
+                Err(e.into())
+            }
+            Err(_) => {
+                sess.pending.lock().unwrap().annotate.remove(&req_id);
+                bail!("timed out waiting for AnnotateResult")
+            }
+        }
+    }
+
+    pub async fn query_ui_tree(
+        &self,
+        sess: &Arc<ActiveSession>,
+        mut req: UiTreeRequest,
+    ) -> Result<UiTreeReply> {
+        let (sid, mcp_ver) = {
+            let st = sess.state.lock().unwrap();
+            (st.sid, st.mcp_version)
+        };
+        if mcp_ver < 4 {
+            bail!("remote host is running an older Airhand version (mcp_version={mcp_ver} < 4) without native UI tree support; upgrade remote Airhand to >= 0.4.18");
+        }
+        let (svc, _, _) = self.ensure_service().await?;
+        let req_id = sess.next_req();
+        req.req_id = req_id;
+        let (tx, rx) = oneshot::channel();
+        sess.pending.lock().unwrap().ui_tree.insert(req_id, tx);
+        if let Err(e) = svc.send_control(sid, ControllerMsg::QueryUiTree(req)) {
+            sess.pending.lock().unwrap().ui_tree.remove(&req_id);
+            return Err(anyhow!("{e}"));
+        }
+        match tokio::time::timeout(Duration::from_secs(6), rx).await {
+            Ok(Ok(rep)) => Ok(rep),
+            Ok(Err(e)) => {
+                sess.pending.lock().unwrap().ui_tree.remove(&req_id);
+                Err(e.into())
+            }
+            Err(_) => {
+                sess.pending.lock().unwrap().ui_tree.remove(&req_id);
+                bail!("timed out waiting for UiTree reply")
+            }
+        }
     }
 
     pub async fn list_windows(&self, sess: &Arc<ActiveSession>) -> Result<Vec<WindowEntry>> {
@@ -1488,5 +1839,103 @@ mod tests {
         assert_eq!(entries[0]["auto_privacy"], false);
         assert_eq!(entries[1]["code"], "620796");
         assert_eq!(entries[1]["is_local_self"], false);
+    }
+
+    #[test]
+    fn ui_tree_element_ref_resolves_isolates_sessions_and_rejects_geometry_change() {
+        let mk_sess = |sid: u32| ActiveSession {
+            sid: AtomicU32::new(sid),
+            code: "123456".into(),
+            state: Mutex::new(SessionState {
+                sid,
+                code: "123456".into(),
+                hostname: "test-host".into(),
+                os: "macOS".into(),
+                version: "0.4.18".into(),
+                platform: Platform::Mac,
+                displays: vec![DisplayInfo {
+                    index: 0,
+                    name: "Main".into(),
+                    x: 0,
+                    y: 0,
+                    width: 2000,
+                    height: 1000,
+                    primary: true,
+                }],
+                shown_display_0: 0,
+                mcp_capable: true,
+                mcp_version: 4,
+                read_only: false,
+                emergency_stopped: false,
+                pending_interrupt: None,
+                privacy_wanted: false,
+                hello_received: true,
+                privacy_state: PrivacyState::Off,
+                privacy_detail: None,
+                host_mute_state: HostMuteState::Off,
+                host_mute_detail: None,
+                last_clipboard_text: None,
+                closed_reason: None,
+                observations: VecDeque::new(),
+                next_obs_seq: 0,
+                ui_tree_snapshots: VecDeque::new(),
+                legacy_frame: None,
+                last_cursor: None,
+            }),
+            hello_notify: Notify::new(),
+            interrupt_notify: Notify::new(),
+            pending: Mutex::new(PendingReplies::default()),
+            next_req_id: AtomicU32::new(1),
+            legacy_decoder: Mutex::new(None),
+        };
+        let sess_a = mk_sess(7);
+        let sess_b = mk_sess(8);
+
+        let rep = UiTreeReply {
+            req_id: 1,
+            window_title: "Demo".into(),
+            process_name: "DemoApp".into(),
+            window_hwnd: 42,
+            display: 0,
+            display_width: 2000,
+            display_height: 1000,
+            nodes: vec![UiNode {
+                id: 5,
+                parent_id: None,
+                role: "button".into(),
+                name: "Submit".into(),
+                value: None,
+                x: 900,
+                y: 450,
+                width: 200,
+                height: 100,
+                enabled: true,
+                focused: false,
+                selected: false,
+            }],
+            truncated: false,
+            error: None,
+        };
+        let gen_a = sess_a.record_ui_tree(&rep, true);
+        let gen_b = sess_b.record_ui_tree(&rep, false);
+        assert_ne!(gen_a, gen_b);
+
+        let ref_a = format!("el_{gen_a}_5");
+        let (disp, nx, ny, hwnd, explicit, role) = sess_a.resolve_element_ref(&ref_a).unwrap();
+        assert_eq!(disp, 0);
+        assert_eq!(hwnd, 42);
+        assert!(explicit);
+        assert_eq!(role, "button");
+        assert!((nx - 0.5).abs() < 1e-5);
+        assert!((ny - 0.5).abs() < 1e-5);
+
+        // 跨会话引用必须被严格拒绝
+        assert!(sess_b.resolve_element_ref(&ref_a).is_err());
+        assert!(sess_a.resolve_element_ref("bad_ref").is_err());
+        assert!(sess_a.resolve_element_ref(&format!("el_{gen_a}_999")).is_err());
+
+        // 显示器分辨率变更后，旧 element_ref 必须被拒绝
+        sess_a.state.lock().unwrap().displays[0].width = 1600;
+        assert!(sess_a.resolve_element_ref(&ref_a).is_err());
     }
 }

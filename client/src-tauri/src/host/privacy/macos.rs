@@ -372,9 +372,8 @@ pub(super) fn supported() -> bool {
     true
 }
 
-/// 返回当前需要从 ScreenCaptureKit 排除的黑屏窗口 ID（供 `sck.rs` 新开流时使用）
-pub(crate) fn excluded_window_ids() -> Vec<u32> {
-    EXCLUDED_IDS.lock().unwrap().clone()
+pub(crate) fn app_handle_clone() -> Option<AppHandle> {
+    APP.get().cloned()
 }
 
 // ───────────────────────────── 多屏几何签名与变更判定 ─────────────────────────────
@@ -1156,7 +1155,11 @@ fn apply_wallpaper_to_live_curtains(wallpaper: Option<&WallpaperImage>, _mtm: Ma
 fn wait_and_exclude(exclude_ids: &[u32], required_ids: &[u32]) -> Result<(), String> {
     let mut last_err = String::new();
     for attempt in 0..SCK_PUBLISH_ATTEMPTS {
-        match sck::exclude_windows_on_all_video_streams(exclude_ids, required_ids) {
+        match sck::set_excluded_windows(
+            sck::ExclusionOwner::Privacy,
+            exclude_ids.to_vec(),
+            required_ids,
+        ) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last_err = format!("{e:#}");
@@ -1180,7 +1183,7 @@ fn rollback_curtains() {
     *LOADED_WALLPAPER.lock().unwrap() = None;
     *EXCLUDED_IDS.lock().unwrap() = Vec::new();
     let _ = on_main(teardown_curtains_and_observer);
-    let _ = sck::exclude_windows_on_all_video_streams(&[], &[]);
+    let _ = sck::set_excluded_windows(sck::ExclusionOwner::Privacy, Vec::new(), &[]);
     if let Some(tap) = ESCAPE_TAP.lock().unwrap().take() {
         tap.stop();
     }
@@ -1195,7 +1198,7 @@ pub(super) fn set_enabled(on: bool, on_local_exit: fn()) -> Result<(), String> {
         let res = on_main(teardown_curtains_and_observer);
         *LOADED_WALLPAPER.lock().unwrap() = None;
         *EXCLUDED_IDS.lock().unwrap() = Vec::new();
-        if let Err(e) = sck::exclude_windows_on_all_video_streams(&[], &[]) {
+        if let Err(e) = sck::set_excluded_windows(sck::ExclusionOwner::Privacy, Vec::new(), &[]) {
             debug!("clearing ScreenCaptureKit exclusion filter: {e:#}");
         }
         return res;
@@ -1297,7 +1300,7 @@ pub(super) fn sync_displays() {
         warn!("updating ScreenCaptureKit filter after display change: {e}");
         let _ = on_main(discard_staged_curtains);
         *EXCLUDED_IDS.lock().unwrap() = old_ids.clone();
-        let _ = sck::exclude_windows_on_all_video_streams(&old_ids, &[]);
+        let _ = sck::set_excluded_windows(sck::ExclusionOwner::Privacy, old_ids, &[]);
         return;
     }
 
@@ -1307,13 +1310,13 @@ pub(super) fn sync_displays() {
         warn!("committing rebuilt macOS privacy curtains: {e}");
         let _ = on_main(discard_staged_curtains);
         *EXCLUDED_IDS.lock().unwrap() = old_ids.clone();
-        let _ = sck::exclude_windows_on_all_video_streams(&old_ids, &[]);
+        let _ = sck::set_excluded_windows(sck::ExclusionOwner::Privacy, old_ids, &[]);
         return;
     }
 
     // 4. 仅保留新窗口 ID，并清理各活动流里已关闭旧窗口的引用
     *EXCLUDED_IDS.lock().unwrap() = new_ids.clone();
-    if let Err(e) = sck::exclude_windows_on_all_video_streams(&new_ids, &[]) {
+    if let Err(e) = sck::set_excluded_windows(sck::ExclusionOwner::Privacy, new_ids.clone(), &[]) {
         debug!("pruning old curtain window IDs from ScreenCaptureKit filter: {e:#}");
     }
     info!(

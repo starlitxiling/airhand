@@ -178,7 +178,10 @@ pub enum Request {
     /// 按需立即读取被控端文本剪贴板
     ReadClipboard(u32),
     /// 声明当前会话为 MCP 会话并同步只读观测锁状态
-    SetMcpSession { read_only: bool },
+    SetMcpSession {
+        read_only: bool,
+        clear_emergency: bool,
+    },
     /// MCP 拟人化粘贴专用的瞬态剪贴板写/清操作
     TransientClipboard(Option<String>),
     /// 控制端开启 / 关闭观看模式（旁观防误触只读锁）
@@ -193,6 +196,10 @@ pub enum Request {
     Fs(airhand_proto::tools::FsCtrlMsg),
     /// 跨屏键鼠直控：请求被控端切换到笔记本自带内置屏（或恢复原外接屏拓扑）
     HostInternalDisplay(bool),
+    /// 在被控端绘制或清除免截屏透明标注叠加层
+    Annotate(airhand_proto::session::AnnotationRequest),
+    /// 抓取被控端前景或指定窗口的轻量原生 UI 语义树
+    QueryUiTree(airhand_proto::session::UiTreeRequest),
 }
 
 /// 控制端要看的显示器（[`Request::View`]）落到这台被控端上（`displays` 个显示器，最多同时发 `max` 路）：

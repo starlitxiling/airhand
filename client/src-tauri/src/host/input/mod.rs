@@ -34,9 +34,15 @@ pub struct Injector {
 
 impl Injector {
     pub fn new() -> Self {
+        Self::with_cancel_epoch(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)))
+    }
+
+    pub fn with_cancel_epoch(cancel_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
+        #[cfg(not(windows))]
+        let _ = cancel_epoch;
         Self {
             #[cfg(windows)]
-            inner: windows::WinInjector::default(),
+            inner: windows::WinInjector::with_cancel_epoch(cancel_epoch),
             #[cfg(target_os = "linux")]
             inner: x11::X11Injector::default(),
             #[cfg(target_os = "macos")]

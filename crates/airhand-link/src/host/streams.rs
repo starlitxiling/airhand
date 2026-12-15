@@ -294,13 +294,20 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
             req.max_long = req.max_long.clamp(256, 3840);
             req.quality = req.quality.clamp(10, 100);
             req.format = req.format.or_jpeg();
+            req.wait_change_ms = req.wait_change_ms.min(10_000);
             Request::CaptureScreenshot(req)
         }
         ControllerMsg::QuerySystemStatus { req_id } => Request::QuerySystemStatus(req_id),
         ControllerMsg::ListWindows { req_id } => Request::ListWindows(req_id),
         ControllerMsg::FocusWindow { req_id, hwnd } => Request::FocusWindow { req_id, hwnd },
         ControllerMsg::ReadClipboard { req_id } => Request::ReadClipboard(req_id),
-        ControllerMsg::SetMcpSession { read_only } => Request::SetMcpSession { read_only },
+        ControllerMsg::SetMcpSession {
+            read_only,
+            clear_emergency,
+        } => Request::SetMcpSession {
+            read_only,
+            clear_emergency,
+        },
         ControllerMsg::TransientClipboard {
             text: Some(ref t),
         } if t.len() > MAX_CLIPBOARD_TEXT => {
@@ -311,6 +318,16 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::SetViewOnly { view_only } => Request::SetViewOnly(view_only),
         ControllerMsg::VirtualDisplay(req) => Request::VirtualDisplay(req),
         ControllerMsg::HostInternalDisplay { enabled } => Request::HostInternalDisplay(enabled),
+        ControllerMsg::Annotate(mut req) => {
+            req.ttl_ms = req.ttl_ms.min(airhand_proto::session::MAX_ANNOTATION_TTL_MS);
+            req.items.truncate(airhand_proto::session::MAX_ANNOTATIONS);
+            Request::Annotate(req)
+        }
+        ControllerMsg::QueryUiTree(mut req) => {
+            req.max_nodes = req.max_nodes.clamp(1, airhand_proto::session::MAX_UI_NODES);
+            req.max_depth = req.max_depth.clamp(1, airhand_proto::session::MAX_UI_DEPTH);
+            Request::QueryUiTree(req)
+        }
         ControllerMsg::Term(Some(m)) => Request::Term(m),
         ControllerMsg::Tunnel(Some(m)) => Request::Tunnel(m),
         ControllerMsg::Fs(Some(m)) => Request::Fs(m),

@@ -7,8 +7,8 @@ mod window;
 pub(super) use window::WindowInput;
 
 use std::collections::HashSet;
-use std::sync::LazyLock;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, mpsc};
 
 use airhand_proto::session::{DisplayInfo, InputEvent, MouseButton};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -43,11 +43,31 @@ pub(crate) fn is_ctrl_alt_del(pressed_keys: &HashSet<Key>, key: Key) -> bool {
     key == KEY_DELETE && !pressed_keys.contains(&KEY_DELETE) && has_ctrl_and_alt(pressed_keys)
 }
 
-#[derive(Default)]
 pub struct WinInjector {
     keys: HashSet<Key>,
     buttons: HashSet<MouseButton>,
     batch: Vec<INPUT>,
+    cancel_epoch: Arc<AtomicU64>,
+    active_epoch: u64,
+}
+
+impl Default for WinInjector {
+    fn default() -> Self {
+        Self::with_cancel_epoch(Arc::new(AtomicU64::new(0)))
+    }
+}
+
+impl WinInjector {
+    pub fn with_cancel_epoch(cancel_epoch: Arc<AtomicU64>) -> Self {
+        let active_epoch = cancel_epoch.load(Ordering::Acquire);
+        Self {
+            keys: HashSet::new(),
+            buttons: HashSet::new(),
+            batch: Vec::new(),
+            cancel_epoch,
+            active_epoch,
+        }
+    }
 }
 
 fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> INPUT {
@@ -136,11 +156,16 @@ fn to_absolute(d: &DisplayInfo, x: f32, y: f32) -> (i32, i32) {
 
 impl WinInjector {
     pub fn handle(&mut self, events: &[InputEvent], display: &DisplayInfo) {
+        self.active_epoch = self.cancel_epoch.load(Ordering::Acquire);
         self.batch.clear();
         let mut trigger_sas = false;
         let mut buttons_down_in_batch: HashSet<MouseButton> = HashSet::new();
         let mut keys_down_in_batch: HashSet<Key> = HashSet::new();
         for ev in events {
+            if self.cancel_epoch.load(Ordering::Acquire) != self.active_epoch {
+                self.batch.clear();
+                return;
+            }
             match ev {
                 InputEvent::MouseMove { x, y, .. } => {
                     let (nx, ny) = to_absolute(display, *x, *y);
@@ -168,7 +193,11 @@ impl WinInjector {
                         self.buttons.remove(button);
                         if buttons_down_in_batch.remove(button) {
                             self.flush();
-                            let _ = INJECTOR.send(InjectOp::SleepMs(28));
+                            let _ = INJECTOR.send(InjectOp::SleepMs {
+                                ms: 28,
+                                cancel: self.cancel_epoch.clone(),
+                                expected_epoch: self.active_epoch,
+                            });
                         }
                     }
                     let (f, data) = button_flags(*button, *down);
@@ -205,20 +234,36 @@ impl WinInjector {
                         continue;
                     } else if keys_down_in_batch.remove(&k) {
                         self.flush();
-                        let _ = INJECTOR.send(InjectOp::SleepMs(28));
+                        let _ = INJECTOR.send(InjectOp::SleepMs {
+                            ms: 28,
+                            cancel: self.cancel_epoch.clone(),
+                            expected_epoch: self.active_epoch,
+                        });
                     }
                     self.batch.push(key_input(k, *down));
                 }
                 InputEvent::Text { text } => {
                     for unit in text.encode_utf16() {
+                        if self.cancel_epoch.load(Ordering::Acquire) != self.active_epoch {
+                            self.batch.clear();
+                            return;
+                        }
                         self.flush();
                         self.batch.push(keybd(0, unit, KEYEVENTF_UNICODE));
                         self.flush();
-                        let _ = INJECTOR.send(InjectOp::SleepMs(18));
+                        let _ = INJECTOR.send(InjectOp::SleepMs {
+                            ms: 18,
+                            cancel: self.cancel_epoch.clone(),
+                            expected_epoch: self.active_epoch,
+                        });
                         self.batch
                             .push(keybd(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
                         self.flush();
-                        let _ = INJECTOR.send(InjectOp::SleepMs(22));
+                        let _ = INJECTOR.send(InjectOp::SleepMs {
+                            ms: 22,
+                            cancel: self.cancel_epoch.clone(),
+                            expected_epoch: self.active_epoch,
+                        });
                     }
                 }
                 InputEvent::ReleaseAll => self.push_release_all(),
@@ -239,7 +284,10 @@ impl WinInjector {
         }
         self.flush();
         if trigger_sas {
-            let _ = INJECTOR.send(InjectOp::SendSas);
+            let _ = INJECTOR.send(InjectOp::SendSas {
+                cancel: self.cancel_epoch.clone(),
+                expected_epoch: self.active_epoch,
+            });
         }
     }
 
@@ -256,14 +304,20 @@ impl WinInjector {
     pub fn release_all(&mut self) {
         self.batch.clear();
         self.push_release_all();
-        self.flush();
+        if !self.batch.is_empty() {
+            let _ = INJECTOR.send(InjectOp::ReleaseBatch(std::mem::take(&mut self.batch)));
+        }
     }
 
     fn flush(&mut self) {
         if self.batch.is_empty() {
             return;
         }
-        let _ = INJECTOR.send(InjectOp::Batch(std::mem::take(&mut self.batch)));
+        let _ = INJECTOR.send(InjectOp::Batch {
+            inputs: std::mem::take(&mut self.batch),
+            cancel: self.cancel_epoch.clone(),
+            expected_epoch: self.active_epoch,
+        });
     }
 }
 
@@ -321,9 +375,26 @@ fn send_sas() {
 }
 
 enum InjectOp {
-    Batch(Vec<INPUT>),
-    SleepMs(u64),
-    SendSas,
+    Batch {
+        inputs: Vec<INPUT>,
+        cancel: Arc<AtomicU64>,
+        expected_epoch: u64,
+    },
+    ReleaseBatch(Vec<INPUT>),
+    SleepMs {
+        ms: u64,
+        cancel: Arc<AtomicU64>,
+        expected_epoch: u64,
+    },
+    SendSas {
+        cancel: Arc<AtomicU64>,
+        expected_epoch: u64,
+    },
+}
+
+#[inline]
+fn op_cancelled(cancel: &AtomicU64, expected_epoch: u64) -> bool {
+    cancel.load(Ordering::Acquire) != expected_epoch
 }
 
 /// 注入线程（第一次使用时启动，随进程退出）
@@ -334,17 +405,44 @@ static INJECTOR: LazyLock<mpsc::Sender<InjectOp>> = LazyLock::new(|| {
         .spawn(move || {
             while let Ok(op) = rx.recv() {
                 match op {
-                    InjectOp::Batch(batch) => {
+                    InjectOp::Batch {
+                        inputs,
+                        cancel,
+                        expected_epoch,
+                    } => {
+                        if op_cancelled(&cancel, expected_epoch) {
+                            continue;
+                        }
                         crate::host::desktop::follow();
                         let _synth = crate::host::automation::idle::begin_synthetic();
                         crate::host::dpi_aware(|| unsafe {
-                            SendInput(&batch, std::mem::size_of::<INPUT>() as i32);
+                            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
                         });
                     }
-                    InjectOp::SleepMs(ms) => {
+                    InjectOp::ReleaseBatch(inputs) => {
+                        crate::host::desktop::follow();
+                        let _synth = crate::host::automation::idle::begin_synthetic();
+                        crate::host::dpi_aware(|| unsafe {
+                            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                        });
+                    }
+                    InjectOp::SleepMs {
+                        ms,
+                        cancel,
+                        expected_epoch,
+                    } => {
+                        if op_cancelled(&cancel, expected_epoch) {
+                            continue;
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(ms));
                     }
-                    InjectOp::SendSas => {
+                    InjectOp::SendSas {
+                        cancel,
+                        expected_epoch,
+                    } => {
+                        if op_cancelled(&cancel, expected_epoch) {
+                            continue;
+                        }
                         send_sas();
                     }
                 }

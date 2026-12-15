@@ -3,7 +3,8 @@
 use serde_json::{Value, json};
 
 pub fn tool_definitions() -> Value {
-    json!([
+    let mut defs = Vec::new();
+    if let Value::Array(mut a) = json!([
         {
             "name": "airhand_list_devices",
             "description": "List paired/saved remote computers plus this local computer itself (`is_local_self: true`, connectable via `\"self\"`, `\"local\"`, or its 6-digit code), including alias, hostname, OS, Wake-on-LAN MAC, local unlock credential status, and active MCP session status.",
@@ -178,10 +179,14 @@ pub fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             }
-        },
+        }
+    ]) {
+        defs.append(&mut a);
+    }
+    if let Value::Array(mut b) = json!([
         {
             "name": "airhand_action",
-            "description": "Execute a single GUI input step or a sequence of up to 12 steps (click, double_click, right_click, middle_click, move, drag, scroll, type_text, key_press, hotkey, wait_ms). Coordinate steps require observation_id from airhand_screenshot and use pixel coordinates within that screenshot image.",
+            "description": "Execute a single GUI input step or a sequence of up to 12 steps (click, double_click, right_click, middle_click, move, drag, scroll, type_text, key_press, hotkey, wait_ms, wait_change). Targets can use pixel coordinates `(x, y)` with `observation_id` from `airhand_screenshot`, OR semantic `element_ref` (e.g. `el_1_12`) from `airhand_ui_tree`. Pass `return_frame: \"changed\"` for fast delta-cropped visual feedback (returns only the changed region or `{changed: false}` without wasting image tokens). Automatically aborts immediately if a human physically moves the mouse/types or double-presses Esc.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -192,6 +197,10 @@ pub fn tool_definitions() -> Value {
                     "observation_id": {
                         "type": "string",
                         "description": "observation_id from the screenshot whose pixel coordinates (x, y) are referenced."
+                    },
+                    "element_ref": {
+                        "type": "string",
+                        "description": "Semantic UI element reference (e.g. `el_1_12`) from `airhand_ui_tree`. Can be used instead of `(x, y)` + `observation_id` for click, double_click, right_click, middle_click, move, scroll, or type_text (clicks to focus then types)."
                     },
                     "action": {
                         "type": "string",
@@ -206,7 +215,8 @@ pub fn tool_definitions() -> Value {
                             "type_text",
                             "key_press",
                             "hotkey",
-                            "wait_ms"
+                            "wait_ms",
+                            "wait_change"
                         ],
                         "description": "Single action type (omit if passing `sequence`)."
                     },
@@ -232,23 +242,35 @@ pub fn tool_definitions() -> Value {
                         "description": "Modifier+key chord for hotkey (e.g. [\"Ctrl\", \"F\"], [\"Ctrl\", \"V\"], [\"Shift\", \"Enter\"])."
                     },
                     "ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Delay in milliseconds for wait_ms." },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 10000,
+                        "default": 3000,
+                        "description": "Maximum milliseconds to wait for screen pixels to change in `wait_change`."
+                    },
                     "sequence": {
                         "type": "array",
                         "maxItems": 12,
-                        "description": "Batch of up to 12 ordered steps; each item accepts action, observation_id, x, y, to_x, to_y, clicks_x, clicks_y, dx, dy, text, key, keys, ms.",
+                        "description": "Batch of up to 12 ordered steps; each item accepts action, observation_id, element_ref, x, y, to_x, to_y, clicks_x, clicks_y, dx, dy, text, typing_mode, key, keys, ms, timeout_ms.",
                         "items": { "type": "object" }
+                    },
+                    "return_frame": {
+                        "type": "string",
+                        "enum": ["changed", "full", "none"],
+                        "description": "Post-action visual feedback mode: `changed` returns a cropped delta image of only the changed region (or text-only `{changed: false}` if unchanged); `full` returns a full-display screenshot; `none` skips the screenshot. Overrides `observe_after` when specified."
                     },
                     "observe_after": {
                         "type": "boolean",
                         "default": true,
-                        "description": "Automatically capture and return a fresh screenshot after executing the action(s)."
+                        "description": "Legacy boolean shortcut when `return_frame` is omitted: true = `full`, false = `none`."
                     },
                     "screenshot_after_ms": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 5000,
                         "default": 350,
-                        "description": "Milliseconds to wait for UI settle before post-action screenshot."
+                        "description": "Milliseconds to wait for UI settle (or delta detection window for `return_frame: \"changed\"`)."
                     },
                     "screenshot_max_long": {
                         "type": "integer",
@@ -260,6 +282,104 @@ pub fn tool_definitions() -> Value {
                         "type": "boolean",
                         "default": true,
                         "description": "Human-priority input yield: when true (default), checks whether a local or remote human used mouse/keyboard within the last 1.5s, waits briefly (~3.2s) for a pause, and yields without moving the cursor if the human is continuously operating."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "airhand_annotate",
+            "description": "Draw or clear capture-excluded transparent on-screen annotations (circle, rect, arrow, text, badge) on the target computer to guide a human user or highlight next actions. Invisible to Airhand screenshots and screen capture (macOS SCK exclusion + Windows WDA_EXCLUDEFROMCAPTURE) and auto-expires after `ttl_ms` or on disconnect/Double-Esc.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "integer" },
+                    "action": {
+                        "type": "string",
+                        "enum": ["show", "clear"],
+                        "default": "show",
+                        "description": "`show` renders the provided `items`; `clear` immediately removes all active annotations for this session."
+                    },
+                    "display": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Target display index (defaults to current display or the observation's display)."
+                    },
+                    "observation_id": {
+                        "type": "string",
+                        "description": "Optional screenshot `observation_id`. When provided, `x, y, w, h, x2, y2` in `items` are interpreted as pixel coordinates in that screenshot; when omitted, coordinates are normalized `[0.0..1.0]` on the target display."
+                    },
+                    "ttl_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 30000,
+                        "default": 3500,
+                        "description": "Auto-clear timeout in milliseconds (0..30000, default 3500; 0 keeps until next annotate/clear/disconnect)."
+                    },
+                    "items": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "description": "Up to 16 overlay shapes to render.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": {
+                                    "type": "string",
+                                    "enum": ["circle", "rect", "arrow", "text", "badge"]
+                                },
+                                "x": { "type": "number" },
+                                "y": { "type": "number" },
+                                "w": { "type": "number", "description": "Width for `rect`, or radius for `circle`." },
+                                "h": { "type": "number", "description": "Height for `rect`." },
+                                "x2": { "type": "number", "description": "End X for `arrow`." },
+                                "y2": { "type": "number", "description": "End Y for `arrow`." },
+                                "label": { "type": "string", "description": "Optional short label text (or badge number/tag)." },
+                                "color": {
+                                    "type": "string",
+                                    "enum": ["red", "blue", "green", "amber", "cyan"],
+                                    "default": "red"
+                                }
+                            },
+                            "required": ["kind", "x", "y"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "airhand_ui_tree",
+            "description": "Query a lightweight native accessibility / UI Automation tree (macOS AXUIElement / Windows UIA) of the foreground or specified window, returning interactive controls with exact screen coordinates and `element_ref` handles (`el_<gen>_<id>`) usable directly in `airhand_action`. Password fields are strictly redacted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "integer" },
+                    "hwnd": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional window handle (HWND on Windows / CGWindowID on macOS from `airhand_windows`). Omit or 0 for the foreground window."
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 12,
+                        "default": 6
+                    },
+                    "max_nodes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "default": 120
+                    },
+                    "interactive_only": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "When true (default), returns only interactive/actionable controls and labeled containers with visible bounds."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring filter matching control role, name, or value."
                     }
                 },
                 "additionalProperties": false
@@ -334,7 +454,7 @@ pub fn tool_definitions() -> Value {
                     "session_id": { "type": "integer" },
                     "read_only": {
                         "type": "boolean",
-                        "description": "Toggle read-only observation lock on this active MCP session without reconnecting."
+                        "description": "Toggle read-only observation lock on this active MCP session without reconnecting. Setting `read_only: false` also explicitly clears a physical Double-Esc emergency stop latch."
                     },
                     "privacy": { "type": "boolean" },
                     "mute_host": { "type": "boolean" },
@@ -348,5 +468,8 @@ pub fn tool_definitions() -> Value {
                 "additionalProperties": false
             }
         }
-    ])
+    ]) {
+        defs.append(&mut b);
+    }
+    Value::Array(defs)
 }

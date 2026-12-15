@@ -981,7 +981,10 @@ pub(super) async fn run(
                 | HostMsg::Screenshot(_)
                 | HostMsg::WindowsList { .. }
                 | HostMsg::FocusWindowResult { .. }
-                | HostMsg::ClipboardContent { .. } => {
+                | HostMsg::ClipboardContent { .. }
+                | HostMsg::McpInterrupt { .. }
+                | HostMsg::AnnotateResult { .. }
+                | HostMsg::UiTree(_) => {
                     out.host_reply(msg).map_err(|_| ui_closed())?;
                 }
             }

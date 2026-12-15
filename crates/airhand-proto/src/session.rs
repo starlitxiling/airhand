@@ -342,6 +342,29 @@ pub enum HostMsg {
         #[n(2)]
         first_seq: u32,
     },
+    /// 被控端检测到本地物理人类接管（移动鼠标/点击/按键）或双击 Esc 紧急停机，主动推送给 MCP 控制端立即中止在途批次。
+    #[n(29)]
+    McpInterrupt {
+        #[n(0)]
+        reason: McpInterruptReason,
+        #[n(1)]
+        seq: u64,
+        #[cbor(n(2), default, skip_if = "is_false")]
+        read_only_engaged: bool,
+    },
+    /// 屏幕透明标注叠加层操作回执（回应 [`ControllerMsg::Annotate`]）。
+    #[n(30)]
+    AnnotateResult {
+        #[n(0)]
+        req_id: u32,
+        #[n(1)]
+        ok: bool,
+        #[n(2)]
+        detail: Option<String>,
+    },
+    /// 原生 UI 语义树快照回复（回应 [`ControllerMsg::QueryUiTree`]）。走大块通道。
+    #[n(31)]
+    UiTree(#[n(0)] UiTreeReply),
 }
 
 /// id 仅限本次会话和本次列举，不是系统窗口句柄。
@@ -503,7 +526,8 @@ impl HostMsg {
             | HostMsg::Clipboard { .. }
             | HostMsg::Screenshot(_)
             | HostMsg::WindowsList { .. }
-            | HostMsg::ClipboardContent { .. } => SessionLane::Bulk,
+            | HostMsg::ClipboardContent { .. }
+            | HostMsg::UiTree(_) => SessionLane::Bulk,
             HostMsg::Files(None)
             | HostMsg::Term(None)
             | HostMsg::Tunnel(None)
@@ -524,13 +548,19 @@ impl HostMsg {
             | HostMsg::VirtualDisplay(_)
             | HostMsg::Gamepad { .. }
             | HostMsg::Rumble { .. }
-            | HostMsg::Applications { .. } => SessionLane::Control,
+            | HostMsg::Applications { .. }
+            | HostMsg::McpInterrupt { .. }
+            | HostMsg::AnnotateResult { .. } => SessionLane::Control,
         }
     }
 }
 
 /// 第 0 路（只看一个显示器时）的这一项不写进线上的数组（见模块说明的"多屏"）
 pub(crate) fn is_zero(v: &u8) -> bool {
+    *v == 0
+}
+
+pub(crate) fn is_zero_u16(v: &u16) -> bool {
     *v == 0
 }
 
@@ -963,6 +993,9 @@ pub enum ControllerMsg {
     SetMcpSession {
         #[n(0)]
         read_only: bool,
+        /// 仅在显式解除双击 Esc 硬急停时为 `true`；常规重申或恢复软接管时为 `false`，不得静默覆盖硬急停锁存。
+        #[cbor(n(1), default, skip_if = "is_false")]
+        clear_emergency: bool,
     },
     /// MCP 拟人化粘贴专用的瞬态剪贴板写/清操作（`Some(text)` 写入，`None` 清空；抑制对其他远控会话的剪贴板回声广播）
     #[n(24)]
@@ -1000,6 +1033,12 @@ pub enum ControllerMsg {
         #[n(0)]
         id: Option<u32>,
     },
+    /// 在被控端屏幕绘制或清除免截屏透明标注叠加层（圈选/高亮框/箭头/气泡文字）。
+    #[n(32)]
+    Annotate(#[n(0)] AnnotationRequest),
+    /// 抓取被控端前景或指定窗口的轻量原生 UI 语义树（macOS AX / Windows UIA）。
+    #[n(33)]
+    QueryUiTree(#[n(0)] UiTreeRequest),
 }
 
 impl ControllerMsg {
@@ -1035,7 +1074,9 @@ impl ControllerMsg {
             | Self::SetViewOnly { .. }
             | Self::VirtualDisplay(_)
             | Self::HostInternalDisplay { .. }
-            | Self::Application { .. } => SessionLane::Control,
+            | Self::Application { .. }
+            | Self::Annotate(_)
+            | Self::QueryUiTree(_) => SessionLane::Control,
         }
     }
 }
@@ -1188,6 +1229,15 @@ pub struct ScreenshotRequest {
     pub quality: u8,
     #[n(6)]
     pub draw_cursor: bool,
+    /// `true` 时与本会话基线帧比对像素变化，仅回传脏区域裁剪图（无变化时返回空字节与 `changed=Some(false)`）。
+    #[cbor(n(7), default, skip_if = "is_false")]
+    pub diff_only: bool,
+    /// `> 0` 时在温热采集槽上最多等待这么多毫秒直到画面发生变化再短暂稳定后抓图（上限 5000ms）。
+    #[cbor(n(8), default, skip_if = "is_zero_u16")]
+    pub wait_change_ms: u16,
+    /// 抓图模式标志：`0` = 常规抓图；`1` = 仅记录本会话动作前基线帧（不编码图片）；`2` = 仅等待画面变化而不消耗基线帧。
+    #[cbor(n(9), default, skip_if = "is_zero")]
+    pub baseline_only: u8,
 }
 
 #[derive(Encode, Decode, Debug, Clone, PartialEq, Eq)]
@@ -1210,6 +1260,148 @@ pub struct ScreenshotReply {
     pub mime: String,
     #[cbor(n(8), with = "minicbor::bytes")]
     pub data: Vec<u8>,
+    #[n(9)]
+    pub error: Option<String>,
+    /// 当请求启用增量比对或等待变化时指示画面是否确实发生变化（`Some(false)` 表示无变化且无图）。
+    #[cbor(n(10), default, skip_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    /// 变化像素占比（0..=100），超过 65% 时自动回落全屏。
+    #[cbor(n(11), default, skip_if = "Option::is_none")]
+    pub diff_ratio_pct: Option<u8>,
+}
+
+/// 单次透明标注请求允许的条目上限与自动消退上限
+pub const MAX_ANNOTATIONS: usize = 16;
+pub const MAX_ANNOTATION_TTL_MS: u32 = 30_000;
+/// 原生 UI 语义树单次抓取的节点与深度上限
+pub const MAX_UI_NODES: u16 = 200;
+pub const MAX_UI_DEPTH: u8 = 12;
+
+open_enum! {
+    /// 被控端本地物理人类接管/急停原因
+    pub enum McpInterruptReason {
+        HumanMouse = 0 => "humanMouse",
+        HumanKey = 1 => "humanKey",
+        DoubleEsc = 2 => "doubleEsc",
+    }
+}
+
+open_enum! {
+    /// 透明屏幕标注图元种类
+    pub enum AnnotationKind {
+        Circle = 0 => "circle",
+        Rect = 1 => "rect",
+        Arrow = 2 => "arrow",
+        Text = 3 => "text",
+        Badge = 4 => "badge",
+    }
+}
+
+#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationItem {
+    #[n(0)]
+    pub kind: AnnotationKind,
+    /// 归一化起点 X（[0.0, 1.0]，相对于目标显示器左上角）
+    #[n(1)]
+    pub x: f32,
+    /// 归一化起点 Y（[0.0, 1.0]）
+    #[n(2)]
+    pub y: f32,
+    /// `Rect`/`Circle` 为归一化宽/半径，`Arrow` 为终点 X
+    #[n(3)]
+    pub x2: f32,
+    /// `Rect`/`Circle` 为归一化高/半径，`Arrow` 为终点 Y
+    #[n(4)]
+    pub y2: f32,
+    #[n(5)]
+    pub label: Option<String>,
+    #[n(6)]
+    pub color: Option<String>,
+}
+
+#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationRequest {
+    #[n(0)]
+    pub req_id: u32,
+    #[n(1)]
+    pub display: u8,
+    #[n(2)]
+    pub clear: bool,
+    #[n(3)]
+    pub ttl_ms: u32,
+    #[n(4)]
+    pub items: Vec<AnnotationItem>,
+}
+
+#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UiTreeRequest {
+    #[n(0)]
+    pub req_id: u32,
+    #[n(1)]
+    pub hwnd: Option<u64>,
+    #[n(2)]
+    pub max_nodes: u16,
+    #[n(3)]
+    pub max_depth: u8,
+    #[n(4)]
+    pub interactive_only: bool,
+    #[n(5)]
+    pub query: Option<String>,
+}
+
+#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UiNode {
+    #[n(0)]
+    pub id: u32,
+    #[n(1)]
+    pub parent_id: Option<u32>,
+    #[n(2)]
+    pub role: String,
+    #[n(3)]
+    pub name: String,
+    #[n(4)]
+    pub value: Option<String>,
+    #[n(5)]
+    pub x: i32,
+    #[n(6)]
+    pub y: i32,
+    #[n(7)]
+    pub width: u32,
+    #[n(8)]
+    pub height: u32,
+    #[n(9)]
+    pub enabled: bool,
+    #[n(10)]
+    pub focused: bool,
+    #[n(11)]
+    pub selected: bool,
+}
+
+#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UiTreeReply {
+    #[n(0)]
+    pub req_id: u32,
+    #[n(1)]
+    pub window_title: String,
+    #[n(2)]
+    pub process_name: String,
+    #[n(3)]
+    pub window_hwnd: u64,
+    #[n(4)]
+    pub display: u8,
+    #[n(5)]
+    pub display_width: u32,
+    #[n(6)]
+    pub display_height: u32,
+    #[n(7)]
+    pub nodes: Vec<UiNode>,
+    #[n(8)]
+    pub truncated: bool,
     #[n(9)]
     pub error: Option<String>,
 }
@@ -2026,6 +2218,8 @@ mod tests {
             mime: "image/jpeg".into(),
             data: payload,
             error: None,
+            changed: None,
+            diff_ratio_pct: None,
         });
         assert_eq!(reply.lane(), SessionLane::Bulk);
         let encoded = crate::framing::encode(&reply);
@@ -2050,6 +2244,9 @@ mod tests {
             format: ImageFormat::Unknown(99),
             quality: 85,
             draw_cursor: false,
+            diff_only: false,
+            wait_change_ms: 0,
+            baseline_only: 0,
         });
         assert_eq!(req.lane(), SessionLane::Control);
         let encoded_req = crate::framing::encode(&req);

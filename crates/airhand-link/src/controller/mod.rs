@@ -1040,11 +1040,22 @@ impl ControllerService {
         Ok((clip, s.files.clone()))
     }
 
-    /// 直接在会话控制通道发送一条协议消息（MCP 扩展请求：按需抓图、系统状态、窗口操作、读剪贴板等）
+    /// 直接在会话控制/大块通道按 `msg.lane()` 路由发送一条协议消息（MCP 扩展请求与瞬态剪贴板等）
     pub fn send_control(&self, sid: u32, msg: ControllerMsg) -> Result<(), Problem> {
         let sessions = self.inner.sessions.lock().unwrap();
         let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
-        s.tx.send(msg)
+        match msg.lane() {
+            airhand_proto::SessionLane::Bulk => {
+                let b = framing::encode_with_spare(&msg, SEAL_OVERHEAD);
+                if b.len() > airhand_proto::MAX_BULK_MSG {
+                    return Err(Problem::failed("controller bulk message exceeds lane limit"));
+                }
+                s.bulk
+                    .try_send(Bytes::from(b))
+                    .map_err(|_| Problem::failed("controller bulk lane is full or closed"))
+            }
+            _ => s.tx.send(msg),
+        }
     }
 
     /// 检查指定会话是否存在

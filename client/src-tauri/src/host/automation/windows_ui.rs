@@ -140,6 +140,7 @@ fn list_windows_win32() -> (Vec<WindowEntry>, Option<String>) {
             class_name.as_str(),
             "AirhandPrivacyCurtain"
                 | "AirhandPrivacyController"
+                | "AirhandMcpAnnotationOverlay"
                 | "Progman"
                 | "WorkerW"
                 | "Shell_TrayWnd"
