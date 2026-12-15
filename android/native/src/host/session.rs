@@ -176,8 +176,7 @@ impl Platform for Phone {
                 })))?;
             }
         }
-        sh.video
-            .subscribe(self.id, self.video.clone(), start.settings);
+        sh.video.set_settings(self.id, &self.video, start.settings);
         if start.audio {
             sh.audio
                 .subscribe(self.id, self.audio.clone(), self.out.clone());
@@ -190,11 +189,11 @@ impl Platform for Phone {
         match req {
             // 晚到太久的输入已经换成了"释放所有按键"
             Request::Input(events) => sh.event(json!({ "type": "input", "events": events })),
-            Request::Settings(s) => sh.video.set_settings(self.id, s),
+            Request::Settings(s) => sh.video.set_settings(self.id, &self.video, s),
             Request::Keyframe(Some((0, after))) => sh.video.request_keyframe(self.id, Some(after)),
             Request::Keyframe(None) => sh.video.request_keyframe(self.id, None),
             // 手机只有一块屏幕、一路画面
-            Request::Keyframe(Some(_)) | Request::View(_) => {}
+            Request::Keyframe(Some(_)) | Request::View(_) | Request::Application(_) => {}
             Request::Clipboard(text) => sh.event(json!({ "type": "clipboard", "text": text })),
             // 控制端复制了文件：交给 Kotlin 放进手机的剪贴板（content URI，别的应用读的时候才取，见 crate::files）
             Request::ClipboardFiles(offer) => {
@@ -379,6 +378,7 @@ mod tests {
                 settings: Default::default(),
                 audio: false,
                 view: Vec::new(),
+                mode: Default::default(),
             },
         ));
         let lists = |host: &Host| -> Vec<serde_json::Value> {

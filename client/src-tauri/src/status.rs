@@ -120,6 +120,9 @@ pub struct Controller {
     /// 端到端握手之后才有：安全码（控制端显示的是同一个，见 `airhand_proto::handshake`）
     #[serde(default)]
     pub safety: Option<String>,
+    /// 单窗口远程应用会话
+    #[serde(default)]
+    pub application: bool,
 }
 
 pub type StatusHub = Arc<watch::Sender<AppStatus>>;

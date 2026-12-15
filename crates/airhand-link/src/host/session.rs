@@ -144,6 +144,8 @@ pub enum Request {
     /// 看哪几个显示器：第 `i` 项是第 `i` 路画面（见 `airhand_proto::session` 的"多屏"）。显示器的序号、有几项都没检查过
     /// （[`resolve_view`]）。只看一个显示器（`ControllerMsg::SelectDisplay`）也是它
     View(Vec<StreamView>),
+    /// 应用会话：选择窗口，或返回窗口列表。
+    Application(Option<u32>),
     /// 控制端复制了文本（不会超过 [`airhand_proto::session::MAX_CLIPBOARD_TEXT`]）
     Clipboard(String),
     /// 控制端复制了文件（见 [`crate::files`]）：放进本机剪贴板，本机有程序粘贴时才去取内容。
@@ -278,6 +280,80 @@ pub trait Platform: Send {
     fn stop(self) -> impl Future<Output = ()> + Send
     where
         Self: Sized;
+}
+
+/// 两种平台会话实现（如桌面会话 vs 远程应用窗口会话）的静态分发包装。
+pub enum Either<A, B> {
+    Left(A),
+    Right(B),
+}
+
+impl<A: Platform, B: Platform> Platform for Either<A, B> {
+    type Event = Either<A::Event, B::Event>;
+
+    fn confirmed(&mut self) {
+        match self {
+            Self::Left(a) => a.confirmed(),
+            Self::Right(b) => b.confirmed(),
+        }
+    }
+
+    fn acks(&self) -> Arc<dyn Acks> {
+        match self {
+            Self::Left(a) => a.acks(),
+            Self::Right(b) => b.acks(),
+        }
+    }
+
+    fn mic(&self) -> Option<Arc<dyn MicSink>> {
+        match self {
+            Self::Left(a) => a.mic(),
+            Self::Right(b) => b.mic(),
+        }
+    }
+
+    async fn start(&mut self, start: Start) -> Result<()> {
+        match self {
+            Self::Left(a) => a.start(start).await,
+            Self::Right(b) => b.start(start).await,
+        }
+    }
+
+    async fn request(&mut self, req: Request) -> Result<()> {
+        match self {
+            Self::Left(a) => a.request(req).await,
+            Self::Right(b) => b.request(req).await,
+        }
+    }
+
+    async fn next_event(&mut self) -> Self::Event {
+        match self {
+            Self::Left(a) => Either::Left(a.next_event().await),
+            Self::Right(b) => Either::Right(b.next_event().await),
+        }
+    }
+
+    async fn event(&mut self, event: Self::Event) -> Result<()> {
+        match (self, event) {
+            (Self::Left(a), Either::Left(e)) => a.event(e).await,
+            (Self::Right(b), Either::Right(e)) => b.event(e).await,
+            _ => Ok(()),
+        }
+    }
+
+    fn video_stalled(&self) -> bool {
+        match self {
+            Self::Left(a) => a.video_stalled(),
+            Self::Right(b) => b.video_stalled(),
+        }
+    }
+
+    async fn stop(self) {
+        match self {
+            Self::Left(a) => a.stop().await,
+            Self::Right(b) => b.stop().await,
+        }
+    }
 }
 
 /// 一个会话，从端到端握手到结束。
@@ -525,6 +601,7 @@ mod tests {
             settings: QualitySettings::default(),
             audio: true,
             view: Vec::new(),
+            mode: Default::default(),
         }
     }
 

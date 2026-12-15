@@ -3,6 +3,9 @@
 //! 注入在一个专用线程上进行：`SendInput` 只对调用线程所在的桌面有效，这个线程每次注入前都切到当前的输入桌面
 //!（UAC 确认框、锁屏所在的安全桌面也一样，见 [`crate::host::desktop`]）。所有会话共用这个线程，事件按顺序注入。
 
+mod window;
+pub(super) use window::WindowInput;
+
 use std::collections::HashSet;
 use std::sync::LazyLock;
 use std::sync::mpsc;

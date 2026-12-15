@@ -19,6 +19,7 @@ import {
   IconShrink,
   IconWarn,
 } from "./Icons";
+import { ApplicationStatus } from "./ApplicationPanel";
 import { useToolbarReveal } from "./SessionView";
 
 /** 所有会话的弹出窗口里的界面 */
@@ -81,19 +82,24 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
   // 订阅语言切换（文案直接用导入的 t）
   useT();
   const host = useSessionTitle(s);
-  const title = p.isPhone ? host : `${host} · ${t("session.display", { n: display + 1 })}`;
+  const title = s.appWindow
+    ? `${s.appWindow.title} · ${host} — Airhand`
+    : p.isPhone
+      ? host
+      : `${host} · ${t("session.display", { n: display + 1 })}`;
   // 窗口标题（桌面版由 Rust 同步到系统标题栏）
   useEffect(() => p.setTitle(title), [p, title]);
   const fullscreen = p.fullscreen;
   const bar = useRef<HTMLElement>(null);
-  const revealed = useToolbarReveal(fullscreen, bar, p.win);
+  const floating = fullscreen || s.application;
+  const revealed = useToolbarReveal(floating, bar, p.win);
   const live = s.state === "live";
   const st = s.stats;
   const rtt = st.rttMs != null ? Math.round(st.rttMs) : null;
 
   return (
     <>
-      {fullscreen && <div className="hot-edge" />}
+      {floating && <div className="hot-edge" />}
       <header ref={bar} className={`popout-bar ${revealed ? "revealed" : ""}`}>
         <span className={`dot ${s.state}`} />
         <span className="popout-title ellipsis">{title}</span>
@@ -139,6 +145,7 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
           </div>
         </div>
       )}
+      {live && s.application && <ApplicationStatus s={s} />}
       {live && gamePaused && <div className="lock-hint">{t("session.clickToLock")}</div>}
     </>
   );

@@ -747,11 +747,11 @@ impl Console {
                     return;
                 }
                 let frontend = match self.clipboard {
-                    Some(new) => Frontend::Desktop {
+                    Some(new) if !opts.application => Frontend::Desktop {
                         clipboard: new(),
                         sync: clipboard,
                     },
-                    None => Frontend::Browser,
+                    _ => Frontend::Browser,
                 };
                 let (svc, out) = (self.svc.clone(), self.out.clone());
                 self.tasks.spawn(async move {
@@ -1297,6 +1297,7 @@ mod tests {
                 codec: Codec::AV1,
                 draw_cursor: false,
                 chroma_444: false,
+                video_paused: false,
             }
         );
         assert!(opts.audio);

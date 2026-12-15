@@ -275,6 +275,22 @@ test("Worker：媒体包按 ch 交给画面，画面一到就确认（sid 还不
   assert.deepEqual(player.pushed, [9, 10, 11, 1]);
 });
 
+test("Worker：换应用后不显示旧窗口的在途帧，跨序号回绕也适用", () => {
+  const w = workerHarness();
+  w.toWorker({ t: "open", url: "ws://x" });
+  const ws = w.sockets[0];
+  ws.readyState = 1;
+  const canvas = { getContext: () => ({}) };
+  w.toWorker({ t: "view", id: 1, canvas });
+  w.toWorker({ t: "bind", ch: 3, id: 1 });
+  w.toWorker({ t: "sid", ch: 3, sid: 5 });
+  w.toWorker({ t: "canvas", id: 1, stream: 0, canvas, firstSeq: 2 });
+  for (const n of [0xffff_ffff, 0, 1, 2, 3, 1]) ws.onmessage({ data: packet(3, media.VIDEO, n) });
+  assert.deepEqual(w.players.at(-1).pushed, [2, 3]);
+  assert.equal(w.players[0].disposed, 1);
+  assert.ok(ws.sent.includes('{"cmd":"keyframe","sid":5}'));
+});
+
 test("Worker：关键帧不管是解码出错要的还是主线程要的，都在这里一起限流；还不知道 sid 时不要", async () => {
   const w = workerHarness();
   w.toWorker({ t: "open", url: "ws://x" });

@@ -57,6 +57,7 @@ object Messages {
         "peerIncompatible" -> if ((p.peer ?: 0) > (p.ours ?: 0)) R.string.problem_peer_incompatible_update_app
         else R.string.problem_peer_incompatible_update_peer
         "terminalUnavailable" -> R.string.problem_terminal_unavailable
+        "applicationUnavailable" -> R.string.problem_application_unavailable
         "hostEnded" -> R.string.problem_host_ended
         "hostUnresponsive" -> R.string.problem_host_unresponsive
         "kicked" -> R.string.problem_kicked

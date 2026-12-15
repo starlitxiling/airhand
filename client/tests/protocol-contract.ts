@@ -37,6 +37,11 @@ export const contract = {
       "sid": 3
     },
     {
+      "cmd": "application",
+      "sid": 3,
+      "window": 7
+    },
+    {
       "cmd": "view",
       "sid": 3,
       "streams": [

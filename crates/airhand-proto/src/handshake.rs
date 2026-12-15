@@ -222,6 +222,55 @@ pub struct ControllerIntro {
     /// 开始时看哪几个显示器；空的是只看主显示器。
     #[n(5)]
     pub view: Vec<crate::session::StreamView>,
+    /// 会话种类在握手时确定。应用会话在选定窗口之前不发画面，也不能切到桌面。
+    #[cbor(n(6), default, skip_if = "SessionMode::is_desktop")]
+    pub mode: SessionMode,
+}
+
+/// 会话模式：桌面（省略 / false）、终端（true）、应用窗口（整数 2）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMode {
+    #[default]
+    Desktop,
+    Terminal,
+    Application,
+}
+
+impl SessionMode {
+    fn is_desktop(&self) -> bool {
+        *self == Self::Desktop
+    }
+}
+
+impl<C> Encode<C> for SessionMode {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut minicbor::Encoder<W>,
+        _: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        match self {
+            Self::Desktop => e.bool(false)?,
+            Self::Terminal => e.bool(true)?,
+            Self::Application => e.u8(2)?,
+        };
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for SessionMode {
+    fn decode(d: &mut minicbor::Decoder<'b>, _: &mut C) -> Result<Self, minicbor::decode::Error> {
+        if d.datatype()? == minicbor::data::Type::Bool {
+            return Ok(if d.bool()? {
+                Self::Terminal
+            } else {
+                Self::Desktop
+            });
+        }
+        match d.u8()? {
+            2 => Ok(Self::Application),
+            _ => Err(minicbor::decode::Error::message("unknown session mode")),
+        }
+    }
 }
 
 /// 被控端的决定（加密，见 [`HandshakeReply::verdict`]）。
@@ -242,6 +291,8 @@ open_enum! {
         Incompatible = 0 => "incompatible",
         /// 这个控制端没配对过，被控端要求配对码
         PairingRequired = 1 => "pairingRequired",
+        /// 要的是应用会话，被控端不支持独立窗口采集
+        ApplicationUnavailable = 3 => "applicationUnavailable",
     }
 }
 

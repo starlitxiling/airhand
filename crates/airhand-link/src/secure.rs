@@ -18,7 +18,7 @@ use airhand_proto::framing::{self, PREFIX};
 use airhand_proto::handshake::{
     self, Confirm, ControllerIntro, HandshakeError, HandshakeFinish, HandshakeInit, HandshakeReply,
     HostVerdict, MAX_MSG, NONCE_LEN, PAKE_CONTROLLER, PAKE_HOST, Pattern, PublicKey, Refusal,
-    SEAL_OVERHEAD,
+    SEAL_OVERHEAD, SessionMode,
 };
 use airhand_proto::minicbor::{self, Encode};
 use airhand_proto::session::{QualitySettings, StreamView};
@@ -694,6 +694,9 @@ impl Initiator {
         match verdict.refused {
             None => {}
             Some(Refusal::PairingRequired) => return Err(Problem::PairingRequired.into()),
+            Some(Refusal::ApplicationUnavailable) => {
+                return Err(Problem::ApplicationUnavailable.into());
+            }
             Some(r) => bail!("the host refused the connection ({r:?})"),
         }
         // 确认（见 airhand_proto::handshake 的"确认"）：被控端解开它才算本机进来了，重放的握手消息走不到这一步
@@ -740,6 +743,10 @@ pub trait Gate: Send + Sync + 'static {
     }
     /// 这个控制端配对过
     fn is_known(&self, key: &PublicKey) -> bool;
+    /// 必须有独立窗口采集路径，不能退回显示器采集。
+    fn application(&self) -> bool {
+        false
+    }
 }
 
 /// 被控端为什么让这个控制端进来
@@ -914,6 +921,10 @@ where
         }
         info!(name = %intro.name, key = %hex(&secured.peer), "a controller paired with this host");
     }
+    let refused = refused.or_else(|| match intro.mode {
+        SessionMode::Application if !p.gate.application() => Some(Refusal::ApplicationUnavailable),
+        _ => None,
+    });
     let verdict = HostVerdict {
         version: SESSION_VERSION,
         refused,
@@ -962,6 +973,7 @@ pub fn controller_intro(
         settings: settings.sanitized(),
         audio,
         view,
+        mode: SessionMode::Desktop,
     }
 }
 

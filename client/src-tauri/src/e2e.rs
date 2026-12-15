@@ -441,6 +441,7 @@ async fn e2e_roundtrip() {
             }
             // 这个测试不插手柄，不会有震动
             HostMsg::Rumble { .. } => panic!("rumble without a gamepad"),
+            HostMsg::Applications { .. } => panic!("an app list in a desktop session"),
             HostMsg::Privacy { .. }
             | HostMsg::HostMute { .. }
             | HostMsg::McpReady { .. }
@@ -1085,6 +1086,7 @@ async fn e2e_live_040_cross_machine() {
                 },
                 audio: false,
                 view: Vec::new(),
+                application: false,
             },
             ui,
             Frontend::Browser,
@@ -1530,6 +1532,7 @@ async fn e2e_live_046_win_vdd_probe() {
                 },
                 audio: false,
                 view: Vec::new(),
+                application: false,
             },
             Arc::new(Collector(ev_tx)),
             Frontend::Browser,

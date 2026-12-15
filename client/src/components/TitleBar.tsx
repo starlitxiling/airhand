@@ -16,6 +16,7 @@ import type { RemoteSession } from "../lib/session";
 import { showGrid, store, useSession, useSessionTitle, useStore } from "../lib/store";
 import { ServerIndicator, SettingsButton } from "./AppMenu";
 import {
+  IconAppWindow,
   IconClose,
   IconGrid,
   IconMonitor,
@@ -183,13 +184,18 @@ function SessionTab({
   const t = useT();
   useSession(s);
   const name = useSessionTitle(s);
+  const app = s.application;
+  const tabName = app ? (s.appWindow?.title ?? t("connect.application")) : name;
+  const tip = app
+    ? `${s.appWindow ? `${tabName} · ` : ""}${name} · ${t("connect.application")} · ${fmtCode(s.code)}\n${sessionStateText(s)}`
+    : `${name} · ${fmtCode(s.code)}\n${sessionStateText(s)}`;
   return (
     <div
       role="tab"
       aria-selected={active}
       data-session={s.id}
       className={`tab ${active ? "active" : ""} ${s.state}`}
-      title={`${name} · ${fmtCode(s.code)}\n${sessionStateText(s)}`}
+      title={tip}
       onPointerDown={(e) => onPress(e, s.id)}
       {...middleClickCloses(s.id)}
     >
@@ -198,11 +204,13 @@ function SessionTab({
           <span className="spinner tiny" />
         ) : s.state === "closed" ? (
           <IconWarn size={14} className="tab-warn" />
+        ) : app ? (
+          <IconAppWindow size={15} className={`tab-app ${s.state}`} />
         ) : (
           <span className={`avatar tiny ${s.state}`}>{name.slice(0, 1).toUpperCase()}</span>
         )}
       </span>
-      <span className="tab-title">{name}</span>
+      <span className="tab-title">{tabName}</span>
       <CloseButton view={s.id} title={t("tabs.closeSession")} />
     </div>
   );

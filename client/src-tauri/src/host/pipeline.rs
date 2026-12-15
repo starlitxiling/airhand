@@ -59,8 +59,8 @@ struct Ctrl {
 pub struct Config {
     /// 第几路画面（写进画面包头和编码器信息）
     pub stream: u8,
-    /// 看哪个显示器
-    pub display: u8,
+    /// 看哪个显示器或单窗口采集源
+    pub display: capture::Source,
     /// 这一路的画质（短边上限已经和这一路按显示的大小要的取了较严的）
     pub settings: QualitySettings,
     /// 这一路画面的发送队列
@@ -74,6 +74,7 @@ pub struct Config {
 
 impl Pipeline {
     pub fn start(config: Config) -> Self {
+        debug_assert!(!config.settings.video_paused);
         let Config {
             stream,
             display,
@@ -104,6 +105,7 @@ impl Pipeline {
     }
 
     pub fn update_settings(&self, s: QualitySettings) {
+        debug_assert!(!s.video_paused);
         *self.ctrl.settings.lock().unwrap() = s;
         self.ctrl.settings_ver.fetch_add(1, Ordering::Release);
     }
@@ -128,6 +130,16 @@ impl Pipeline {
         self.ctrl.flow.wake();
         if let Some(thread) = self.thread.take() {
             let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        }
+    }
+
+    /// 暂停或不再看这一路：先等编码线程退出（释放采集订阅），再清在途帧，
+    /// 否则最后一帧可能在清空后才记账，触发确认超时。保留序号，恢复时新管线从关键帧开始。
+    pub async fn suspend(slot: &mut Option<Self>) {
+        if let Some(p) = slot.take() {
+            let flow = p.ctrl.flow.clone();
+            p.stop().await;
+            flow.stopped();
         }
     }
 }
@@ -172,10 +184,17 @@ fn send_msg_cancellable(out: &Outbox, stop: &AtomicBool, msg: &HostMsg) -> bool 
     }
 }
 
-fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out: Outbox) {
+fn run(
+    ctrl: Arc<Ctrl>,
+    stream: u8,
+    screen: capture::Source,
+    video: mpsc::Sender<Bytes>,
+    out: Outbox,
+) {
     capture::raise_priority();
-    let mut settings = *ctrl.settings.lock().unwrap();
+    // 先读版本，避免恢复时紧跟着的画质更新落在读设置和读版本之间而被漏掉。
     let mut ver = ctrl.settings_ver.load(Ordering::Acquire);
+    let mut settings = *ctrl.settings.lock().unwrap();
     // 控制端的游戏模式要光标画进画面：读带光标的那一路（见 capture 的"带光标的画面"）
     let mut draw = settings.draw_cursor;
     let want_cap_444 = |s: &QualitySettings| {
@@ -184,7 +203,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
             && super::encoder::supports_chroma_444()
     };
     let mut cap_444 = want_cap_444(&settings);
-    let mut sub = capture::subscribe(screen, settings.fps, settings.max_short, draw, cap_444);
+    let mut sub = screen.subscribe(settings.fps, settings.max_short, draw, cap_444);
     let mut enc: Option<Encoder> = None;
     // 硬件编码器连续失败时改用软件编码；GPU 零拷贝连续失败时硬件编码器改用内存里的画面
     let mut hw_failures = 0u32;
@@ -201,7 +220,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
     // 补画质：还要补几次、最早什么时候补
     let mut refine_left = 0u8;
     let mut refine_due = Instant::now();
-    info!(stream, screen, ?settings, "encoding pipeline started");
+    info!(stream, ?settings, "encoding pipeline started");
 
     // 控制通道的队列满了（网络跟不上）就等着，直到管线被停下
     let send = |msg: &HostMsg| send_msg_cancellable(&out, &ctrl.stop, msg);
@@ -231,7 +250,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
                 }
                 draw = settings.draw_cursor;
                 cap_444 = next_cap_444;
-                sub = capture::subscribe(screen, settings.fps, settings.max_short, draw, cap_444);
+                sub = screen.subscribe(settings.fps, settings.max_short, draw, cap_444);
                 (frame_seq, cursor_seq, shape_seq) = (0, 0, 0);
                 last_frame = None;
                 refine_left = 0;
@@ -479,7 +498,7 @@ fn run(ctrl: Arc<Ctrl>, stream: u8, screen: u8, video: mpsc::Sender<Bytes>, out:
         }
         last_frame = Some(frame);
     }
-    info!(stream, screen, "encoding pipeline stopped");
+    info!(stream, "encoding pipeline stopped");
 }
 
 #[cfg(test)]

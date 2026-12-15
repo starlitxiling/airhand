@@ -24,6 +24,8 @@ use tracing::warn;
 const PREFIX: &str = "popout-";
 /// 手机悬浮小窗（PiP）的 label 前缀：默认紧贴主控制台所在显示器右侧以紧凑竖屏尺寸打开
 const PHONE_PREFIX: &str = "popout-phone-";
+/// 远程单应用独立窗口的 label 前缀：优先按远端窗口原始像素比例打开
+const APP_PREFIX: &str = "popout-app-";
 /// 新窗口占它所在显示器可用区域的多少
 const SHARE: f64 = 0.8;
 
@@ -42,8 +44,12 @@ pub fn on_new_window(
         return NewWindowResponse::Deny;
     }
     let is_phone = label.starts_with(PHONE_PREFIX);
+    let is_app = label.starts_with(APP_PREFIX);
+    let app_size = features.size().filter(|_| is_app);
     let (min_w, min_h) = if is_phone {
         (260.0, 240.0)
+    } else if is_app {
+        (260.0, 160.0)
     } else {
         (480.0, 300.0)
     };
@@ -69,7 +75,7 @@ pub fn on_new_window(
             if is_phone {
                 place_phone(app, &window);
             } else {
-                place(app, &window);
+                place(app, &window, app_size);
             }
             let _ = window.show();
             let _ = window.set_focus();
@@ -120,7 +126,7 @@ pub fn close_all(app: &AppHandle) {
 
 /// 新窗口放在哪：本机有好几个显示器时放到控制台不在、也还没有弹出窗口的那个显示器上（都有了就是控制台不在的那个），
 /// 只有一个显示器时放在控制台所在的显示器上。占那个显示器可用区域的 [`SHARE`]，居中
-fn place(app: &AppHandle, window: &WebviewWindow) {
+fn place(app: &AppHandle, window: &WebviewWindow, size: Option<LogicalSize<f64>>) {
     let monitors = window.available_monitors().unwrap_or_default();
     let console = app
         .get_webview_window(crate::CONSOLE)
@@ -143,10 +149,24 @@ fn place(app: &AppHandle, window: &WebviewWindow) {
         return;
     };
     let area = target.work_area();
-    let w = (f64::from(area.size.width) * SHARE).round() as u32;
-    let h = (f64::from(area.size.height) * SHARE).round() as u32;
-    let x = area.position.x + ((area.size.width - w) / 2) as i32;
-    let y = area.position.y + ((area.size.height - h) / 2) as i32;
+    let (w, h) = match size {
+        Some(s) if s.width > 0.0 && s.height > 0.0 => {
+            let scale = target
+                .scale_factor()
+                .min(f64::from(area.size.width) * 0.9 / s.width)
+                .min(f64::from(area.size.height) * 0.85 / s.height);
+            (
+                (s.width * scale).round() as u32,
+                (s.height * scale).round() as u32,
+            )
+        }
+        _ => (
+            (f64::from(area.size.width) * SHARE).round() as u32,
+            (f64::from(area.size.height) * SHARE).round() as u32,
+        ),
+    };
+    let x = area.position.x + ((area.size.width.saturating_sub(w)) / 2) as i32;
+    let y = area.position.y + ((area.size.height.saturating_sub(h)) / 2) as i32;
     // 先挪过去再改大小：两个显示器的缩放不一样时，挪过去之后系统会按新的缩放改一次大小
     let _ = window.set_position(PhysicalPosition::new(x, y));
     let _ = window.set_size(PhysicalSize::new(w, h));

@@ -17,9 +17,9 @@ use crate::secure::Sealer;
 use crate::transport::write_lane;
 use airhand_proto::media::{self, VideoHeader};
 use airhand_proto::session::{
-    ByeReason, Codec, ControllerDatagram, ControllerMsg, DirectOffer, DisplayInfo, GamepadSupport,
-    HostMsg, HostMuteState, MAX_GAMEPADS, MicState, Notice, Platform, PrivacyState, REPORT_EVERY,
-    SystemAction, SystemStatusReply, VideoReport,
+    AppWindow, ApplicationState, ByeReason, Codec, ControllerDatagram, ControllerMsg, DirectOffer,
+    DisplayInfo, GamepadSupport, HostMsg, HostMuteState, MAX_GAMEPADS, MicState, Notice, Platform,
+    PrivacyState, REPORT_EVERY, SystemAction, SystemStatusReply, VideoReport,
 };
 use airhand_proto::tools::{FsHostMsg, TermHostMsg, VirtualDisplayState};
 use airhand_proto::{MAX_STREAMS, datagram};
@@ -285,6 +285,12 @@ pub enum SessionEvent {
         current: u8,
         shown: Vec<u8>,
     },
+    /// 应用会话：窗口列表或当前选中窗口状态
+    Applications {
+        state: ApplicationState,
+        windows: Vec<AppWindow>,
+        first_seq: u32,
+    },
     /// 每秒一次。`fps`：最快的那一路的帧率；`kbps`：所有的画面和声音；`width` / `height`：第 0 路画面的大小；
     /// `frames`：一共收到了几帧（所有的路）
     Stats {
@@ -517,6 +523,8 @@ pub(super) struct SessionIo {
             std::collections::HashMap<u32, tokio::sync::oneshot::Sender<SystemStatusReply>>,
         >,
     >,
+    /// 本次连接是否请求的是单窗口应用会话（绝不能接受旧被控端退回桌面会话）
+    pub application: bool,
 }
 
 /// 会话的直连任务（[`crate::direct::controller`]）：被控端发来的候选地址交给它
@@ -563,6 +571,7 @@ pub(super) async fn run(
         tunnels,
         fs_pending,
         status_pending,
+        application,
     } = io;
     let mut file_notices = files.notices();
     let notices_ui = ui.clone();
@@ -713,7 +722,20 @@ pub(super) async fn run(
             match msg {
                 HostMsg::Hello(h) => {
                     let max_streams = h.max_streams();
-                    let shown = shown_or_current(h.shown, h.current_display);
+                    let platform = h.platform.or_linux();
+                    if application
+                        && (platform != Platform::Windows
+                            || !h.displays.is_empty()
+                            || !h.shown.is_empty()
+                            || max_streams != 1)
+                    {
+                        return Err(Problem::ApplicationUnavailable.into());
+                    }
+                    let shown = if application {
+                        h.shown
+                    } else {
+                        shown_or_current(h.shown, h.current_display)
+                    };
                     // 对方版本新增的编码格式、系统操作这里用不了；新的平台当作一台普通的电脑
                     let _ = out.event(SessionEvent::Hello {
                         hostname: h.hostname,
@@ -724,7 +746,7 @@ pub(super) async fn run(
                         shown,
                         max_streams,
                         codecs: h.codecs.into_iter().filter(|c| c.is_known()).collect(),
-                        platform: h.platform.or_linux(),
+                        platform,
                         touch: h.touch,
                         actions: h.actions.into_iter().filter(|a| a.is_known()).collect(),
                         mac: h.mac,
@@ -736,11 +758,29 @@ pub(super) async fn run(
                     current,
                     shown,
                 } => {
+                    if application {
+                        return Err(Problem::ApplicationUnavailable.into());
+                    }
                     let shown = shown_or_current(shown, current);
                     let _ = out.event(SessionEvent::Displays {
                         displays,
                         current,
                         shown,
+                    });
+                }
+                HostMsg::Applications {
+                    state,
+                    windows,
+                    first_seq,
+                } => {
+                    let _ = out.event(SessionEvent::Applications {
+                        state: if state.is_known() {
+                            state
+                        } else {
+                            ApplicationState::Failed
+                        },
+                        windows,
+                        first_seq,
                     });
                 }
                 HostMsg::Notice(Some(n)) => {

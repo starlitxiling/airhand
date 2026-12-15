@@ -17,6 +17,7 @@ import { webBackend } from "./backend/web";
 import type { MediaView, ViewOutput } from "./console";
 import type { LocalFiles } from "./files";
 import type { Lang } from "./i18n";
+import type { VisibilityWindow } from "./visibility";
 
 export type { PlacementEdge, RelativePlacement };
 
@@ -37,6 +38,8 @@ export interface QualitySettings {
   drawCursor?: boolean;
   /** 请求 4:4:4 全色度（真彩）编码；仅 HEVC 硬件编解码双方均支持时生效，不支持自动回退 4:2:0 */
   chroma444?: boolean;
+  /** 仅本次视频订阅；旧被控端忽略，按同一条设置里的低帧率和低码率发送。 */
+  videoPaused?: boolean;
 }
 
 /**
@@ -57,6 +60,15 @@ export interface DisplayInfo {
   height: number;
   primary: boolean;
 }
+
+export interface AppWindow {
+  id: number;
+  title: string;
+  width: number;
+  height: number;
+}
+
+export type ApplicationState = "choose" | "closed" | "locked" | "active" | "inactive" | "minimized" | "failed";
 
 /**
  * 一路画面看哪个显示器（airhand_proto::session::StreamView，见那里的"多屏"）：`display` 是 DisplayInfo.index，
@@ -104,6 +116,8 @@ export type Problem =
   | { kind: "pairingUnavailable" }
   /** 与对方的会话版本不兼容：peer 比 ours 大要更新本机，否则对方更新 */
   | { kind: "peerIncompatible"; peer: number; ours: number }
+  /** 对方不支持远程应用单窗口采集 */
+  | { kind: "applicationUnavailable" }
   // 会话
   | { kind: "hostEnded" }
   | { kind: "hostUnresponsive" }
@@ -220,6 +234,8 @@ export interface ConnectOptions {
   audio: boolean;
   /** 开始时看哪几个显示器（第 i 项是第 i 路画面）；不带、空的是只看主显示器（第一次连时还不知道对方有哪些显示器） */
   view?: StreamView[];
+  /** 单窗口应用会话（仅 Windows 被控端支持） */
+  application?: boolean;
 }
 
 /**
@@ -511,6 +527,8 @@ export type SessionEvent =
   | { type: "termExited"; termId: number; exitCode: number | null }
   /** 被控端锁屏 / UAC / CapsLock 状态回报 */
   | ({ type: "systemStatus" } & SystemStatusReply)
+  /** 单窗口应用会话：窗口列表或当前窗口状态 */
+  | { type: "applications"; state: ApplicationState; windows: AppWindow[]; firstSeq: number }
   | { type: "closed"; reason: Problem; retry: boolean };
 
 export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
@@ -557,6 +575,8 @@ export type Command =
   | { cmd: "keyframe"; sid: number; stream?: number }
   /** 只看被控端的第 index 个显示器 */
   | { cmd: "display"; sid: number; index: number }
+  /** 应用会话：选择一个窗口，或返回窗口列表 */
+  | { cmd: "application"; sid: number; window: number | null }
   /** 看被控端的哪几个显示器：第 i 项是第 i 路画面（多屏同时显示） */
   | { cmd: "view"; sid: number; streams: StreamView[] }
   /** 开启 / 关闭被控端的声音 */
@@ -773,6 +793,8 @@ export interface Backend {
 
 /** 无边框窗口的操作。拖动和双击最大化由 Tauri 按 data-tauri-drag-region 处理 */
 export interface WindowFrame {
+  /** 不传 label 是控制台，传了是对应的弹出窗口。 */
+  visibilityWindow(label?: string): Promise<VisibilityWindow | null>;
   minimize(): Promise<void>;
   toggleMaximize(): Promise<void>;
   isMaximized(): Promise<boolean>;

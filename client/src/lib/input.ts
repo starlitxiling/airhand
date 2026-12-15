@@ -236,6 +236,7 @@ export class RemoteInput {
   onModeChange: (() => void) | null = null;
   /** 鼠标模式变了（工具栏、快捷键）：会话据此让对方画不画光标、记进我的设备 */
   onMouseMode: ((mode: MouseMode) => void) | null = null;
+  allowGame = true;
   /** 多屏快捷键（Ctrl+Alt+1~9 / 0 / `）：返回 true 时拦下不发给对方，单屏返回 false 照常透传 */
   onDisplayShortcut: ((action: DisplayShortcutAction) => boolean) | null = null;
   /**
@@ -704,7 +705,7 @@ export class RemoteInput {
         this.pendingPaste.set(code, { timer, outgoing });
         return;
       }
-      if (isLockShortcut(e)) {
+      if (this.allowGame && isLockShortcut(e)) {
         if (!e.repeat) this.toggleGame();
         this.swallowed.add(code);
         return;

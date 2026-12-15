@@ -13,6 +13,7 @@
 // macOS 桌面版只有窗口全屏（弹出窗口用的是系统全屏）。
 import { api } from "./api";
 import { OS } from "./platform";
+import { watchVisibility } from "./visibility";
 
 /** 等弹出窗口的空白页准备好最多这么久 */
 const READY_TIMEOUT_MS = 5000;
@@ -61,6 +62,7 @@ export class Popout {
   closed = false;
   fullscreen = false;
   alwaysOnTop = false;
+  hidden = false;
 
   /** 准备好了：可以往里面放 canvas 了 */
   onReady: (() => void) | null = null;
@@ -68,6 +70,8 @@ export class Popout {
   onClosed: (() => void) | null = null;
   /** 画面的显示区域变了（窗口大小、全屏、所在显示器的缩放） */
   onResize: (() => void) | null = null;
+  /** 最小化或还原，不等于关闭。 */
+  onVisibilityChange: (() => void) | null = null;
   /** 全屏变了（界面刷新） */
   onChange: (() => void) | null = null;
 
@@ -92,17 +96,30 @@ export class Popout {
    * 打开一个弹出窗口（要在用户操作里调用：浏览器只在点击这类操作里让开新窗口）。打不开（被拦住了）时为 null。
    * 返回时还没准备好，准备好了调用 onReady
    */
-  static open(title: string, opts?: { phone?: boolean; width?: number; height?: number }): Popout | null {
+  static open(
+    title: string,
+    opts?: { phone?: boolean; application?: boolean; width?: number; height?: number },
+  ): Popout | null {
     const isPhone = Boolean(opts?.phone);
-    const prefix = isPhone ? "popout-phone-" : "popout-";
+    const isApp = Boolean(opts?.application);
+    const prefix = isPhone ? "popout-phone-" : isApp ? "popout-app-" : "popout-";
     const label = `${prefix}${Date.now().toString(36)}-${(seq++).toString(36)}`;
     // 桌面版：位置大小由 Rust 定；网页版：按目标或主窗口比例打开
     const webW = opts?.width ?? Math.round(window.outerWidth * 0.8);
     const webH = opts?.height ?? Math.round(window.outerHeight * 0.8);
-    const features =
+    let features =
       api.kind === "desktop"
         ? "popup"
         : `popup,width=${webW},height=${webH}`;
+    // 远程应用优先按原始像素打开，过大时等比缩到工作区内（桌面版由 Rust 读 features.size()）
+    if (isApp && opts?.width && opts?.height && opts.width > 0 && opts.height > 0) {
+      const scale = Math.min(
+        1 / (window.devicePixelRatio || 1),
+        (screen.availWidth * 0.9) / opts.width,
+        (screen.availHeight * 0.85) / opts.height,
+      );
+      features = `popup,width=${Math.max(260, Math.round(opts.width * scale))},height=${Math.max(160, Math.round(opts.height * scale))}`;
+    }
     let win: Window | null = null;
     try {
       win = window.open(`about:blank#${label}`, label, features);
@@ -171,6 +188,15 @@ export class Popout {
     doc.body.appendChild(this.root);
 
     const signal = this.abort.signal;
+    const unVisibility = watchVisibility(
+      doc,
+      (hidden) => {
+        this.hidden = hidden;
+        this.onVisibilityChange?.();
+      },
+      api.frame?.visibilityWindow(this.label),
+    );
+    signal.addEventListener("abort", unVisibility, { once: true });
     // 显示区域变了：用这个窗口自己的 ResizeObserver（观察的是它的网页）
     const Observer = (win as unknown as typeof globalThis).ResizeObserver;
     const observer = new Observer(() => this.onResize?.());

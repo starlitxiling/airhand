@@ -643,6 +643,11 @@ pub struct Flow {
 }
 
 impl Flow {
+    /// Stop the old encoder before taking this boundary, then start the new one.
+    pub fn next_seq(&self) -> u32 {
+        self.state.lock().unwrap().sent.wrapping_add(1)
+    }
+
     /// Assign and record the next session-wide frame before exposing it to the receiver.
     pub fn sent(&self, bytes: usize) -> u32 {
         let mut state = self.state.lock().unwrap();

@@ -25,6 +25,7 @@ import { setLang, t, useLang } from "./lib/i18n";
 import { markPlatform } from "./lib/platform";
 import type { RemoteSession } from "./lib/session";
 import { store, useSession, useStore } from "./lib/store";
+import { watchVisibility } from "./lib/visibility";
 
 markPlatform();
 
@@ -66,6 +67,7 @@ function Console() {
   const immersive = useStore((s) => s.immersive);
 
   useEffect(() => {
+    const unVisibility = watchVisibility(document, store.setConsoleHidden, api.frame?.visibilityWindow());
     const unLang = api.onLangChanged(setLang);
     void api.appInfo().then((info) => {
       store.setApp(info);
@@ -107,6 +109,7 @@ function Console() {
     document.addEventListener("fullscreenchange", onFullscreenChange);
     const unWinFs = api.onWindowFullscreenExit(exitImmersive);
     return () => {
+      unVisibility();
       unStatus();
       unOnline();
       unLang();

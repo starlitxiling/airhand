@@ -15,8 +15,17 @@
 //! 这个模块只依赖系统框架（不依赖本 crate 的其它部分）。调用会经 XPC 问系统，`set` 可能要等一会儿，不要在主线程上调用。
 
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
+
+/// 启动、刷新和切换都在同一条后台串行队列里做，避免较慢的查询覆盖刚切换的结果。
+pub fn run_async(work: impl FnOnce() + Send + 'static) {
+    static QUEUE: LazyLock<DispatchRetained<DispatchQueue>> =
+        LazyLock::new(|| DispatchQueue::new("app.airhand.login-item", None));
+    QUEUE.exec_async(work);
+}
 
 /// 登录时自动启动的状态（菜单里显示的）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,20 +58,21 @@ pub fn state() -> Option<State> {
 ///
 /// `interactive`：用户点了菜单。要在系统设置里允许时直接打开那个页面（第一次运行时默认打开的那次不打开，免得吓人）
 pub fn set(on: bool, interactive: bool) -> Result<State, String> {
-    match state() {
-        None => return Err("Airhand isn't running from an app bundle".into()),
-        Some(State::NotInstalled) => return Ok(State::NotInstalled),
-        Some(_) => {}
-    }
-    let svc = unsafe { SMAppService::mainAppService() };
-    let step = step(on, unsafe { svc.status() });
-    let result = match step {
-        Step::Register => unsafe { svc.registerAndReturnError() },
-        Step::Unregister => unsafe { svc.unregisterAndReturnError() },
-        Step::OpenSettings | Step::Nothing => Ok(()),
+    let before = state().ok_or("Airhand isn't running from an app bundle")?;
+    // 查一次就能决定做什么；只有实际登记 / 注销之后才需要再问系统。
+    let after = match step(on, before) {
+        Step::Nothing | Step::OpenSettings => before,
+        Step::Register | Step::Unregister => {
+            let svc = unsafe { SMAppService::mainAppService() };
+            let result = if on {
+                unsafe { svc.registerAndReturnError() }
+            } else {
+                unsafe { svc.unregisterAndReturnError() }
+            };
+            result.map_err(|e| failed(if on { "register" } else { "unregister" }, &e))?;
+            state_of(unsafe { svc.status() })
+        }
     };
-    result.map_err(|e| failed(if on { "register" } else { "unregister" }, &e))?;
-    let after = state_of(unsafe { svc.status() });
     if interactive && on && after == State::NeedsApproval {
         open_settings();
     }
@@ -75,7 +85,7 @@ pub fn unregister() -> Result<(), String> {
         return Ok(());
     }
     let svc = unsafe { SMAppService::mainAppService() };
-    if step(false, unsafe { svc.status() }) == Step::Unregister {
+    if step(false, state_of(unsafe { svc.status() })) == Step::Unregister {
         unsafe { svc.unregisterAndReturnError() }.map_err(|e| failed("unregister", &e))?;
     }
     Ok(())
@@ -137,16 +147,13 @@ enum Step {
     Nothing,
 }
 
-fn step(on: bool, status: SMAppServiceStatus) -> Step {
-    match (on, status) {
-        (true, SMAppServiceStatus::Enabled) => Step::Nothing,
-        (true, SMAppServiceStatus::RequiresApproval) => Step::OpenSettings,
-        (true, _) => Step::Register,
+fn step(on: bool, state: State) -> Step {
+    match (on, state) {
+        (true, State::Off) => Step::Register,
+        (true, State::NeedsApproval) => Step::OpenSettings,
         // 等用户允许的也要注销，不然用户之后在系统设置里一允许又打开了
-        (false, SMAppServiceStatus::Enabled | SMAppServiceStatus::RequiresApproval) => {
-            Step::Unregister
-        }
-        (false, _) => Step::Nothing,
+        (false, State::On | State::NeedsApproval) => Step::Unregister,
+        _ => Step::Nothing,
     }
 }
 
@@ -207,9 +214,13 @@ mod tests {
             S::RequiresApproval,
             S::NotFound,
         ];
-        let on: Vec<_> = all.iter().map(|&s| step(true, s)).collect();
+        let states = all.map(state_of);
         assert_eq!(
-            on,
+            states,
+            [State::Off, State::On, State::NeedsApproval, State::Off]
+        );
+        assert_eq!(
+            states.map(|s| step(true, s)),
             [
                 Step::Register,
                 Step::Nothing,
@@ -217,9 +228,8 @@ mod tests {
                 Step::Register
             ]
         );
-        let off: Vec<_> = all.iter().map(|&s| step(false, s)).collect();
         assert_eq!(
-            off,
+            states.map(|s| step(false, s)),
             [
                 Step::Nothing,
                 Step::Unregister,
@@ -227,9 +237,7 @@ mod tests {
                 Step::Nothing
             ]
         );
-        assert_eq!(
-            all.map(state_of),
-            [State::Off, State::On, State::NeedsApproval, State::Off]
-        );
+        assert_eq!(step(true, State::NotInstalled), Step::Nothing);
+        assert_eq!(step(false, State::NotInstalled), Step::Nothing);
     }
 }

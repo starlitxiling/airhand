@@ -24,7 +24,18 @@ import { store, useSession, useStore, type Draft } from "../lib/store";
 
 /** 这些问题要用户输入配对码（对方的身份变了也是：重新配对才认新的身份） */
 const PAIRING_PROBLEMS = new Set(["pairingRequired", "pairingFailed", "pairingUnavailable", "hostKeyChanged"]);
-import { IconBolt, IconClose, IconDualScreen, IconKey, IconMonitor, IconNetwork, IconPencil, IconSearch, IconWarn } from "./Icons";
+import {
+  IconAppWindow,
+  IconBolt,
+  IconClose,
+  IconDualScreen,
+  IconKey,
+  IconMonitor,
+  IconNetwork,
+  IconPencil,
+  IconSearch,
+  IconWarn,
+} from "./Icons";
 import { IpadDisplayModal } from "./IpadDisplayModal";
 import { UnlockSecretModal } from "./UnlockSecretModal";
 
@@ -58,7 +69,8 @@ export function ConnectView() {
   }, [busy, error]);
 
   if (!draft) return null;
-  const { digits, preset, pairing } = draft;
+  const { digits, preset, mode, pairing } = draft;
+  const application = mode === "application";
   // 还不知道对方支持什么：先按本机能解码的选，连上后会按双方都支持的重新选（见 RemoteSession.fitCodec）
   const codec = bestCodec(decoders);
   const code = digits.join("");
@@ -93,11 +105,14 @@ export function ConnectView() {
 
   const connect = () => {
     if (!ready || busy || !online) return;
-    void openSession(code, presetSettings(preset, codec), { pairing: pairingReady ? pairing : null });
+    void openSession(code, presetSettings(preset, codec), { pairing: pairingReady ? pairing : null, application });
   };
 
   /** 我的设备：用上次的画质连（没记下画质的用默认预设） */
-  const openDevice = (d: SavedDevice) => void openSession(d.code, d.quality ?? presetSettings(preset, codec));
+  const openDevice = (d: SavedDevice) =>
+    void openSession(d.code, d.quality ?? presetSettings(preset, codec), { application });
+  const openDeviceApp = (d: SavedDevice) =>
+    void openSession(d.code, d.quality ?? presetSettings(preset, codec), { application: true });
 
   return (
     <div className="newtab">
@@ -105,10 +120,33 @@ export function ConnectView() {
         <section className="nt-card">
           <div className="nt-head">
             <div className="hero-icon">
-              <IconMonitor size={26} />
+              {application ? <IconAppWindow size={26} /> : <IconMonitor size={26} />}
             </div>
             <h1>{t("connect.title")}</h1>
-            <p className="muted">{t("connect.hint")}</p>
+            <p className="muted">{application ? t("connect.applicationTip") : t("connect.hint")}</p>
+          </div>
+
+          <div className="nt-field">
+            <div className="segmented nt-modes" role="group" aria-label={t("connect.mode")}>
+              <button
+                type="button"
+                className={!application ? "active" : ""}
+                disabled={busy}
+                onClick={() => store.patchDraft({ mode: "desktop", ...(!pairingProblem && { error: null }) })}
+              >
+                <IconMonitor size={15} />
+                <span>{t("connect.desktop")}</span>
+              </button>
+              <button
+                type="button"
+                className={application ? "active" : ""}
+                disabled={busy}
+                onClick={() => store.patchDraft({ mode: "application", ...(!pairingProblem && { error: null }) })}
+              >
+                <IconAppWindow size={15} />
+                <span>{t("connect.application")}</span>
+              </button>
+            </div>
           </div>
 
           <div className="nt-field">
@@ -238,8 +276,10 @@ export function ConnectView() {
           )}
 
           <button className="primary-btn" disabled={!ready || busy || !online} onClick={connect}>
-            {busy ? <span className="spinner" /> : <IconBolt size={18} />}
-            <span>{busy ? t("connect.busy") : !online ? t("connect.waitServer") : t("connect.go")}</span>
+            {busy ? <span className="spinner" /> : application ? <IconAppWindow size={18} /> : <IconBolt size={18} />}
+            <span>
+              {busy ? t("connect.busy") : !online ? t("connect.waitServer") : application ? t("apps.choose") : t("connect.go")}
+            </span>
           </button>
 
           {api.kind === "desktop" && (
@@ -257,7 +297,7 @@ export function ConnectView() {
           )}
         </section>
 
-        <MyDevices onOpen={openDevice} disabled={busy || !online} />
+        <MyDevices onOpen={openDevice} onOpenApp={openDeviceApp} application={application} disabled={busy || !online} />
       </div>
       {ipadOpen && <IpadDisplayModal onClose={() => setIpadOpen(false)} />}
     </div>
@@ -268,7 +308,17 @@ export function ConnectView() {
 const SEARCH_FROM = 7;
 
 /** 我的设备：连接过的电脑，最近连过的在前面。点一下就连；可以重命名、移除（能撤销） */
-function MyDevices({ onOpen, disabled }: { onOpen: (d: SavedDevice) => void; disabled: boolean }) {
+function MyDevices({
+  onOpen,
+  onOpenApp,
+  application,
+  disabled,
+}: {
+  onOpen: (d: SavedDevice) => void;
+  onOpenApp: (d: SavedDevice) => void;
+  application: boolean;
+  disabled: boolean;
+}) {
   const t = useT();
   const devices = useStore((s) => s.devices);
   const saved = useStore((s) => s.devicesSaved);
@@ -318,7 +368,7 @@ function MyDevices({ onOpen, disabled }: { onOpen: (d: SavedDevice) => void; dis
     // 第一次用：告诉用户连过的电脑会出现在这里
     return saved ? <p className="nt-empty muted small">{t("devices.empty")}</p> : null;
   }
-  const open = new Map(sessions.map((s) => [s.code, s]));
+  const open = new Map(sessions.filter((s) => !s.application).map((s) => [s.code, s]));
   const shown = devices.filter((d) => matchDevice(d, query));
 
   return (
@@ -371,11 +421,13 @@ function MyDevices({ onOpen, disabled }: { onOpen: (d: SavedDevice) => void; dis
           <DeviceItem
             key={d.code}
             d={d}
-            session={open.get(d.code)}
+            session={application ? undefined : open.get(d.code)}
             disabled={disabled}
+            application={application}
             editMode={editing?.code === d.code ? editing.mode : null}
             waking={waking === d.code}
             onOpen={() => onOpen(d)}
+            onOpenApp={() => onOpenApp(d)}
             onEdit={(mode) => setEditing(mode ? { code: d.code, mode } : null)}
             onWake={() => void wakeDevice(d)}
             onManageUnlock={() => void openUnlockModal(d)}
@@ -427,9 +479,11 @@ function DeviceItem({
   d,
   session,
   disabled,
+  application,
   editMode,
   waking,
   onOpen,
+  onOpenApp,
   onEdit,
   onWake,
   onManageUnlock,
@@ -440,9 +494,11 @@ function DeviceItem({
   /** 已经打开的标签（点一下就切过去） */
   session: RemoteSession | undefined;
   disabled: boolean;
+  application: boolean;
   editMode: "rename" | "mac" | null;
   waking: boolean;
   onOpen: () => void;
+  onOpenApp: () => void;
   onEdit: (mode: "rename" | "mac" | null) => void;
   onWake: () => void;
   onManageUnlock: () => void;
@@ -555,6 +611,19 @@ function DeviceItem({
       </span>
       {!editing && (
         <span className="device-actions">
+          {!application && /windows/i.test(d.os) && (
+            <button
+              className="icon-btn subtle"
+              title={t("apps.choose")}
+              disabled={disabled}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenApp();
+              }}
+            >
+              <IconAppWindow size={13} />
+            </button>
+          )}
           {(api.sendWol || api.wakeRelay) && d.mac && (
             <button
               className="icon-btn subtle"

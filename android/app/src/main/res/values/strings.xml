@@ -597,4 +597,5 @@
     <string name="unlock_err_uac">Remote UAC dialog active; password fill blocked</string>
     <string name="unlock_err_no_secret">No saved unlock password for this device</string>
     <string name="unlock_err_failed">Unlock failed; please retry</string>
+    <string name="problem_application_unavailable">The other device does not support remote applications.</string>
 </resources>

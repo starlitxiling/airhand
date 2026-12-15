@@ -267,6 +267,7 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
             Request::Keyframe(Some((stream, after)))
         }
         ControllerMsg::SelectDisplay { index } => Request::View(vec![StreamView::display(index)]),
+        ControllerMsg::Application { id } => Request::Application(id),
         ControllerMsg::View { mut streams } => {
             // 太长的不要（平台再按自己有几个显示器、能发几路去掉不要的，见 resolve_view）
             streams.truncate(MAX_STREAMS as usize);
@@ -368,6 +369,8 @@ pub struct Admitted {
     pub audio: bool,
     /// 开始时看哪几个显示器（没检查过，见 [`super::resolve_view`]；空的是只看主显示器）
     pub view: Vec<StreamView>,
+    /// 会话模式（桌面 / 远程应用窗口）
+    pub mode: airhand_proto::handshake::SessionMode,
 }
 
 impl HostStreams {
@@ -409,6 +412,7 @@ impl HostStreams {
                 .into_iter()
                 .take(MAX_STREAMS as usize)
                 .collect(),
+            mode: r.intro.mode,
         };
         info!(
             session_id,

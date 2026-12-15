@@ -592,4 +592,5 @@
     <string name="unlock_err_uac">对方正在显示 UAC 提权框，已拒绝自动填充密码</string>
     <string name="unlock_err_no_secret">尚未保存该设备的解锁密码</string>
     <string name="unlock_err_failed">自动解锁失败，请重试</string>
+    <string name="problem_application_unavailable">对方设备不支持远程应用。</string>
 </resources>

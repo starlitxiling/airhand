@@ -19,15 +19,16 @@ export interface OpenOptions {
   hostKey?: string | null;
   resume?: ResumeToken | null;
   name?: string | null;
+  application?: boolean;
 }
 
 /**
  * 连接控制码为 `code` 的电脑，在新建连接标签里显示进度和错误，连上后这个标签变成会话标签。
- * 已经有这台电脑的标签：切过去（断开了就重新连接）。
+ * 已经有这台电脑的桌面标签：切过去（断开了就重新连接）；远程应用允许同时开多个窗口。
  */
 export async function openSession(code: string, settings: QualitySettings, opts: OpenOptions = {}): Promise<void> {
   const st = store.get();
-  const dup = st.sessions.find((s) => s.code === code);
+  const dup = !opts.application ? st.sessions.find((s) => !s.application && s.code === code) : undefined;
   if (dup) {
     if (st.view === "new") store.closeDraft();
     store.setView(dup.id);
@@ -39,7 +40,12 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   }
   if (!st.draft) store.newTab();
   if (store.get().draft?.busy) return;
-  store.patchDraft({ digits: code.split(""), busy: true, error: null });
+  store.patchDraft({
+    digits: code.split(""),
+    mode: opts.application ? "application" : "desktop",
+    busy: true,
+    error: null,
+  });
   // 我的设备里有：带着上次的重连凭证连（对方不在线时等它上线，而不是报错），连上之前就显示它的名字；
   // 只认记着的对方公钥（带着配对码时认配对码，连上之后记下对方现在的公钥）
   const saved: SavedDevice | undefined =
@@ -59,7 +65,7 @@ export async function openSession(code: string, settings: QualitySettings, opts:
           Date.now(),
         )[0]
       : undefined);
-  const s = new RemoteSession(code, settings, saved, opts.pairing);
+  const s = new RemoteSession(code, settings, saved, opts.pairing, "desktop", Boolean(opts.application));
   pending = s;
   try {
     await s.open();
@@ -108,7 +114,7 @@ export function reopenLast() {
   const r = store.get().recent[0];
   if (!r) return;
   store.newTab();
-  void openSession(r.code, r.settings);
+  void openSession(r.code, r.settings, { application: r.application });
 }
 
 // ── 我的设备 ──
@@ -162,7 +168,7 @@ export function rememberSession(s: RemoteSession) {
     resume: s.resumeToken,
     quality: s.settings,
     hostKey: s.hostKey,
-    mouse: s.mouseMode,
+    mouse: s.application ? undefined : s.mouseMode,
     ...(s.swapCtrlCommandPreference !== undefined ? { swapCtrlCommand: s.swapCtrlCommandPreference } : {}),
     ...(s.invertScrollPreference !== undefined ? { invertScroll: s.invertScrollPreference } : {}),
     ...(s.autoPrivacyPreference !== undefined ? { autoPrivacy: s.autoPrivacyPreference } : {}),

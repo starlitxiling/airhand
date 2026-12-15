@@ -331,6 +331,42 @@ pub enum HostMsg {
         #[n(2)]
         small: u8,
     },
+    /// 应用会话：选择时是可选窗口列表，选中后只报告该窗口。first_seq 是该窗口的首帧序号，
+    /// 控制和视频通道独立到达，换窗口时不能把上一窗口的在途帧显示在新窗口里。
+    #[n(28)]
+    Applications {
+        #[n(0)]
+        state: ApplicationState,
+        #[n(1)]
+        windows: Vec<AppWindow>,
+        #[n(2)]
+        first_seq: u32,
+    },
+}
+
+/// id 仅限本次会话和本次列举，不是系统窗口句柄。
+#[derive(Encode, Decode, Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AppWindow {
+    #[n(0)]
+    pub id: u32,
+    #[n(1)]
+    pub title: String,
+    #[n(2)]
+    pub width: u32,
+    #[n(3)]
+    pub height: u32,
+}
+
+open_enum! {
+    pub enum ApplicationState {
+        Choose = 0 => "choose",
+        Closed = 1 => "closed",
+        Locked = 2 => "locked",
+        Active = 3 => "active",
+        Inactive = 4 => "inactive",
+        Minimized = 5 => "minimized",
+        Failed = 6 => "failed",
+    }
 }
 
 open_enum! {
@@ -487,7 +523,8 @@ impl HostMsg {
             | HostMsg::FocusWindowResult { .. }
             | HostMsg::VirtualDisplay(_)
             | HostMsg::Gamepad { .. }
-            | HostMsg::Rumble { .. } => SessionLane::Control,
+            | HostMsg::Rumble { .. }
+            | HostMsg::Applications { .. } => SessionLane::Control,
         }
     }
 }
@@ -957,6 +994,12 @@ pub enum ControllerMsg {
         #[n(0)]
         enabled: bool,
     },
+    /// 只适用于应用会话。None 停止采集并重新列举；再次选择当前窗口将其还原、激活。
+    #[n(31)]
+    Application {
+        #[n(0)]
+        id: Option<u32>,
+    },
 }
 
 impl ControllerMsg {
@@ -991,7 +1034,8 @@ impl ControllerMsg {
             | Self::SetMcpSession { .. }
             | Self::SetViewOnly { .. }
             | Self::VirtualDisplay(_)
-            | Self::HostInternalDisplay { .. } => SessionLane::Control,
+            | Self::HostInternalDisplay { .. }
+            | Self::Application { .. } => SessionLane::Control,
         }
     }
 }
@@ -1268,9 +1312,15 @@ pub struct QualitySettings {
     #[cbor(n(6), default, skip_if = "is_false")]
     #[serde(default, skip_serializing_if = "is_false")]
     pub chroma_444: bool,
+    /// 只暂停本会话的视频，保留选屏和其它通道；恢复时从关键帧开始。旧被控端忽略尾项，
+    /// 所以暂停时仍带上后台的帧率和码率。和光标一样是临时状态，不存入设备画质。
+    #[cbor(n(7), default, skip_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub video_paused: bool,
 }
 
-fn is_false(v: &bool) -> bool {
+/// 默认是 false 的开关在数组末尾时省略
+pub(crate) fn is_false(v: &bool) -> bool {
     !*v
 }
 
@@ -1284,6 +1334,7 @@ impl Default for QualitySettings {
             codec: Codec::H264,
             draw_cursor: false,
             chroma_444: false,
+            video_paused: false,
         }
     }
 }
@@ -1679,6 +1730,7 @@ mod tests {
         let q: QualitySettings = minicbor::decode(&wire(2)).unwrap();
         assert_eq!(q.codec, Codec::AV1);
         assert!(!q.draw_cursor);
+        assert!(!q.video_paused);
 
         let report = VideoReport {
             frames: 60,
@@ -1868,10 +1920,11 @@ mod tests {
             codec: Codec::AV1,
             draw_cursor: true,
             chroma_444: false,
+            video_paused: true,
         };
         assert_eq!(
             serde_json::to_value(q).unwrap(),
-            json!({ "fps": 60, "bitrateKbps": 8000, "maxShort": 1080, "adaptive": true, "codec": "av1", "drawCursor": true })
+            json!({ "fps": 60, "bitrateKbps": 8000, "maxShort": 1080, "adaptive": true, "codec": "av1", "drawCursor": true, "videoPaused": true })
         );
         // 省略光标设置时使用默认值
         let old: QualitySettings = serde_json::from_value(
@@ -1879,6 +1932,7 @@ mod tests {
         )
         .unwrap();
         assert!(!old.draw_cursor);
+        assert!(!old.video_paused);
         let events = vec![
             InputEvent::MouseMove {
                 x: 0.5,

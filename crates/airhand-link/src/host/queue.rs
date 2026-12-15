@@ -94,7 +94,8 @@ impl Place {
             | HostMsg::VirtualDisplay(_)
             | HostMsg::Term(_)
             | HostMsg::Tunnel(_)
-            | HostMsg::Fs(_) => queued(None),
+            | HostMsg::Fs(_)
+            | HostMsg::Applications { .. } => queued(None),
         }
     }
 

@@ -16,6 +16,8 @@ export type View = "new" | "grid" | string;
 export interface Draft {
   digits: string[];
   preset: PresetId;
+  /** 连接方式：远程桌面 或 Windows 单窗口远程应用 */
+  mode: "desktop" | "application";
   /** 配对码（对方要求配对时才显示这一栏，见 ConnectView） */
   pairing: string;
   busy: boolean;
@@ -28,6 +30,7 @@ export interface Recent {
   code: string;
   name: string;
   settings: QualitySettings;
+  application?: boolean;
 }
 
 /** 等用户确认的操作：关闭控制台 / 切换为被控端都会断开所有会话 */
@@ -37,6 +40,8 @@ interface State {
   /** 顺序就是标签的顺序 */
   sessions: RemoteSession[];
   view: View;
+  /** 控制台最小化或网页隐藏，只影响视频，不改变选中的标签。 */
+  consoleHidden: boolean;
   /** 新建连接标签（总在会话标签后面）；没有会话时一定有 */
   draft: Draft | null;
   recent: Recent[];
@@ -111,6 +116,7 @@ function saveLocal(key: string, value: string) {
 export const emptyDraft = (): Draft => ({
   digits: Array(6).fill(""),
   preset: DEFAULT_PRESET,
+  mode: "desktop",
   pairing: "",
   busy: false,
   error: null,
@@ -119,6 +125,7 @@ export const emptyDraft = (): Draft => ({
 let state: State = {
   sessions: [],
   view: "new",
+  consoleHidden: false,
   draft: emptyDraft(),
   recent: [],
   devices: [],
@@ -143,10 +150,10 @@ function set(patch: Partial<State>) {
   for (const l of listeners) l();
 }
 
-/** 只有正在显示的会话保持全帧率；只有当前查看的会话（不含多屏总览）播放声音 */
+/** 视频还要看窗口是否隐藏；声音、麦克风和手柄归属只跟随标签。 */
 function syncVisibility() {
   for (const s of state.sessions) {
-    s.setVisible(state.view === "grid" || state.view === s.id);
+    s.setVisible(state.view === "grid" || state.view === s.id, state.consoleHidden);
     s.setForeground(state.view === s.id);
   }
 }
@@ -187,6 +194,9 @@ export const store = {
   setApp: (app: AppInfo) => set({ app }),
   setDecoders: (decoders: Codec[]) => set({ decoders }),
   setChroma444Decoder: (chroma444Decoder: boolean) => set({ chroma444Decoder }),
+  setConsoleHidden: (consoleHidden: boolean) => {
+    if (consoleHidden !== state.consoleHidden) set({ consoleHidden });
+  },
   setView: (view: View) => {
     if (view === "new" && !state.draft) return store.newTab();
     set({ view, immersive: view === "new" || view === "grid" ? false : state.immersive });
@@ -233,7 +243,7 @@ export const store = {
       sessions: [...state.sessions, s],
       view: s.id,
       draft: null,
-      recent: state.recent.filter((r) => r.code !== s.code),
+      recent: state.recent.filter((r) => r.code !== s.code || Boolean(r.application) !== Boolean(s.application)),
     }),
   /** 关闭会话标签（断开连接）。和浏览器一样，关掉当前标签后显示右边的，没有就显示左边的 */
   remove: (id: string) => {
@@ -243,8 +253,8 @@ export const store = {
     s.dispose();
     const sessions = state.sessions.filter((x) => x.id !== id);
     const recent = [
-      { code: s.code, name: s.hostName, settings: s.settings },
-      ...state.recent.filter((r) => r.code !== s.code),
+      { code: s.code, name: s.hostName, settings: s.settings, application: Boolean(s.application) },
+      ...state.recent.filter((r) => r.code !== s.code || Boolean(r.application) !== Boolean(s.application)),
     ].slice(0, MAX_RECENT);
     let { view, draft } = state;
     if (sessions.length === 0) {

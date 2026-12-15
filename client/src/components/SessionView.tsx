@@ -8,7 +8,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { closeTab, fmtCode, toggleFullscreen, wakeDeviceWithRelay } from "../lib/actions";
+import { closeTab, fmtCode, openSession, toggleFullscreen, wakeDeviceWithRelay } from "../lib/actions";
 import { api, MOUSE_MODES, type MouseMode, type Platform, type PowerAction } from "../lib/api";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { fmtBytes, fmtSpeed, LocalFiles } from "../lib/files";
@@ -20,6 +20,8 @@ import { SCROLL_STYLES } from "../lib/scroll-style";
 import { SCALE_MODES, ZOOM_LEVELS, type RemoteSession } from "../lib/session";
 import { store, useSession, useSessionTitle, useStore } from "../lib/store";
 import {
+  IconAppWindow,
+  IconArrowLeft,
   IconBolt,
   IconChevron,
   IconClipboard,
@@ -53,6 +55,7 @@ import {
   IconVolumeOff,
   IconWarn,
 } from "./Icons";
+import { ApplicationPicker, ApplicationStatus, DetachedApplication } from "./ApplicationPanel";
 import { FileManagerModal } from "./FileManagerModal";
 import { MoreToolsMenu, type ToolDialogKind } from "./MoreToolsMenu";
 import { PhoneControlDeck } from "./PhoneControlDeck";
@@ -356,6 +359,10 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const st = s.stats;
   const live = s.state === "live";
   const stageReady = live && s.videoReady;
+  const detachedApp = s.application && s.isPopped(0);
+  useEffect(() => {
+    if (s.appPopupBlocked) setToast(t("apps.blocked"));
+  }, [s.appPopupBlocked]);
   const MouseIcon = MOUSE_ICONS[s.mouseMode];
   // 同时看着好几个显示器（多屏）
   const showingAll = s.allDisplays && s.shown.length > 1;
@@ -626,7 +633,9 @@ export function SessionView({ s }: { s: RemoteSession }) {
           ) : (
             <div className="addr-title">
               <span className={`dot ${s.state}`} />
-              <span className="host">{title}</span>
+              <span className="host">
+                {s.application ? `${s.appWindow?.title ?? t("connect.application")} · ${title}` : title}
+              </span>
             </div>
           )}
           <span
@@ -637,7 +646,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
           </span>
 
           <div className="addr-stats">
-            {live ? (
+            {live && s.application && !s.appWindow ? null : live ? (
               <>
                 <span>{Math.round(st.fps)} fps</span>
                 <span>{fmtKbps(st.kbps)}</span>
@@ -673,7 +682,42 @@ export function SessionView({ s }: { s: RemoteSession }) {
         </div>
 
         <div className="tb-right">
-          {s.displays.length > 1 && (
+          {live && !s.application && s.hostPlatform === "windows" && (
+            <button
+              className="tb-btn icon"
+              title={t("apps.alongside")}
+              aria-label={t("apps.alongside")}
+              onClick={() => void openSession(s.code, s.settings, { application: true })}
+            >
+              <IconAppWindow size={17} />
+            </button>
+          )}
+          {live && s.appWindow && (
+            <>
+              <button
+                className="tb-btn"
+                title={t("apps.switch")}
+                aria-label={t("apps.switch")}
+                onClick={() => s.listApplications()}
+              >
+                <IconArrowLeft size={16} />
+                <span>{t("apps.switch")}</span>
+              </button>
+              {!detachedApp && (
+                <button
+                  className="tb-btn icon"
+                  title={t("session.popOut")}
+                  aria-label={t("session.popOut")}
+                  onClick={() => {
+                    if (!s.popOut(0)) setToast(t("apps.blocked"));
+                  }}
+                >
+                  <IconPopOut size={17} />
+                </button>
+              )}
+            </>
+          )}
+          {!s.application && s.displays.length > 1 && (
             <div className="menu-anchor">
               <div className="display-pills" role="group" aria-label={t("session.switchDisplay")}>
                 <span className="dp-icon" aria-hidden>
@@ -872,7 +916,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
             {menu === "quality" && <QualityPanel s={s} onClose={closeMenu} />}
           </div>
 
-          {s.hostPlatform !== "android" && (
+          {!s.application && s.hostPlatform !== "android" && (
             <div className="menu-anchor">
               <button className={`tb-btn icon ${menu === "keys" ? "on" : ""}`} title={t("session.shortcuts")} onClick={() => toggleMenu("keys")}>
                 <IconKeyboard size={17} />
@@ -930,109 +974,113 @@ export function SessionView({ s }: { s: RemoteSession }) {
             </button>
           )}
 
-          <div className="menu-anchor">
-            <button
-              className={`tb-btn icon ${menu === "clipboard" ? "on" : ""}`}
-              title={t("session.clipboard")}
-              onClick={() => toggleMenu("clipboard")}
-            >
-              <IconClipboard size={17} />
-              {s.clipboardSync && <span className="tb-dot" />}
-            </button>
-            {menu === "clipboard" && (
-              <Dropdown onClose={closeMenu}>
-                <label className="dd-item toggle">
-                  <span>
-                    {t("session.clipSync")}
-                    <span className="muted small block">
-                      {t(api.kind === "web" ? "session.clipSyncHintWeb" : "session.clipSyncHint")}
-                    </span>
-                    <span className="muted small block">
-                      {t(api.kind === "web" ? "session.clipFilesHintWeb" : "session.clipFilesHint")}
-                    </span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    className="switch"
-                    checked={s.clipboardSync}
-                    onChange={(e) => s.setClipboardSync(e.target.checked)}
-                  />
-                </label>
-                <button
-                  className="dd-item"
-                  onClick={() => {
-                    closeMenu();
-                    void typeClipboard();
-                  }}
-                >
-                  <span>
-                    {t("session.clipType")}
-                    <span className="muted small block">{t("session.clipTypeHint")}</span>
-                  </span>
-                </button>
-              </Dropdown>
-            )}
-          </div>
-          <div className="menu-anchor">
-            <button
-              className={`tb-btn icon ${menu === "audio" ? "on" : ""}`}
-              title={s.audioEnabled ? t("session.sound") : t("session.soundMuted")}
-              onClick={() => toggleMenu("audio")}
-            >
-              {s.audioEnabled ? <IconVolume size={17} /> : <IconVolumeOff size={17} />}
-              {s.audioEnabled && s.audioError !== null ? (
-                <span className="tb-dot warn" />
-              ) : s.hostMuteState === "failed" || s.hostMuteState === "needsVirtualAudio" ? (
-                <span className="tb-dot warn" />
-              ) : (
-                ((s.audioEnabled && s.avSync) || s.hostMuteState === "on") && <span className="tb-dot" />
-              )}
-            </button>
-            {menu === "audio" && (
-              <Dropdown onClose={closeMenu} className="audio-menu">
-                <label className="dd-item toggle">
-                  <span>
-                    {t("session.playSound")}
-                    <span className="muted small block">{audioHint(s)}</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    className="switch"
-                    checked={s.audioEnabled}
-                    onChange={(e) => s.setAudioEnabled(e.target.checked)}
-                  />
-                </label>
-                {s.hostMuteState !== null && s.hostMuteState !== "unsupported" && (
+          {!s.application && (
+            <div className="menu-anchor">
+              <button
+                className={`tb-btn icon ${menu === "clipboard" ? "on" : ""}`}
+                title={t("session.clipboard")}
+                onClick={() => toggleMenu("clipboard")}
+              >
+                <IconClipboard size={17} />
+                {s.clipboardSync && <span className="tb-dot" />}
+              </button>
+              {menu === "clipboard" && (
+                <Dropdown onClose={closeMenu}>
                   <label className="dd-item toggle">
                     <span>
-                      {t("audio.muteHost")}
-                      <span className="muted small block">{hostMuteHint(s)}</span>
+                      {t("session.clipSync")}
+                      <span className="muted small block">
+                        {t(api.kind === "web" ? "session.clipSyncHintWeb" : "session.clipSyncHint")}
+                      </span>
+                      <span className="muted small block">
+                        {t(api.kind === "web" ? "session.clipFilesHintWeb" : "session.clipFilesHint")}
+                      </span>
                     </span>
                     <input
                       type="checkbox"
                       className="switch"
-                      checked={s.hostMuteState === "on"}
-                      onChange={(e) => s.setHostMute(e.target.checked)}
+                      checked={s.clipboardSync}
+                      onChange={(e) => s.setClipboardSync(e.target.checked)}
                     />
                   </label>
+                  <button
+                    className="dd-item"
+                    onClick={() => {
+                      closeMenu();
+                      void typeClipboard();
+                    }}
+                  >
+                    <span>
+                      {t("session.clipType")}
+                      <span className="muted small block">{t("session.clipTypeHint")}</span>
+                    </span>
+                  </button>
+                </Dropdown>
+              )}
+            </div>
+          )}
+          {!s.application && (
+            <div className="menu-anchor">
+              <button
+                className={`tb-btn icon ${menu === "audio" ? "on" : ""}`}
+                title={s.audioEnabled ? t("session.sound") : t("session.soundMuted")}
+                onClick={() => toggleMenu("audio")}
+              >
+                {s.audioEnabled ? <IconVolume size={17} /> : <IconVolumeOff size={17} />}
+                {s.audioEnabled && s.audioError !== null ? (
+                  <span className="tb-dot warn" />
+                ) : s.hostMuteState === "failed" || s.hostMuteState === "needsVirtualAudio" ? (
+                  <span className="tb-dot warn" />
+                ) : (
+                  ((s.audioEnabled && s.avSync) || s.hostMuteState === "on") && <span className="tb-dot" />
                 )}
-                <label className={`dd-item toggle ${s.audioEnabled ? "" : "disabled"}`}>
-                  <span>
-                    {t("session.avSync")}
-                    <span className="muted small block">{t("session.avSyncHint")}</span>
-                    <span className="muted small block">{syncHint(s)}</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    className="switch"
-                    checked={s.avSync}
-                    disabled={!s.audioEnabled}
-                    onChange={(e) => s.setAvSync(e.target.checked)}
-                  />
-                </label>
-              </Dropdown>
-            )}
-          </div>
+              </button>
+              {menu === "audio" && (
+                <Dropdown onClose={closeMenu} className="audio-menu">
+                  <label className="dd-item toggle">
+                    <span>
+                      {t("session.playSound")}
+                      <span className="muted small block">{audioHint(s)}</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      checked={s.audioEnabled}
+                      onChange={(e) => s.setAudioEnabled(e.target.checked)}
+                    />
+                  </label>
+                  {s.hostMuteState !== null && s.hostMuteState !== "unsupported" && (
+                    <label className="dd-item toggle">
+                      <span>
+                        {t("audio.muteHost")}
+                        <span className="muted small block">{hostMuteHint(s)}</span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        className="switch"
+                        checked={s.hostMuteState === "on"}
+                        onChange={(e) => s.setHostMute(e.target.checked)}
+                      />
+                    </label>
+                  )}
+                  <label className={`dd-item toggle ${s.audioEnabled ? "" : "disabled"}`}>
+                    <span>
+                      {t("session.avSync")}
+                      <span className="muted small block">{t("session.avSyncHint")}</span>
+                      <span className="muted small block">{syncHint(s)}</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      className="switch"
+                      checked={s.avSync}
+                      disabled={!s.audioEnabled}
+                      onChange={(e) => s.setAvSync(e.target.checked)}
+                    />
+                  </label>
+                </Dropdown>
+              )}
+            </div>
+          )}
           {s.micState !== null && s.micState !== "unsupported" && (
             // 支持麦克风转发时才显示，Windows 缺驱动时也能打开开关触发安装
             <div className="menu-anchor">
@@ -1152,8 +1200,8 @@ export function SessionView({ s }: { s: RemoteSession }) {
               )}
             </div>
           )}
-          {s.hostPlatform !== "android" && (
-            // 锁屏与远程电源（锁屏 / 解锁 / 睡眠 / 重启 / 关机 / 断开自动锁屏 / 加密自动解锁）；手机端不显示
+          {!s.application && s.hostPlatform !== "android" && (
+            // 锁屏与远程电源（锁屏 / 解锁 / 睡眠 / 重启 / 关机 / 断开自动锁屏 / 加密自动解锁）；手机端与应用模式不显示
             <div className="menu-anchor">
               {(() => {
                 const canUnlock =
@@ -1196,7 +1244,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
               )}
             </div>
           )}
-          {s.hostPlatform !== "android" && (
+          {!s.application && s.hostPlatform !== "android" && (
             // 鼠标：自动 / 桌面 / 游戏（见 input.ts），还有画面里有光标时显不显示本机光标。手机是点触屏的，没有这些
             <div className="menu-anchor">
               <button
@@ -1219,39 +1267,43 @@ export function SessionView({ s }: { s: RemoteSession }) {
               <IconKeyboard size={17} />
             </button>
           )}
-          <div className="menu-anchor">
-            <button
-              className={`tb-btn icon ${menu === "tools" || s.viewOnly || s.isBorrowingSecondary || Boolean(s.kvmMode) ? "on" : ""}`}
-              title={t("tools.more")}
-              onClick={() => toggleMenu("tools")}
-            >
-              <IconToolbox size={17} />
-              {(s.viewOnly || s.isBorrowingSecondary || Boolean(s.kvmMode) || s.virtualDisplay?.state === "active") && (
-                <span className="tb-dot" />
+          {!s.application && (
+            <div className="menu-anchor">
+              <button
+                className={`tb-btn icon ${menu === "tools" || s.viewOnly || s.isBorrowingSecondary || Boolean(s.kvmMode) ? "on" : ""}`}
+                title={t("tools.more")}
+                onClick={() => toggleMenu("tools")}
+              >
+                <IconToolbox size={17} />
+                {(s.viewOnly || s.isBorrowingSecondary || Boolean(s.kvmMode) || s.virtualDisplay?.state === "active") && (
+                  <span className="tb-dot" />
+                )}
+              </button>
+              {menu === "tools" && (
+                <MoreToolsMenu
+                  s={s}
+                  live={live}
+                  onOpenTool={(kind) => {
+                    setMenu(null);
+                    setToolDialog(kind);
+                  }}
+                  onClose={closeMenu}
+                />
               )}
-            </button>
-            {menu === "tools" && (
-              <MoreToolsMenu
-                s={s}
-                live={live}
-                onOpenTool={(kind) => {
-                  setMenu(null);
-                  setToolDialog(kind);
-                }}
-                onClose={closeMenu}
-              />
-            )}
-          </div>
-          <div className="menu-anchor">
-            <button
-              className={`tb-btn icon ${menu === "scale" || s.scaleMode === "native" ? "on" : ""}`}
-              title={t("scale.title")}
-              onClick={() => toggleMenu("scale")}
-            >
-              <IconFit size={17} />
-            </button>
-            {menu === "scale" && <ScaleMenu s={s} onClose={closeMenu} />}
-          </div>
+            </div>
+          )}
+          {(!s.application || (s.appWindow && !detachedApp)) && (
+            <div className="menu-anchor">
+              <button
+                className={`tb-btn icon ${menu === "scale" || s.scaleMode === "native" ? "on" : ""}`}
+                title={t("scale.title")}
+                onClick={() => toggleMenu("scale")}
+              >
+                <IconFit size={17} />
+              </button>
+              {menu === "scale" && <ScaleMenu s={s} onClose={closeMenu} />}
+            </div>
+          )}
           <button
             className={`tb-btn icon ${immersive ? "on" : ""}`}
             title={immersive ? t("session.exitFullscreen") : t("session.fullscreen")}
@@ -1271,7 +1323,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
         className={`stage ${dropping ? "dropping" : ""} ${panHeight ? "pan-height" : ""}`}
         // 拖到画面上的文件（文件夹也行）：放进对方的剪贴板，在对方那里粘贴（见 files.ts）。桌面版的窗口里拖放由 Tauri 接管
         onDragOver={(e) => {
-          if (api.kind !== "web" || !live || !e.dataTransfer.types.includes("Files")) return;
+          if (s.application || api.kind !== "web" || !live || !e.dataTransfer.types.includes("Files")) return;
           e.preventDefault();
           e.dataTransfer.dropEffect = "copy";
           if (!dropping) setDropping(true);
@@ -1368,6 +1420,31 @@ export function SessionView({ s }: { s: RemoteSession }) {
               )}
             </div>
           );
+          if (s.application) {
+            return (
+              <>
+                {live &&
+                  (!s.appWindow ? (
+                    <ApplicationPicker s={s} />
+                  ) : detachedApp ? (
+                    <DetachedApplication s={s} />
+                  ) : (
+                    <>
+                      <CanvasHost
+                        s={s}
+                        interactive={s.appInteractive}
+                        hostRef={canvasHostRef}
+                        overlays={tileOverlays}
+                        onScreensPointerMove={onScreensPointerMove}
+                        onScreensPointerLeave={onScreensPointerLeave}
+                      />
+                      <ApplicationStatus s={s} />
+                    </>
+                  ))}
+                {!live && stageOverlayNode}
+              </>
+            );
+          }
           const scopeOverlayToPhone = s.hostPlatform === "android" && !s.isPhonePopped && live;
           return (
             <>

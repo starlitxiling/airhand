@@ -81,6 +81,7 @@ fn settings() -> QualitySettings {
         // 不带时不把光标画进画面（Android 不带）
         draw_cursor: false,
         chroma_444: false,
+        video_paused: false,
     }
 }
 
@@ -108,6 +109,13 @@ fn commands() -> Vec<(Value, Command)> {
         (
             json!({ "cmd": "display", "sid": 3, "index": 1 }),
             Command::Display { sid: 3, index: 1 },
+        ),
+        (
+            json!({ "cmd": "application", "sid": 3, "window": 7 }),
+            Command::Application {
+                sid: 3,
+                window: Some(7),
+            },
         ),
         // 多屏同时显示：第 i 项是第 i 路画面（Android 只看一个显示器，不用它）
         (
@@ -212,6 +220,7 @@ fn connect_options() -> (Value, ConnectOptions) {
             settings: settings(),
             audio: true,
             view: Vec::new(),
+            application: false,
         },
     )
 }
@@ -414,6 +423,18 @@ fn json_shapes_roundtrip() {
         assert_eq!(parsed, cmd);
         assert_eq!(parsed.sid(), 3);
     }
+    // 同一个临时开关可经初始握手或实时画质命令传递，不要求客户端额外提供 drawCursor。
+    let paused = json!({"fps":5, "bitrateKbps":417, "maxShort":0, "adaptive":true, "codec":"h265", "videoPaused":true});
+    let opts: ConnectOptions = serde_json::from_value(json!({"settings":paused})).unwrap();
+    assert!(opts.settings.video_paused);
+    assert_eq!(
+        serde_json::from_value::<Command>(json!({"cmd":"settings", "sid":3, "settings":paused}))
+            .unwrap(),
+        Command::Settings {
+            sid: 3,
+            settings: opts.settings
+        }
+    );
     // 认不出的命令是错误（界面会收到 failed）
     assert!(serde_json::from_value::<Command>(json!({ "cmd": "nope", "sid": 1 })).is_err());
     let (json, opts) = connect_options();

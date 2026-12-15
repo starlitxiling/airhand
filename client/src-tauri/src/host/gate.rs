@@ -144,6 +144,7 @@ impl DesktopGate {
                     ip,
                 },
                 safety: Some(a.safety.clone()),
+                application: a.mode == airhand_proto::handshake::SessionMode::Application,
             });
         });
     }
@@ -210,6 +211,11 @@ impl Gate for DesktopGate {
 
     fn is_known(&self, key: &PublicKey) -> bool {
         self.pairing.is_known(key)
+    }
+
+    #[cfg(windows)]
+    fn application(&self) -> bool {
+        super::capture::window::supported()
     }
 }
 

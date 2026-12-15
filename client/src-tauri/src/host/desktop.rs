@@ -135,6 +135,25 @@ pub fn follow() -> bool {
     }
 }
 
+/// 应用会话只在普通用户桌面工作；绝不跟随输入切到登录界面或 UAC。
+pub fn user_desktop() -> bool {
+    unsafe {
+        let Ok(input) = OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            windows::Win32::System::StationsAndDesktops::DESKTOP_READOBJECTS,
+        ) else {
+            return false;
+        };
+        let target = name(input);
+        let _ = CloseDesktop(input);
+        target
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("Default"))
+            && GetThreadDesktop(GetCurrentThreadId()).ok().and_then(name) == target
+    }
+}
+
 // ───────────────────────────── 显示器唤醒与防息屏 ─────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

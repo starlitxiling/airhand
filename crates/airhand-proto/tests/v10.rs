@@ -64,8 +64,21 @@ fn signal_and_handshake_layout() {
             settings: QualitySettings::default(),
             audio: true,
             view: vec![],
+            mode: airhand_proto::handshake::SessionMode::Desktop,
         },
         "8601625043615785181e190fa0190438f500f580",
+    );
+    golden(
+        ControllerIntro {
+            version: SESSION_VERSION,
+            name: "PC".into(),
+            os: "W".into(),
+            settings: QualitySettings::default(),
+            audio: false,
+            view: vec![],
+            mode: airhand_proto::handshake::SessionMode::Application,
+        },
+        "8701625043615785181e190fa0190438f500f48002",
     );
     golden(
         HostVerdict {
@@ -816,4 +829,79 @@ fn v040_tools_virtual_display_term_tunnel_fs_roundtrip_and_lane_routing() {
         framing::decode_known::<HostMsg>(&framing::to_vec(&fs_dir)).unwrap(),
         HostMsg::Fs(Some(FsHostMsg::Dir { req_id: 42, .. }))
     ));
+}
+
+#[test]
+fn paused_video_is_a_trailing_extension_of_the_old_quality_settings() {
+    // 与旧被控端一样只解前七项，不能把暂停误读成画光标或 4:4:4，也不能影响握手里的下一项。
+    #[derive(Decode)]
+    struct Legacy {
+        #[n(0)]
+        fps: u8,
+        #[n(1)]
+        bitrate: u32,
+        #[cbor(n(5), default)]
+        draw_cursor: bool,
+        #[cbor(n(6), default)]
+        chroma_444: bool,
+    }
+    for draw_cursor in [false, true] {
+        for chroma_444 in [false, true] {
+            let paused = QualitySettings {
+                fps: 5,
+                bitrate_kbps: 417,
+                draw_cursor,
+                chroma_444,
+                video_paused: true,
+                ..Default::default()
+            };
+            let wire = framing::to_vec(&(paused, true));
+            let (old, audio): (Legacy, bool) = framing::decode_known(&wire).unwrap();
+            assert_eq!(
+                (old.fps, old.bitrate, old.draw_cursor, old.chroma_444, audio),
+                (5, 417, draw_cursor, chroma_444, true)
+            );
+            let (new, _): (QualitySettings, bool) = framing::decode_known(&wire).unwrap();
+            assert_eq!(new.sanitized(), paused);
+        }
+    }
+}
+
+#[test]
+fn application_session_messages_roundtrip() {
+    use airhand_proto::session::{AppWindow, ApplicationState};
+    for expected_id in [None, Some(7)] {
+        let msg = ControllerMsg::Application { id: expected_id };
+        assert_eq!(msg.lane(), SessionLane::Control);
+        let wire = framing::to_vec(&msg);
+        match framing::decode_known::<ControllerMsg>(&wire).unwrap() {
+            ControllerMsg::Application { id } => assert_eq!(id, expected_id),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    let host_msg = HostMsg::Applications {
+        state: ApplicationState::Active,
+        windows: vec![AppWindow {
+            id: 7,
+            title: "Test".into(),
+            width: 800,
+            height: 600,
+        }],
+        first_seq: 12,
+    };
+    assert_eq!(host_msg.lane(), SessionLane::Control);
+    let wire = framing::to_vec(&host_msg);
+    match framing::decode_known::<HostMsg>(&wire).unwrap() {
+        HostMsg::Applications {
+            state,
+            windows,
+            first_seq,
+        } => {
+            assert_eq!(state, ApplicationState::Active);
+            assert_eq!(first_seq, 12);
+            assert_eq!(windows.len(), 1);
+            assert_eq!(windows[0].title, "Test");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
 }

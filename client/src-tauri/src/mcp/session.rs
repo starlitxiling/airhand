@@ -988,9 +988,11 @@ impl McpManager {
                 codec: Codec::H264,
                 draw_cursor: false,
                 chroma_444: false,
+                video_paused: false,
             },
             audio: false,
             view: Vec::new(),
+            application: false,
         };
 
         let ui_session = active.clone();

@@ -219,6 +219,11 @@ pub enum Command {
         sid: u32,
         index: u8,
     },
+    /// 应用会话：选择一个窗口，或停止采集并刷新列表。
+    Application {
+        sid: u32,
+        window: Option<u32>,
+    },
     /// 看被控端的哪几个显示器：第 `i` 项是第 `i` 路画面，带着它按显示的大小要的短边上限
     /// （见 `airhand_proto::session` 的"多屏"）
     View {
@@ -362,6 +367,7 @@ impl Command {
             | Command::Settings { sid, .. }
             | Command::Keyframe { sid, .. }
             | Command::Display { sid, .. }
+            | Command::Application { sid, .. }
             | Command::View { sid, .. }
             | Command::Audio { sid, .. }
             | Command::Mic { sid, .. }
@@ -414,6 +420,9 @@ pub struct ConnectOptions {
     /// 开始时看哪几个显示器（同上，见 [`Command::View`]）；空的是只看主显示器
     #[serde(default)]
     pub view: Vec<StreamView>,
+    /// 单窗口应用会话（仅 Windows 被控端支持）：不传桌面，只列举并采集选定的单个窗口
+    #[serde(default)]
+    pub application: bool,
 }
 
 #[derive(Clone)]
@@ -545,13 +554,16 @@ impl ControllerService {
         };
         // 端到端握手的第一条消息随请求一起发给服务器，它转给被控端（见模块说明的"端到端加密"）。
         // 开始时的画质和声音在介绍里：被控端一开始就按它建编码器，不用先按默认设置建一个再重建
-        let intro = secure::controller_intro(
+        let mut intro = secure::controller_intro(
             &self.inner.cfg.name,
             &self.inner.cfg.os,
             opts.settings,
             opts.audio,
             opts.view,
         );
+        if opts.application {
+            intro.mode = airhand_proto::handshake::SessionMode::Application;
+        }
         let (initiator, init) = secure::initiate(InitiatorParams {
             code,
             me: &self.inner.identity,
@@ -702,6 +714,7 @@ impl ControllerService {
             tunnels: tunnels.clone(),
             fs_pending: fs_pending.clone(),
             status_pending: status_pending.clone(),
+            application: opts.application,
         };
         let registration = link.registration;
         let inner = self.inner.clone();
@@ -789,6 +802,9 @@ impl ControllerService {
                 return s.tx.send(ControllerMsg::RequestKeyframe { after, stream });
             }
             Command::Display { sid, index } => (sid, ControllerMsg::SelectDisplay { index }),
+            Command::Application { sid, window } => {
+                (sid, ControllerMsg::Application { id: window })
+            }
             Command::View { sid, mut streams } => {
                 streams.truncate(airhand_proto::MAX_STREAMS as usize);
                 (sid, ControllerMsg::View { streams })

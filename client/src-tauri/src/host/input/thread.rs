@@ -78,6 +78,11 @@ impl InjectorThread {
         Self::spawn(Injector::new)
     }
 
+    #[cfg(windows)]
+    pub fn window(target: Arc<crate::host::capture::window::Target>) -> Self {
+        Self::spawn(move || super::windows::WindowInput::new(target))
+    }
+
     /// `make` 在注入线程上调用：注入器不用能在线程之间传
     fn spawn<I: Inject>(make: impl FnOnce() -> I + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();

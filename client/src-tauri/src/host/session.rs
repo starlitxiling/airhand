@@ -47,11 +47,13 @@ const VIDEO_QUEUE: usize = 2;
 
 /// 告诉控制端的平台（控制端据此选快捷键、提示的说法）
 #[cfg(windows)]
-const PLATFORM: airhand_proto::session::Platform = airhand_proto::session::Platform::Windows;
+pub(super) const PLATFORM: airhand_proto::session::Platform =
+    airhand_proto::session::Platform::Windows;
 #[cfg(target_os = "macos")]
-const PLATFORM: airhand_proto::session::Platform = airhand_proto::session::Platform::Mac;
+pub(super) const PLATFORM: airhand_proto::session::Platform = airhand_proto::session::Platform::Mac;
 #[cfg(not(any(windows, target_os = "macos")))]
-const PLATFORM: airhand_proto::session::Platform = airhand_proto::session::Platform::Linux;
+pub(super) const PLATFORM: airhand_proto::session::Platform =
+    airhand_proto::session::Platform::Linux;
 /// 检查系统权限是否有变化的间隔
 const PERMISSION_CHECK: Duration = Duration::from_secs(2);
 /// 检查显示器有没有变化（插拔、旋转、改分辨率 / 缩放 / 排列）的间隔
@@ -118,7 +120,7 @@ fn notice(n: Notice) -> HostMsg {
 }
 
 /// 列不出显示器时注入输入用的
-fn fallback_display() -> DisplayInfo {
+pub(super) fn fallback_display() -> DisplayInfo {
     DisplayInfo {
         index: 0,
         name: String::new(),
@@ -141,6 +143,30 @@ pub async fn run(inc: Incoming, gate: Arc<DesktopGate>) -> Result<()> {
     let ip = inc.peer.ip;
     // 端到端握手：没配对过、又没有配对码的控制端，在这里就被拒绝了（见 gate）。
     // 握手通过就开始采集（不等控制端的确认，省一个往返），确认了才在托盘里显示它（见 Platform::confirmed）
+    #[cfg(windows)]
+    let result = {
+        use airhand_link::host::Either;
+        use airhand_proto::handshake::SessionMode;
+        serve(inc, &*gate, VIDEO_QUEUE, audio::QUEUE, |admitted, senders| {
+            if admitted.mode == SessionMode::Application {
+                return Either::Right(super::application::Application::new(
+                    session_id,
+                    gate.clone(),
+                    ip,
+                    admitted.clone(),
+                    senders,
+                ));
+            }
+            let is_mcp = DesktopGate::is_mcp_name(&admitted.name);
+            gate.register_early(session_id, &admitted.name);
+            let mut desktop =
+                Desktop::new(session_id, gate.clone(), is_mcp, senders, admitted.key);
+            desktop.identity = Some((ip, admitted.clone()));
+            Either::Left(desktop)
+        })
+        .await
+    };
+    #[cfg(not(windows))]
     let result = serve(
         inc,
         &*gate,
@@ -616,66 +642,51 @@ impl Desktop {
         if moved {
             // 按着的鼠标键、按键不要带到另一个显示器上
             self.injector.release_all();
-        }
-        self.cursor.lock().unwrap().set_streams(self.view.len());
-        if !self.video_enabled {
-            for stream in 0..self.pipelines.len() {
-                if let Some(p) = self.pipelines[stream].take() {
+            for (stream, (was, now)) in old.iter().zip(&self.view).enumerate() {
+                if was.display != now.display
+                    && let Some(p) = self.pipelines[stream].take()
+                {
                     p.stop().await;
-                    if let Some(f) = self.flows.get(stream as u8) {
-                        f.stopped();
-                    }
                 }
             }
-            if moved {
-                info!(session_id = self.session_id, view = ?self.view, "showing displays (video paused)");
-            }
-            return moved;
-        }
-        for stream in 0..self.pipelines.len() {
-            let (was, now) = (old.get(stream).copied(), self.view.get(stream).copied());
-            let running = self.pipelines[stream].is_some();
-            match (was, now) {
-                (_, None) => {
-                    if let Some(p) = self.pipelines[stream].take() {
-                        p.stop().await;
-                        // 不再看的一路：在途的帧不用等了（不然再看它时，很久以前没确认的帧会被当成画面停住了）
-                        if let Some(f) = self.flows.get(stream as u8) {
-                            f.stopped();
-                        }
-                    }
-                }
-                (Some(w), Some(n)) if running && w.display == n.display => {
-                    if w.max_short != n.max_short
-                        && let Some(p) = &self.pipelines[stream]
-                    {
-                        p.update_settings(self.stream_settings(stream));
-                    }
-                }
-                (_, Some(n)) => {
-                    if let Some(p) = self.pipelines[stream].take() {
-                        p.stop().await;
-                    }
-                    self.pipelines[stream] = Some(Pipeline::start(pipeline::Config {
-                        stream: stream as u8,
-                        display: n.display,
-                        settings: self.stream_settings(stream),
-                        video: self.video[stream].clone(),
-                        out: self.out.clone(),
-                        flow: self
-                            .flows
-                            .get(stream as u8)
-                            .expect("one per stream")
-                            .clone(),
-                        cursor: self.cursor.clone(),
-                    }));
-                }
-            }
-        }
-        if moved {
             info!(session_id = self.session_id, view = ?self.view, "showing displays");
         }
+        self.sync_video().await;
         moved
+    }
+
+    /// 选屏和视频订阅分开：暂停期间仍跟踪显示器和尺寸变化，但不启动采集。
+    /// 握手、更新画质、切屏、MCP 视频开关和恢复共用这里，恢复时每一路都按最新设置从关键帧开始。
+    async fn sync_video(&mut self) {
+        let active = if !self.video_enabled || self.settings.video_paused {
+            0
+        } else {
+            self.view.len()
+        };
+        self.cursor.lock().unwrap().set_streams(active);
+        for slot in &mut self.pipelines[active..] {
+            Pipeline::suspend(slot).await;
+        }
+        for stream in 0..active {
+            let settings = self.stream_settings(stream);
+            if let Some(p) = &self.pipelines[stream] {
+                p.update_settings(settings);
+            } else {
+                self.pipelines[stream] = Some(Pipeline::start(pipeline::Config {
+                    stream: stream as u8,
+                    display: capture::Source::Display(self.view[stream].display),
+                    settings,
+                    video: self.video[stream].clone(),
+                    out: self.out.clone(),
+                    flow: self
+                        .flows
+                        .get(stream as u8)
+                        .expect("one per stream")
+                        .clone(),
+                    cursor: self.cursor.clone(),
+                }));
+            }
+        }
     }
 
     /// 每一路画面对应的显示器（鼠标坐标按它换算）；列不出显示器时是一个占位的
@@ -919,11 +930,7 @@ impl Platform for Desktop {
             }
             Request::Settings(s) => {
                 self.settings = s;
-                for (stream, p) in self.pipelines.iter().enumerate() {
-                    if let Some(p) = p {
-                        p.update_settings(self.stream_settings(stream));
-                    }
-                }
+                self.sync_video().await;
             }
             // 控制端要的：那一路；被控端自己要的（直连断了）：每一路
             Request::Keyframe(Some((stream, after))) => {
@@ -942,6 +949,7 @@ impl Platform for Desktop {
                     self.out.send(&self.displays_msg())?;
                 }
             }
+            Request::Application(_) => {}
             Request::Clipboard(text) => {
                 if !self.is_read_only() {
                     self.clip.apply(text);
@@ -1035,8 +1043,7 @@ impl Platform for Desktop {
             Request::SetVideoEnabled(enabled) => {
                 if self.video_enabled != enabled {
                     self.video_enabled = enabled;
-                    let current_view = self.view.clone();
-                    self.apply_view(current_view).await;
+                    self.sync_video().await;
                 }
             }
             Request::CaptureScreenshot(req) => {
