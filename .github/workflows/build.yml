@@ -151,79 +151,102 @@ jobs:
             export AIRHAND_SERVER_FP="$fp"
           fi
           npm run tauri build -- --target aarch64-apple-darwin --config src-tauri/tauri.macos.conf.json --bundles app,dmg
-          lipo -archs src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Airhand.app/Contents/MacOS/airhand
+          ../scripts/build-macos-audio-driver.sh --arch arm64
+          APP_BUNDLE="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Airhand.app"
+          mkdir -p "$APP_BUNDLE/Contents/PlugIns"
+          rm -rf "$APP_BUNDLE/Contents/PlugIns/AirhandAudio.driver"
+          ditto "src-tauri/target/macos-audio-driver/AirhandAudio.driver" "$APP_BUNDLE/Contents/PlugIns/AirhandAudio.driver"
+          lipo -archs "$APP_BUNDLE/Contents/MacOS/airhand"
+          lipo -archs "$APP_BUNDLE/Contents/PlugIns/AirhandAudio.driver/Contents/MacOS/AirhandAudio"
 
-      - name: Sign Airhand.app with persistent certificate and rebuild DMG (if configured)
+      - name: Sign Airhand.app and rebuild DMG (persistent cert or ad-hoc)
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_P12_PASSWORD: ${{ secrets.MACOS_CERT_P12_PASSWORD }}
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
-          if [[ -z "${MACOS_CERT_P12_BASE64:-}" && -z "${MACOS_CERT_P12_PASSWORD:-}" ]]; then
-            echo "Persistent macOS signing secrets are not set; keeping ad-hoc signed bundle."
-            exit 0
-          fi
-          if [[ -z "${MACOS_CERT_P12_BASE64:-}" || -z "${MACOS_CERT_P12_PASSWORD:-}" ]]; then
-            echo "::error::Both MACOS_CERT_P12_BASE64 and MACOS_CERT_P12_PASSWORD must be configured together." >&2
-            exit 1
-          fi
-
           APP_BUNDLE="client/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Airhand.app"
           ENTITLEMENTS="client/src-tauri/Entitlements.plist"
-          KEYCHAIN_PATH="${RUNNER_TEMP}/airhand-signing.keychain-db"
-          P12_PATH="${RUNNER_TEMP}/airhand-cert.p12"
-          raw_sign_id="${MACOS_SIGNING_IDENTITY:-}"
-          raw_sign_id="${raw_sign_id#"${raw_sign_id%%[![:space:]]*}"}"
-          raw_sign_id="${raw_sign_id%"${raw_sign_id##*[![:space:]]}"}"
-          SIGN_ID="${raw_sign_id:-Airhand Local Dev}"
+          DRIVER_BUNDLE="$APP_BUNDLE/Contents/PlugIns/AirhandAudio.driver"
 
           if [[ ! -d "$APP_BUNDLE" ]]; then
             echo "::error::Expected bundle not found at $APP_BUNDLE" >&2
             exit 1
           fi
-
-          KEYCHAIN_PASS="$(openssl rand -hex 24)"
-          umask 077
-          printf '%s' "$MACOS_CERT_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$P12_PATH"
-
-          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-
-          existing_keychains=()
-          while IFS= read -r line; do
-            kc="${line#*\"}"
-            kc="${kc%\"*}"
-            if [[ -n "$kc" ]]; then
-              existing_keychains+=("$kc")
-            fi
-          done < <(security list-keychains -d user)
-          if [[ ${#existing_keychains[@]} -gt 0 ]]; then
-            security list-keychains -d user -s "$KEYCHAIN_PATH" "${existing_keychains[@]}"
-          else
-            security list-keychains -d user -s "$KEYCHAIN_PATH"
+          if [[ ! -d "$DRIVER_BUNDLE" ]]; then
+            echo "::error::Expected bundled driver not found at $DRIVER_BUNDLE" >&2
+            exit 1
           fi
 
-          security import "$P12_PATH" \
-            -k "$KEYCHAIN_PATH" \
-            -P "$MACOS_CERT_P12_PASSWORD" \
-            -f pkcs12 \
-            -T /usr/bin/codesign \
-            -T /usr/bin/security
-          rm -f "$P12_PATH"
+          if [[ -z "${MACOS_CERT_P12_BASE64:-}" && -z "${MACOS_CERT_P12_PASSWORD:-}" ]]; then
+            echo "Persistent macOS signing secrets are not set; ad-hoc signing driver and app bundle."
+            codesign --force --timestamp=none --options runtime --sign - "$DRIVER_BUNDLE"
+            codesign --force --timestamp=none --options runtime --entitlements "$ENTITLEMENTS" --sign - "$APP_BUNDLE"
+          else
+            if [[ -z "${MACOS_CERT_P12_BASE64:-}" || -z "${MACOS_CERT_P12_PASSWORD:-}" ]]; then
+              echo "::error::Both MACOS_CERT_P12_BASE64 and MACOS_CERT_P12_PASSWORD must be configured together." >&2
+              exit 1
+            fi
 
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            KEYCHAIN_PATH="${RUNNER_TEMP}/airhand-signing.keychain-db"
+            P12_PATH="${RUNNER_TEMP}/airhand-cert.p12"
+            raw_sign_id="${MACOS_SIGNING_IDENTITY:-}"
+            raw_sign_id="${raw_sign_id#"${raw_sign_id%%[![:space:]]*}"}"
+            raw_sign_id="${raw_sign_id%"${raw_sign_id##*[![:space:]]}"}"
+            SIGN_ID="${raw_sign_id:-Airhand Local Dev}"
 
-          codesign --force --deep --timestamp=none --options runtime \
-            --entitlements "$ENTITLEMENTS" \
-            --keychain "$KEYCHAIN_PATH" \
-            --sign "$SIGN_ID" \
-            "$APP_BUNDLE"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            umask 077
+            printf '%s' "$MACOS_CERT_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$P12_PATH"
 
-          codesign --verify --deep --strict "$APP_BUNDLE"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+            existing_keychains=()
+            while IFS= read -r line; do
+              kc="${line#*\"}"
+              kc="${kc%\"*}"
+              if [[ -n "$kc" ]]; then
+                existing_keychains+=("$kc")
+              fi
+            done < <(security list-keychains -d user)
+            if [[ ${#existing_keychains[@]} -gt 0 ]]; then
+              security list-keychains -d user -s "$KEYCHAIN_PATH" "${existing_keychains[@]}"
+            else
+              security list-keychains -d user -s "$KEYCHAIN_PATH"
+            fi
+
+            security import "$P12_PATH" \
+              -k "$KEYCHAIN_PATH" \
+              -P "$MACOS_CERT_P12_PASSWORD" \
+              -f pkcs12 \
+              -T /usr/bin/codesign \
+              -T /usr/bin/security
+            rm -f "$P12_PATH"
+
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+            # Sign nested AirhandAudio.driver independently first (no app entitlements), then sign Airhand.app without --deep.
+            codesign --force --timestamp=none --options runtime \
+              --keychain "$KEYCHAIN_PATH" \
+              --sign "$SIGN_ID" \
+              "$DRIVER_BUNDLE"
+
+            codesign --force --timestamp=none --options runtime \
+              --entitlements "$ENTITLEMENTS" \
+              --keychain "$KEYCHAIN_PATH" \
+              --sign "$SIGN_ID" \
+              "$APP_BUNDLE"
+          fi
+
+          codesign --verify --strict --verbose=2 "$DRIVER_BUNDLE"
+          codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+          echo "Signed driver: $(codesign -dvv "$DRIVER_BUNDLE" 2>&1 | grep '^Authority=' | head -n 1 || echo ad-hoc)"
           echo "Signed bundle: $(codesign -dr - "$APP_BUNDLE" 2>&1 | tail -n 1)"
 
+          # Rebuild DMG AFTER embedding & signing AirhandAudio.driver for BOTH signed and ad-hoc paths.
           DMG_DIR="client/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg"
           mkdir -p "$DMG_DIR"
           VERSION="$(node -p "require('./client/src-tauri/tauri.conf.json').version")"
@@ -240,7 +263,7 @@ jobs:
             -ov \
             -format UDZO \
             "$DMG_PATH"
-          echo "Rebuilt signed DMG: $DMG_PATH"
+          echo "Rebuilt DMG with bundled AirhandAudio.driver: $DMG_PATH"
 
       - name: Clean up temporary macOS signing keychain
         if: always()

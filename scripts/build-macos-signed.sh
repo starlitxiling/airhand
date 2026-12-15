@@ -52,6 +52,11 @@ done
 
 if [[ "$SIGN_ONLY" -eq 0 ]]; then
   (cd "$REPO_ROOT/client" && npm run tauri build -- --config src-tauri/tauri.macos.conf.json --bundles app)
+  HOST_ARCH="$(uname -m)"
+  "$REPO_ROOT/scripts/build-macos-audio-driver.sh" --arch "$HOST_ARCH"
+  mkdir -p "$APP_BUNDLE/Contents/PlugIns"
+  rm -rf "$APP_BUNDLE/Contents/PlugIns/AirhandAudio.driver"
+  ditto "$REPO_ROOT/client/src-tauri/target/macos-audio-driver/AirhandAudio.driver" "$APP_BUNDLE/Contents/PlugIns/AirhandAudio.driver"
 fi
 
 if [[ ! -d "$APP_BUNDLE" ]]; then
@@ -59,29 +64,48 @@ if [[ ! -d "$APP_BUNDLE" ]]; then
   exit 1
 fi
 
+DRIVER_BUNDLE="$APP_BUNDLE/Contents/PlugIns/AirhandAudio.driver"
+
 if [[ -f "$KEYCHAIN" ]]; then
   if [[ -f "$PASS_FILE" ]]; then
     security unlock-keychain -p "$(cat "$PASS_FILE")" "$KEYCHAIN"
   fi
-  codesign --force --deep --timestamp=none --options runtime \
+  if [[ -d "$DRIVER_BUNDLE" ]]; then
+    codesign --force --timestamp=none --options runtime \
+      --keychain "$KEYCHAIN" \
+      --sign "$SIGN_ID" \
+      "$DRIVER_BUNDLE"
+  fi
+  codesign --force --timestamp=none --options runtime \
     --entitlements "$ENTITLEMENTS" \
     --keychain "$KEYCHAIN" \
     --sign "$SIGN_ID" \
     "$APP_BUNDLE"
 elif security find-identity -p codesigning 2>/dev/null | grep -Fq "\"$SIGN_ID\""; then
-  codesign --force --deep --timestamp=none --options runtime \
+  if [[ -d "$DRIVER_BUNDLE" ]]; then
+    codesign --force --timestamp=none --options runtime \
+      --sign "$SIGN_ID" \
+      "$DRIVER_BUNDLE"
+  fi
+  codesign --force --timestamp=none --options runtime \
     --entitlements "$ENTITLEMENTS" \
     --sign "$SIGN_ID" \
     "$APP_BUNDLE"
 else
   echo "warning: signing identity '$SIGN_ID' not found; falling back to ad-hoc signature '-'" >&2
-  codesign --force --deep --options runtime \
+  if [[ -d "$DRIVER_BUNDLE" ]]; then
+    codesign --force --options runtime --sign - "$DRIVER_BUNDLE"
+  fi
+  codesign --force --options runtime \
     --entitlements "$ENTITLEMENTS" \
     --sign - \
     "$APP_BUNDLE"
 fi
 
-codesign --verify --deep --strict "$APP_BUNDLE"
+if [[ -d "$DRIVER_BUNDLE" ]]; then
+  codesign --verify --strict --verbose=2 "$DRIVER_BUNDLE"
+fi
+codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 echo "Signed bundle: $(codesign -dr - "$APP_BUNDLE" 2>&1 | tail -n 1)"
 
 if [[ "$DEPLOY_LOCAL" -eq 1 ]]; then

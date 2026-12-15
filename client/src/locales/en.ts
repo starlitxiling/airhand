@@ -701,6 +701,21 @@ const en: Record<MsgKey, Msg> = {
   "unlock.delete": "Remove Saved Password",
   "unlock.savedToast": "Encrypted unlock credential saved",
   "unlock.deletedToast": "Removed saved unlock credential",
+
+  "micDriver.title": "System Virtual Microphone",
+  "micDriver.hint": "Installing AirhandAudio.driver enables auto-switching the default input across Voice Control, Dictation, WeChat, and more (reloading CoreAudio pauses local audio for ~1s).",
+  "micDriver.ready": "Ready",
+  "micDriver.missing": "Not Installed",
+  "micDriver.outdated": "Update Available",
+  "micDriver.pendingRestart": "Reload Needed",
+  "micDriver.install": "Install & Enable",
+  "micDriver.upgrade": "Upgrade & Enable",
+  "micDriver.installLater": "Install (Reload Later)",
+  "micDriver.reloadAudio": "Reload Audio Now",
+  "micDriver.uninstall": "Uninstall",
+  "micDriver.working": "Working…",
+  "micDriver.stopMicFirst": "Stop active remote mic forwarding before installing or removing the driver",
+  "micDriver.unsignedHint": "System audio driver installation requires a signed Airhand.app release bundle",
 };
 
 export default en;

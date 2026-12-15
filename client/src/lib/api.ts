@@ -785,10 +785,25 @@ export interface Backend {
   unlockSecretSave?(code: string, secret: string): Promise<void>;
   unlockSecretDelete?(code: string): Promise<boolean>;
   unlockSession?(sid: number, code: string, platform: Platform): Promise<UnlockResult>;
+  /** macOS system-level virtual microphone HAL driver (AirhandAudio.driver) management */
+  macMicDriverStatus?(): Promise<MacMicDriverStatus | null>;
+  installMacMicDriver?(restartCoreAudio: boolean): Promise<MacMicDriverStatus>;
+  reloadMacMicDriver?(): Promise<MacMicDriverStatus>;
+  uninstallMacMicDriver?(restartCoreAudio: boolean): Promise<MacMicDriverStatus>;
   /** 立即取消断线退避并重建底层 WebSocket 控制通道（用于 iPad 6 位 PIN 配对成功或手动点“立即重连”） */
   reconnectConsole?(forceReopen?: boolean): void;
   /** 桌面版的无边框窗口（标题栏和窗口按钮由界面自己画）；网页版在浏览器里，为 null */
   readonly frame: WindowFrame | null;
+}
+
+export interface MacMicDriverStatus {
+  state: "ready" | "missing" | "outdated" | "pending_restart";
+  bundledVersion: string | null;
+  installedVersion: string | null;
+  loadedVersion: string | null;
+  canInstall: boolean;
+  micActive: boolean;
+  reason: string | null;
 }
 
 /** 无边框窗口的操作。拖动和双击最大化由 Tauri 按 data-tauri-drag-region 处理 */

@@ -15,6 +15,8 @@ mod default_input;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native;
+#[cfg(target_os = "macos")]
+pub(crate) mod mac_driver;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(crate) mod unix_recorder;
 #[cfg(target_os = "macos")]
@@ -104,12 +106,92 @@ impl Drop for Worker {
 
 struct Workers {
     stopping: bool,
+    #[cfg(target_os = "macos")]
+    driver_maintenance: bool,
     last: Option<Worker>,
 }
 static WORKERS: Mutex<Workers> = Mutex::new(Workers {
     stopping: false,
+    #[cfg(target_os = "macos")]
+    driver_maintenance: false,
     last: None,
 });
+
+/// Sentinel stored in `OWNER` while macOS HAL driver maintenance is active so both `probe()`
+/// and `owner_changed()` subscribers observe availability transitions cleanly without a second
+/// controller request. Session IDs start at 1 and never reach `u64::MAX`.
+#[cfg(target_os = "macos")]
+const MAINTENANCE_OWNER_ID: u64 = u64::MAX;
+
+#[cfg(target_os = "macos")]
+pub(super) fn has_active_mic_session() -> bool {
+    has_active_worker()
+        || OWNER
+            .borrow()
+            .is_some_and(|o| o != MAINTENANCE_OWNER_ID)
+}
+
+#[cfg(target_os = "macos")]
+fn is_driver_maintenance() -> bool {
+    WORKERS
+        .lock()
+        .map(|w| w.driver_maintenance)
+        .unwrap_or(false)
+}
+
+/// Atomically reserves the host microphone subsystem for macOS HAL driver install/uninstall/reload
+/// without holding `WORKERS` across privileged UI prompts. Shares `OWNER` change notifications
+/// with session leases so waiting controllers automatically retry as soon as maintenance finishes
+/// or is cancelled.
+#[cfg(target_os = "macos")]
+pub(super) struct DriverMaintenanceGuard;
+
+#[cfg(target_os = "macos")]
+impl Drop for DriverMaintenanceGuard {
+    fn drop(&mut self) {
+        // Always invalidate cached HAL support/eligibility BEFORE publishing the OWNER wakeup
+        // across every exit path (success, error, cancel, timeout) so waiting sessions on
+        // macOS 13.0–14.1 never observe a stale mid-reload negative cache entry.
+        native::invalidate_hal_cache();
+        if let Ok(mut workers) = WORKERS.lock() {
+            workers.driver_maintenance = false;
+            OWNER.send_if_modified(|o| {
+                if *o == Some(MAINTENANCE_OWNER_ID) {
+                    *o = None;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn try_begin_driver_maintenance() -> Result<DriverMaintenanceGuard> {
+    let retiring = {
+        let mut workers = WORKERS.lock().unwrap();
+        if workers.stopping {
+            bail!("microphone subsystem is shutting down");
+        }
+        if workers.driver_maintenance {
+            bail!("driver maintenance is already in progress");
+        }
+        if OWNER.borrow().is_some() {
+            bail!("stop active remote microphone session before changing the system audio driver");
+        }
+        workers.driver_maintenance = true;
+        OWNER.send_replace(Some(MAINTENANCE_OWNER_ID));
+        workers.last.take()
+    };
+    let guard = DriverMaintenanceGuard;
+    // Drain any already-retiring playback worker outside `WORKERS` before touching coreaudiod.
+    drop(retiring);
+    if has_active_worker() {
+        bail!("stop active remote microphone session before changing the system audio driver");
+    }
+    Ok(guard)
+}
 
 /// Serializes all default-input mutations and background recovery checks so background retries
 /// can never race with an active or finishing microphone worker.
@@ -416,6 +498,10 @@ pub fn owner_changed() -> watch::Receiver<Option<u64>> {
 /// 会话 `session_id` 现在能不能用麦克风（不打开设备）：会话开始时、空出来之后告诉控制端。
 /// 要列举声音设备，放在阻塞线程里
 pub async fn probe(session_id: u64) -> Status {
+    #[cfg(target_os = "macos")]
+    if is_driver_maintenance() {
+        return (MicState::Busy, None);
+    }
     if OWNER.borrow().is_some_and(|o| o != session_id) {
         return (MicState::Busy, None);
     }
@@ -466,9 +552,23 @@ fn open_with(
     initial: Status,
     play: fn(Receiver<Vec<u8>>, &AtomicBool, &watch::Sender<Status>),
 ) -> Result<MicLease, MicState> {
+    open_with_checked(supported(), session_id, input, initial, play)
+}
+
+fn open_with_checked(
+    platform_supported: bool,
+    session_id: u64,
+    input: &Arc<MicInput>,
+    initial: Status,
+    play: fn(Receiver<Vec<u8>>, &AtomicBool, &watch::Sender<Status>),
+) -> Result<MicLease, MicState> {
     let mut workers = WORKERS.lock().unwrap();
-    if !supported() || workers.stopping {
+    if !platform_supported || workers.stopping {
         return Err(MicState::Unsupported);
+    }
+    #[cfg(target_os = "macos")]
+    if workers.driver_maintenance || session_id == MAINTENANCE_OWNER_ID {
+        return Err(MicState::Busy);
     }
     let mut mine = false;
     OWNER.send_if_modified(|o| match *o {
@@ -1343,9 +1443,13 @@ pub(crate) mod tests {
         }
     }
 
+    /// Serializes unit tests that mutate the process-global `WORKERS` state.
+    static WORKERS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     /// 同一时刻只给一个会话；放开之后别的会话能用，等着的会话收到通知
     #[test]
     fn one_session_at_a_time() {
+        let _test_guard = WORKERS_TEST_LOCK.lock().unwrap();
         if !supported() {
             return;
         }
@@ -1479,6 +1583,7 @@ pub(crate) mod tests {
     fn macos_deferred_cleanup_skips_device_teardown_when_new_lease_opens() {
         use std::sync::Barrier;
 
+        let _test_guard = WORKERS_TEST_LOCK.lock().unwrap();
         let torn_down = Arc::new(AtomicBool::new(false));
         let in_deferred_cs = Arc::new(AtomicBool::new(false));
         let overlapped = Arc::new(AtomicBool::new(false));
@@ -1532,5 +1637,169 @@ pub(crate) mod tests {
             !torn_down.load(Ordering::Acquire),
             "run_macos_deferred_teardown_if_idle must skip teardown once WORKER_LIVE is set"
         );
+    }
+
+    /// Regression test (Codex v0.4.20 R1 P1 #5 + R2 P1 #2 + R2 P2 #7):
+    /// Decoupled from OS version availability (`open_with_checked(true, ...)`), verifies that:
+    /// 1) `DriverMaintenanceGuard` rejects concurrent maintenance, `open_with_checked` -> `Busy`,
+    ///    and `probe()` -> `Busy`.
+    /// 2) Dropping the guard (completion or user cancellation) notifies `owner_changed()` so a
+    ///    waiting session wakes up and opens cleanly with NO second external request.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn driver_maintenance_guard_blocks_open_and_wakes_waiter_via_owner_changed() {
+        let _test_guard = WORKERS_TEST_LOCK.lock().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let input = Arc::new(MicInput::default());
+        let mut owner_rx = owner_changed();
+        owner_rx.mark_unchanged();
+
+        let guard = try_begin_driver_maintenance().expect("initial maintenance reservation");
+        assert!(
+            owner_rx.has_changed().unwrap(),
+            "entering maintenance must publish availability change"
+        );
+        owner_rx.mark_unchanged();
+
+        assert!(
+            try_begin_driver_maintenance().is_err(),
+            "second concurrent maintenance must be rejected"
+        );
+        assert_eq!(
+            rt.block_on(probe(9001)),
+            (MicState::Busy, None),
+            "probe must report Busy while driver maintenance is active"
+        );
+        assert_eq!(
+            open_with_checked(true, 9001, &input, (MicState::Ready, None), |_, _, _| {}).err(),
+            Some(MicState::Busy),
+            "open_with_checked must reject new lease while driver maintenance is active"
+        );
+
+        // Simulate a stale negative legacy HAL cache entry populated mid-reload, then drop guard:
+        // cache MUST already be cleared by the moment `owner_changed()` wakes the waiting session.
+        native::test_seed_legacy_hal_cache(false);
+        assert!(!native::test_legacy_hal_cache_is_empty());
+
+        // Simulate a session waiting on `owner_changed().changed()` without any second external request.
+        let woken = rt.block_on(async {
+            let waiter = tokio::spawn(async move {
+                owner_rx.changed().await.is_ok() && native::test_legacy_hal_cache_is_empty()
+            });
+            tokio::task::yield_now().await;
+            drop(guard);
+            tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .expect("waiter timed out waiting for maintenance wakeup")
+                .expect("waiter task panicked")
+        });
+        assert!(
+            woken,
+            "dropping DriverMaintenanceGuard must invalidate HAL cache BEFORE waking owner_changed()"
+        );
+
+        let lease = open_with_checked(true, 9001, &input, (MicState::Ready, None), |_, _, _| {})
+            .expect("waiting session must open immediately after wakeup");
+        drop(lease);
+    }
+
+    /// Regression test (Codex v0.4.20 R3 P1 #1): verifies the full dynamic macOS 13.0–14.1
+    /// mid-session lifecycle on a SINGLE `MicInput` sink bound before driver install:
+    /// 1) Pre-install (`supported=false`): packets sent to the bound `MicInput` are safely dropped
+    ///    and `open_with_checked(false)` returns `Unsupported`.
+    /// 2) Mid-session driver install (`DriverMaintenanceGuard` drop): `owner_changed()` wakes the
+    ///    session, `open_with_checked(true)` opens a lease, and non-zero voice packets delivered
+    ///    through the SAME pre-bound `MicInput` reach the playback worker intact.
+    /// 3) Mid-session driver uninstall (`DriverMaintenanceGuard` drop): `owner_changed()` wakes
+    ///    even when `supported` transitions back to `false`, cleanly observing `Unsupported`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mid_session_dynamic_install_delivers_audio_and_uninstall_wakes_to_unsupported() {
+        let _test_guard = WORKERS_TEST_LOCK.lock().unwrap();
+        let input = Arc::new(MicInput::default());
+        let mut owner_rx = owner_changed();
+        owner_rx.mark_unchanged();
+
+        // Phase 1: Session starts on macOS 13.0–14.1 without HAL (`supported = false`).
+        assert_eq!(
+            open_with_checked(false, 9101, &input, (MicState::Ready, None), |_, _, _| {}).err(),
+            Some(MicState::Unsupported)
+        );
+        // Bound MicSink safely drops packets when no lease is active.
+        input.packet(vec![0xAA, 0xBB, 0xCC]);
+
+        // Phase 2: Mid-session HAL install via DriverMaintenanceGuard -> wakes owner_rx.
+        let maint_install = try_begin_driver_maintenance().expect("enter install maintenance");
+        owner_rx.mark_unchanged();
+        drop(maint_install);
+        assert!(
+            owner_rx.has_changed().unwrap(),
+            "finishing install maintenance must wake session"
+        );
+
+        // Now `supported = true`: open lease on the SAME pre-bound MicInput and verify non-zero packet delivery.
+        static RECEIVED_NONZERO: AtomicBool = AtomicBool::new(false);
+        RECEIVED_NONZERO.store(false, Ordering::Release);
+        let lease = open_with_checked(true, 9101, &input, (MicState::Ready, None), |rx, stop, _| {
+            while !stop.load(Ordering::Acquire) {
+                match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(pkt) if pkt.iter().any(|&b| b != 0) => {
+                        RECEIVED_NONZERO.store(true, Ordering::Release);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .expect("mid-session open after install must succeed");
+
+        input.packet(vec![0x11, 0x22, 0x33, 0x44]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !RECEIVED_NONZERO.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            RECEIVED_NONZERO.load(Ordering::Acquire),
+            "pre-bound MicInput must deliver real non-zero packets after mid-session install"
+        );
+        drop(lease);
+
+        // Phase 3: Mid-session uninstall -> maintenance drop wakes session back to Unsupported.
+        let maint_uninstall = try_begin_driver_maintenance().expect("enter uninstall maintenance");
+        owner_rx.mark_unchanged();
+        drop(maint_uninstall);
+        assert!(
+            owner_rx.has_changed().unwrap(),
+            "finishing uninstall maintenance must wake session even when supported becomes false"
+        );
+        assert_eq!(
+            open_with_checked(false, 9101, &input, (MicState::Ready, None), |_, _, _| {}).err(),
+            Some(MicState::Unsupported)
+        );
+    }
+
+    /// Platform-gated live `open_with` maintenance test (skipped cleanly when host lacks mic support).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn driver_maintenance_live_open_with_when_supported() {
+        let _test_guard = WORKERS_TEST_LOCK.lock().unwrap();
+        if !supported() {
+            return;
+        }
+        let input = Arc::new(MicInput::default());
+        let guard = try_begin_driver_maintenance().expect("initial maintenance reservation");
+        assert_eq!(
+            open_with(9002, &input, (MicState::Ready, None), |_, _, _| {}).err(),
+            Some(MicState::Busy)
+        );
+        drop(guard);
+        let lease = open_with(9002, &input, (MicState::Ready, None), |_, _, _| {})
+            .expect("open_with must succeed after maintenance guard drops");
+        drop(lease);
     }
 }

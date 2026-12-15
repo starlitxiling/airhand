@@ -720,4 +720,20 @@ export default {
   "unlock.delete": "清除已存密码",
   "unlock.savedToast": "已加密保存解锁凭据",
   "unlock.deletedToast": "已清除本地解锁凭据",
+
+  // macOS 系统级虚拟麦克风驱动
+  "micDriver.title": "系统级虚拟麦克风",
+  "micDriver.hint": "安装 AirhandAudio.driver 后，远程麦克风可自动设为默认输入并支持「语音控制」「听写」与微信等应用（重载音频服务会短暂中断本机声音约 1 秒）。",
+  "micDriver.ready": "已就绪",
+  "micDriver.missing": "未安装",
+  "micDriver.outdated": "可升级",
+  "micDriver.pendingRestart": "待重载音频",
+  "micDriver.install": "安装并启用",
+  "micDriver.upgrade": "升级并启用",
+  "micDriver.installLater": "仅安装（稍后重启）",
+  "micDriver.reloadAudio": "立即重载音频服务",
+  "micDriver.uninstall": "卸载驱动",
+  "micDriver.working": "处理中…",
+  "micDriver.stopMicFirst": "请先关闭正在进行的远程麦克风再安装或卸载驱动",
+  "micDriver.unsignedHint": "仅支持从已签名的正式版 Airhand.app 安装系统级音频驱动",
 } satisfies Record<string, Msg>;

@@ -371,9 +371,23 @@ struct Mic {
 }
 
 impl Mic {
-    /// 没在用、现在也用不了：要等别的会话放开、设备出现
+    /// 没在用、现在也用不了：要等别的会话放开、维护结束或设备出现。
+    /// macOS 13.0–14.1 可能在会话中途动态安装/卸载 HAL 驱动改变 `supported()`，
+    /// 因此 macOS 惰性短路且不调用 `mic::supported()`，避免在重载窗口缓存旧状态，也避免漏掉维护释放通知。
     fn waiting(&self) -> bool {
-        mic::supported() && self.lease.is_none()
+        self.waiting_with(mic::supported)
+    }
+
+    fn waiting_with(&self, check_supported: impl FnOnce() -> bool) -> bool {
+        self.lease.is_none() && (cfg!(target_os = "macos") || check_supported())
+    }
+
+    fn sink_with(&self, check_supported: impl FnOnce() -> bool) -> Option<Arc<dyn MicSink>> {
+        if cfg!(target_os = "macos") || check_supported() {
+            Some(self.input.clone())
+        } else {
+            None
+        }
     }
 
     /// 现在用不了是因为设备（没有、打不开）：定时再找
@@ -827,13 +841,10 @@ impl Platform for Desktop {
         self.flows.clone()
     }
 
-    /// 控制端麦克风的声音（读任务里调用）：打开了麦克风才交给播放线程
+    /// 控制端麦克风的声音（读任务里调用）：打开了麦克风才交给播放线程。
+    /// macOS 可能在会话建立后动态安装 HAL 驱动，因此惰性短路始终绑定 `MicInput`（无租约时 `packet()` 直接丢弃）。
     fn mic(&self) -> Option<Arc<dyn MicSink>> {
-        if mic::supported() {
-            Some(self.mic.input.clone())
-        } else {
-            None
-        }
+        self.mic.sink_with(mic::supported)
     }
 
     async fn start(&mut self, start: Start) -> Result<()> {
@@ -1897,5 +1908,58 @@ mod tests {
         assert_eq!(follow_view(&old, &view(&[1, 0]), &old[..1]), view(&[0]));
         // 序号本来就不对
         assert_eq!(follow_view(&old, &view(&[7]), &old), view(&[0]));
+    }
+
+    /// Regression test (Codex v0.4.20 R3 P1 #1 + R4 P2 #3 + R5 P1 #1): exercises the ACTUAL
+    /// production `Mic::sink_with` (called by `Desktop::mic`) and `Mic::waiting_with` (called by
+    /// `Mic::waiting`) and proves macOS lazily short-circuits WITHOUT invoking `check_supported()`.
+    #[test]
+    fn macos_session_binds_mic_sink_and_watches_owner_even_when_unsupported_at_start() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mic = Mic {
+                input: Arc::new(MicInput::default()),
+                wanted: false,
+                lease: None,
+                sent: Some((MicState::Unsupported, None)),
+                owner: mic::owner_changed(),
+                tick: tokio::time::interval(Duration::from_secs(1)),
+            };
+            let calls = AtomicUsize::new(0);
+            let probe_false = || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                false
+            };
+            if cfg!(target_os = "macos") {
+                assert!(
+                    mic.sink_with(probe_false).is_some(),
+                    "macOS Desktop::mic() must bind MicInput even when supported() starts false"
+                );
+                assert!(
+                    mic.waiting_with(probe_false),
+                    "macOS Mic::waiting() must keep watching owner_changed() when supported() is false"
+                );
+                assert_eq!(
+                    calls.load(Ordering::Relaxed),
+                    0,
+                    "macOS must lazily short-circuit without eagerly polling supported() during select/bind"
+                );
+                assert!(
+                    !mic.missing(),
+                    "Unsupported state must not spin the 1s missing-device poll timer"
+                );
+            } else {
+                assert!(mic.sink_with(probe_false).is_none());
+                assert!(!mic.waiting_with(probe_false));
+                assert_eq!(calls.load(Ordering::Relaxed), 2);
+            }
+            assert!(mic.sink_with(|| true).is_some());
+            assert!(mic.waiting_with(|| true));
+        });
     }
 }

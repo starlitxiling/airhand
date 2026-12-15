@@ -16,7 +16,8 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ,
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, STGM_READ,
 };
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
@@ -30,32 +31,88 @@ const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     pid: 14,
 };
 
-/// 未公开但自 Windows 7 至 Windows 11 稳定的默认音频设备切换 COM 接口 `IPolicyConfig`
+/// Undocumented COM interfaces for switching the Windows default audio endpoint:
+/// - `CLSID_PolicyConfigVistaClient` + `IID_IPolicyConfigVista` (`SetDefaultEndpoint` at vtable slot 12).
+/// - `CLSID_PolicyConfigClient` + `IID_IPolicyConfig` (`SetDefaultEndpoint` at vtable slot 13).
 const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
-const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_40cf_9c74_4d21007538cd);
+const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+const CLSID_POLICY_CONFIG_VISTA_CLIENT: GUID =
+    GUID::from_u128(0x294935ce_f637_4e7c_a41b_ab255460b862);
+const IID_IPOLICY_CONFIG_VISTA: GUID = GUID::from_u128(0x568b9108_44bf_40b4_9006_86afe5b5a620);
 
-pub(crate) struct PolicyConfig(IUnknown);
+enum PolicyConfigKind {
+    Win7,
+    Vista,
+}
+
+pub(crate) struct PolicyConfig {
+    raw: IUnknown,
+    kind: PolicyConfigKind,
+}
 
 #[repr(C)]
 struct IPolicyConfigVtbl {
     base: windows::core::IUnknown_Vtbl,
-    // 槽位 3..=12：GetMixFormat..SetPropertyValue（均无需调用）
+    // Slots 3..=12: GetMixFormat..SetPropertyValue (includes ResetDeviceFormat at slot 5).
     _pad: [*const c_void; 10],
-    // 槽位 13：SetDefaultEndpoint(PCWSTR wszDeviceId, ERole role) -> HRESULT
+    // Slot 13: SetDefaultEndpoint(PCWSTR wszDeviceId, ERole role) -> HRESULT.
+    set_default_endpoint:
+        unsafe extern "system" fn(this: *mut c_void, device_id: PCWSTR, role: ERole) -> HRESULT,
+}
+
+#[repr(C)]
+struct IPolicyConfigVistaVtbl {
+    base: windows::core::IUnknown_Vtbl,
+    // Slots 3..=11: GetMixFormat..SetPropertyValue (no ResetDeviceFormat).
+    _pad: [*const c_void; 9],
+    // Slot 12: SetDefaultEndpoint(PCWSTR wszDeviceId, ERole role) -> HRESULT.
     set_default_endpoint:
         unsafe extern "system" fn(this: *mut c_void, device_id: PCWSTR, role: ERole) -> HRESULT,
 }
 
 impl PolicyConfig {
-    pub(crate) unsafe fn create() -> windows::core::Result<Self> {
-        let unknown: IUnknown =
-            unsafe { CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)? };
+    unsafe fn create_interface(
+        clsid: &GUID,
+        iid: &GUID,
+        kind: PolicyConfigKind,
+    ) -> windows::core::Result<Self> {
+        let unknown: IUnknown = unsafe { CoCreateInstance(clsid, None, CLSCTX_INPROC_SERVER)? };
         let mut raw: *mut c_void = std::ptr::null_mut();
-        unsafe { unknown.query(&IID_IPOLICY_CONFIG, &mut raw) }.ok()?;
+        unsafe { unknown.query(iid, &mut raw) }.ok()?;
         if raw.is_null() {
             return Err(windows::core::Error::from(E_NOINTERFACE));
         }
-        Ok(Self(unsafe { IUnknown::from_raw(raw) }))
+        Ok(Self {
+            raw: unsafe { IUnknown::from_raw(raw) },
+            kind,
+        })
+    }
+
+    pub(crate) unsafe fn create() -> windows::core::Result<Self> {
+        // Prefer IPolicyConfigVista (verified S_OK on Windows 11 25H2 for both user and SYSTEM);
+        // fall back to Win7 IPolicyConfig if needed, logging the primary failure code.
+        match unsafe {
+            Self::create_interface(
+                &CLSID_POLICY_CONFIG_VISTA_CLIENT,
+                &IID_IPOLICY_CONFIG_VISTA,
+                PolicyConfigKind::Vista,
+            )
+        } {
+            Ok(p) => Ok(p),
+            Err(vista_err) => {
+                tracing::debug!(
+                    vista_hr = format!("0x{:08x}", vista_err.code().0 as u32),
+                    "IPolicyConfigVista creation failed; falling back to IPolicyConfig"
+                );
+                unsafe {
+                    Self::create_interface(
+                        &CLSID_POLICY_CONFIG_CLIENT,
+                        &IID_IPOLICY_CONFIG,
+                        PolicyConfigKind::Win7,
+                    )
+                }
+            }
+        }
     }
 
     pub(crate) unsafe fn set_default_endpoint(
@@ -64,9 +121,17 @@ impl PolicyConfig {
         role: ERole,
     ) -> windows::core::Result<()> {
         let wide = HSTRING::from(device_id);
-        let raw = self.0.as_raw();
-        let vtbl = unsafe { *(raw as *const *const IPolicyConfigVtbl) };
-        let hr = unsafe { ((*vtbl).set_default_endpoint)(raw, PCWSTR(wide.as_ptr()), role) };
+        let raw = self.raw.as_raw();
+        let hr = match self.kind {
+            PolicyConfigKind::Win7 => {
+                let vtbl = unsafe { *(raw as *const *const IPolicyConfigVtbl) };
+                unsafe { ((*vtbl).set_default_endpoint)(raw, PCWSTR(wide.as_ptr()), role) }
+            }
+            PolicyConfigKind::Vista => {
+                let vtbl = unsafe { *(raw as *const *const IPolicyConfigVistaVtbl) };
+                unsafe { ((*vtbl).set_default_endpoint)(raw, PCWSTR(wide.as_ptr()), role) }
+            }
+        };
         hr.ok()
     }
 }

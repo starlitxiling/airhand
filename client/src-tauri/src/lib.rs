@@ -774,6 +774,72 @@ async fn send_wol(mac: String) -> Result<(), Problem> {
 }
 
 #[tauri::command]
+fn mac_mic_driver_status() -> Option<serde_json::Value> {
+    #[cfg(target_os = "macos")]
+    {
+        serde_json::to_value(host::mic::mac_driver::status()).ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+#[tauri::command]
+async fn install_mac_mic_driver(restart_coreaudiod: bool) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let st = tauri::async_runtime::spawn_blocking(move || {
+            host::mic::mac_driver::install(restart_coreaudiod)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))?;
+        serde_json::to_value(st).map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = restart_coreaudiod;
+        Err("macOS only".into())
+    }
+}
+
+#[tauri::command]
+async fn reload_mac_mic_driver() -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let st = tauri::async_runtime::spawn_blocking(host::mic::mac_driver::reload)
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{e:#}"))?;
+        serde_json::to_value(st).map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("macOS only".into())
+    }
+}
+
+#[tauri::command]
+async fn uninstall_mac_mic_driver(restart_coreaudiod: bool) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let st = tauri::async_runtime::spawn_blocking(move || {
+            host::mic::mac_driver::uninstall(restart_coreaudiod)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))?;
+        serde_json::to_value(st).map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = restart_coreaudiod;
+        Err("macOS only".into())
+    }
+}
+
+#[tauri::command]
 fn standby_status(state: tauri::State<'_, AppState>) -> standby::StandbyStatus {
     standby::status(state.service_mode)
 }
@@ -1187,6 +1253,10 @@ pub fn run() {
             ipad_display::ipad_display_reset_token,
             ipad_display::ipad_display_set_modal_open,
             ipad_display_set_autostart,
+            mac_mic_driver_status,
+            install_mac_mic_driver,
+            reload_mac_mic_driver,
+            uninstall_mac_mic_driver,
             standby_status,
             set_secondary_standby,
             set_secondary_borrow_active,

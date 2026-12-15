@@ -36,6 +36,34 @@ unsafe extern "C" {
         error: *mut c_char,
         err_len: usize,
     ) -> c_int;
+    #[cfg(target_os = "macos")]
+    fn ah_mic_hal_loaded_version(
+        feed_uid: *const c_char,
+        buf: *mut c_char,
+        len: usize,
+        out_status: *mut i32,
+    ) -> c_int;
+    #[cfg(target_os = "macos")]
+    fn ah_extract_bundle_cert_sha256(bundle_path: *const c_char, out_sha256: *mut u8) -> bool;
+    #[cfg(target_os = "macos")]
+    fn ah_verify_pid_identity(
+        pid: libc::pid_t,
+        expected_id: *const c_char,
+        expected_cert_sha256: *const u8,
+    ) -> bool;
+    #[cfg(target_os = "macos")]
+    fn ah_mic_hal_open(
+        feed_uid: *const c_char,
+        mic_uid: *const c_char,
+        error: *mut c_char,
+        len: usize,
+    ) -> *mut c_void;
+    #[cfg(target_os = "macos")]
+    fn ah_mic_hal_queued(handle: *mut c_void, error: *mut c_char, len: usize) -> c_int;
+    #[cfg(target_os = "macos")]
+    fn ah_mic_hal_write(handle: *mut c_void, bytes: *const u8, frames: u32);
+    #[cfg(target_os = "macos")]
+    fn ah_mic_hal_close(handle: *mut c_void, error: *mut c_char, len: usize) -> c_int;
     #[cfg(target_os = "linux")]
     fn ah_mic_probe(error: *mut c_char, len: usize) -> c_int;
     fn ah_mic_open(
@@ -50,10 +78,131 @@ unsafe extern "C" {
     fn ah_mic_close(handle: *mut c_void, error: *mut c_char, len: usize) -> c_int;
 }
 
+#[cfg(target_os = "macos")]
+pub(super) const HAL_FEED_UID: &str = "app.airhand.audio.feed";
+#[cfg(target_os = "macos")]
+pub(super) const HAL_MIC_UID: &str = "app.airhand.audio.mic";
+#[cfg(target_os = "macos")]
+const INSTALLED_HAL_PATH: &str = "/Library/Audio/Plug-Ins/HAL/AirhandAudio.driver";
+#[cfg(target_os = "macos")]
+const EXPECTED_APP_ID: &str = "app.airhand.client";
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HalLoadState {
+    Absent,
+    Loaded(String),
+    Unreadable(i32),
+    QueryFailed(i32),
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn hal_load_state() -> HalLoadState {
+    let Ok(c_feed) = CString::new(HAL_FEED_UID) else {
+        return HalLoadState::QueryFailed(-1);
+    };
+    let mut buf = [0 as c_char; 64];
+    let mut status = 0i32;
+    match unsafe {
+        ah_mic_hal_loaded_version(c_feed.as_ptr(), buf.as_mut_ptr(), buf.len(), &mut status)
+    } {
+        1 => HalLoadState::Loaded(message(&buf)),
+        2 => HalLoadState::Unreadable(status),
+        0 => HalLoadState::Absent,
+        _ => HalLoadState::QueryFailed(status),
+    }
+}
+
+#[cfg(target_os = "macos")]
+static LEGACY_HAL_CACHE: std::sync::Mutex<Option<(std::time::Instant, bool)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+static HAL_ELIGIBLE_CACHE: std::sync::Mutex<Option<(std::time::Instant, bool)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn invalidate_hal_cache() {
+    if let Ok(mut g) = LEGACY_HAL_CACHE.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = HAL_ELIGIBLE_CACHE.lock() {
+        *g = None;
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn test_seed_legacy_hal_cache(avail: bool) {
+    if let Ok(mut g) = LEGACY_HAL_CACHE.lock() {
+        *g = Some((std::time::Instant::now(), avail));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn test_legacy_hal_cache_is_empty() -> bool {
+    LEGACY_HAL_CACHE
+        .lock()
+        .map(|g| g.is_none())
+        .unwrap_or(false)
+}
+
+/// Checks whether the currently running process satisfies the EXACT cryptographic identity
+/// required by the installed `AirhandAudio.driver` (`CS_VALID && !CS_ADHOC`, CodeDirectory ID
+/// `app.airhand.client`, valid detached CMS signature, and leaf cert SHA-256 matching the
+/// installed driver). Ad-hoc/unsigned or mismatched-cert builds return `false` so macOS 14.2+
+/// falls back directly to CATap without hitting HAL rejection loops, while eligible signed builds
+/// surface real HAL runtime errors (Busy/service interruption) without silently downgrading.
+#[cfg(target_os = "macos")]
+pub(crate) fn hal_client_eligible() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    if let Ok(guard) = HAL_ELIGIBLE_CACHE.lock()
+        && let Some((at, eligible)) = *guard
+        && now.duration_since(at) < std::time::Duration::from_secs(5)
+    {
+        return eligible;
+    }
+    let eligible = (|| {
+        let c_drv = CString::new(INSTALLED_HAL_PATH).ok()?;
+        let c_id = CString::new(EXPECTED_APP_ID).ok()?;
+        let mut drv_sha = [0u8; 32];
+        let has_cert = unsafe { ah_extract_bundle_cert_sha256(c_drv.as_ptr(), drv_sha.as_mut_ptr()) };
+        if !has_cert {
+            return Some(false);
+        }
+        let pid = unsafe { libc::getpid() };
+        Some(unsafe { ah_verify_pid_identity(pid, c_id.as_ptr(), drv_sha.as_ptr()) })
+    })()
+    .unwrap_or(false);
+    if let Ok(mut guard) = HAL_ELIGIBLE_CACHE.lock() {
+        *guard = Some((now, eligible));
+    }
+    eligible
+}
+
 pub(super) fn supported() -> bool {
     #[cfg(target_os = "macos")]
     {
-        objc2::available!(macos = 14.2)
+        // Fast O(1) zero-IPC path on macOS 14.2+; only probe HAL + eligibility (cached 5s)
+        // on macOS 13.0–14.1 where CATap is unavailable.
+        if objc2::available!(macos = 14.2) {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if let Ok(mut guard) = LEGACY_HAL_CACHE.lock() {
+            if let Some((at, avail)) = *guard
+                && now.duration_since(at) < std::time::Duration::from_secs(5)
+            {
+                return avail;
+            }
+            let avail =
+                matches!(hal_load_state(), HalLoadState::Loaded(_)) && hal_client_eligible();
+            *guard = Some((now, avail));
+            return avail;
+        }
+        matches!(hal_load_state(), HalLoadState::Loaded(_)) && hal_client_eligible()
     }
     #[cfg(target_os = "linux")]
     true
@@ -123,9 +272,6 @@ impl super::default_input::InputDeviceBackend for MacInputBackend {
         &self,
         _role: super::default_input::AudioRole,
     ) -> std::result::Result<Option<String>, String> {
-        if !supported() {
-            return Err("macOS 14.2+ required".into());
-        }
         let mut buf = [0 as c_char; 512];
         let mut error = [0 as c_char; 256];
         let rc = unsafe {
@@ -143,9 +289,6 @@ impl super::default_input::InputDeviceBackend for MacInputBackend {
         _role: super::default_input::AudioRole,
         device_id: &str,
     ) -> std::result::Result<(), String> {
-        if !supported() {
-            return Err("macOS 14.2+ required".into());
-        }
         let c_uid = CString::new(device_id).map_err(|_| "invalid device UID".to_string())?;
         let mut error = [0 as c_char; 256];
         let rc =
@@ -166,9 +309,6 @@ impl super::default_input::InputDeviceBackend for MacInputBackend {
     }
 
     fn device_exists(&self, device_id: &str) -> std::result::Result<bool, String> {
-        if !supported() {
-            return Err("macOS 14.2+ required".into());
-        }
         let Ok(c_uid) = CString::new(device_id) else {
             return Ok(false);
         };
@@ -183,10 +323,10 @@ impl super::default_input::InputDeviceBackend for MacInputBackend {
     }
 }
 
-/// Destroys only the CoreAudio HAL aggregate/tap objects without touching the default-input WAL.
+/// Destroys only the CoreAudio CATap aggregate/tap objects without touching the default-input WAL.
 #[cfg(target_os = "macos")]
 pub(crate) fn cleanup_device_only() -> Result<()> {
-    if !supported() {
+    if !objc2::available!(macos = 14.2) {
         return Ok(());
     }
     let (uid, tap) = identifiers();
@@ -243,17 +383,67 @@ pub(crate) fn cleanup() -> Result<()> {
     cleanup_device_only()
 }
 
+#[cfg(target_os = "macos")]
+struct HalDevice {
+    handle: NonNull<c_void>,
+    scratch: Vec<u8>,
+}
+
+#[cfg(target_os = "macos")]
+impl Output for HalDevice {
+    fn format(&self) -> Format {
+        Format {
+            sample: Sample::F32,
+            channels: 1,
+            rate: 48_000,
+            block_align: 4,
+        }
+    }
+
+    fn virtual_input_id(&self) -> Option<String> {
+        Some(HAL_MIC_UID.to_string())
+    }
+
+    fn buffered(&mut self) -> Result<(usize, usize)> {
+        let mut error = [0; 256];
+        let queued =
+            unsafe { ah_mic_hal_queued(self.handle.as_ptr(), error.as_mut_ptr(), error.len()) };
+        if queued < 0 {
+            bail!("{}", message(&error));
+        }
+        Ok((
+            queued as usize,
+            self.format().rate as usize * AHEAD_MS / 1000,
+        ))
+    }
+
+    fn write(&mut self, frames: usize, fill: &mut dyn FnMut(&mut [u8])) -> Result<()> {
+        self.scratch.resize(frames * self.format().block_align, 0);
+        fill(&mut self.scratch);
+        unsafe { ah_mic_hal_write(self.handle.as_ptr(), self.scratch.as_ptr(), frames as u32) };
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for HalDevice {
+    fn drop(&mut self) {
+        let mut error = [0; 256];
+        if unsafe { ah_mic_hal_close(self.handle.as_ptr(), error.as_mut_ptr(), error.len()) } < 0 {
+            tracing::warn!("closing AirhandAudio HAL feed: {}", message(&error));
+        }
+    }
+}
+
 struct Device {
     handle: NonNull<c_void>,
-    #[cfg(target_os = "macos")]
-    uid: String,
     scratch: Vec<u8>,
 }
 
 pub(super) fn open() -> Result<Option<Box<dyn Output>>> {
-    // Serialize macOS stale cleanup + HAL virtual mic publication with deferred recovery
+    // Serialize macOS stale cleanup + virtual mic publication with deferred recovery
     // (`DEFAULT_INPUT_LOCK`) via `publish_serialized` so a background recovery pass can never
-    // destroy a newly published aggregate/tap object created for a new lease.
+    // destroy a newly published object created for a new lease.
     #[cfg(target_os = "macos")]
     {
         super::publish_serialized(open_inner)
@@ -267,6 +457,32 @@ pub(super) fn open() -> Result<Option<Box<dyn Output>>> {
 fn open_inner() -> Result<Option<Box<dyn Output>>> {
     #[cfg(target_os = "macos")]
     cleanup()?;
+
+    // Prefer the installed AirhandAudio.driver HAL plug-in ONLY when the running client process
+    // is cryptographically eligible for HAL admission AND the driver is not confirmed Absent.
+    // Ad-hoc/unsigned/mismatched builds skip HAL directly so macOS 14.2+ falls back cleanly to
+    // CATap without masking genuine HAL errors (Busy / service interruption) on eligible builds.
+    #[cfg(target_os = "macos")]
+    if !cfg!(test) && hal_client_eligible() && !matches!(hal_load_state(), HalLoadState::Absent) {
+        let c_feed = CString::new(HAL_FEED_UID).unwrap();
+        let c_mic = CString::new(HAL_MIC_UID).unwrap();
+        let mut error = [0; 256];
+        let ptr = unsafe {
+            ah_mic_hal_open(c_feed.as_ptr(), c_mic.as_ptr(), error.as_mut_ptr(), error.len())
+        };
+        let handle = NonNull::new(ptr).ok_or_else(|| anyhow!(message(&error)))?;
+        tracing::info!("opened AirhandAudio.driver HAL virtual microphone (default-capable)");
+        return Ok(Some(Box::new(HalDevice {
+            handle,
+            scratch: Vec::new(),
+        })));
+    }
+
+    #[cfg(target_os = "macos")]
+    if !objc2::available!(macos = 14.2) {
+        return Ok(None);
+    }
+
     let (uid, tap) = identifiers();
     let mut error = [0; 256];
     let name = if cfg!(test) {
@@ -284,33 +500,8 @@ fn open_inner() -> Result<Option<Box<dyn Output>>> {
         )
     };
     let handle = NonNull::new(ptr).ok_or_else(|| anyhow!(message(&error)))?;
-    #[cfg(target_os = "macos")]
-    let uid_str = {
-        use super::default_input::InputDeviceBackend;
-        let s = uid.to_string_lossy().into_owned();
-        if !cfg!(test) {
-            let backend = MacInputBackend;
-            let mut ready = false;
-            for _ in 0..8 {
-                if matches!(backend.device_exists(&s), Ok(true)) {
-                    ready = true;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            if !ready {
-                tracing::debug!(
-                    uid = %s,
-                    "Airhand Microphone did not report input-ready within 200ms; proceeding with manual availability"
-                );
-            }
-        }
-        s
-    };
     Ok(Some(Box::new(Device {
         handle,
-        #[cfg(target_os = "macos")]
-        uid: uid_str,
         scratch: Vec::new(),
     })))
 }
@@ -325,9 +516,12 @@ impl Output for Device {
         }
     }
 
+    // Pure macOS CATap aggregate devices have `canBeDefaultDevice = 0` and cannot become the OS
+    // default input device; return `None` so we do not attempt futile default switches or write
+    // misleading restore records when running in zero-install CATap fallback mode.
     #[cfg(target_os = "macos")]
     fn virtual_input_id(&self) -> Option<String> {
-        Some(self.uid.clone())
+        None
     }
 
     fn buffered(&mut self) -> Result<(usize, usize)> {

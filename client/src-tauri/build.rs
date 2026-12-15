@@ -10,9 +10,14 @@ fn main() {
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => {
             let mute = "src/host/audio/mute";
+            let hal = "macos/AirhandAudio";
             println!("cargo:rerun-if-changed={mic}/pcm.h");
             println!("cargo:rerun-if-changed={mic}/tap.m");
             println!("cargo:rerun-if-changed={mute}/tap_mute.m");
+            println!("cargo:rerun-if-changed={hal}/AirhandAudioCore.h");
+            println!("cargo:rerun-if-changed={hal}/AirhandAudioCore.c");
+            println!("cargo:rerun-if-changed={hal}/AirhandAudioAuth.h");
+            println!("cargo:rerun-if-changed={hal}/AirhandAudioAuth.c");
             cc::Build::new()
                 .std("gnu11")
                 .flag("-fobjc-arc")
@@ -20,7 +25,12 @@ fn main() {
                 .file(format!("{mic}/tap.m"))
                 .file(format!("{mute}/tap_mute.m"))
                 .compile("airhand_mic");
-            for framework in ["AVFAudio", "CoreAudio", "Foundation"] {
+            cc::Build::new()
+                .std("gnu11")
+                .file(format!("{hal}/AirhandAudioCore.c"))
+                .file(format!("{hal}/AirhandAudioAuth.c"))
+                .compile("airhand_audio_core");
+            for framework in ["AVFAudio", "CoreAudio", "Foundation", "Security"] {
                 println!("cargo:rustc-link-lib=framework={framework}");
             }
         }

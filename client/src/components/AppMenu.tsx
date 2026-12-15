@@ -4,7 +4,7 @@
 //
 // 以前主菜单在最左边的 Logo 上：macOS 上和系统的红绿灯按钮挤在一起，点服务器状态也会在最左边弹出菜单。
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { api } from "../lib/api";
+import { api, type MacMicDriverStatus } from "../lib/api";
 import { focusActive, requestToHost } from "../lib/actions";
 import { setLang, useLang, useT, type Lang } from "../lib/i18n";
 import { problemText } from "../lib/messages";
@@ -84,6 +84,8 @@ function AppMenu({ onClose }: { onClose: () => void }) {
         )}
       </div>
 
+      {!web && api.macMicDriverStatus && <MacMicDriverCard />}
+
       {/* 网页版没有被控端模式，浏览器也会拦下这些快捷键 */}
       {!web && (
         <div className="am-actions">
@@ -138,6 +140,119 @@ function breakablePath(path: string): ReactNode[] {
 }
 
 /** 复制配置文件的路径（复制不了就什么也不做，路径本身也可以选中复制） */
+function MacMicDriverCard() {
+  const t = useT();
+  const [st, setSt] = useState<MacMicDriverStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void api.macMicDriverStatus?.().then(
+      (res) => {
+        if (alive) setSt(res);
+      },
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  if (!st) return null;
+
+  const run = async (action: () => Promise<MacMicDriverStatus>) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      const next = await action();
+      setSt(next);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (msg !== "cancelled") setErr(msg);
+      // Always refresh actual disk/loaded state after a failure (e.g. reload timeout after disk
+      // write) so the card transitions immediately to "Reload Audio" instead of re-invoking upgrade.
+      try {
+        const refreshed = await api.macMicDriverStatus?.();
+        if (refreshed) setSt(refreshed);
+      } catch {
+        // Keep previous state + visible error message if status refresh also fails.
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const badgeKey =
+    st.state === "ready"
+      ? "micDriver.ready"
+      : st.state === "outdated"
+        ? "micDriver.outdated"
+        : st.state === "pending_restart"
+          ? "micDriver.pendingRestart"
+          : "micDriver.missing";
+
+  return (
+    <div className="am-driver-card">
+      <div className="am-row-line">
+        <span className="am-driver-title">{t("micDriver.title")}</span>
+        <span className={`am-driver-badge ${st.state}`}>
+          {t(badgeKey)}
+          {st.state === "ready" && st.loadedVersion ? ` v${st.loadedVersion}` : ""}
+        </span>
+      </div>
+      <div className="muted small am-driver-hint">{t("micDriver.hint")}</div>
+      {st.micActive && <div className="am-driver-warn">{t("micDriver.stopMicFirst")}</div>}
+      {!st.canInstall && st.state !== "ready" && st.reason && (
+        <div className="am-driver-warn">{t("micDriver.unsignedHint")}</div>
+      )}
+      {err && <div className="am-driver-err">{err}</div>}
+      <div className="am-driver-actions">
+        {(st.state === "missing" || st.state === "outdated") && (
+          <>
+            <button
+              type="button"
+              className="chip-btn primary"
+              disabled={busy || !st.canInstall || st.micActive}
+              onClick={() => void run(() => api.installMacMicDriver!(true))}
+            >
+              {busy ? t("micDriver.working") : t(st.state === "outdated" ? "micDriver.upgrade" : "micDriver.install")}
+            </button>
+            <button
+              type="button"
+              className="chip-btn"
+              disabled={busy || !st.canInstall || st.micActive}
+              onClick={() => void run(() => api.installMacMicDriver!(false))}
+            >
+              {t("micDriver.installLater")}
+            </button>
+          </>
+        )}
+        {st.state === "pending_restart" && (
+          <button
+            type="button"
+            className="chip-btn primary"
+            disabled={busy || st.micActive}
+            onClick={() => void run(() => api.reloadMacMicDriver!())}
+          >
+            {busy ? t("micDriver.working") : t("micDriver.reloadAudio")}
+          </button>
+        )}
+        {st.installedVersion !== null && (
+          <button
+            type="button"
+            className="chip-btn"
+            disabled={busy || st.micActive}
+            onClick={() => void run(() => api.uninstallMacMicDriver!(true))}
+          >
+            {t("micDriver.uninstall")}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function CopyButton({ text }: { text: string }) {
   const t = useT();
   const [done, setDone] = useState(false);
