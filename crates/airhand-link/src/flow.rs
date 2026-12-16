@@ -63,8 +63,12 @@ use crate::refs::{LtrReport, Plan, Refs};
 
 /// 在途帧数的上限（Android 的画面队列、控制端记到达时刻的环形缓冲都按它定大小）
 pub const MAX_WINDOW: u32 = 32;
-/// 在途字节的上限，与码率、RTT 无关
+/// 中转路径在途字节上限（保护共享中转连接不被单路画面塞满）
 pub const MAX_INFLIGHT_BYTES: usize = 4 * 1024 * 1024;
+/// 直连高码率路径（最高 500 Mbps / 4K 4:4:4）在途字节上限
+pub const MAX_DIRECT_INFLIGHT_BYTES: usize = 16 * 1024 * 1024;
+/// 中转路径硬熔断码率上限（35 Mbps），防止高码率直连回退中转时瞬间打爆服务器
+pub const MAX_RELAY_BITRATE_KBPS: u32 = airhand_proto::session::MAX_RELAY_BITRATE_KBPS;
 /// 控制心跳正常也不能永久占着未确认的视频；超过期限由会话关闭并重连。
 pub const ACK_TIMEOUT: Duration = Duration::from_secs(20);
 /// 基础 RTT、最小单向时延取这么长时间里的最小样本
@@ -165,6 +169,8 @@ pub struct FlowState {
     rate: Rate,
     /// 编码器用估计的码率（不然用画质设置里的）
     adaptive: bool,
+    /// 当前媒体是否走直连路径（`false` 时硬钳位到 [`MAX_RELAY_BITRATE_KBPS`] 与 [`MAX_INFLIGHT_BYTES`]）
+    media_direct: bool,
     /// 上次调码率以来，在途字节挡住过要发的帧（[`FlowState::note_blocked`]）
     blocked: bool,
     /// 换了路（[`FlowState::path_changed`]）：这一帧和之前发的走的是旧路，确认时不算时延样本
@@ -191,6 +197,7 @@ impl Default for FlowState {
             samples: VecDeque::new(),
             rate: Rate::new(QualitySettings::default().bitrate_kbps),
             adaptive: true,
+            media_direct: false,
             blocked: false,
             old_path: None,
             refs: Refs::default(),
@@ -350,12 +357,22 @@ impl FlowState {
         self.adaptive = adaptive;
     }
 
-    /// 编码器当前使用的码率。
-    pub fn bitrate_kbps(&self) -> u32 {
-        if self.adaptive {
-            self.rate.applied
-        } else {
+    /// 当前路径允许的有效目标上限：中转路径硬熔断在 [`MAX_RELAY_BITRATE_KBPS`]，直连解锁至 500 Mbps。
+    fn effective_target(&self) -> u32 {
+        if self.media_direct {
             self.rate.target
+        } else {
+            self.rate.target.min(MAX_RELAY_BITRATE_KBPS)
+        }
+    }
+
+    /// 编码器当前使用的码率（中转路径下严格不超过 [`MAX_RELAY_BITRATE_KBPS`]，无论 `adaptive` 开关）。
+    pub fn bitrate_kbps(&self) -> u32 {
+        let cap = self.effective_target();
+        if self.adaptive {
+            self.rate.applied.min(cap)
+        } else {
+            cap
         }
     }
 
@@ -394,12 +411,18 @@ impl FlowState {
             .is_some_and(|f| f.at.elapsed() > ACK_TIMEOUT)
     }
 
-    /// 在途字节的上限：码率 × (基础 RTT + [`QUEUE_ALLOWANCE_MS`])
+    /// 在途字节的上限：码率 × (基础 RTT + [`QUEUE_ALLOWANCE_MS`])，按直连/中转路径动态选择上限。
     pub fn window_bytes(&self) -> usize {
         let rtt = self.min_rtt.get().unwrap_or(DEFAULT_RTT_MS);
+        let max_inflight = if self.media_direct {
+            MAX_DIRECT_INFLIGHT_BYTES
+        } else {
+            MAX_INFLIGHT_BYTES
+        };
+        let eff_rate = self.rate.estimate.min(self.effective_target() as f64);
         // kbps × ms / 8 = 字节
-        let bytes = self.rate.estimate * (rtt + QUEUE_ALLOWANCE_MS) / 8.0;
-        (bytes as usize).clamp(MIN_WINDOW_BYTES, MAX_INFLIGHT_BYTES)
+        let bytes = eff_rate * (rtt + QUEUE_ALLOWANCE_MS) / 8.0;
+        (bytes as usize).clamp(MIN_WINDOW_BYTES, max_inflight)
     }
 
     /// 在途字节挡住了要发的帧（编码器得等、这个会话跳过一帧）：码率控制把它算作拥塞的迹象（见模块说明）
@@ -455,6 +478,12 @@ impl FlowState {
 
     /// 画面换了一条路（见模块说明的"换路"）。`lost`：旧路断了，在途的帧不会确认了
     pub fn path_changed(&mut self, lost: bool) {
+        self.path_changed_via(crate::lanes::Via::Relay, lost);
+    }
+
+    /// 画面换到了明确路径 `via`（中转 ⇄ 直连），同步更新 Path-Gating 码率与在途字节上限。
+    pub fn path_changed_via(&mut self, via: crate::lanes::Via, lost: bool) {
+        self.media_direct = via == crate::lanes::Via::Direct;
         self.min_rtt = WindowMin::default();
         self.min_owd = WindowMin::default();
         self.samples.clear();
@@ -744,6 +773,12 @@ impl Flow {
     /// 见 [`FlowState::path_changed`]
     pub fn path_changed(&self, lost: bool) {
         self.state.lock().unwrap().path_changed(lost);
+        self.cv.notify_all();
+    }
+
+    /// 见 [`FlowState::path_changed_via`]
+    pub fn path_changed_via(&self, via: crate::lanes::Via, lost: bool) {
+        self.state.lock().unwrap().path_changed_via(via, lost);
         self.cv.notify_all();
     }
     /// 见 [`FlowState::set_target`]
@@ -1332,5 +1367,173 @@ mod tests {
         r.estimate = 2099.0;
         r.apply();
         assert_eq!(r.applied, 2099);
+    }
+
+    #[test]
+    fn dst_flow_path_gated_bitrate_and_inflight_invariants() {
+        use crate::lanes::Via;
+
+        fn next_u64(state: &mut u64) -> u64 {
+            let mut x = *state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *state = x;
+            x
+        }
+
+        // First assert deterministic Direct <-> Relay boundary transition with zero-frame lag.
+        {
+            let t0 = Instant::now();
+            let mut flow = FlowState::default();
+            flow.set_target(500_000, false);
+            assert!(
+                flow.bitrate_kbps() <= MAX_RELAY_BITRATE_KBPS,
+                "initial Relay path must clamp to {MAX_RELAY_BITRATE_KBPS}"
+            );
+            assert!(flow.window_bytes() <= MAX_INFLIGHT_BYTES);
+
+            flow.path_changed_via(Via::Direct, false);
+            assert_eq!(flow.bitrate_kbps(), 500_000);
+            // Send and ack a frame with 30ms RTT: 500_000 * (30 + 50) / 8 = 5,000,000 B (> 4 MiB).
+            flow.on_sent_at(1, 500_000, t0);
+            flow.on_ack_at(1, Some(30_000), t0 + Duration::from_millis(30));
+            assert!(
+                flow.window_bytes() > MAX_INFLIGHT_BYTES,
+                "direct path should unlock >4 MiB inflight window, got {}",
+                flow.window_bytes()
+            );
+            assert!(flow.window_bytes() <= MAX_DIRECT_INFLIGHT_BYTES);
+
+            // Falling back to Relay must clamp immediately with zero-frame lag.
+            flow.path_changed_via(Via::Relay, true);
+            assert!(
+                flow.bitrate_kbps() <= MAX_RELAY_BITRATE_KBPS,
+                "fallback to Relay must immediately clamp bitrate, got {}",
+                flow.bitrate_kbps()
+            );
+            assert!(
+                flow.window_bytes() <= MAX_INFLIGHT_BYTES,
+                "fallback to Relay must immediately clamp window, got {}",
+                flow.window_bytes()
+            );
+            assert_eq!(flow.inflight(), 0);
+            assert_eq!(flow.pending_bytes, 0);
+        }
+
+        // 128-seed deterministic simulation verifying path-gating & accounting invariants.
+        let targets = [10_000u32, 35_000, 100_000, 250_000, 500_000];
+        for seed in 1u64..=128 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut target = targets[(next_u64(&mut rng) as usize) % targets.len()];
+            let mut adaptive = (next_u64(&mut rng) & 1) == 1;
+            let mut flow = FlowState::default();
+            flow.set_target(target, adaptive);
+            let mut via = Via::Relay;
+            let mut now = Instant::now();
+            let mut seq = 0u32;
+            let mut in_flight: VecDeque<(u32, Instant, u64)> = VecDeque::new();
+            let mut arrived_us = 1_000u64;
+
+            for step in 0..240u32 {
+                now += Duration::from_millis(16);
+
+                // Fault/event injection: path switches, target changes, adaptive flips, loss reports.
+                match next_u64(&mut rng) % 29 {
+                    0 => {
+                        via = if via == Via::Relay {
+                            Via::Direct
+                        } else {
+                            Via::Relay
+                        };
+                        let lost = (next_u64(&mut rng) & 1) == 1;
+                        flow.path_changed_via(via, lost);
+                        if lost {
+                            in_flight.clear();
+                        }
+                    }
+                    1 => {
+                        target = targets[(next_u64(&mut rng) as usize) % targets.len()];
+                        adaptive = (next_u64(&mut rng) & 1) == 1;
+                        flow.set_target(target, adaptive);
+                    }
+                    2 => {
+                        let frames = 20 + (next_u64(&mut rng) % 40) as u32;
+                        let stalled = (next_u64(&mut rng) % u64::from(frames + 1)) as u32;
+                        flow.feedback(VideoReport { frames, stalled }, now);
+                    }
+                    3 => {
+                        flow.note_blocked();
+                    }
+                    _ => {}
+                }
+
+                // Frame send attempt.
+                let frame_sz = (flow.frame_bytes(60) / 2).max(2_000).min(1_000_000);
+                if flow.can_send(frame_sz) {
+                    seq = seq.wrapping_add(1);
+                    flow.on_sent_at(seq, frame_sz, now);
+                    let rtt_ms = if via == Via::Direct {
+                        2 + (next_u64(&mut rng) % 18)
+                    } else {
+                        20 + (next_u64(&mut rng) % 90)
+                    };
+                    arrived_us = arrived_us.saturating_add(16_000 + (next_u64(&mut rng) % 4_000));
+                    in_flight.push_back((seq, now + Duration::from_millis(rtt_ms), arrived_us));
+                }
+
+                // Deliver due ACKs or inject occasional frame loss.
+                while in_flight.front().is_some_and(|&(_, due, _)| due <= now) {
+                    let (ack_seq, _, arr) = in_flight.pop_front().unwrap();
+                    if next_u64(&mut rng) % 23 == 0 {
+                        flow.abandon(ack_seq.saturating_sub(1));
+                    } else {
+                        flow.on_ack_at(ack_seq, Some(arr), now);
+                    }
+                }
+
+                // Global Invariants (checked at every step & seed).
+                let br = flow.bitrate_kbps();
+                let win = flow.window_bytes();
+                let sum_pending: usize = flow.pending.iter().map(|f| f.bytes).sum();
+                assert_eq!(
+                    flow.pending_bytes, sum_pending,
+                    "seed={seed} step={step}: pending_bytes drift"
+                );
+                assert!(
+                    flow.srtt_ms.is_finite() && flow.srtt_ms >= 0.0,
+                    "seed={seed} step={step}: invalid srtt {}",
+                    flow.srtt_ms
+                );
+                assert!(
+                    flow.rate.estimate.is_finite() && flow.rate.estimate >= 0.0,
+                    "seed={seed} step={step}: invalid rate estimate {}",
+                    flow.rate.estimate
+                );
+                assert!(
+                    win >= MIN_WINDOW_BYTES,
+                    "seed={seed} step={step}: window below floor ({win})"
+                );
+                if via == Via::Relay {
+                    assert!(
+                        br <= MAX_RELAY_BITRATE_KBPS,
+                        "seed={seed} step={step}: relay bitrate exceeded clamp ({br} > {MAX_RELAY_BITRATE_KBPS})"
+                    );
+                    assert!(
+                        win <= MAX_INFLIGHT_BYTES,
+                        "seed={seed} step={step}: relay window exceeded clamp ({win} > {MAX_INFLIGHT_BYTES})"
+                    );
+                } else {
+                    assert!(
+                        br <= target,
+                        "seed={seed} step={step}: direct bitrate exceeded target ({br} > {target})"
+                    );
+                    assert!(
+                        win <= MAX_DIRECT_INFLIGHT_BYTES,
+                        "seed={seed} step={step}: direct window exceeded 16 MiB ({win} > {MAX_DIRECT_INFLIGHT_BYTES})"
+                    );
+                }
+            }
+        }
     }
 }

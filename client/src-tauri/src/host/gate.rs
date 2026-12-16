@@ -175,9 +175,17 @@ impl DesktopGate {
         self.sessions.lock().unwrap().remove(&session_id);
     }
 
-    /// 清空全部会话元信息（中转掉线时同步清理）。
-    pub fn clear_sessions(&self) {
-        self.sessions.lock().unwrap().clear();
+    /// Public X25519 key of this host (used to derive privacy-preserving LAN mDNS tags).
+    pub fn public_key(&self) -> [u8; 32] {
+        *self.identity.public()
+    }
+
+    /// 清空全部中转会话元信息（中转掉线时保留活跃的局域网免中转直连会话）。
+    pub fn clear_relay_sessions(&self) {
+        self.sessions
+            .lock()
+            .unwrap()
+            .retain(|&sid, _| airhand_link::lan::is_lan_session(sid));
     }
 
     /// 统计除 `exclude_session_id` 以外的非 MCP 人类远控会话数，以及最近一次远端人类输入距今毫秒数。

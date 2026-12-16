@@ -116,6 +116,8 @@ pub struct Incoming {
     pub direct: Option<HostLink>,
     /// 一次粘贴经中转最多传多少（剪贴板里的文件，服务器在版本握手里说的，见 `airhand_proto::files`）：`None` 不限
     pub file_limit: Option<u64>,
+    /// 主干连接本身是否已是免中转局域网直连（`LanHub`）
+    pub primary_is_direct: bool,
 }
 
 /// 被控端服务：一直连着服务器，直到 future 被丢掉（丢掉时依次释放会话、QUIC 连接）。
@@ -260,6 +262,7 @@ where
                             observed,
                         }),
                         file_limit: sig.file_limit,
+                        primary_is_direct: false,
                     });
                     sessions.spawn(async move {
                         run.await;

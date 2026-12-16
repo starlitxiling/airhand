@@ -887,6 +887,17 @@ impl McpManager {
         Arc<Mutex<Option<Arc<ControllerService>>>>,
         broadcast::Receiver<u32>,
     )> {
+        self.ensure_service_for(true).await
+    }
+
+    async fn ensure_service_for(
+        &self,
+        require_relay: bool,
+    ) -> Result<(
+        Arc<ControllerService>,
+        Arc<Mutex<Option<Arc<ControllerService>>>>,
+        broadcast::Receiver<u32>,
+    )> {
         let mut guard = self.runtime.lock().await;
         if guard.is_none() {
             let (identity, unsaved) = crate::config::controller_identity();
@@ -934,13 +945,23 @@ impl McpManager {
         let rt = guard.as_ref().expect("initialized");
         let mut rx = rt.server_rx.clone();
         if *rx.borrow() != ServerState::Connected {
-            tokio::time::timeout(
-                Duration::from_secs(8),
-                rx.wait_for(|s| *s == ServerState::Connected),
-            )
-            .await
-            .map_err(|_| anyhow!("timed out connecting to Airhand relay server"))?
-            .map_err(|_| anyhow!("relay state channel closed"))?;
+            if require_relay {
+                tokio::time::timeout(
+                    Duration::from_secs(8),
+                    rx.wait_for(|s| *s == ServerState::Connected),
+                )
+                .await
+                .map_err(|_| anyhow!("timed out connecting to Airhand relay server"))?
+                .map_err(|_| anyhow!("relay state channel closed"))?;
+            } else {
+                // Paired LAN-direct eligible peer: give Relay a brief 400ms head-start, then
+                // proceed to `svc.connect()` so LAN Direct-First works even with Relay offline.
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(400),
+                    rx.wait_for(|s| *s == ServerState::Connected),
+                )
+                .await;
+            }
         }
         Ok((
             rt.service.clone(),
@@ -950,7 +971,7 @@ impl McpManager {
     }
 
     pub(super) async fn controller_public_key_hex(&self) -> Result<String> {
-        let _ = self.ensure_service().await?;
+        let _ = self.ensure_service_for(false).await?;
         let guard = self.runtime.lock().await;
         let pk = guard
             .as_ref()
@@ -1138,8 +1159,9 @@ impl McpManager {
             return Ok((existing, resume));
         }
 
+        let require_relay = host_key.is_none() || pairing.is_some();
         let (svc, holder, _) = self
-            .ensure_service()
+            .ensure_service_for(require_relay)
             .await
             .map_err(|e| Problem::failed(e.to_string()))?;
         let active = Arc::new(ActiveSession {
@@ -1289,7 +1311,7 @@ impl McpManager {
             }
         }
         self.sessions.lock().unwrap().insert(info.sid, active.clone());
-        Ok((active, Some(info.resume)))
+        Ok((active, info.resume))
     }
 
     /// 同步更新会话只读观测锁状态，并在切换为 `read_only: true` 时立即通知被控端释放已持有的黑屏/静音/按键租约。

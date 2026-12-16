@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use airhand_proto::DIRECT_ALPN;
+use airhand_proto::{DIRECT_ALPN, LAN_ALPN};
 use anyhow::{Context, Result, anyhow};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Connection, ServerConfig, TransportConfig, VarInt};
@@ -38,6 +38,43 @@ pub(crate) fn transport() -> TransportConfig {
     t.datagram_send_buffer_size(crate::net::DATAGRAM_SEND_BUFFER);
     t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     t
+}
+
+/// LAN direct transport config (ephemeral TLS 1.3 + `LAN_ALPN`, 1 bidi bootstrap stream, 10ms initial RTT).
+pub(crate) fn lan_transport() -> TransportConfig {
+    let mut t = transport();
+    t.max_concurrent_bidi_streams(VarInt::from_u32(1));
+    t.initial_rtt(Duration::from_millis(10));
+    t
+}
+
+/// Host-side LAN direct QUIC server config (`LAN_ALPN`, ephemeral cert; real auth is `Noise_IK`).
+pub(crate) fn lan_server_config(cert: &Cert) -> Result<ServerConfig> {
+    let provider = provider();
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der.clone()], cert.key.clone_key().into())
+        .context("bad LAN direct certificate")?;
+    tls.alpn_protocols = vec![LAN_ALPN.to_vec()];
+    tls.max_early_data_size = 0;
+    let mut cfg = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    cfg.transport_config(Arc::new(lan_transport()));
+    Ok(cfg)
+}
+
+/// Controller-side LAN direct QUIC client config (`LAN_ALPN`; peer identity is authenticated by `Noise_IK`).
+pub(crate) fn lan_client_config() -> Result<ClientConfig> {
+    let provider = provider();
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyServer(provider)))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![LAN_ALPN.to_vec()];
+    let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    cfg.transport_config(Arc::new(lan_transport()));
+    Ok(cfg)
 }
 
 fn provider() -> Arc<CryptoProvider> {
@@ -191,6 +228,46 @@ impl ClientCertVerifier for AnyClient {
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
         Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2 isn't used".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        tls13_signature(&self.0, message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Accepts ephemeral LAN TLS server certs while still verifying TLS 1.3 handshake signatures.
+/// Mutual authentication and end-to-end encryption are strictly enforced by `Noise_IK` inside QUIC.
+#[derive(Debug)]
+struct AnyServer(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AnyServer {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(

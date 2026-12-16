@@ -480,11 +480,14 @@ fn build_endpoints(
     out
 }
 
-/// 枚举本机可用的局域网 / 组网 IPv4 地址（物理局域网 Wi-Fi/以太网排在前面，Tailscale / 组网排在后面）
+/// 枚举本机可用的局域网 / 组网 IPv4 地址（复用 `airhand_link::direct::interfaces` 单一真源网卡分级：
+/// 自动剔除 Docker/OrbStack/WSL/Fake-IP，物理局域网排前，Tailscale/ZeroTier/Thunderbolt 排后）
 fn detect_lan_ipv4s() -> Vec<(String, Ipv4Addr)> {
+    use airhand_link::direct::interfaces::{InterfaceTier, classify_interface};
+
     let mut list: Vec<(u8, String, Ipv4Addr)> = Vec::new();
     if let Ok(addrs) = if_addrs::get_if_addrs() {
-        for iface in addrs {
+        for iface in addrs.into_iter().filter(|i| i.is_oper_up()) {
             if iface.is_loopback() {
                 continue;
             }
@@ -495,22 +498,23 @@ fn detect_lan_ipv4s() -> Vec<(String, Ipv4Addr)> {
             if oct[0] == 127 || (oct[0] == 169 && oct[1] == 254) {
                 continue;
             }
-            let name_low = iface.name.to_ascii_lowercase();
-            if name_low.starts_with("utun")
-                || name_low.starts_with("tun")
-                || name_low.starts_with("tailscale")
-                || oct[0] == 100
-                || (oct[0] == 10 && oct[1] == 144)
-            {
-                list.push((2, format!("组网 ({})", iface.name), v4));
-            } else if oct[0] == 192 && oct[1] == 168 {
-                list.push((0, "局域网 Wi-Fi / 有线".into(), v4));
-            } else if oct[0] == 172 && (16..=31).contains(&oct[1]) {
-                list.push((1, format!("局域网 ({})", iface.name), v4));
-            } else if oct[0] == 10 {
-                list.push((1, format!("局域网 ({})", iface.name), v4));
-            } else {
-                list.push((3, iface.name.clone(), v4));
+            match classify_interface(&iface.name, IpAddr::V4(v4), iface.is_p2p()) {
+                InterfaceTier::Excluded => continue,
+                InterfaceTier::Overlay => {
+                    list.push((2, format!("组网 ({})", iface.name), v4));
+                }
+                InterfaceTier::PhysicalLan => {
+                    if oct[0] == 192 && oct[1] == 168 {
+                        list.push((0, "局域网 Wi-Fi / 有线".into(), v4));
+                    } else if (oct[0] == 172 && (16..=31).contains(&oct[1])) || oct[0] == 10 {
+                        list.push((1, format!("局域网 ({})", iface.name), v4));
+                    } else {
+                        list.push((3, iface.name.clone(), v4));
+                    }
+                }
+                InterfaceTier::PhysicalPublic => {
+                    list.push((3, iface.name.clone(), v4));
+                }
             }
         }
     }

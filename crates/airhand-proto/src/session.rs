@@ -1531,11 +1531,16 @@ impl Default for QualitySettings {
     }
 }
 
+/// 直连模式允许的最高码率上限（500 Mbps）。
+pub const MAX_BITRATE_KBPS: u32 = 500_000;
+/// 经中转服务器转发时的硬熔断码率上限（35 Mbps），防止直连回退中转时瞬间打爆中转带宽。
+pub const MAX_RELAY_BITRATE_KBPS: u32 = 35_000;
+
 impl QualitySettings {
     /// 范围校验；不认识的编码格式按 H.264、传输方式按自动处理
     pub fn sanitized(mut self) -> Self {
-        self.fps = self.fps.clamp(1, 120);
-        self.bitrate_kbps = self.bitrate_kbps.clamp(100, 100_000);
+        self.fps = self.fps.clamp(1, 144);
+        self.bitrate_kbps = self.bitrate_kbps.clamp(100, MAX_BITRATE_KBPS);
         self.codec = self.codec.or_h264();
         self
     }

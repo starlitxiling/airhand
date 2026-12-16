@@ -19,12 +19,14 @@ use tokio::time::Instant;
 
 use super::Via;
 
-/// 多久探测一次
+/// 多久探测一次（常规态）
 pub const PROBE_EVERY: Duration = Duration::from_millis(250);
+/// 刚连上直连时的快速首探间隔（0ms / 30ms / 60ms 集齐 3 个样本，~60ms 即可切入直连，告别 750ms 绕路）
+pub const FAST_PROBE_EVERY: Duration = Duration::from_millis(30);
 /// 每条路取最近这么多次（约 10 秒）里最小的
 pub const SAMPLES: usize = 40;
 /// 至少这么多次才算量出来了
-const MIN_SAMPLES: usize = 3;
+pub const MIN_SAMPLES: usize = 3;
 /// 直连比中转慢不超过这么多（毫秒）也走直连
 pub const PREFER_DIRECT_MS: f64 = 2.0;
 /// 直连一直不比中转慢这么久才换过去（第一次除外）
@@ -113,6 +115,17 @@ impl Selector {
     /// 现在走哪条路
     pub fn media(&self) -> Via {
         self.media
+    }
+
+    /// 距离下一次发探测的间隔：首连冷启动阶段按 [`FAST_PROBE_EVERY`]（30ms）脉冲采样，
+    /// 集齐 [`MIN_SAMPLES`] 或进入防抖冷却后自动退回常规 [`PROBE_EVERY`]（250ms）。
+    pub fn next_probe_delay(&self, now: Instant) -> Duration {
+        let held = self.hold_until.is_some_and(|t| now < t);
+        if !self.used_direct && !held && self.direct.rtts.len() < MIN_SAMPLES {
+            FAST_PROBE_EVERY
+        } else {
+            PROBE_EVERY
+        }
     }
 
     /// 一条路的往返时延（毫秒），给日志看
@@ -332,5 +345,94 @@ mod tests {
         assert_eq!(dead_after(Some(500.0)), Duration::from_secs(2));
         assert_eq!(back_margin(20.0), 5.0);
         assert_eq!(back_margin(300.0), 30.0);
+    }
+
+    /// DST (Invariant L2): verifies fast-probe startup switches low-RTT direct in <100ms (60ms),
+    /// and across 64 deterministic seeds random outages/jitter never violate `HOLD_AFTER_LOSS`.
+    #[test]
+    fn dst_selector_fast_probe_and_loss_hold_invariants() {
+        // Part 1: Exact fast-probe convergence time (<100ms).
+        {
+            let mut s = Selector::default();
+            let start = Instant::now();
+            let mut now = start;
+            let mut switched_at = None;
+            for i in 0..3 {
+                if i > 0 {
+                    now += s.next_probe_delay(now);
+                }
+                s.sample(Via::Relay, 40.0, now);
+                s.sample(Via::Direct, 1.5, now);
+                if let Some(sw) = s.decide(now) {
+                    assert_eq!(sw, to(Via::Direct, false));
+                    switched_at = Some(now.duration_since(start));
+                }
+            }
+            let elapsed = switched_at.expect("must switch to direct on 3rd fast probe");
+            assert!(
+                elapsed <= Duration::from_millis(90),
+                "fast probe took too long: {elapsed:?}"
+            );
+            assert_eq!(s.next_probe_delay(now), PROBE_EVERY);
+        }
+
+        // Part 2: 64-seed fault-injection DST verifying HOLD_AFTER_LOSS invariant.
+        for seed in 0..64u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let mut s = Selector::default();
+            let mut now = Instant::now();
+            let mut hold_until: Option<Instant> = None;
+
+            for _ in 0..160 {
+                let dt = s.next_probe_delay(now);
+                now += dt;
+                let action = next_u64() % 10;
+                match action {
+                    0 => {
+                        let sw = s.broken(now);
+                        assert_eq!(sw, to(Via::Relay, true));
+                        hold_until = Some(now + HOLD_AFTER_LOSS);
+                    }
+                    1 | 2 => {
+                        // Direct silent tick (packet drop / stall).
+                        s.sample(Via::Relay, 25.0 + (next_u64() % 30) as f64, now);
+                        if let Some(sw) = s.decide(now) && sw.lost {
+                            hold_until = Some(now + HOLD_AFTER_LOSS);
+                        }
+                    }
+                    _ => {
+                        let r = 20.0 + (next_u64() % 60) as f64;
+                        let d = 1.0 + (next_u64() % 100) as f64;
+                        s.sample(Via::Relay, r, now);
+                        s.sample(Via::Direct, d, now);
+                        if let Some(sw) = s.decide(now) {
+                            if sw.to == Via::Direct {
+                                if let Some(until) = hold_until {
+                                    assert!(
+                                        now >= until,
+                                        "seed={seed}: switched back to Direct during HOLD_AFTER_LOSS!"
+                                    );
+                                }
+                            } else if sw.lost {
+                                hold_until = Some(now + HOLD_AFTER_LOSS);
+                            }
+                        }
+                    }
+                }
+                if let Some(until) = hold_until && now < until {
+                    assert_eq!(
+                        s.media(),
+                        Via::Relay,
+                        "seed={seed}: media must remain Relay during HOLD_AFTER_LOSS"
+                    );
+                }
+            }
+        }
     }
 }

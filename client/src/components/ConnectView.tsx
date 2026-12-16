@@ -103,8 +103,11 @@ export function ConnectView() {
     inputs.current[Math.min(i, 5)]?.focus();
   };
 
+  const canLanDirect = Boolean(known?.hostKey && !showPairing);
+  const canConnect = ready && !busy && (online || canLanDirect);
+
   const connect = () => {
-    if (!ready || busy || !online) return;
+    if (!canConnect) return;
     void openSession(code, presetSettings(preset, codec), { pairing: pairingReady ? pairing : null, application });
   };
 
@@ -275,10 +278,16 @@ export function ConnectView() {
             </div>
           )}
 
-          <button className="primary-btn" disabled={!ready || busy || !online} onClick={connect}>
+          <button className="primary-btn" disabled={!canConnect} onClick={connect}>
             {busy ? <span className="spinner" /> : application ? <IconAppWindow size={18} /> : <IconBolt size={18} />}
             <span>
-              {busy ? t("connect.busy") : !online ? t("connect.waitServer") : application ? t("apps.choose") : t("connect.go")}
+              {busy
+                ? t("connect.busy")
+                : !online && !canLanDirect
+                  ? t("connect.waitServer")
+                  : application
+                    ? t("apps.choose")
+                    : t("connect.go")}
             </span>
           </button>
 
@@ -297,7 +306,7 @@ export function ConnectView() {
           )}
         </section>
 
-        <MyDevices onOpen={openDevice} onOpenApp={openDeviceApp} application={application} disabled={busy || !online} />
+        <MyDevices onOpen={openDevice} onOpenApp={openDeviceApp} application={application} busy={busy} online={online} />
       </div>
       {ipadOpen && <IpadDisplayModal onClose={() => setIpadOpen(false)} />}
     </div>
@@ -312,12 +321,14 @@ function MyDevices({
   onOpen,
   onOpenApp,
   application,
-  disabled,
+  busy,
+  online,
 }: {
   onOpen: (d: SavedDevice) => void;
   onOpenApp: (d: SavedDevice) => void;
   application: boolean;
-  disabled: boolean;
+  busy: boolean;
+  online: boolean;
 }) {
   const t = useT();
   const devices = useStore((s) => s.devices);
@@ -422,7 +433,7 @@ function MyDevices({
             key={d.code}
             d={d}
             session={application ? undefined : open.get(d.code)}
-            disabled={disabled}
+            disabled={busy || (!online && !d.hostKey)}
             application={application}
             editMode={editing?.code === d.code ? editing.mode : null}
             waking={waking === d.code}

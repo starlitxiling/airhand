@@ -33,6 +33,10 @@ export interface Recent {
   application?: boolean;
 }
 
+/** 全屏工具栏显示模式：自动隐藏 / 常驻精简 / 右上角角标展开 */
+export type FullscreenToolbarMode = "auto-hide" | "pinned-slim" | "corner-pill";
+export const FULLSCREEN_TOOLBAR_MODES: FullscreenToolbarMode[] = ["auto-hide", "pinned-slim", "corner-pill"];
+
 /** 等用户确认的操作：关闭控制台 / 切换为被控端都会断开所有会话 */
 export type Confirm = null | { kind: "close" | "toHost"; sessions: number };
 
@@ -69,12 +73,35 @@ interface State {
   localCursor: boolean;
   /** 原始大小（1:1）且画面比窗口大时的滚屏方式（所有会话通用，见 scroll-style.ts） */
   scrollStyle: ScrollStyle;
+  /** 实时性能 HUD 浮窗开关（本地偏好） */
+  hudVisible: boolean;
+  /** 全屏工具栏交互模式（本地偏好） */
+  fullscreenToolbarMode: FullscreenToolbarMode;
 }
 
 const MAX_RECENT = 8;
 const ENHANCE_KEY = "airhand.enhance";
 const LOCAL_CURSOR_KEY = "airhand.localCursor";
 const SCROLL_STYLE_KEY = "airhand.scrollStyle";
+const HUD_VISIBLE_KEY = "airhand.hudVisible";
+const FS_TOOLBAR_MODE_KEY = "airhand.fullscreenToolbarMode";
+
+export function loadHudVisible(): boolean {
+  try {
+    return globalThis.localStorage?.getItem(HUD_VISIBLE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function loadFullscreenToolbarMode(): FullscreenToolbarMode {
+  try {
+    const v = globalThis.localStorage?.getItem(FS_TOOLBAR_MODE_KEY);
+    return FULLSCREEN_TOOLBAR_MODES.find((m) => m === v) ?? "auto-hide";
+  } catch {
+    return "auto-hide";
+  }
+}
 
 export function loadScrollStyle(): ScrollStyle {
   try {
@@ -140,6 +167,8 @@ let state: State = {
   enhance: loadEnhance(),
   localCursor: loadLocalCursor(),
   scrollStyle: loadScrollStyle(),
+  hudVisible: loadHudVisible(),
+  fullscreenToolbarMode: loadFullscreenToolbarMode(),
 };
 
 const listeners = new Set<() => void>();
@@ -221,6 +250,16 @@ export const store = {
     saveLocal(SCROLL_STYLE_KEY, scrollStyle);
     set({ scrollStyle });
     for (const s of state.sessions) s.refreshLayout();
+  },
+  setHudVisible: (hudVisible: boolean) => {
+    if (hudVisible === state.hudVisible) return;
+    saveLocal(HUD_VISIBLE_KEY, hudVisible ? "1" : "0");
+    set({ hudVisible });
+  },
+  setFullscreenToolbarMode: (fullscreenToolbarMode: FullscreenToolbarMode) => {
+    if (fullscreenToolbarMode === state.fullscreenToolbarMode) return;
+    saveLocal(FS_TOOLBAR_MODE_KEY, fullscreenToolbarMode);
+    set({ fullscreenToolbarMode });
   },
 
   // ── 标签 ──

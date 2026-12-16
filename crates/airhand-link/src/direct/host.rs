@@ -21,7 +21,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use super::select::{PROBE_EVERY, Selector, Switch};
+use super::select::{Selector, Switch};
 use super::tls::{self, Cert};
 use super::{Punch, Via, candidates, usable};
 use crate::clock::now_us;
@@ -335,28 +335,37 @@ async fn serve(s: &mut Session, conn: Connection, first: RecvStream) -> bool {
     let mut sel = Selector::default();
     // 往这条直连上写画面失败了（之前报告的都是别的直连的）
     let mut broken = s.paths.broken();
-    let mut tick = tokio::time::interval(PROBE_EVERY);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // 首连立刻发出第 1 个探测脉冲，随后按 `sel.next_probe_delay()`（30ms → 250ms）动态调度。
+    let next_probe = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(next_probe);
     loop {
         let switch = tokio::select! {
-            _ = tick.tick() => {
+            _ = &mut next_probe => {
+                let now = Instant::now();
                 // 两条路上各发一个探测，控制端从同一条路弹回来
                 let probe = HostDatagram::Probe { t: now_us() };
                 s.datagrams.send_on(Via::Relay, &probe);
                 s.datagrams.send_on(Via::Direct, &probe);
-                sel.decide(Instant::now())
+                let sw = sel.decide(now);
+                next_probe.as_mut().reset(now + sel.next_probe_delay(now));
+                sw
             }
             e = s.echoes.recv() => {
                 let Some((via, t)) = e else { break };
+                let now = Instant::now();
                 let rtt = now_us().saturating_sub(t) as f64 / 1000.0;
-                sel.sample(via, rtt, Instant::now());
-                None
+                sel.sample(via, rtt, now);
+                // 收到第 3 个直连回声立刻决策，无需再白等下一个 tick。
+                sel.decide(now)
             }
             r = broken.changed() => {
                 if r.is_err() {
                     break;
                 }
-                Some(sel.broken(Instant::now()))
+                let now = Instant::now();
+                let sw = sel.broken(now);
+                next_probe.as_mut().reset(now + sel.next_probe_delay(now));
+                Some(sw)
             }
             e = conn.closed() => {
                 info!(session_id = s.session_id, "direct path closed: {e}");
@@ -394,7 +403,7 @@ async fn serve(s: &mut Session, conn: Connection, first: RecvStream) -> bool {
 fn apply(s: &Session, sw: Switch) {
     s.paths.set_media(sw.to);
     if let Some(acks) = s.acks.get() {
-        acks.path_changed(sw.lost);
+        acks.path_changed_via(sw.to, sw.lost);
     }
     if sw.lost
         && let Some(tx) = s.keyframe.upgrade()

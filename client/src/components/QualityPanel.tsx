@@ -5,11 +5,11 @@ import { CODEC_PRIORITY, codecUsable } from "../lib/codec";
 import { ENHANCE_LEVELS } from "../lib/enhance";
 import { CODEC_LABEL, PRESETS, codecHint, matchPreset, presetDesc, presetName, presetSettings } from "../lib/presets";
 import type { RemoteSession } from "../lib/session";
-import { store, useSession, useStore } from "../lib/store";
+import { FULLSCREEN_TOOLBAR_MODES, store, useSession, useStore } from "../lib/store";
 import { IconInfo } from "./Icons";
 import { Popover } from "./Popover";
 
-const FPS = [15, 24, 30, 60, 90, 120];
+const FPS = [15, 24, 30, 60, 90, 120, 144];
 /** 没有 label 的是"原始分辨率"（文字随界面语言） */
 const RES: { v: number; label?: string }[] = [
   { v: 720, label: "720p" },
@@ -19,12 +19,15 @@ const RES: { v: number; label?: string }[] = [
   { v: 0 },
 ];
 
-// 码率滑块使用对数刻度：0.5 ~ 100 Mbps（与协议里 QualitySettings 的上限 100_000 kbps 一致）
+// 码率滑块使用对数刻度：0.5 ~ 500 Mbps（局域网直连最高 500 Mbps，中转路径由服务端/宿主自动熔断在 35 Mbps）
 const MIN_KBPS = 500;
-const MAX_KBPS = 100000;
-const toSlider = (kbps: number) => (Math.log(kbps / MIN_KBPS) / Math.log(MAX_KBPS / MIN_KBPS)) * 100;
+const MAX_KBPS = 500000;
+const RELAY_CAP_KBPS = 35000;
+const toSlider = (kbps: number) =>
+  (Math.log(Math.min(MAX_KBPS, Math.max(MIN_KBPS, kbps)) / MIN_KBPS) / Math.log(MAX_KBPS / MIN_KBPS)) * 100;
 const fromSlider = (v: number) => {
   const k = MIN_KBPS * Math.pow(MAX_KBPS / MIN_KBPS, v / 100);
+  if (k >= 100000) return Math.round(k / 5000) * 5000;
   return k >= 10000 ? Math.round(k / 1000) * 1000 : Math.round(k / 100) * 100;
 };
 export const fmtKbps = (k: number) =>
@@ -54,10 +57,13 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
   const decoders = useStore((st) => st.decoders);
   const chroma444Decoder = useStore((st) => st.chroma444Decoder);
   const enhance = useStore((st) => st.enhance);
+  const hudVisible = useStore((st) => st.hudVisible);
+  const fsToolbarMode = useStore((st) => st.fullscreenToolbarMode);
   const [draftKbps, setDraftKbps] = useState(s.settings.bitrateKbps);
   const timer = useRef<number | undefined>(undefined);
   const adaptiveId = useId();
   const chroma444Id = useId();
+  const hudId = useId();
   const cur = s.settings;
   const preset = matchPreset(cur);
   const can444 = s.canChroma444 && chroma444Decoder;
@@ -121,23 +127,28 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
             ))}
           </div>
 
-          <Label text={t("quality.bitrate")} hint={`0.5 ~ 100 Mbps · ${t("quality.idleHint")}`} />
-          <div className="qp-bitrate">
-            <input
-              type="range"
-              min={0}
-              max={100}
-              step={0.5}
-              value={toSlider(draftKbps)}
-              aria-label={t("quality.bitrate")}
-              onChange={(e) => {
-                const k = fromSlider(Number(e.target.value));
-                setDraftKbps(k);
-                clearTimeout(timer.current);
-                timer.current = window.setTimeout(() => apply({ bitrateKbps: k }), 250);
-              }}
-            />
-            <span className="qp-value">{fmtKbps(draftKbps)}</span>
+          <Label text={t("quality.bitrate")} hint={`0.5 ~ 500 Mbps · ${t("quality.idleHint")}`} />
+          <div className="qp-bitrate-wrap">
+            <div className="qp-bitrate">
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={0.5}
+                value={toSlider(draftKbps)}
+                aria-label={t("quality.bitrate")}
+                onChange={(e) => {
+                  const k = fromSlider(Number(e.target.value));
+                  setDraftKbps(k);
+                  clearTimeout(timer.current);
+                  timer.current = window.setTimeout(() => apply({ bitrateKbps: k }), 250);
+                }}
+              />
+              <span className="qp-value">{fmtKbps(draftKbps)}</span>
+            </div>
+            {draftKbps > RELAY_CAP_KBPS && !s.stats.direct && (
+              <div className="qp-relay-note">{t("quality.relayCapHint")}</div>
+            )}
           </div>
 
           <Label text={t("quality.adaptive")} hint={t("quality.adaptiveHint")} htmlFor={adaptiveId} />
@@ -191,6 +202,28 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
             {ENHANCE_LEVELS.map((l) => (
               <button key={l} className={enhance === l ? "active" : ""} onClick={() => store.setEnhance(l)}>
                 {t(`quality.enhance.${l}`)}
+              </button>
+            ))}
+          </div>
+
+          <Label text={t("quality.hud")} hint={t("quality.hudHint")} htmlFor={hudId} />
+          <input
+            id={hudId}
+            type="checkbox"
+            className="switch"
+            checked={hudVisible}
+            onChange={(e) => store.setHudVisible(e.target.checked)}
+          />
+
+          <Label text={t("quality.fsToolbar")} hint={t("quality.fsToolbar.hint")} />
+          <div className="segmented">
+            {FULLSCREEN_TOOLBAR_MODES.map((m) => (
+              <button
+                key={m}
+                className={fsToolbarMode === m ? "active" : ""}
+                onClick={() => store.setFullscreenToolbarMode(m)}
+              >
+                {t(`quality.fsToolbar.${m}`)}
               </button>
             ))}
           </div>

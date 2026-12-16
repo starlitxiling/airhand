@@ -720,15 +720,15 @@ export class RemoteSession implements GamepadTarget {
       this.command({ cmd: "disconnect", sid: info.sid });
       return;
     }
-    this.resume = info.resume;
+    if (info.resume) this.resume = info.resume;
     // 第一次连上（或者用户信任了新的身份）：记下对方的公钥，之后只认它；配对码用过了
     this.hostKey = info.hostKey;
     this.safety = info.safety;
     this.pairing = null;
     this.connectedOnce = true;
     this.sid = info.sid;
-    this.hostName = info.hostName;
-    this.hostOs = info.hostOs;
+    if (info.hostName) this.hostName = info.hostName;
+    if (info.hostOs) this.hostOs = info.hostOs;
     if (this.kind === "terminal") {
       this.command({ cmd: "videoEnabled", sid: info.sid, enabled: false });
       this.videoReady = true;

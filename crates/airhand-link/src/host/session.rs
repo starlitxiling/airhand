@@ -49,6 +49,12 @@ pub trait Acks: Send + Sync + 'static {
         let _ = lost;
     }
 
+    /// 带明确目标路径的换路通知（默认回退调用 [`Acks::path_changed`] 保持各平台兼容）。
+    fn path_changed_via(&self, via: crate::lanes::Via, lost: bool) {
+        let _ = via;
+        self.path_changed(lost);
+    }
+
     /// 控制端等不到第 `stream` 路的帧了（`ControllerDatagram::Lost`，见 `airhand_proto::session` 的"帧流"）：
     /// 它交给解码器的最后一帧是 `decoded`。返回 `true`：这一路这之后在途的帧作废了（下一帧从控制端有的帧恢复），
     /// 它们的帧流放弃掉；`false`：什么也不做（恢复帧已经在路上了；恢复只能编关键帧、等不到的帧还会重传、
@@ -100,6 +106,12 @@ impl Acks for Flows {
     fn path_changed(&self, lost: bool) {
         for f in self.iter() {
             f.path_changed(lost);
+        }
+    }
+
+    fn path_changed_via(&self, via: crate::lanes::Via, lost: bool) {
+        for f in self.iter() {
+            f.path_changed_via(via, lost);
         }
     }
 
@@ -630,8 +642,13 @@ mod tests {
         let pongs = Arc::new(Mutex::new(Vec::new()));
         let p = pongs.clone();
         let express = Express::new(move |t| p.lock().unwrap().push(t));
-        let mut incoming =
-            ControllerReceiver::new(control_in, mpsc::channel(1).1, confirm_rx, express.clone());
+        let mut incoming = ControllerReceiver::new(
+            control_in,
+            mpsc::channel(1).1,
+            confirm_rx,
+            express.clone(),
+            false,
+        );
         let mut platform = Fake {
             log: log.clone(),
             events,

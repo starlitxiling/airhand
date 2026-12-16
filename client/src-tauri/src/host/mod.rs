@@ -157,10 +157,47 @@ impl Drop for HostService {
     }
 }
 
-async fn run(hub: StatusHub, gate: Arc<DesktopGate>, cmds: mpsc::UnboundedReceiver<HostCmd>) {
+async fn run(hub: StatusHub, gate: Arc<DesktopGate>, mut cmds: mpsc::UnboundedReceiver<HostCmd>) {
     // 保存过的控制码（config.toml）：第一次连接就取回它
     let reclaim = config::settings().code();
-    let events = Arc::new(TrayStatus(hub, gate.clone()));
+    let events = Arc::new(TrayStatus(hub.clone(), gate.clone()));
+
+    // Single unified command router shared by both `HostService::send` and Windows service
+    // `HostService::commands` (`winsvc/agent.rs`), ensuring KickAll/NewCode always kicks
+    // active LAN direct sessions and handles offline `NewCode` gate resets consistently.
+    let (lan_kick_tx, lan_kick_rx) =
+        tokio::sync::watch::channel(airhand_proto::session::ByeReason::Kicked);
+    let (relay_tx, relay_rx) = mpsc::unbounded_channel();
+    let cmd_hub = hub.clone();
+    let cmd_gate = gate.clone();
+    let _cmd_router = airhand_link::tasks::OwnedTask(tokio::spawn(async move {
+        while let Some(c) = cmds.recv().await {
+            let _ = lan_kick_tx.send(c.reason());
+            if c == HostCmd::NewCode && cmd_hub.borrow().host.server != ServerState::Connected {
+                cmd_gate.reset();
+            }
+            let _ = relay_tx.send(c);
+        }
+    }));
+
+    // Start standalone LAN direct listener OUTSIDE the relay reconnect loop (Carbon C1)
+    // so paired peers on the same LAN can connect even when the Relay server is offline.
+    let lan_events = events.clone();
+    let lan_gate = gate.clone();
+    let _lan_hub = airhand_link::lan::LanHub::start(
+        gate.public_key(),
+        lan_kick_rx,
+        Arc::new(move |sid| lan_events.ended(sid)),
+        move |inc| {
+            let gate = lan_gate.clone();
+            async move {
+                let _ = session::run(inc, gate).await;
+            }
+        },
+    )
+    .inspect_err(|e| warn!("LAN direct hub unavailable: {e:#}"))
+    .ok();
+
     airhand_link::host::run(
         config::link(),
         config::persistent(),
@@ -172,7 +209,7 @@ async fn run(hub: StatusHub, gate: Arc<DesktopGate>, cmds: mpsc::UnboundedReceiv
                 let _ = session::run(inc, gate).await;
             }
         },
-        cmds,
+        relay_rx,
     )
     .await;
 }
@@ -215,10 +252,13 @@ impl HostEvents for TrayStatus {
     }
 
     fn offline(&self) {
-        self.1.clear_sessions();
+        // Relay dropped: clear only Relay sessions; keep active LAN direct sessions intact.
+        self.1.clear_relay_sessions();
         self.0.send_modify(|s| {
             s.host.code = None;
-            s.host.controllers.clear();
+            s.host
+                .controllers
+                .retain(|c| airhand_link::lan::is_lan_session(c.session_id));
         });
     }
 

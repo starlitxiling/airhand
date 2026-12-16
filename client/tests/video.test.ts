@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { VideoPlayer } from "../src/lib/video.ts";
+import { computeVisibleCrop, VideoPlayer } from "../src/lib/video.ts";
 
 test("decoder configure errors recover; late output is closed without drawing", () => {
   const previous = (globalThis as any).VideoDecoder;
@@ -143,6 +143,56 @@ test("画面增强：canvas 变成显示的大小、用最后一帧马上重画�
     output(last);
     player.dispose();
     assert.equal(last.closed, true, "不要这个画面了：最后一帧也放掉");
+  } finally {
+    player.dispose();
+    (globalThis as any).VideoDecoder = previous;
+    (globalThis as any).EncodedVideoChunk = chunks;
+  }
+});
+
+test("AV1 small-resolution superblock padding is cropped to exact logical frame dimensions (#198)", () => {
+  // Pure helper invariants
+  assert.deepEqual(computeVisibleCrop(1200, 848, 1194, 834), { w: 1194, h: 834, cropped: true });
+  assert.deepEqual(computeVisibleCrop(1376, 768, 1366, 768), { w: 1366, h: 768, cropped: true });
+  assert.deepEqual(computeVisibleCrop(1920, 1080, 1920, 1080), { w: 1920, h: 1080, cropped: false });
+  // Large resolution jump (>64px) is not misclassified as hardware padding
+  assert.deepEqual(computeVisibleCrop(2560, 1440, 1280, 720), { w: 2560, h: 1440, cropped: false });
+
+  const previous = (globalThis as any).VideoDecoder;
+  const chunks = (globalThis as any).EncodedVideoChunk;
+  const decoders: any[] = [];
+  (globalThis as any).VideoDecoder = class {
+    state = "unconfigured";
+    decodeQueueSize = 0;
+    callbacks: any;
+    constructor(callbacks: any) { this.callbacks = callbacks; decoders.push(this); }
+    configure() { this.state = "configured"; }
+    close() { this.state = "closed"; }
+    decode() {}
+  };
+  (globalThis as any).EncodedVideoChunk = class { constructor(_: any) {} };
+  const canvas = { width: 0, height: 0 };
+  const draws: any[][] = [];
+  const sizes: number[][] = [];
+  const ctx: any = { drawImage: (...args: any[]) => draws.push(args) };
+  const player = new VideoPlayer({
+    canvas: canvas as any,
+    ctx,
+    sync: { onVideo: (_h: number, now: number) => now } as any,
+    requestKeyframe() {},
+    unsupported() {},
+    recovered() {},
+    resized: (w, h) => sizes.push([w, h]),
+  });
+  try {
+    // Host encodes 1194x834 AV1; hardware MFT pads coded output to 1200x848
+    player.push({ seq: 1, key: true, codec: "av1", width: 1194, height: 834, captureUs: 0 }, new Uint8Array(4));
+    const paddedFrame = { timestamp: 1000, displayWidth: 1200, displayHeight: 848, close() {} };
+    decoders[0].callbacks.output(paddedFrame);
+    assert.deepEqual(sizes, [[1194, 834]]);
+    assert.deepEqual([canvas.width, canvas.height], [1194, 834]);
+    // Must use 9-arg drawImage cropping (0, 0, 1194, 834) -> (0, 0, 1194, 834)
+    assert.deepEqual(draws.at(-1), [paddedFrame, 0, 0, 1194, 834, 0, 0, 1194, 834]);
   } finally {
     player.dispose();
     (globalThis as any).VideoDecoder = previous;

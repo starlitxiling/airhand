@@ -51,6 +51,8 @@ pub struct Paths(Arc<Shared>);
 
 struct Shared {
     relay: Connection,
+    /// True when the primary connection (`relay`) is itself a direct LAN QUIC connection (`LanHub`).
+    primary_is_direct: bool,
     state: Mutex<State>,
     /// 往现在这条直连上写画面失败了几次（[`Paths::report_broken`]）
     broken: watch::Sender<u64>,
@@ -74,9 +76,33 @@ impl Paths {
     pub fn new(relay: Connection) -> Self {
         Self(Arc::new(Shared {
             relay,
+            primary_is_direct: false,
             state: Mutex::default(),
             broken: watch::Sender::new(0),
         }))
+    }
+
+    /// 主干连接本身就是免中转的局域网直连（`LanHub`）：无需副路径，全程直连且解锁局域网高码率。
+    pub(crate) fn new_direct(lan_conn: Connection) -> Self {
+        Self(Arc::new(Shared {
+            relay: lan_conn,
+            primary_is_direct: true,
+            state: Mutex::default(),
+            broken: watch::Sender::new(0),
+        }))
+    }
+
+    pub(crate) fn is_primary_direct(&self) -> bool {
+        self.0.primary_is_direct
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_media_direct(&self) -> bool {
+        if self.0.primary_is_direct {
+            return true;
+        }
+        let st = self.0.state.lock().unwrap();
+        st.media_direct && st.direct.is_some()
     }
 
     pub fn relay(&self) -> &Connection {

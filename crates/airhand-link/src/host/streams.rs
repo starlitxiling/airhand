@@ -85,6 +85,7 @@ pub struct ControllerReceiver {
     bulk_open: bool,
     confirm: oneshot::Receiver<()>,
     express: Express,
+    primary_is_direct: bool,
 }
 
 impl ControllerReceiver {
@@ -93,6 +94,7 @@ impl ControllerReceiver {
         bulk: mpsc::Receiver<Request>,
         confirm: oneshot::Receiver<()>,
         express: Express,
+        primary_is_direct: bool,
     ) -> Self {
         Self {
             control,
@@ -100,6 +102,7 @@ impl ControllerReceiver {
             bulk_open: true,
             confirm,
             express,
+            primary_is_direct,
         }
     }
 
@@ -124,6 +127,9 @@ impl ControllerReceiver {
 
     /// 画面确认从现在起交给 `acks`（只能设一次）。之前收到的丢掉：那时还没发过画面
     pub fn set_acks(&self, acks: Arc<dyn Acks>) {
+        if self.primary_is_direct {
+            acks.path_changed_via(Via::Direct, false);
+        }
         let _ = self.express.acks.set(acks);
     }
 
@@ -452,8 +458,12 @@ impl HostStreams {
             })
             .unzip();
         let (audio_tx, audio_rx) = mpsc::channel(audio_queue);
-        // 两条路：直连通了由直连任务接上，画面、声音走哪条也由它决定（没有直连时一直是中转）
-        let paths = Paths::new(conn.clone());
+        // 两条路：若主干已是局域网直连（LanHub）则直接启用直连路径；否则中转起步，直连通了由直连任务接上。
+        let paths = if inc.primary_is_direct {
+            Paths::new_direct(conn.clone())
+        } else {
+            Paths::new(conn.clone())
+        };
         let writer = OwnedTask(tokio::spawn(write_all(Writers {
             session_id,
             paths: paths.clone(),
@@ -477,7 +487,13 @@ impl HostStreams {
         let pong = datagrams.clone();
         let express =
             Express::new(move |t| pong.send(&HostDatagram::Pong { t })).with_frames(frames);
-        let incoming = ControllerReceiver::new(control_rx, bulk_rx, confirm_rx, express.clone());
+        let incoming = ControllerReceiver::new(
+            control_rx,
+            bulk_rx,
+            confirm_rx,
+            express.clone(),
+            inc.primary_is_direct,
+        );
         let (answers_tx, answers) = mpsc::channel(4);
         let (echoes_tx, echoes) = mpsc::channel(ECHO_QUEUE);
         let started = Arc::new(Notify::new());
@@ -782,6 +798,7 @@ mod tests {
             bulk_rx,
             oneshot::channel().1,
             Express::new(|_| {}),
+            false,
         );
         for _ in 0..2 {
             bulk.try_send(Request::Clipboard("x".repeat(1 << 20)))
@@ -942,6 +959,7 @@ mod tests {
             mpsc::channel(1).1,
             oneshot::channel().1,
             express.clone(),
+            false,
         );
         let ack = |seq, stream| ControllerDatagram::Ack {
             seq,
@@ -986,6 +1004,7 @@ mod tests {
             mpsc::channel(1).1,
             oneshot::channel().1,
             express.clone(),
+            false,
         );
         let platform = Arc::new(Fb::default());
         incoming.set_acks(platform.clone());
@@ -1041,6 +1060,7 @@ mod tests {
                 mpsc::channel(1).1,
                 oneshot::channel().1,
                 express.clone(),
+                false,
             );
             incoming.set_acks(platform.clone());
             express.datagram(ControllerDatagram::Ack {
@@ -1124,6 +1144,7 @@ mod tests {
             mpsc::channel(1).1,
             oneshot::channel().1,
             express.clone(),
+            false,
         );
         receiver.set_mic(Arc::new(Sink(got.clone())));
         // 第 3 个数据报丢了；一个伪造的、一个重放的

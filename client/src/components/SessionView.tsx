@@ -265,6 +265,8 @@ export function SessionView({ s }: { s: RemoteSession }) {
   useT();
   useSession(s);
   const immersive = useStore((st) => st.immersive);
+  const hudVisible = useStore((st) => st.hudVisible);
+  const fsToolbarMode = useStore((st) => st.fullscreenToolbarMode);
   const multi = useStore((st) => st.sessions.length > 1);
   const deviceMac = useStore((st) => st.devices.find((d) => d.code === s.code)?.mac);
   const title = useSessionTitle(s);
@@ -298,12 +300,30 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const edgeCooldownUntil = useRef(0);
-  const revealed = useToolbarReveal(immersive, toolbarRef);
+  const [cornerOpen, setCornerOpen] = useState(false);
+  useEffect(() => {
+    if (!immersive || fsToolbarMode !== "corner-pill") setCornerOpen(false);
+  }, [immersive, fsToolbarMode]);
+  // In corner-pill mode, clicking outside the centered toolbar (e.g. on wide screens or touch) collapses it reliably.
+  useEffect(() => {
+    if (!immersive || fsToolbarMode !== "corner-pill" || !cornerOpen || menu !== null) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && toolbarRef.current?.contains(target)) return;
+      setCornerOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => window.removeEventListener("pointerdown", onPointerDown, true);
+  }, [immersive, fsToolbarMode, cornerOpen, menu]);
+  const revealed = useToolbarReveal(immersive && fsToolbarMode === "auto-hide", toolbarRef);
+  const toolbarRevealed =
+    fsToolbarMode === "pinned-slim" || (fsToolbarMode === "corner-pill" ? cornerOpen : revealed);
   // 菜单关掉后键盘回到远程画面（例如按 Esc 关掉画质面板后接着打字）
   const closeMenu = useCallback(() => {
     setMenu(null);
+    if (immersive && fsToolbarMode === "corner-pill") setCornerOpen(false);
     s.focus();
-  }, [s]);
+  }, [immersive, fsToolbarMode, s]);
   const toggleMenu = (m: Menu) => setMenu((cur) => (cur === m ? null : m));
 
   useEffect(() => {
@@ -613,9 +633,32 @@ export function SessionView({ s }: { s: RemoteSession }) {
     ) : null;
 
   return (
-    <div className={`session-view ${immersive ? "immersive" : ""}`}>
-      {immersive && <div className="hot-edge" />}
-      <header ref={toolbarRef} className={`toolbar ${revealed ? "revealed" : ""}`}>
+    <div
+      className={`session-view ${immersive ? "immersive" : ""} ${
+        immersive && fsToolbarMode === "pinned-slim" ? "fs-pinned" : ""
+      }`}
+    >
+      {immersive && fsToolbarMode === "auto-hide" && <div className="hot-edge" />}
+      {immersive && fsToolbarMode === "corner-pill" && !cornerOpen && menu === null && (
+        <button
+          type="button"
+          className="fs-corner-pill"
+          title={t("session.cornerPillTitle")}
+          onClick={() => setCornerOpen(true)}
+        >
+          <span className={`hud-dot ${st.direct ? "direct" : "relay"}`} />
+          <span>{title}</span>
+          {rtt != null && <span className={`rtt ${rttClass}`}>{rtt}ms</span>}
+          <IconChevron size={12} />
+        </button>
+      )}
+      <header
+        ref={toolbarRef}
+        className={`toolbar ${toolbarRevealed ? "revealed" : ""}`}
+        onMouseLeave={() => {
+          if (immersive && fsToolbarMode === "corner-pill" && menu === null) setCornerOpen(false);
+        }}
+      >
         {/* 像浏览器的地址栏：连的是哪台、现在怎么样 */}
         <div className="addr">
           {immersive && multi ? (
@@ -1574,6 +1617,35 @@ export function SessionView({ s }: { s: RemoteSession }) {
               <IconClose size={14} />
             </button>
           </form>
+        )}
+        {hudVisible && live && (
+          <div className="perf-hud" aria-live="off">
+            <span className={`hud-dot ${st.direct ? "direct" : "relay"}`} />
+            <span className="hud-path">{st.direct ? t("session.direct") : t("session.relayed")}</span>
+            <span className="hud-sep">·</span>
+            <span className={`rtt ${rttClass}`}>{rtt != null ? `${rtt}ms` : "—"}</span>
+            <span className="hud-sep">·</span>
+            <span>{Math.round(st.fps)} fps</span>
+            <span className="hud-sep">·</span>
+            <span>{fmtKbps(st.kbps)}</span>
+            {st.width > 0 && (
+              <>
+                <span className="hud-sep">·</span>
+                <span>
+                  {st.width}×{st.height}
+                </span>
+              </>
+            )}
+            {s.encoder && (
+              <>
+                <span className="hud-sep">·</span>
+                <span>
+                  {CODEC_LABEL[s.encoder.codec]}
+                  {s.encoder.chroma444 ? " 4:4:4" : ""}
+                </span>
+              </>
+            )}
+          </div>
         )}
         {edgeHint && <div className={`edge-switch-hint ${edgeHint}`} />}
         {dropping && <div className="drop-hint">{t("session.dropFiles")}</div>}

@@ -19,7 +19,7 @@
 
 pub mod controller;
 pub mod host;
-mod interfaces;
+pub mod interfaces;
 pub mod select;
 mod socket;
 pub(crate) mod tls;

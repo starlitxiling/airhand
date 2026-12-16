@@ -53,6 +53,8 @@ pub const SESSION_VERSION: u16 = 1;
 pub const ALPN: &[u8] = b"airhand/1";
 /// 会话内协商的直连 QUIC ALPN。
 pub const DIRECT_ALPN: &[u8] = b"airhand-direct/1";
+/// 已配对设备免中转纯局域网直连 QUIC ALPN（首帧流内走 Noise_IK 双向鉴权）。
+pub const LAN_ALPN: &[u8] = b"airhand-lan/1";
 
 /// 控制码范围：6 位数字，首位不为 0。
 pub const CODE_MIN: u32 = 100_000;

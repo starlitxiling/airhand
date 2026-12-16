@@ -587,6 +587,7 @@ pub(super) async fn run(
     let files_in = files.clone();
     let files_out = files.clone();
     let mic_paths = paths.clone();
+    let stats_primary_direct = paths.is_primary_direct();
     // 画面最近是从直连来的：麦克风的声音也走直连（被控端按两条路的时延选的，见 crate::direct）
     let video_direct = Arc::new(AtomicBool::new(false));
     info!(sid, "session started");
@@ -1015,7 +1016,7 @@ pub(super) async fn run(
                     width: s.w,
                     height: s.h,
                     frames: s.total,
-                    direct: s.direct,
+                    direct: s.direct || stats_primary_direct,
                 };
                 s.frames = [0; MAX_STREAMS as usize];
                 s.bytes = 0;

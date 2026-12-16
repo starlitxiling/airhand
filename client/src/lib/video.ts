@@ -33,6 +33,34 @@ interface VideoOptions {
 }
 const MAX_QUEUED = 120;
 const MAX_BYTES = 32 * 1024 * 1024;
+/** Maximum hardware superblock padding (e.g. AV1 64px superblock) tolerated when cropping padded frames (#198). */
+const MAX_HW_PAD_PX = 64;
+
+/**
+ * Compute visible source dimensions for a decoded VideoFrame when hardware encoders (notably AV1
+ * on small or non-16-aligned resolutions) pad coded output up to a 16/64px superblock boundary.
+ * Larger mismatches are treated as genuine resolution changes rather than padding.
+ */
+export function computeVisibleCrop(
+  displayW: number,
+  displayH: number,
+  expectedW: number,
+  expectedH: number,
+): { w: number; h: number; cropped: boolean } {
+  if (
+    expectedW > 0 &&
+    expectedH > 0 &&
+    displayW >= expectedW &&
+    displayH >= expectedH &&
+    displayW - expectedW <= MAX_HW_PAD_PX &&
+    displayH - expectedH <= MAX_HW_PAD_PX &&
+    (displayW > expectedW || displayH > expectedH)
+  ) {
+    return { w: expectedW, h: expectedH, cropped: true };
+  }
+  return { w: displayW, h: displayH, cropped: false };
+}
+
 export class VideoPlayer {
   decodeAvg = 0;
   private options: VideoOptions;
@@ -44,7 +72,9 @@ export class VideoPlayer {
   private chunks = 0;
   private decoded = 0;
   private configuredAt = 0;
-  private pending = new Map<number, number>();
+  private pending = new Map<number, { at: number; width: number; height: number }>();
+  private lastExpectedW = 0;
+  private lastExpectedH = 0;
   private queue: PendingVideo[] = [];
   private queuedBytes = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -172,7 +202,7 @@ export class VideoPlayer {
     if (this.avc && !v.key) data = annexBToAvc(data).data;
     this.chunks++;
     const timestamp = v.seq * 1000;
-    this.pending.set(timestamp, performance.now());
+    this.pending.set(timestamp, { at: performance.now(), width: v.width, height: v.height });
     try {
       decoder.decode(new EncodedVideoChunk({ type: v.key ? "key" : "delta", timestamp, data }));
     } catch {
@@ -219,15 +249,18 @@ export class VideoPlayer {
   }
 
   private draw(frame: VideoFrame) {
-    const t0 = this.pending.get(frame.timestamp);
-    if (t0 !== undefined) {
+    const meta = this.pending.get(frame.timestamp);
+    if (meta !== undefined) {
       this.pending.delete(frame.timestamp);
-      const ms = performance.now() - t0;
+      const ms = performance.now() - meta.at;
       this.decodeAvg = this.decodeAvg === 0 ? ms : this.decodeAvg * 0.9 + ms * 0.1;
+      this.lastExpectedW = meta.width;
+      this.lastExpectedH = meta.height;
     }
     if (this.pending.size > 32) this.pending.clear();
-    const w = frame.displayWidth;
-    const h = frame.displayHeight;
+    const vis = computeVisibleCrop(frame.displayWidth, frame.displayHeight, this.lastExpectedW, this.lastExpectedH);
+    const w = vis.w;
+    const h = vis.h;
     if (w !== this.frameW || h !== this.frameH) {
       this.frameW = w;
       this.frameH = h;
@@ -240,19 +273,26 @@ export class VideoPlayer {
 
   private render(frame: VideoFrame) {
     const { canvas, ctx } = this.options;
-    const fw = frame.displayWidth;
-    const fh = frame.displayHeight;
+    const vis = computeVisibleCrop(frame.displayWidth, frame.displayHeight, this.lastExpectedW, this.lastExpectedH);
+    const fw = vis.w;
+    const fh = vis.h;
     const plan = renderPlan(fw, fh, this.area, this.level);
-    // 先增强（失败了 canvas 还没动过）；改 canvas 的大小会清空它，所以紧接着就画
-    const enhanced = plan.enhance && !this.enhanceBroken
-      ? (this.options.enhance ?? enhanceFrame)(frame, plan.w, plan.h, this.level)
-      : null;
+    // 先增强（失败了 canvas 还没动过）；改 canvas 的大小会清空它，所以紧接着就画。
+    // 当硬件编码器对小分辨率填充了右/下超块黑边时跳过 WebGL 全帧上传，改为精确 9 参数裁剪绘制避免绿边渗入锐化核。
+    const enhanced =
+      !vis.cropped && plan.enhance && !this.enhanceBroken
+        ? (this.options.enhance ?? enhanceFrame)(frame, plan.w, plan.h, this.level)
+        : null;
     if (canvas.width !== plan.w || canvas.height !== plan.h) {
       canvas.width = plan.w;
       canvas.height = plan.h;
     }
     if (enhanced && this.drawEnhanced(enhanced)) return;
-    if (plan.w === fw && plan.h === fh) {
+    if (vis.cropped) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(frame, 0, 0, fw, fh, 0, 0, plan.w, plan.h);
+    } else if (plan.w === fw && plan.h === fh) {
       ctx.drawImage(frame, 0, 0);
     } else {
       // 增强用不了：至少用浏览器的高质量缩放（不锐化）

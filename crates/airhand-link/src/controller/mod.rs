@@ -106,6 +106,7 @@ use crate::net::{self, LinkConfig, Reconnect, Report};
 use crate::tunnel::{ControllerTunnels, PortForwardInfo};
 use crate::{Problem, ServerState};
 pub use link::{Established, establish};
+pub(crate) use link::establish_with_paths;
 pub use receiver::{FromHost, HostReceiver};
 pub use session::{NoticeView, SessionEvent, SessionUi, UiClosed};
 
@@ -481,6 +482,7 @@ struct Inner {
     identity: Identity,
     rt: Handle,
     live: Mutex<Option<Live>>,
+    lan: Arc<crate::lan_discovery::LanBrowser>,
     sessions: Mutex<HashMap<u32, SessionHandle>>,
     next_req: AtomicU32,
     next_sid: AtomicU32,
@@ -499,8 +501,8 @@ pub struct SessionInfo {
     pub code: String,
     pub host_name: String,
     pub host_os: String,
-    /// 重连凭证：这个会话断了之后重连时交给 [`ControllerService::connect`]
-    pub resume: ResumeToken,
+    /// 重连凭证：中转连接返回服务器签发的凭证；免中转 LAN 直连原样透传已有凭证（无则为 `None`，绝不伪造全零凭证）
+    pub resume: Option<ResumeToken>,
     /// 被控端的公钥（64 位十六进制）：界面保存下来，之后连它时带上（[`ConnectOptions::host_key`]）
     pub host_key: String,
     /// 安全码（见模块说明的"端到端加密"）
@@ -518,11 +520,16 @@ impl ControllerService {
         host_online: HostOnline,
         identity: Identity,
     ) -> Self {
+        let lan = {
+            let _enter = rt.enter();
+            crate::lan_discovery::LanBrowser::start()
+        };
         let inner = Arc::new(Inner {
             cfg,
             identity,
             rt: rt.clone(),
             live: Mutex::default(),
+            lan,
             sessions: Mutex::default(),
             next_req: AtomicU32::new(0),
             next_sid: AtomicU32::new(0),
@@ -564,6 +571,83 @@ impl ControllerService {
         if opts.application {
             intro.mode = airhand_proto::handshake::SessionMode::Application;
         }
+        let resume = opts.resume;
+
+        // LAN Direct-First for already-paired peers (`host_key` known, not pairing):
+        // works even when the Relay server is offline or unreachable.
+        let mut lan_auth_problem: Option<Problem> = None;
+        if let Some(hk) = host_key
+            && pairing.is_none()
+        {
+            let lan_addrs = self.inner.lan.lookup(&hk, Duration::from_millis(220)).await;
+            if !lan_addrs.is_empty()
+                && let Ok((lan_initiator, lan_init)) = secure::initiate(InitiatorParams {
+                    code,
+                    me: &self.inner.identity,
+                    host_key: Some(hk),
+                    pairing: None,
+                    intro: &intro,
+                })
+            {
+                match crate::lan::connect(
+                    &lan_addrs,
+                    lan_initiator,
+                    lan_init,
+                    Duration::from_millis(900),
+                )
+                .await
+                {
+                    Ok(lan_conn) => {
+                        info!(
+                            code,
+                            addr = %lan_conn.remote_addr,
+                            "connected directly over LAN without relay"
+                        );
+                        let grant = SessionGrant {
+                            session_id: lan_conn.session_id,
+                            host_name: String::new(),
+                            host_os: String::new(),
+                            resume: [0u8; 16],
+                            observed: lan_conn.remote_addr,
+                        };
+                        let lan_keepalive: Box<dyn std::any::Any + Send> =
+                            Box::new((lan_conn._endpoint, lan_conn._router));
+                        return Ok(self.finish_connect(
+                            code,
+                            grant,
+                            resume,
+                            lan_conn.established,
+                            None,
+                            None,
+                            ui,
+                            frontend,
+                            opts.application,
+                            Some(lan_keepalive),
+                        ));
+                    }
+                    Err(e) => {
+                        debug!(code, "LAN direct failed, falling back to relay: {e:#}");
+                        self.inner.lan.evict(&hk);
+                        if let Some(p) = e.downcast_ref::<Problem>()
+                            && matches!(
+                                p,
+                                Problem::PairingRequired
+                                    | Problem::PeerIncompatible { .. }
+                                    | Problem::ApplicationUnavailable
+                            )
+                        {
+                            lan_auth_problem = Some(p.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let live = match self.inner.live.lock().unwrap().clone() {
+            Some(live) => live,
+            None => return Err(lan_auth_problem.unwrap_or(Problem::NotConnected)),
+        };
+
         let (initiator, init) = secure::initiate(InitiatorParams {
             code,
             me: &self.inner.identity,
@@ -572,14 +656,6 @@ impl ControllerService {
             intro: &intro,
         })
         .map_err(Problem::failed)?;
-        let resume = opts.resume;
-        let live = self
-            .inner
-            .live
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or(Problem::NotConnected)?;
         let req_id = self.inner.next_req.fetch_add(1, Ordering::Relaxed);
         let (otx, orx) = oneshot::channel();
         {
@@ -619,6 +695,37 @@ impl ControllerService {
         let link = establish(&live.router, &live.conn, grant.session_id, initiator)
             .await
             .map_err(|e| Problem::from_error(e, Problem::failed))?;
+        let file_limit = live.file_limit;
+        let direct_endpoint = live.endpoint.clone();
+        let granted_resume = Some(grant.resume);
+        Ok(self.finish_connect(
+            code,
+            grant,
+            granted_resume,
+            link,
+            file_limit,
+            Some(direct_endpoint),
+            ui,
+            frontend,
+            opts.application,
+            None,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_connect(
+        &self,
+        code: u32,
+        grant: SessionGrant,
+        session_resume: Option<ResumeToken>,
+        link: Established,
+        file_limit: Option<u64>,
+        direct_endpoint: Option<Endpoint>,
+        ui: Arc<dyn SessionUi>,
+        frontend: Frontend,
+        application: bool,
+        keepalive: Option<Box<dyn std::any::Any + Send>>,
+    ) -> SessionInfo {
         let (peer, safety) = (link.peer, link.safety.clone());
         let arrivals = Arc::new(Mutex::new(session::arrivals()));
 
@@ -635,7 +742,7 @@ impl ControllerService {
             grant.session_id,
             link.paths.clone(),
             file_keys,
-            live.file_limit,
+            file_limit,
             ControllerPeer(Mutex::new(Some((tx.clone(), bulk_tx.clone())))),
             file_streams,
         );
@@ -668,20 +775,34 @@ impl ControllerService {
         );
         // Ping、画面确认：控制数据报，中转上发、直连通着时直连上也发
         let feedback = Arc::new(session::Feedback::new(link.datagrams));
-        // 直连：等被控端发来候选地址
-        let (offers_tx, offers) = mpsc::channel(4);
-        let answer = tx.clone();
-        let direct = direct::controller::run(direct::controller::Session {
-            endpoint: live.endpoint.clone(),
-            session_id: grant.session_id,
-            observed: grant.observed,
-            paths: link.paths.clone(),
-            feed: link.feed,
-            offers,
-            answer: Box::new(move |offer| {
-                let _ = answer.send(ControllerMsg::Direct(offer));
-            }),
-        });
+        let direct = match direct_endpoint {
+            Some(endpoint) => {
+                let (offers_tx, offers) = mpsc::channel(4);
+                let answer = tx.clone();
+                let task = direct::controller::run(direct::controller::Session {
+                    endpoint,
+                    session_id: grant.session_id,
+                    observed: grant.observed,
+                    paths: link.paths.clone(),
+                    feed: link.feed,
+                    offers,
+                    answer: Box::new(move |offer| {
+                        let _ = answer.send(ControllerMsg::Direct(offer));
+                    }),
+                });
+                session::Direct {
+                    offers: offers_tx,
+                    task: Box::pin(task),
+                }
+            }
+            None => {
+                let (offers_tx, _offers_rx) = mpsc::channel(1);
+                session::Direct {
+                    offers: offers_tx,
+                    task: Box::pin(std::future::pending()),
+                }
+            }
+        };
         let (mode, clipboard) = match frontend {
             Frontend::Desktop { clipboard, sync } => {
                 let enabled = Arc::new(AtomicBool::new(sync));
@@ -703,10 +824,7 @@ impl ControllerService {
             arrivals: arrivals.clone(),
             feedback: feedback.clone(),
             paths: link.paths,
-            direct: session::Direct {
-                offers: offers_tx,
-                task: Box::pin(direct),
-            },
+            direct,
             mic: (grant.session_id, mic_rx, link.mic),
             files: (files.clone(), files_task),
             remote: remote.clone(),
@@ -714,7 +832,7 @@ impl ControllerService {
             tunnels: tunnels.clone(),
             fs_pending: fs_pending.clone(),
             status_pending: status_pending.clone(),
-            application: opts.application,
+            application,
         };
         let registration = link.registration;
         let inner = self.inner.clone();
@@ -727,6 +845,7 @@ impl ControllerService {
         let mut sessions = self.inner.sessions.lock().unwrap();
         let handle = self.inner.rt.spawn(async move {
             // 会话结束或者被中止时随之注销，并立即唤醒挂起的文件请求与端口转发连接
+            let _keepalive = keepalive;
             let _registration = registration;
             session::run(sid, io, tx2, rx).await;
             fs_cleanup.lock().unwrap().clear();
@@ -756,15 +875,15 @@ impl ControllerService {
             },
         );
         info!(sid, code, host = %grant.host_name, %safety, "session established");
-        Ok(SessionInfo {
+        SessionInfo {
             sid,
             code: airhand_proto::format_code(code),
             host_name: grant.host_name,
             host_os: grant.host_os,
-            resume: grant.resume,
+            resume: session_resume,
             host_key: secure::hex(&peer),
             safety,
-        })
+        }
     }
 
     /// 执行界面的命令

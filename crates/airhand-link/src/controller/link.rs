@@ -48,13 +48,23 @@ pub async fn establish(
     session_id: u64,
     initiator: Initiator,
 ) -> Result<Established> {
+    establish_with_paths(router, conn, session_id, initiator, Paths::new(conn.clone())).await
+}
+
+/// 同 [`establish`]，允许调用方传入自定义 [`Paths`]（例如 `LanHub` 免中转局域网直连的 [`Paths::new_direct`]）。
+pub(crate) async fn establish_with_paths(
+    router: &Arc<Router>,
+    conn: &Connection,
+    session_id: u64,
+    initiator: Initiator,
+    paths: Paths,
+) -> Result<Established> {
     let (mut inbox, registration) = router.register(session_id);
     let mut control_in = first_stream(&mut inbox.control, STEP_TIMEOUT).await?;
     let mut control = open_lane(conn, session_id, SessionLane::Control).await?;
     let done = initiator.finish(&mut control_in, &mut control).await?;
     let bulk = open_lane(conn, session_id, SessionLane::Bulk).await?;
     let mut secured = done.secured;
-    let paths = Paths::new(conn.clone());
     let datagrams = DatagramSender::new(session_id, paths.clone(), secured.datagrams.sealer);
     let mut control_merge = Merge::new(SessionLane::Control, done.opener, inbox.control);
     control_merge.add(control_in, Via::Relay)?;

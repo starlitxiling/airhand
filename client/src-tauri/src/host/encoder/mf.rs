@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use airhand_proto::session::{Codec, EncoderInfo};
 use anyhow::{Context, Result, anyhow, bail};
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{RECT, SIZE};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
@@ -649,7 +649,24 @@ impl MfEncoder {
                     };
                     out.SetUINT32(&MF_MT_MPEG2_PROFILE, prof)?
                 }
-                Codec::AV1 | Codec::Unknown(_) => {}
+                Codec::AV1 => {
+                    // Explicit visible display aperture for small / non-superblock-aligned AV1 frames (#198).
+                    let area = MFVideoArea {
+                        OffsetX: MFOffset { fract: 0, value: 0 },
+                        OffsetY: MFOffset { fract: 0, value: 0 },
+                        Area: SIZE {
+                            cx: w as i32,
+                            cy: h as i32,
+                        },
+                    };
+                    let blob = std::slice::from_raw_parts(
+                        (&raw const area).cast::<u8>(),
+                        std::mem::size_of::<MFVideoArea>(),
+                    );
+                    let _ = out.SetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, blob);
+                    let _ = out.SetBlob(&MF_MT_GEOMETRIC_APERTURE, blob);
+                }
+                Codec::Unknown(_) => {}
             }
             transform
                 .SetOutputType(0, &out, 0)

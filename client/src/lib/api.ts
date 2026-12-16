@@ -210,7 +210,7 @@ export interface SessionInfo {
   code: string;
   hostName: string;
   hostOs: string;
-  resume: ResumeToken;
+  resume: ResumeToken | null;
   /** 对方的端到端加密公钥：记进我的设备，下次连时带上（ConnectOptions.hostKey） */
   hostKey: string;
   /** 安全码：对方托盘里显示的是同一个 */

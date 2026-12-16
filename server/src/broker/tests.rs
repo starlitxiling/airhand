@@ -67,6 +67,7 @@ fn incoming(
         kick,
         direct: None,
         file_limit: host.file_limit,
+        primary_is_direct: false,
     };
     (inc, kick_tx)
 }
@@ -628,7 +629,8 @@ async fn controller_service_waits_for_the_host() {
             r => break r,
         }
     };
-    let token = Some(first.unwrap().resume);
+    let token = first.unwrap().resume;
+    assert!(token.is_some(), "relay connect must issue a resume token");
 
     host_conn.close(VarInt::from_u32(0), b"");
     wait_until("the host is gone", || broker.stats().0 == 0).await;
