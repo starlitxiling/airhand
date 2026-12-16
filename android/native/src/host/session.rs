@@ -229,7 +229,8 @@ impl Platform for Phone {
             | Request::Fs(_)
             | Request::HostInternalDisplay(_)
             | Request::Annotate(_)
-            | Request::QueryUiTree(_) => {}
+            | Request::QueryUiTree(_)
+            | Request::ClipSyncBegin(_) => {}
         }
         Ok(())
     }

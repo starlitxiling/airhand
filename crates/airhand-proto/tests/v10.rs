@@ -1104,4 +1104,11 @@ fn mcp_v4_delta_screenshot_interrupt_annotate_and_ui_tree_compat() {
         }
         other => panic!("unexpected: {other:?}"),
     }
+
+    let clip_sync = ControllerMsg::ClipSyncBegin { seq: 42 };
+    assert_eq!(clip_sync.lane(), SessionLane::Control);
+    match framing::decode_known::<ControllerMsg>(&framing::to_vec(&clip_sync)).unwrap() {
+        ControllerMsg::ClipSyncBegin { seq } => assert_eq!(seq, 42),
+        other => panic!("unexpected ClipSyncBegin decode: {other:?}"),
+    }
 }

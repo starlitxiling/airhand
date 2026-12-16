@@ -246,6 +246,82 @@ pub fn notify_guardrail_changed() {
     cvar.notify_all();
 }
 
+/// Return the active (non-standby, non-guarded) local display rectangles shared with Airhand Flow 2.0 (Carbon C3).
+pub fn active_allowed_display_rects() -> Vec<ScreenRect> {
+    let guard_phys = SECONDARY_STANDBY.load(Ordering::Acquire)
+        && !BORROW_ACTIVE.load(Ordering::Acquire);
+    let guard_warm = crate::host::vdisplay::is_warm_standby_idle();
+    #[cfg(target_os = "macos")]
+    {
+        const AIRHAND_VIRTUAL_VENDOR: u32 = 0x4148;
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGDisplayVendorNumber(display: u32) -> u32;
+        }
+        let list = crate::host::macos::displays();
+        let mut allowed = Vec::with_capacity(list.len());
+        for d in &list {
+            let rect = ScreenRect::new(
+                d.x.round() as i32,
+                d.y.round() as i32,
+                (d.x + d.points_w).round() as i32,
+                (d.y + d.points_h).round() as i32,
+            );
+            let is_virt = unsafe { CGDisplayVendorNumber(d.id) == AIRHAND_VIRTUAL_VENDOR };
+            if (is_virt && guard_warm) || (!is_virt && !d.primary && guard_phys) {
+                continue;
+            }
+            if rect.is_valid() {
+                allowed.push(rect);
+            }
+        }
+        allowed
+    }
+    #[cfg(windows)]
+    {
+        let mut allowed = Vec::new();
+        crate::host::dpi_aware(|| {
+            let tray_knows_warm = SERVICE_MODE_TRAY.load(Ordering::Acquire)
+                && CACHED_IPAD_WARM.load(Ordering::Acquire);
+            for d in crate::host::capture::displays() {
+                let is_virt = d.name.to_ascii_lowercase().contains("mttvdd")
+                    || d.name.to_ascii_lowercase().contains("virtual");
+                if (is_virt && (guard_warm || tray_knows_warm))
+                    || (!is_virt && !d.primary && guard_phys)
+                {
+                    continue;
+                }
+                let rect = ScreenRect::new(
+                    d.x,
+                    d.y,
+                    d.x.saturating_add(d.width as i32),
+                    d.y.saturating_add(d.height as i32),
+                );
+                if rect.is_valid() {
+                    allowed.push(rect);
+                }
+            }
+        });
+        allowed
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (guard_phys, guard_warm);
+        crate::host::capture::displays()
+            .into_iter()
+            .map(|d| {
+                ScreenRect::new(
+                    d.x,
+                    d.y,
+                    d.x.saturating_add(d.width as i32),
+                    d.y.saturating_add(d.height as i32),
+                )
+            })
+            .filter(|r| r.is_valid())
+            .collect()
+    }
+}
+
 pub fn set_secondary_standby(enabled: bool) -> bool {
     if SHUTTING_DOWN.load(Ordering::Acquire) {
         return false;
@@ -643,6 +719,9 @@ mod mac_impl {
     }
 
     pub fn guard_step(guard_phys: bool, guard_warm: bool, periodic_reconcile: bool) {
+        if crate::flow::is_remote_captured() {
+            return;
+        }
         if periodic_reconcile && guard_phys {
             apply(true);
         }
@@ -1117,6 +1196,9 @@ mod win_impl {
     }
 
     pub fn guard_step(guard_phys: bool, guard_warm: bool) {
+        if crate::flow::is_remote_captured() {
+            return;
+        }
         crate::host::dpi_aware(|| {
             let mons = enum_monitors();
             if mons.len() < 2 {

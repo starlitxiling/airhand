@@ -385,11 +385,32 @@ export interface SecondaryDisplayPrep {
 
 export type KvmEdge = "left" | "right" | "top" | "bottom";
 
-export interface KvmEdgePoll {
-  edgeHit: boolean;
-  dx: number;
-  dy: number;
-  focused: boolean;
+export interface FlowNeighbor {
+  peerId: string;
+  sid: number;
+  label: string;
+  edge: KvmEdge;
+  align?: number;
+  span?: number;
+  remoteW?: number;
+  remoteH?: number;
+  online: boolean;
+  clamshell: boolean;
+  swapCtrlCmd: boolean;
+  invertScroll: boolean;
+}
+
+export interface FlowStatus {
+  enabled: boolean;
+  captured: boolean;
+  activePeerId: string | null;
+  activeLabel: string | null;
+  neighborsCount: number;
+}
+
+export interface FlowStateEvent extends FlowStatus {
+  clamshellPeerId?: string | null;
+  clamshellLabel?: string | null;
 }
 
 export interface IpadEndpoint {
@@ -753,12 +774,20 @@ export interface Backend {
   fsDelete(sid: number, path: string): Promise<FsOpReply>;
   fsReadChunk(sid: number, path: string, offset: number, len: number): Promise<FsChunkReply>;
   fsWriteChunk(sid: number, path: string, offset: number, truncate: boolean, dataB64: string): Promise<FsOpReply>;
-  /** 桌面版副屏拓扑准备、恢复与跨屏边缘 KVM 光标轮询 */
+  /** 桌面版副屏拓扑准备、恢复与 Airhand Flow 2.0 后台原生跨屏键鼠直控 */
   prepareSecondaryDisplay?(): Promise<SecondaryDisplayPrep>;
   restoreSecondaryDisplay?(): Promise<boolean>;
   placePopoutOnSecondary?(label: string, fullscreen: boolean): Promise<boolean>;
-  kvmPollCursor?(edge: KvmEdge, captured: boolean): Promise<KvmEdgePoll | null>;
-  kvmReleaseCursor?(edge: KvmEdge): Promise<boolean>;
+  flowConfigure?(enabled: boolean, neighbors: FlowNeighbor[]): Promise<FlowStatus>;
+  flowStatus?(): Promise<FlowStatus>;
+  flowSwitchPeer?(peerId: string | null): Promise<FlowStatus>;
+  flowPeerHeartbeat?(
+    peerId: string,
+    online: boolean,
+    clamshell: boolean,
+    lockedOrUac?: boolean,
+  ): Promise<FlowStatus>;
+  onFlowState?(cb: (ev: FlowStateEvent) => void): () => void;
   /** 桌面版内嵌局域网 iPad / 平板 Safari 无线扩展副屏服务 */
   ipadDisplayStatus?(): Promise<IpadDisplayStatus>;
   ipadDisplayStart?(opts: {

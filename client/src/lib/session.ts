@@ -908,7 +908,9 @@ export class RemoteSession implements GamepadTarget {
       if (this.kvmMode.wakeHostInternal && this.sid !== null) {
         this.command({ cmd: "hostInternalDisplay", sid: this.sid, enabled: false });
       }
-      void api.kvmReleaseCursor?.(this.kvmMode.edge);
+      if (this.kvmMode.captured) {
+        void api.flowSwitchPeer?.(null);
+      }
       this.kvmMode = null;
     }
     if (this.borrowWokeSecondary) {
@@ -1160,7 +1162,7 @@ export class RemoteSession implements GamepadTarget {
         this.entryLockChecked = false;
         this.justLockedLocally = false;
         if (this.kvmMode?.captured) {
-          void api.kvmReleaseCursor?.(this.kvmMode.edge);
+          void api.flowSwitchPeer?.(null);
           this.kvmMode = { ...this.kvmMode, captured: false };
         }
         this.autoPrivacyApplied = false;
@@ -3212,7 +3214,9 @@ export class RemoteSession implements GamepadTarget {
     const prev = this.kvmMode;
     this.kvmMode = null;
     this.releaseAll();
-    void api.kvmReleaseCursor?.(prev.edge);
+    if (prev.captured) {
+      void api.flowSwitchPeer?.(null);
+    }
     if (this.sid !== null) {
       if (prev.wakeHostInternal) {
         this.command({ cmd: "hostInternalDisplay", sid: this.sid, enabled: false });

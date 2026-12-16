@@ -269,6 +269,67 @@ struct Desktop {
     gamepad_sent: Option<gamepad::Status>,
     /// 接不了手柄（缺驱动、没有权限）时定时再看看
     gamepad_tick: Interval,
+    /// Flow 2.0 非阻塞粘贴栅栏（Carbon C2）：仅暂存键盘/按键/文本，鼠标移动与滚轮零延迟透传，250ms 超时或剪贴板落盘后立即冲刷
+    paste_barrier: PasteBarrier,
+}
+
+const PASTE_BARRIER_TIMEOUT: Duration = Duration::from_millis(250);
+const PASTE_BARRIER_MAX_DEFERRED: usize = 64;
+
+#[derive(Default)]
+struct PasteBarrier {
+    active: Option<(u64, tokio::time::Instant)>,
+    deferred: std::collections::VecDeque<InputEvent>,
+}
+
+impl PasteBarrier {
+    fn arm(&mut self, seq: u64, now: tokio::time::Instant) {
+        self.active = Some((seq, now + PASTE_BARRIER_TIMEOUT));
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.active.map(|(_, d)| d)
+    }
+
+    fn is_deferred_input(ev: &InputEvent) -> bool {
+        matches!(
+            ev,
+            InputEvent::Key { .. } | InputEvent::MouseButton { .. } | InputEvent::Text { .. }
+        )
+    }
+
+    /// Non-blocking split (Carbon C2): pass pointer movement/wheel/ReleaseAll immediately (0ms),
+    /// buffering only Key/MouseButton/Text until clipboard arrives or 250ms expires.
+    fn filter(&mut self, events: Vec<InputEvent>) -> Vec<InputEvent> {
+        if self.active.is_none() {
+            return events;
+        }
+        let mut immediate = Vec::with_capacity(events.len());
+        for ev in events {
+            if Self::is_deferred_input(&ev) {
+                self.deferred.push_back(ev);
+                if self.deferred.len() > PASTE_BARRIER_MAX_DEFERRED {
+                    // Safety cap reached: disarm and flush everything in order.
+                    immediate.extend(self.flush());
+                }
+            } else {
+                immediate.push(ev);
+            }
+        }
+        immediate
+    }
+
+    fn flush(&mut self) -> Vec<InputEvent> {
+        self.active = None;
+        self.deferred.drain(..).collect()
+    }
+}
+
+async fn wait_paste_barrier(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// 把需要 `spawn_blocking` 的开关请求（隐私屏 / 被控端外放静音）放到会话独立的串行后台任务里执行：
@@ -431,6 +492,8 @@ enum Tick {
     GamepadCheck,
     /// 本机物理键鼠接管或双击 Esc 硬急停中断（仅活跃可写 MCP 会话订阅）
     GuardInterrupt(super::automation::guard::InterruptEvent),
+    /// Flow 2.0 粘贴栅栏 250ms 超时兜底冲刷
+    PasteBarrierTimeout,
 }
 
 impl Desktop {
@@ -538,6 +601,15 @@ impl Desktop {
             gamepad_changes: gamepad::status_changes(),
             gamepad_sent: None,
             gamepad_tick: ticker(GAMEPAD_CHECK),
+            paste_barrier: PasteBarrier::default(),
+        }
+    }
+
+    fn flush_paste_barrier(&mut self) {
+        let pending = self.paste_barrier.flush();
+        if !pending.is_empty() && !self.is_read_only() {
+            let displays = self.stream_displays();
+            self.injector.handle(pending, &displays);
         }
     }
 
@@ -1040,8 +1112,11 @@ impl Platform for Desktop {
                     });
                 }
                 if !events.is_empty() {
-                    let displays = self.stream_displays();
-                    self.injector.handle(events, &displays);
+                    let ready = self.paste_barrier.filter(events);
+                    if !ready.is_empty() {
+                        let displays = self.stream_displays();
+                        self.injector.handle(ready, &displays);
+                    }
                 }
             }
             Request::Settings(s) => {
@@ -1070,6 +1145,7 @@ impl Platform for Desktop {
                 if !self.is_read_only() {
                     self.clip.apply(text);
                 }
+                self.flush_paste_barrier();
             }
             // 控制端复制了文件：放进本机剪贴板，粘贴时才取（见 crate::clipfiles）
             Request::ClipboardFiles(offer) => {
@@ -1078,10 +1154,17 @@ impl Platform for Desktop {
                 } else {
                     self.clip.apply_files(offer);
                 }
+                self.flush_paste_barrier();
             }
             Request::ClipboardImage(offer) => {
                 if !self.is_read_only() {
                     self.clip.apply_image(offer);
+                }
+                self.flush_paste_barrier();
+            }
+            Request::ClipSyncBegin(seq) => {
+                if !self.is_read_only() {
+                    self.paste_barrier.arm(seq, tokio::time::Instant::now());
                 }
             }
             Request::Audio(enabled) => {
@@ -1513,6 +1596,7 @@ impl Platform for Desktop {
                 Tick::GamepadCheck
             }
             ev = guard_interrupt(&mut self.guard_rx, guard_active) => Tick::GuardInterrupt(ev),
+            () = wait_paste_barrier(self.paste_barrier.deadline()) => Tick::PasteBarrierTimeout,
         }
     }
 
@@ -1722,6 +1806,9 @@ impl Platform for Desktop {
                         read_only_engaged: false,
                     });
                 }
+            }
+            Tick::PasteBarrierTimeout => {
+                self.flush_paste_barrier();
             }
         }
         Ok(())
@@ -1960,6 +2047,52 @@ mod tests {
             }
             assert!(mic.sink_with(|| true).is_some());
             assert!(mic.waiting_with(|| true));
+        });
+    }
+
+    #[test]
+    fn paste_barrier_passes_pointer_immediately_and_flushes_keys_fifo() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut b = PasteBarrier::default();
+            let t0 = tokio::time::Instant::now();
+            b.arm(1, t0);
+            assert!(b.deadline().is_some());
+
+            let mv = InputEvent::MouseMove {
+                x: 0.5,
+                y: 0.5,
+                stream: 0,
+            };
+            let wheel = InputEvent::Wheel { dx: 0, dy: -120 };
+            let k_down = InputEvent::Key {
+                code: "KeyV".into(),
+                down: true,
+            };
+            let k_up = InputEvent::Key {
+                code: "KeyV".into(),
+                down: false,
+            };
+            let imm = b.filter(vec![mv.clone(), k_down.clone(), wheel.clone(), k_up.clone()]);
+            assert_eq!(imm, vec![mv, wheel], "pointer & wheel must bypass barrier at 0ms");
+
+            let flushed = b.flush();
+            assert_eq!(flushed, vec![k_down, k_up], "keys must flush in strict FIFO order");
+            assert!(b.deadline().is_none());
+
+            // Overflow cap safety: >64 deferred inputs auto-flush without dropping
+            b.arm(2, t0);
+            let burst: Vec<InputEvent> = (0..=PASTE_BARRIER_MAX_DEFERRED)
+                .map(|i| InputEvent::Text {
+                    text: format!("{i}"),
+                })
+                .collect();
+            let auto_flushed = b.filter(burst.clone());
+            assert_eq!(auto_flushed, burst);
+            assert!(b.deadline().is_none());
         });
     }
 }

@@ -1039,6 +1039,12 @@ pub enum ControllerMsg {
     /// 抓取被控端前景或指定窗口的轻量原生 UI 语义树（macOS AX / Windows UIA）。
     #[n(33)]
     QueryUiTree(#[n(0)] UiTreeRequest),
+    /// 跨屏键鼠直控（Flow 2.0）切屏瞬间发出的非阻塞粘贴栅栏信号（控制通道先行，随后大块通道送达剪贴板）。
+    #[n(34)]
+    ClipSyncBegin {
+        #[n(0)]
+        seq: u64,
+    },
 }
 
 impl ControllerMsg {
@@ -1076,7 +1082,8 @@ impl ControllerMsg {
             | Self::HostInternalDisplay { .. }
             | Self::Application { .. }
             | Self::Annotate(_)
-            | Self::QueryUiTree(_) => SessionLane::Control,
+            | Self::QueryUiTree(_)
+            | Self::ClipSyncBegin { .. } => SessionLane::Control,
         }
     }
 }

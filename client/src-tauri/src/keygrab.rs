@@ -236,8 +236,9 @@ unsafe extern "C" fn tap_callback(
     let keycode = unsafe { CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_KEYCODE) } as u16;
     let repeat = unsafe { CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_AUTOREPEAT) } != 0;
     let flags = unsafe { CGEventGetFlags(event) };
-    let capture =
-        WINDOW_FOCUSED.load(Ordering::Acquire) && FRONTEND_ACTIVE.load(Ordering::Acquire);
+    let capture = !crate::flow::is_remote_captured()
+        && WINDOW_FOCUSED.load(Ordering::Acquire)
+        && FRONTEND_ACTIVE.load(Ordering::Acquire);
     let (swallow, emit) = decide_key(
         keycode,
         event_type == CG_EVENT_KEY_DOWN,

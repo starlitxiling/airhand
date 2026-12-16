@@ -9,9 +9,10 @@ import { getCurrentWindow, Window as TauriWindow } from "@tauri-apps/api/window"
 import type {
   Backend,
   DisplayArrangementInfo,
+  FlowNeighbor,
+  FlowStateEvent,
+  FlowStatus,
   IpadDisplayStatus,
-  KvmEdge,
-  KvmEdgePoll,
   MacMicDriverStatus,
   NativeKeyEvent,
   Platform,
@@ -140,12 +141,29 @@ class DesktopConsole extends ConsoleLink implements Backend {
     return invoke<boolean>("place_popout_on_secondary", { label, fullscreen });
   }
 
-  kvmPollCursor(edge: KvmEdge, captured: boolean) {
-    return invoke<KvmEdgePoll | null>("kvm_poll_cursor", { edge, captured });
+  flowConfigure(enabled: boolean, neighbors: FlowNeighbor[]) {
+    return invoke<FlowStatus>("flow_configure", { enabled, neighbors });
   }
 
-  kvmReleaseCursor(edge: KvmEdge) {
-    return invoke<boolean>("kvm_release_cursor", { edge });
+  flowStatus() {
+    return invoke<FlowStatus>("flow_status");
+  }
+
+  flowSwitchPeer(peerId: string | null) {
+    return invoke<FlowStatus>("flow_switch_peer", { peerId });
+  }
+
+  flowPeerHeartbeat(peerId: string, online: boolean, clamshell: boolean, lockedOrUac?: boolean) {
+    return invoke<FlowStatus>("flow_peer_heartbeat", {
+      peerId,
+      online,
+      clamshell,
+      lockedOrUac: lockedOrUac ?? null,
+    });
+  }
+
+  onFlowState(cb: (ev: FlowStateEvent) => void) {
+    return unlistenLater(listen<FlowStateEvent>("flow-state", (e) => cb(e.payload)));
   }
 
   ipadDisplayStatus() {

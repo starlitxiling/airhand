@@ -138,6 +138,8 @@ pub struct Setup {
     pub local_code: Option<Arc<dyn Fn() -> Option<u32> + Send + Sync>>,
     /// 桌面端本机加密解锁执行器（`None`：网页/iPad 控制台不提供本机凭据库自动解锁）
     pub unlock: Option<Arc<dyn ConsoleUnlock>>,
+    /// 可选回调：控制台服务启动时传入 `Some(svc)`，断开/中止时经 Drop 守卫传入 `None`（供桌面 Flow 2.0 引擎直发输入）
+    pub on_service: Option<Arc<dyn Fn(Option<Arc<ControllerService>>) + Send + Sync>>,
 }
 
 /// 控制台发来的二进制画面确认 `1u8 | sid u32 LE | seq u32 LE | 第几路 u8` → `(sid, 第几路, seq)`。
@@ -427,14 +429,27 @@ where
             let _ = out.json(&Out::HostOnline { code });
         })
     };
+    let svc = Arc::new(ControllerService::start(
+        setup.link,
+        Handle::current(),
+        report,
+        host_online,
+        setup.identity,
+    ));
+    struct ServiceHook(Option<Arc<dyn Fn(Option<Arc<ControllerService>>) + Send + Sync>>);
+    impl Drop for ServiceHook {
+        fn drop(&mut self) {
+            if let Some(cb) = &self.0 {
+                cb(None);
+            }
+        }
+    }
+    if let Some(cb) = &setup.on_service {
+        cb(Some(svc.clone()));
+    }
+    let _service_hook = ServiceHook(setup.on_service);
     let mut console = Console {
-        svc: Arc::new(ControllerService::start(
-            setup.link,
-            Handle::current(),
-            report,
-            host_online,
-            setup.identity,
-        )),
+        svc,
         local: Arc::new(LocalLink {
             out: out.clone(),
             next: std::sync::atomic::AtomicU32::new(1),
@@ -1459,6 +1474,7 @@ mod tests {
             clipboard: None,
             local_code: None,
             unlock: None,
+            on_service: None,
         };
         let served = tokio::spawn(serve(pipe, setup));
         let mut next = async || match from_service.recv().await.unwrap() {

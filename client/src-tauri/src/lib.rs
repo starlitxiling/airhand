@@ -23,6 +23,7 @@ mod display_topo;
 #[cfg(test)]
 mod e2e;
 mod ephemeral;
+mod flow;
 mod fullscreen;
 pub mod host;
 mod ipad_display;
@@ -1245,8 +1246,10 @@ pub fn run() {
             display_topo::prepare_secondary_display,
             display_topo::restore_secondary_display,
             display_topo::place_popout_on_secondary,
-            display_topo::kvm_poll_cursor,
-            display_topo::kvm_release_cursor,
+            flow::flow_configure,
+            flow::flow_status,
+            flow::flow_switch_peer,
+            flow::flow_peer_heartbeat,
             ipad_display::ipad_display_status,
             ipad_display::ipad_display_start,
             ipad_display::ipad_display_stop,
@@ -1286,6 +1289,7 @@ pub fn run() {
             };
             app.state::<AppState>().services.lock().unwrap().host = Some(hosting);
             placement::init_from_config();
+            flow::init(handle.clone());
             standby::init_from_config(&handle, service_mode);
             display_topo::init_from_config();
             ipad_display::autostart_if_enabled(handle.clone());
@@ -1357,6 +1361,7 @@ pub fn run() {
         } => api.prevent_exit(),
         RunEvent::Exit => {
             EXITING.store(true, Ordering::Release);
+            flow::shutdown();
             host::privacy::shutdown();
             #[cfg(target_os = "macos")]
             keygrab::stop();

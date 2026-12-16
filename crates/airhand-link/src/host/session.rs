@@ -212,6 +212,8 @@ pub enum Request {
     Annotate(airhand_proto::session::AnnotationRequest),
     /// 抓取被控端前景或指定窗口的轻量原生 UI 语义树
     QueryUiTree(airhand_proto::session::UiTreeRequest),
+    /// Flow 2.0 跨屏切入时的非阻塞粘贴栅栏信号（仅延迟键盘/点击/文本，鼠标移动与滚轮零延迟透传）
+    ClipSyncBegin(u64),
 }
 
 /// 控制端要看的显示器（[`Request::View`]）落到这台被控端上（`displays` 个显示器，最多同时发 `max` 路）：

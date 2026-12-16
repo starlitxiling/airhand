@@ -247,7 +247,8 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                     return unsafe { CallNextHookEx(None, code, wparam, lparam) };
                 }
                 if kb.vkCode == VK_CAPITAL_CODE || classify_arrow(kb.vkCode).is_some() {
-                    let capture = WINDOW_FOCUSED.load(Ordering::Acquire)
+                    let capture = !crate::flow::is_remote_captured()
+                        && WINDOW_FOCUSED.load(Ordering::Acquire)
                         && FRONTEND_ACTIVE.load(Ordering::Acquire);
                     let mods = if down && capture { read_modifiers() } else { 0 };
                     let (swallow, emit) = decide_key(kb.vkCode, down, mods, capture, &SWALLOWED);

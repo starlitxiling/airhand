@@ -9,11 +9,12 @@ import {
   type RelativePlacement,
 } from "../lib/api";
 import { t, useT } from "../lib/i18n";
+import { buildFlowPeers } from "../lib/flow";
 import { physicalCode } from "../lib/input";
 import { errorText } from "../lib/messages";
 import { Popout } from "../lib/popout";
 import type { RemoteSession } from "../lib/session";
-import { useSession } from "../lib/store";
+import { store, useSession, useStore } from "../lib/store";
 import { DisplayArrangementEditor } from "./DisplayArrangementEditor";
 import { IconCheck, IconClose, IconDualScreen, IconKeyboard, IconMonitor, IconMouse, IconPopIn, IconWarn } from "./Icons";
 import { IpadDisplayPanel } from "./IpadDisplayModal";
@@ -538,6 +539,129 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
   );
 }
 
+/**
+ * App-level persistent Airhand Flow 2.0 coordinator.
+ * Mounted once in App.tsx so switching tabs, opening ConnectView (+), or entering GridView
+ * never unloads native Rust background hooks or drops heartbeat/capture sync for background tabs.
+ */
+export function FlowCoordinator() {
+  useT();
+  const sessions = useStore((st) => st.sessions);
+  const nativeFlow = Boolean(api.flowConfigure);
+  const lastConfigRef = useRef<string>("");
+  const lastHeartbeatRef = useRef<Map<string, string>>(new Map());
+  const [clamshellNotice, setClamshellNotice] = useState<{ peerId: string; label: string } | null>(null);
+
+  useEffect(() => {
+    if (!nativeFlow || !api.flowConfigure) return;
+    const sync = () => {
+      const current = store.get().sessions;
+      const activePeers = buildFlowPeers(current);
+      const serialized = JSON.stringify(activePeers);
+      if (serialized !== lastConfigRef.current) {
+        lastConfigRef.current = serialized;
+        void api.flowConfigure?.(activePeers.length > 0, activePeers);
+      }
+
+      if (api.flowPeerHeartbeat) {
+        const seen = new Set<string>();
+        for (const sess of current) {
+          if (!sess.kvmMode) continue;
+          seen.add(sess.id);
+          const online = sess.state === "live" && sess.sid !== null;
+          const clamshell = sess.state === "live" && sess.displays.length === 0;
+          const lockedOrUac = Boolean(
+            sess.systemStatus && (sess.systemStatus.locked || sess.systemStatus.uacPrompt),
+          );
+          const key = `${sess.code}:${online}:${clamshell}:${lockedOrUac}`;
+          if (lastHeartbeatRef.current.get(sess.id) !== key) {
+            lastHeartbeatRef.current.set(sess.id, key);
+            void api.flowPeerHeartbeat(sess.code, online, clamshell, lockedOrUac);
+          }
+        }
+        for (const id of [...lastHeartbeatRef.current.keys()]) {
+          if (!seen.has(id)) lastHeartbeatRef.current.delete(id);
+        }
+      }
+    };
+
+    sync();
+    const unsubs = sessions.map((sess) => sess.subscribe(sync));
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [nativeFlow, sessions]);
+
+  useEffect(() => {
+    if (!nativeFlow || !api.onFlowState) return;
+    return api.onFlowState((ev) => {
+      const current = store.get().sessions;
+      for (const sess of current) {
+        if (!sess.kvmMode) continue;
+        const isMe = ev.captured && ev.activePeerId === sess.code;
+        if (sess.kvmMode.captured !== isMe) {
+          sess.setEdgeKvmCaptured(isMe);
+        }
+      }
+      if (ev.clamshellPeerId) {
+        const match = current.find((sess) => sess.code === ev.clamshellPeerId);
+        setClamshellNotice({
+          peerId: ev.clamshellPeerId,
+          label: ev.clamshellLabel || match?.hostName || ev.clamshellPeerId,
+        });
+      }
+    });
+  }, [nativeFlow]);
+
+  useEffect(() => {
+    if (!nativeFlow) return;
+    return () => {
+      lastConfigRef.current = "";
+      void api.flowConfigure?.(false, []);
+    };
+  }, [nativeFlow]);
+
+  useEffect(() => {
+    if (!clamshellNotice) return;
+    const tmr = window.setTimeout(() => setClamshellNotice(null), 5000);
+    return () => clearTimeout(tmr);
+  }, [clamshellNotice]);
+
+  if (!nativeFlow || !clamshellNotice) return null;
+
+  return (
+    <div
+      className="kvm-bar"
+      role="status"
+      style={{
+        position: "fixed",
+        top: 44,
+        left: "50%",
+        transform: "translateX(-50%)",
+        zIndex: 900,
+        maxWidth: "min(92vw, 560px)",
+      }}
+    >
+      <IconWarn size={14} />
+      <span className="kvm-bar-text">{t("sm.clamshellNotice", { host: clamshellNotice.label })}</span>
+      <button
+        type="button"
+        className="primary-btn small"
+        onClick={() => {
+          const target = store.get().sessions.find((sess) => sess.code === clamshellNotice.peerId);
+          setClamshellNotice(null);
+          if (target) {
+            store.setView(target.id);
+            target.stopEdgeKvm();
+          }
+        }}
+      >
+        {t("sm.clamshellOpenViewer")}
+      </button>
+    </div>
+  );
+}
+
 /** 会话顶部的紧凑型跨屏键鼠状态条（不再铺满整个黑屏遮挡窗口） */
 export function EdgeKvmStage({ s }: { s: RemoteSession }) {
   useT();
@@ -546,93 +670,24 @@ export function EdgeKvmStage({ s }: { s: RemoteSession }) {
   const posRef = useRef({ x: 0.5, y: 0.5, push: 0 });
   const pressedRef = useRef(new Map<string, string>());
   const kvm = s.kvmMode;
+  const nativeFlow = Boolean(api.flowConfigure);
 
   const remoteDisplay = s.displays[s.currentDisplay] ?? s.displays[0];
   const remoteW = Math.max(800, remoteDisplay?.width ?? 1920);
   const remoteH = Math.max(600, remoteDisplay?.height ?? 1080);
 
+  // Browser fallback: Pointer Lock mode when native Rust Flow 2.0 is unavailable.
   useEffect(() => {
-    if (!kvm) return;
+    if (!kvm || nativeFlow) return;
     const edge = kvm.edge;
-    let alive = true;
-
     const resetEntryPos = () => {
       if (edge === "right") posRef.current = { x: 0.02, y: 0.5, push: 0 };
       else if (edge === "left") posRef.current = { x: 0.98, y: 0.5, push: 0 };
       else if (edge === "bottom") posRef.current = { x: 0.5, y: 0.02, push: 0 };
       else posRef.current = { x: 0.5, y: 0.98, push: 0 };
     };
-
-    const releaseBack = () => {
-      for (const outCode of pressedRef.current.values()) {
-        s.sendRawInput([{ type: "key", code: outCode, down: false }]);
-      }
-      pressedRef.current.clear();
-      s.sendRawInput([{ type: "releaseAll" }]);
-      if (document.pointerLockElement === padRef.current) {
-        document.exitPointerLock();
-      }
-      void api.kvmReleaseCursor?.(edge);
-      s.setEdgeKvmCaptured(false);
-    };
-
-    const applyDelta = (dx: number, dy: number) => {
-      if (dx === 0 && dy === 0) return;
-      const nx = posRef.current.x + dx / remoteW;
-      const ny = posRef.current.y + dy / remoteH;
-
-      let returning = false;
-      if (edge === "right" && nx <= 0) {
-        posRef.current.push += -dx;
-        returning = true;
-      } else if (edge === "left" && nx >= 1) {
-        posRef.current.push += dx;
-        returning = true;
-      } else if (edge === "bottom" && ny <= 0) {
-        posRef.current.push += -dy;
-        returning = true;
-      } else if (edge === "top" && ny >= 1) {
-        posRef.current.push += dy;
-        returning = true;
-      } else {
-        posRef.current.push = 0;
-      }
-
-      if (returning && posRef.current.push >= 48) {
-        releaseBack();
-        return;
-      }
-
-      posRef.current.x = Math.max(0, Math.min(1, nx));
-      posRef.current.y = Math.max(0, Math.min(1, ny));
-      s.sendRawInput([{ type: "mouseMove", x: posRef.current.x, y: posRef.current.y }], false);
-    };
-
-    let timer: ReturnType<typeof setInterval> | undefined;
-    if (api.kvmPollCursor) {
-      timer = setInterval(() => {
-        if (!alive || !s.kvmMode) return;
-        const cap = s.kvmMode.captured;
-        void api.kvmPollCursor!(edge, cap).then((res) => {
-          if (!alive || !res || !s.kvmMode) return;
-          if (!cap && res.edgeHit) {
-            resetEntryPos();
-            s.setEdgeKvmCaptured(true);
-            padRef.current?.focus();
-            s.sendRawInput([{ type: "mouseMove", x: posRef.current.x, y: posRef.current.y }]);
-          } else if (cap) {
-            if (!res.focused) {
-              releaseBack();
-            } else if (res.dx !== 0 || res.dy !== 0) {
-              applyDelta(res.dx, res.dy);
-            }
-          }
-        });
-      }, 16);
-    }
-
     const onLockChange = () => {
-      if (!api.kvmPollCursor && s.kvmMode) {
+      if (s.kvmMode) {
         const locked = document.pointerLockElement === padRef.current;
         if (locked) {
           resetEntryPos();
@@ -644,13 +699,10 @@ export function EdgeKvmStage({ s }: { s: RemoteSession }) {
       }
     };
     document.addEventListener("pointerlockchange", onLockChange);
-
     return () => {
-      alive = false;
-      if (timer) clearInterval(timer);
       document.removeEventListener("pointerlockchange", onLockChange);
     };
-  }, [kvm?.edge, s, remoteW, remoteH]);
+  }, [kvm?.edge, nativeFlow, s, remoteW, remoteH]);
 
   if (!kvm) return null;
 
@@ -674,32 +726,37 @@ export function EdgeKvmStage({ s }: { s: RemoteSession }) {
     }
     pressedRef.current.clear();
     s.sendRawInput([{ type: "releaseAll" }]);
-    void api.kvmReleaseCursor?.(kvm.edge);
+    if (document.pointerLockElement === padRef.current) {
+      document.exitPointerLock();
+    }
+    if (nativeFlow && kvm.captured) {
+      void api.flowSwitchPeer?.(null);
+    }
     s.setEdgeKvmCaptured(false);
   };
 
   return (
     <>
-      {/* 顶部紧凑悬浮状态条：无论是否暂停视频都不再铺满黑屏 */}
+      {/* 顶部紧凑悬浮状态条：桌面端由 Rust 原生 Flow 2.0 后台驱动，无需抢占窗口焦点 */}
       <div
         ref={padRef}
         className={`kvm-bar ${kvm.captured ? "captured" : ""}`}
         tabIndex={0}
         onContextMenu={(e) => e.preventDefault()}
         onMouseDown={(e) => {
-          if (!kvm.captured) return;
+          if (!kvm.captured || nativeFlow) return;
           e.preventDefault();
           const btn = mapButton(e.button);
           if (btn) s.sendRawInput([{ type: "mouseButton", button: btn, down: true }]);
         }}
         onMouseUp={(e) => {
-          if (!kvm.captured) return;
+          if (!kvm.captured || nativeFlow) return;
           e.preventDefault();
           const btn = mapButton(e.button);
           if (btn) s.sendRawInput([{ type: "mouseButton", button: btn, down: false }]);
         }}
         onMouseMove={(e) => {
-          if (!kvm.captured || api.kvmPollCursor) return;
+          if (!kvm.captured || nativeFlow) return;
           if (e.movementX || e.movementY) {
             const nx = Math.max(0, Math.min(1, posRef.current.x + e.movementX / remoteW));
             const ny = Math.max(0, Math.min(1, posRef.current.y + e.movementY / remoteH));
@@ -709,7 +766,7 @@ export function EdgeKvmStage({ s }: { s: RemoteSession }) {
           }
         }}
         onWheel={(e) => {
-          if (!kvm.captured) return;
+          if (!kvm.captured || nativeFlow) return;
           e.preventDefault();
           const sign = s.invertScroll ? -1 : 1;
           const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 360 : 1.2;
@@ -718,7 +775,7 @@ export function EdgeKvmStage({ s }: { s: RemoteSession }) {
           if (dx || dy) s.sendRawInput([{ type: "wheel", dx, dy }]);
         }}
         onKeyDown={(e) => {
-          if (!kvm.captured) return;
+          if (!kvm.captured || nativeFlow) return;
           e.preventDefault();
           e.stopPropagation();
           if (e.code === "Escape" || (e.ctrlKey && e.altKey && e.code === "KeyK")) {
@@ -733,7 +790,7 @@ export function EdgeKvmStage({ s }: { s: RemoteSession }) {
           s.sendRawInput([{ type: "key", code: outgoing, down: true }]);
         }}
         onKeyUp={(e) => {
-          if (!kvm.captured) return;
+          if (!kvm.captured || nativeFlow) return;
           e.preventDefault();
           e.stopPropagation();
           const code = physicalCode(e.nativeEvent);
@@ -762,11 +819,11 @@ export function EdgeKvmStage({ s }: { s: RemoteSession }) {
               type="button"
               className="primary-btn small"
               onClick={() => {
-                padRef.current?.focus();
-                if (!api.kvmPollCursor) {
-                  padRef.current?.requestPointerLock?.();
+                if (nativeFlow) {
+                  void api.flowSwitchPeer?.(s.code);
                 } else {
-                  s.setEdgeKvmCaptured(true);
+                  padRef.current?.focus();
+                  padRef.current?.requestPointerLock?.();
                 }
               }}
             >

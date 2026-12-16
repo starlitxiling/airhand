@@ -886,6 +886,11 @@ impl ControllerService {
         }
     }
 
+    /// Returns `true` if `sid` is still an active session in this controller service.
+    pub fn session_alive(&self, sid: u32) -> bool {
+        self.inner.sessions.lock().unwrap().contains_key(&sid)
+    }
+
     /// 执行界面的命令
     pub fn command(&self, cmd: Command) -> Result<(), Problem> {
         let msg = match cmd {

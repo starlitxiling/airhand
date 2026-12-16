@@ -5,6 +5,7 @@ import { GridView } from "./components/GridView";
 import { IconExpand } from "./components/Icons";
 import { IpadReconnectOverlay, type IpadOverlayMode } from "./components/IpadReconnectOverlay";
 import { Popouts } from "./components/PopoutView";
+import { FlowCoordinator } from "./components/ScreenModeModal";
 import { SessionView } from "./components/SessionView";
 import { TitleBar } from "./components/TitleBar";
 import { WebUnsupported, webUnsupported } from "./components/WebUnsupported";
@@ -384,6 +385,7 @@ function Console() {
 
   return (
     <div className={`app ${immersive ? "immersive" : ""}`}>
+      <FlowCoordinator />
       {!immersive && <TitleBar />}
       <main className="main">
         {view === "grid" && sessions.length > 0 ? (

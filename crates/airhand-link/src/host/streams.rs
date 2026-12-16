@@ -334,6 +334,7 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
             req.max_depth = req.max_depth.clamp(1, airhand_proto::session::MAX_UI_DEPTH);
             Request::QueryUiTree(req)
         }
+        ControllerMsg::ClipSyncBegin { seq } => Request::ClipSyncBegin(seq),
         ControllerMsg::Term(Some(m)) => Request::Term(m),
         ControllerMsg::Tunnel(Some(m)) => Request::Tunnel(m),
         ControllerMsg::Fs(Some(m)) => Request::Fs(m),
