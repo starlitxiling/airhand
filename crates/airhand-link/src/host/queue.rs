@@ -316,6 +316,7 @@ mod tests {
             streams: 1,
             mac: None,
             chroma_444: false,
+            stylus: false,
         })
     }
 

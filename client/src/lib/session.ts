@@ -57,6 +57,7 @@ import { applyMicCaptureCompleted } from "./mic-logic";
 import { ConnectionAttempt } from "./connection-attempt";
 import { isUnicastMac, normalizeMac } from "./devices";
 import { RemoteInput, type DisplayShortcutAction } from "./input";
+import { isIpadMode } from "./ipad-launch";
 import { gamepads, MAX_PADS, type GamepadTarget } from "./gamepad";
 import type { AvSyncStats } from "./avsync";
 import { bestCodec, codecUsable } from "./codec";
@@ -227,6 +228,8 @@ export class RemoteSession implements GamepadTarget {
   hostCodecs: Codec[] = ["h264"];
   /** 被控端硬件编码器是否支持 HEVC 4:4:4 全色度模式 */
   hostChroma444 = false;
+  /** 被控端是否支持原生压感笔注入（iPad Apple Pencil） */
+  hostStylus = false;
   /** 对方报告的平台（hello 之前为 null，这时按 hostOs 猜） */
   hostPlatform: Platform | null = null;
   /** 对方支持的系统操作（手机的返回、主页……）；电脑为空 */
@@ -594,6 +597,9 @@ export class RemoteSession implements GamepadTarget {
       (this.hostPlatform === "windows" || this.hostPlatform === "linux") &&
       this.swapCtrlCommand;
     input.shouldInvertScroll = () => this.invertScroll;
+    // Phase 3 (#3-Lite): iPad-Only Apple Pencil — only emit InputEvent::Stylus in iPad display mode
+    // when the remote host declared HostHello::stylus == true (older v0.4.21 hosts fall back to mouse).
+    input.shouldUseStylus = () => isIpadMode() && this.hostStylus;
     // 让对方"释放所有按键"时它也把手柄放回了原位：之后重新发一遍手柄现在的样子（按着不动的也得告诉它）
     input.onReleaseAll = () => {
       if (this.gamepadClaimed) gamepads.resync(this);
@@ -653,6 +659,7 @@ export class RemoteSession implements GamepadTarget {
     this.hostPlatform = null;
     if (this.application) this.clearApplication();
     this.hostChroma444 = false;
+    this.hostStylus = false;
     this.videoReady = false;
     this.renegotiating = false;
     clearTimeout(this.revealTimer);
@@ -995,6 +1002,7 @@ export class RemoteSession implements GamepadTarget {
         if (!this.application) this.setShown(ev.displays, ev.current, ev.shown);
         this.hostCodecs = ev.codecs;
         this.hostChroma444 = Boolean(ev.chroma444);
+        this.hostStylus = Boolean(ev.stylus);
         this.renegotiating = false;
         this.fitCodec();
         if (this.settings.chroma444 && this.canChroma444) this.pushSettings();

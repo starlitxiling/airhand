@@ -266,6 +266,9 @@ pub enum SessionEvent {
         /// 被控端硬件编码器是否支持 HEVC 4:4:4 真彩模式
         #[serde(default, skip_serializing_if = "is_false")]
         chroma_444: bool,
+        /// 被控端是否支持原生压感笔注入（Apple Pencil / Stylus）
+        #[serde(default, skip_serializing_if = "is_false")]
+        stylus: bool,
     },
     /// 第 `stream` 路画面的编码器（重新）建好了
     Encoder {
@@ -752,6 +755,7 @@ pub(super) async fn run(
                         actions: h.actions.into_iter().filter(|a| a.is_known()).collect(),
                         mac: h.mac,
                         chroma_444: h.chroma_444,
+                        stylus: h.stylus,
                     });
                 }
                 HostMsg::Displays {
@@ -1344,6 +1348,7 @@ mod tests {
             actions: vec![SystemAction::Back, SystemAction::QuickSettings],
             mac: None,
             chroma_444: false,
+            stylus: false,
         };
         let v = serde_json::to_value(&h).unwrap();
         assert_eq!(v["platform"], json!("android"));
@@ -1366,6 +1371,7 @@ mod tests {
             actions: vec![],
             mac: Some("AA:BB:CC:DD:EE:FF".into()),
             chroma_444: true,
+            stylus: true,
         };
         assert_eq!(
             serde_json::to_value(&h_with_mac).unwrap()["mac"],

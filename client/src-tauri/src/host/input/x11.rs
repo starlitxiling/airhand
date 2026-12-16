@@ -159,7 +159,8 @@ impl X11Injector {
                 InputEvent::Touch { .. }
                 | InputEvent::System { .. }
                 | InputEvent::Gamepad { .. }
-                | InputEvent::GamepadRemoved { .. } => {}
+                | InputEvent::GamepadRemoved { .. }
+                | InputEvent::Stylus { .. } => {}
             }
         }
         c.x.conn.flush()?;

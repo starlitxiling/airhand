@@ -43,6 +43,8 @@ enum Kind {
     Delta,
     /// 只有第几个手柄、按着哪些按钮的状态：按钮一样的只留最后一个（只是摇杆、扳机动了）
     Pad(u8, u16),
+    /// 单条压感笔 Hover/Move（pointer_id, stream, phase_and_eraser_bits）：只留最后一个，不跨 Down/Up/Cancel
+    Stylus(u32, u8, u8),
     /// 不是输入的命令（切换显示器、请求关键帧、剪贴板……）：不会过时，不丢
     Command,
 }
@@ -353,6 +355,20 @@ impl Sender {
                 [InputEvent::MouseMove { .. }] => (Kind::Move, (0, 0), *t),
                 [InputEvent::MouseDelta { dx, dy }] => (Kind::Delta, (dx, dy), *t),
                 [InputEvent::Gamepad { pad, buttons, .. }] => (Kind::Pad(pad, buttons), (0, 0), *t),
+                [
+                    InputEvent::Stylus {
+                        phase: phase @ (airhand_proto::session::StylusPhase::Hover
+                        | airhand_proto::session::StylusPhase::Move),
+                        eraser,
+                        pointer_id,
+                        stream,
+                        ..
+                    },
+                ] => {
+                    let tag = u8::from(phase == airhand_proto::session::StylusPhase::Move)
+                        | (u8::from(eraser) << 7);
+                    (Kind::Stylus(pointer_id, stream, tag), (0, 0), *t)
+                }
                 _ => (Kind::Input, (0, 0), *t),
             },
             _ => (Kind::Command, (0, 0), 0),
@@ -370,7 +386,7 @@ impl Sender {
         };
         // 移动只和紧挨着的移动合并（队尾只会是输入或命令，确认这类状态不在队列里）；手柄只和紧挨着的、
         // 同一个手柄按钮一样的状态合并
-        if matches!(kind, Kind::Move | Kind::Delta | Kind::Pad(..))
+        if matches!(kind, Kind::Move | Kind::Delta | Kind::Pad(..) | Kind::Stylus(..))
             && m.back().is_some_and(|i| i.meta.kind == kind)
         {
             let old = m.pop_back().expect("checked above").meta;
@@ -882,5 +898,38 @@ mod tests {
         assert!(tx.failed());
         assert!(rx.recv().await.is_none());
         assert!(tx.send(settings(1)).is_err());
+    }
+
+    #[test]
+    fn stylus_hover_and_move_coalesce_without_crossing_down_up_cancel() {
+        use airhand_proto::session::StylusPhase;
+        let (tx, _rx) = channel();
+        let pen = |x: f32, phase: StylusPhase| InputEvent::Stylus {
+            x,
+            y: 0.5,
+            pressure: if phase == StylusPhase::Hover { 0.0 } else { 0.5 },
+            tilt_x: 0,
+            tilt_y: 0,
+            twist: 0,
+            phase,
+            eraser: false,
+            pointer_id: 7,
+            stream: 1,
+        };
+        tx.send(input(vec![pen(0.1, StylusPhase::Hover)])).unwrap();
+        tx.send(input(vec![pen(0.2, StylusPhase::Hover)])).unwrap();
+        tx.send(input(vec![pen(0.2, StylusPhase::Down)])).unwrap();
+        tx.send(input(vec![pen(0.3, StylusPhase::Move)])).unwrap();
+        tx.send(input(vec![pen(0.4, StylusPhase::Move)])).unwrap();
+        tx.send(input(vec![pen(0.4, StylusPhase::Up)])).unwrap();
+        tx.send(input(vec![pen(0.4, StylusPhase::Cancel)])).unwrap();
+
+        let items = queued(&tx);
+        assert_eq!(items.len(), 5);
+        assert!(matches!(events(&items[0])[0], InputEvent::Stylus { x, phase: StylusPhase::Hover, .. } if (x - 0.2).abs() < 1e-6));
+        assert!(matches!(events(&items[1])[0], InputEvent::Stylus { phase: StylusPhase::Down, .. }));
+        assert!(matches!(events(&items[2])[0], InputEvent::Stylus { x, phase: StylusPhase::Move, .. } if (x - 0.4).abs() < 1e-6));
+        assert!(matches!(events(&items[3])[0], InputEvent::Stylus { phase: StylusPhase::Up, .. }));
+        assert!(matches!(events(&items[4])[0], InputEvent::Stylus { phase: StylusPhase::Cancel, .. }));
     }
 }

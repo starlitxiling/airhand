@@ -1111,4 +1111,123 @@ fn mcp_v4_delta_screenshot_interrupt_annotate_and_ui_tree_compat() {
         ControllerMsg::ClipSyncBegin { seq } => assert_eq!(seq, 42),
         other => panic!("unexpected ClipSyncBegin decode: {other:?}"),
     }
+
+    // Phase 3: InputEvent::Stylus CBOR round-trip & HostHello::stylus backward compat
+    let stylus_ev = ControllerMsg::Input {
+        t: 77,
+        events: vec![InputEvent::Stylus {
+            x: 0.25,
+            y: 0.75,
+            pressure: 0.625,
+            tilt_x: -15,
+            tilt_y: 22,
+            twist: 180,
+            phase: StylusPhase::Move,
+            eraser: false,
+            pointer_id: 9,
+            stream: 1,
+        }],
+    };
+    assert_eq!(stylus_ev.lane(), SessionLane::Control);
+    match framing::decode_known::<ControllerMsg>(&framing::to_vec(&stylus_ev)).unwrap() {
+        ControllerMsg::Input { t: 77, events } => {
+            assert_eq!(events.len(), 1);
+            assert!(events[0].understood());
+            assert!(matches!(
+                events[0],
+                InputEvent::Stylus {
+                    phase: StylusPhase::Move,
+                    tilt_x: -15,
+                    tilt_y: 22,
+                    twist: 180,
+                    eraser: false,
+                    pointer_id: 9,
+                    stream: 1,
+                    ..
+                }
+            ));
+        }
+        other => panic!("unexpected Stylus decode: {other:?}"),
+    }
+
+    let mut batch = vec![
+        InputEvent::Stylus {
+            x: 0.1,
+            y: 0.1,
+            pressure: 0.0,
+            tilt_x: 0,
+            tilt_y: 0,
+            twist: 0,
+            phase: StylusPhase::Hover,
+            eraser: false,
+            pointer_id: 1,
+            stream: 0,
+        },
+        InputEvent::Stylus {
+            x: 0.2,
+            y: 0.2,
+            pressure: 0.0,
+            tilt_x: 0,
+            tilt_y: 0,
+            twist: 0,
+            phase: StylusPhase::Hover,
+            eraser: false,
+            pointer_id: 1,
+            stream: 0,
+        },
+        InputEvent::Stylus {
+            x: 0.2,
+            y: 0.2,
+            pressure: 0.5,
+            tilt_x: 0,
+            tilt_y: 0,
+            twist: 0,
+            phase: StylusPhase::Down,
+            eraser: false,
+            pointer_id: 1,
+            stream: 0,
+        },
+        InputEvent::Stylus {
+            x: 0.3,
+            y: 0.3,
+            pressure: 0.6,
+            tilt_x: 0,
+            tilt_y: 0,
+            twist: 0,
+            phase: StylusPhase::Move,
+            eraser: false,
+            pointer_id: 1,
+            stream: 0,
+        },
+        InputEvent::Stylus {
+            x: 0.4,
+            y: 0.4,
+            pressure: 0.7,
+            tilt_x: 0,
+            tilt_y: 0,
+            twist: 0,
+            phase: StylusPhase::Move,
+            eraser: false,
+            pointer_id: 1,
+            stream: 0,
+        },
+        InputEvent::Stylus {
+            x: 0.4,
+            y: 0.4,
+            pressure: 0.0,
+            tilt_x: 0,
+            tilt_y: 0,
+            twist: 0,
+            phase: StylusPhase::Up,
+            eraser: false,
+            pointer_id: 1,
+            stream: 0,
+        },
+    ];
+    InputEvent::coalesce(&mut batch);
+    assert_eq!(batch.len(), 4);
+    assert!(matches!(batch[0], InputEvent::Stylus { x, phase: StylusPhase::Hover, .. } if (x - 0.2).abs() < 1e-6));
+    assert!(matches!(batch[1], InputEvent::Stylus { phase: StylusPhase::Down, .. }));
+    assert!(matches!(batch[2], InputEvent::Stylus { x, phase: StylusPhase::Move, .. } if (x - 0.4).abs() < 1e-6));
+    assert!(matches!(batch[3], InputEvent::Stylus { phase: StylusPhase::Up, .. }));
 }

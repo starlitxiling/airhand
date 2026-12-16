@@ -10,7 +10,12 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, mpsc};
 
-use airhand_proto::session::{DisplayInfo, InputEvent, MouseButton};
+use airhand_proto::session::{DisplayInfo, InputEvent, MouseButton, StylusPhase};
+use windows::Win32::Foundation::POINT;
+use windows::Win32::UI::Controls::{
+    CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
+    POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
@@ -19,9 +24,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
     MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+use windows::Win32::UI::Input::Pointer::{
+    InjectSyntheticPointerInput, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
+    POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_PEN_INFO,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, PT_PEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
+};
+
+// Standard Win32 pen flags/masks from winuser.h (PEN_FLAG_* / PEN_MASK_*).
+const PEN_FLAG_INVERTED: u32 = 0x0000_0002;
+const PEN_FLAG_ERASER: u32 = 0x0000_0004;
+const PEN_MASK_PRESSURE: u32 = 0x0000_0001;
+const PEN_MASK_ROTATION: u32 = 0x0000_0002;
+const PEN_MASK_TILT_X: u32 = 0x0000_0004;
+const PEN_MASK_TILT_Y: u32 = 0x0000_0008;
 
 use super::keymap::{self, Key};
 
@@ -266,7 +284,50 @@ impl WinInjector {
                         });
                     }
                 }
-                InputEvent::ReleaseAll => self.push_release_all(),
+                InputEvent::ReleaseAll => {
+                    self.push_release_all();
+                    let _ = INJECTOR.send(InjectOp::ReleaseBatch(std::mem::take(&mut self.batch)));
+                }
+                InputEvent::Stylus {
+                    x,
+                    y,
+                    pressure,
+                    tilt_x,
+                    tilt_y,
+                    twist,
+                    phase,
+                    eraser,
+                    pointer_id,
+                    ..
+                } => {
+                    if !phase.is_known() || !x.is_finite() || !y.is_finite() || !pressure.is_finite()
+                    {
+                        continue;
+                    }
+                    self.flush();
+                    let px = (display.x as f64
+                        + x.clamp(0.0, 1.0) as f64 * (display.width.max(1) - 1) as f64)
+                        .round() as i32;
+                    let py = (display.y as f64
+                        + y.clamp(0.0, 1.0) as f64 * (display.height.max(1) - 1) as f64)
+                        .round() as i32;
+                    let (abs_x, abs_y) = to_absolute(display, *x, *y);
+                    let _ = INJECTOR.send(InjectOp::Stylus {
+                        px,
+                        py,
+                        abs_x,
+                        abs_y,
+                        pressure: *pressure,
+                        tilt_x: *tilt_x,
+                        tilt_y: *tilt_y,
+                        twist: *twist,
+                        phase: *phase,
+                        eraser: *eraser,
+                        pointer_id: *pointer_id,
+                        cancel: self.cancel_epoch.clone(),
+                        expected_epoch: self.active_epoch,
+                    });
+                }
                 // 桌面被控端不声明触摸和系统操作（HostHello），控制端不会发；手柄由会话交给虚拟手柄（见 gamepad），不到这里
                 InputEvent::Touch { .. }
                 | InputEvent::System { .. }
@@ -304,9 +365,7 @@ impl WinInjector {
     pub fn release_all(&mut self) {
         self.batch.clear();
         self.push_release_all();
-        if !self.batch.is_empty() {
-            let _ = INJECTOR.send(InjectOp::ReleaseBatch(std::mem::take(&mut self.batch)));
-        }
+        let _ = INJECTOR.send(InjectOp::ReleaseBatch(std::mem::take(&mut self.batch)));
     }
 
     fn flush(&mut self) {
@@ -390,6 +449,240 @@ enum InjectOp {
         cancel: Arc<AtomicU64>,
         expected_epoch: u64,
     },
+    Stylus {
+        px: i32,
+        py: i32,
+        abs_x: i32,
+        abs_y: i32,
+        pressure: f32,
+        tilt_x: i8,
+        tilt_y: i8,
+        twist: u16,
+        phase: StylusPhase,
+        eraser: bool,
+        pointer_id: u32,
+        cancel: Arc<AtomicU64>,
+        expected_epoch: u64,
+    },
+}
+
+#[derive(Default)]
+struct SyntheticPen {
+    device: Option<HSYNTHETICPOINTERDEVICE>,
+    last_init_fail: Option<std::time::Instant>,
+    in_range: bool,
+    pen_down: bool,
+    fallback_down: bool,
+    last_px: i32,
+    last_py: i32,
+}
+
+impl SyntheticPen {
+    fn ensure_device(&mut self) -> Option<HSYNTHETICPOINTERDEVICE> {
+        if self.device.is_some() {
+            return self.device;
+        }
+        if self
+            .last_init_fail
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5))
+        {
+            return None;
+        }
+        match unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT) } {
+            Ok(dev) => {
+                self.device = Some(dev);
+                self.last_init_fail = None;
+                Some(dev)
+            }
+            Err(_) => {
+                self.last_init_fail = Some(std::time::Instant::now());
+                None
+            }
+        }
+    }
+
+    fn invalidate_device(&mut self) {
+        self.in_range = false;
+        self.pen_down = false;
+        if let Some(dev) = self.device.take() {
+            unsafe {
+                DestroySyntheticPointerDevice(dev);
+            }
+        }
+        self.last_init_fail = Some(std::time::Instant::now());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inject(
+        &mut self,
+        px: i32,
+        py: i32,
+        abs_x: i32,
+        abs_y: i32,
+        pressure: f32,
+        tilt_x: i8,
+        tilt_y: i8,
+        twist: u16,
+        phase: StylusPhase,
+        eraser: bool,
+        _pointer_id: u32,
+    ) {
+        self.last_px = px;
+        self.last_py = py;
+
+        // If the current stroke fell back to SendInput mouse down, finish this stroke on the
+        // fallback path so MOUSEEVENTF_LEFTUP is never skipped if synthetic pen recovers mid-stroke.
+        if !self.fallback_down
+            && let Some(dev) = self.ensure_device()
+        {
+            let (pointer_flags, next_in_range, next_pen_down) = match phase {
+                StylusPhase::Hover => (POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE, true, false),
+                StylusPhase::Down => {
+                    let flags = if self.pen_down {
+                        POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE
+                    } else {
+                        POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN
+                    };
+                    (flags, true, true)
+                }
+                StylusPhase::Move => {
+                    let flags = if self.pen_down {
+                        POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE
+                    } else {
+                        POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE
+                    };
+                    (flags, true, self.pen_down)
+                }
+                StylusPhase::Up => {
+                    if !self.pen_down {
+                        return;
+                    }
+                    (POINTER_FLAG_INRANGE | POINTER_FLAG_UP, true, false)
+                }
+                StylusPhase::Cancel => {
+                    if self.pen_down {
+                        (POINTER_FLAG_CANCELED | POINTER_FLAG_UP, false, false)
+                    } else if self.in_range {
+                        (POINTER_FLAG_UPDATE, false, false)
+                    } else {
+                        return;
+                    }
+                }
+                StylusPhase::Unknown(_) => return,
+            };
+
+            let pen_flags = if eraser {
+                PEN_FLAG_INVERTED | PEN_FLAG_ERASER
+            } else {
+                0
+            };
+            let pen_pressure = if next_pen_down {
+                (pressure.clamp(0.0, 1.0) * 1024.0).round() as u32
+            } else {
+                0
+            };
+
+            // Single-slot PT_PEN device (maxCount = 1): always use stable pointerId = 0 so
+            // monotonically increasing WebKit PointerEvent.pointerId values never collide.
+            let info = POINTER_TYPE_INFO {
+                r#type: PT_PEN,
+                Anonymous: POINTER_TYPE_INFO_0 {
+                    penInfo: POINTER_PEN_INFO {
+                        pointerInfo: POINTER_INFO {
+                            pointerType: PT_PEN,
+                            pointerId: 0,
+                            pointerFlags: pointer_flags,
+                            ptPixelLocation: POINT { x: px, y: py },
+                            ..Default::default()
+                        },
+                        penFlags: pen_flags,
+                        penMask: PEN_MASK_PRESSURE
+                            | PEN_MASK_ROTATION
+                            | PEN_MASK_TILT_X
+                            | PEN_MASK_TILT_Y,
+                        pressure: pen_pressure,
+                        rotation: u32::from(twist % 360),
+                        tiltX: i32::from(tilt_x.clamp(-90, 90)),
+                        tiltY: i32::from(tilt_y.clamp(-90, 90)),
+                    },
+                },
+            };
+
+            if unsafe { InjectSyntheticPointerInput(dev, &[info]).is_ok() } {
+                self.in_range = next_in_range;
+                self.pen_down = next_pen_down;
+                return;
+            }
+            // Injection failed (e.g. desktop switch / UIPI): destroy & recreate handle lazily,
+            // and fall through to mouse fallback without committing synthetic pen_down state.
+            self.invalidate_device();
+        }
+
+        // Graceful fallback to standard SendInput mouse when synthetic pen is unavailable.
+        let mut fallback = vec![mouse(
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            abs_x,
+            abs_y,
+            0,
+        )];
+        match phase {
+            StylusPhase::Down if !self.fallback_down => {
+                self.fallback_down = true;
+                fallback.push(mouse(MOUSEEVENTF_LEFTDOWN, 0, 0, 0));
+            }
+            StylusPhase::Up | StylusPhase::Cancel if self.fallback_down => {
+                self.fallback_down = false;
+                fallback.push(mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0));
+            }
+            _ => {}
+        }
+        unsafe {
+            SendInput(&fallback, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn release(&mut self) {
+        if (self.pen_down || self.in_range)
+            && let Some(dev) = self.device
+        {
+            let was_down = self.pen_down;
+            self.pen_down = false;
+            self.in_range = false;
+            let flags = if was_down {
+                POINTER_FLAG_CANCELED | POINTER_FLAG_UP
+            } else {
+                POINTER_FLAG_UPDATE
+            };
+            let info = POINTER_TYPE_INFO {
+                r#type: PT_PEN,
+                Anonymous: POINTER_TYPE_INFO_0 {
+                    penInfo: POINTER_PEN_INFO {
+                        pointerInfo: POINTER_INFO {
+                            pointerType: PT_PEN,
+                            pointerId: 0,
+                            pointerFlags: flags,
+                            ptPixelLocation: POINT {
+                                x: self.last_px,
+                                y: self.last_py,
+                            },
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                },
+            };
+            if unsafe { InjectSyntheticPointerInput(dev, &[info]).is_err() } {
+                self.invalidate_device();
+            }
+        }
+        if self.fallback_down {
+            self.fallback_down = false;
+            let up = [mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0)];
+            unsafe {
+                SendInput(&up, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
+    }
 }
 
 #[inline]
@@ -403,6 +696,7 @@ static INJECTOR: LazyLock<mpsc::Sender<InjectOp>> = LazyLock::new(|| {
     std::thread::Builder::new()
         .name("airhand-input".into())
         .spawn(move || {
+            let mut pen = SyntheticPen::default();
             while let Ok(op) = rx.recv() {
                 match op {
                     InjectOp::Batch {
@@ -422,8 +716,13 @@ static INJECTOR: LazyLock<mpsc::Sender<InjectOp>> = LazyLock::new(|| {
                     InjectOp::ReleaseBatch(inputs) => {
                         crate::host::desktop::follow();
                         let _synth = crate::host::automation::idle::begin_synthetic();
-                        crate::host::dpi_aware(|| unsafe {
-                            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                        crate::host::dpi_aware(|| {
+                            pen.release();
+                            if !inputs.is_empty() {
+                                unsafe {
+                                    SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                                }
+                            }
                         });
                     }
                     InjectOp::SleepMs {
@@ -444,6 +743,33 @@ static INJECTOR: LazyLock<mpsc::Sender<InjectOp>> = LazyLock::new(|| {
                             continue;
                         }
                         send_sas();
+                    }
+                    InjectOp::Stylus {
+                        px,
+                        py,
+                        abs_x,
+                        abs_y,
+                        pressure,
+                        tilt_x,
+                        tilt_y,
+                        twist,
+                        phase,
+                        eraser,
+                        pointer_id,
+                        cancel,
+                        expected_epoch,
+                    } => {
+                        if op_cancelled(&cancel, expected_epoch) {
+                            continue;
+                        }
+                        crate::host::desktop::follow();
+                        let _synth = crate::host::automation::idle::begin_synthetic();
+                        crate::host::dpi_aware(|| {
+                            pen.inject(
+                                px, py, abs_x, abs_y, pressure, tilt_x, tilt_y, twist, phase,
+                                eraser, pointer_id,
+                            );
+                        });
                     }
                 }
             }

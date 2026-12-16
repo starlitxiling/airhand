@@ -249,6 +249,7 @@ impl Platform for Application {
             actions: vec![],
             mac: None,
             chroma_444: false,
+            stylus: false,
         }))?;
         Ok(())
     }

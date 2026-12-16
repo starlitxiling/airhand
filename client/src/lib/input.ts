@@ -42,7 +42,7 @@
 //
 // 画面可能在主窗口打开的弹出窗口里（一个显示器单独一个窗口，见 popout.ts）：那里的画面另有一个 RemoteInput。
 // 指针锁定、设备像素比例都按画面所在的窗口算（element.ownerDocument），不是主窗口的。
-import type { InputEvent, MouseButton, MouseMode, NativeKeyModifier } from "./api";
+import type { InputEvent, MouseButton, MouseMode, NativeKeyModifier, StylusPhase } from "./api";
 import { isPasteKey } from "./files.ts";
 
 /** 指针在网页里的位置 */
@@ -73,6 +73,8 @@ const ESC_HOLD_MS = 1000;
  * （例如刚解除就又要锁定，浏览器还不让）
  */
 const LOCK_RETRY_MS = 500;
+/** iPad Apple Pencil 抬笔/悬停后的防误触静默窗口（ms），期间忽略手掌触控事件 */
+const PALM_REJECTION_MS = 350;
 
 /**
  * 这个键盘事件是哪个物理键（W3C `KeyboardEvent.code`），认不出时是空字符串。
@@ -152,6 +154,15 @@ export class RemoteInput {
   private touchPanDist = 0;
   private touchMid = { x: 0, y: 0 };
   private touchLongTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // ── iPad-Only Apple Pencil 压感笔 + 350ms 防手掌误触状态（仅当 shouldUseStylus() 为真时启用） ──
+  shouldUseStylus: (() => boolean) | null = null;
+  private penInRange = false;
+  private penDown = false;
+  private penPointerId: number | null = null;
+  private penLastAt = -Infinity;
+  private penLastPos: { x: number; y: number; stream?: number } | null = null;
+  private penEraser = false;
   /** 一组按键全部松开前沿用按下时的映射，避免切换开关后松开了另一个键 */
   private swapForChord = false;
   /** 当前组合键期间是否已按下过非修饰、非豁免键（避免 Ctrl+A 后紧接方向键/空格时中途翻转修饰键） */
@@ -345,6 +356,12 @@ export class RemoteInput {
     this.hiddenMoveSince = null;
     this.userUnlocked = false;
     this.swallowing = false;
+    this.penInRange = false;
+    this.penDown = false;
+    this.penPointerId = null;
+    this.penLastAt = -Infinity;
+    this.penLastPos = null;
+    this.penEraser = false;
     this.cancelEscHold();
     this.unlock();
   }
@@ -354,6 +371,25 @@ export class RemoteInput {
     this.pressed.clear();
     this.chordUsedNonExempt = false;
     this.buttons = 0;
+    if (this.penInRange || this.penDown) {
+      const p = this.penLastPos ?? { x: 0.5, y: 0.5 };
+      this.enqueue(
+        [{
+          type: "stylus",
+          ...p,
+          pressure: 0,
+          tiltX: 0,
+          tiltY: 0,
+          twist: 0,
+          phase: "cancel",
+          eraser: this.penEraser,
+          pointerId: this.penPointerId ?? 1,
+        }],
+        true,
+      );
+      this.penInRange = false;
+      this.penDown = false;
+    }
     this.enqueue([{ type: "releaseAll" }], true);
     this.settleRemoteCursor();
     this.onReleaseAll?.();
@@ -383,6 +419,15 @@ export class RemoteInput {
         this.queue[this.queue.length - 1] = event;
       } else if (event.type === "mouseDelta" && last?.type === "mouseDelta") {
         this.queue[this.queue.length - 1] = { type: "mouseDelta", dx: last.dx + event.dx, dy: last.dy + event.dy };
+      } else if (
+        event.type === "stylus" && last?.type === "stylus"
+        && (event.phase === "hover" || event.phase === "move")
+        && last.phase === event.phase
+        && last.pointerId === event.pointerId
+        && (last.stream ?? 0) === (event.stream ?? 0)
+        && last.eraser === event.eraser
+      ) {
+        this.queue[this.queue.length - 1] = event;
       } else this.queue.push(event);
       // Bound even a synchronous sendText loop. Keyboard edges stay ordered.
       if (this.queue.length >= 64) this.flush();
@@ -610,12 +655,33 @@ export class RemoteInput {
     });
     on("pointermove", e => {
       if (!this._interactive) return;
-      if (e.pointerType === "touch") return this.handleTouchMove(e);
+      if (e.pointerType === "pen" && this.shouldUseStylus?.()) {
+        e.preventDefault();
+        return this.handlePenMove(e);
+      }
+      if (e.pointerType === "touch") {
+        if (this.isPalmRejected()) {
+          e.preventDefault();
+          return;
+        }
+        return this.handleTouchMove(e);
+      }
       this.pointer(e, false, true);
     });
     on("pointerdown", e => {
       if (!this._interactive) return;
-      if (e.pointerType === "touch") return this.handleTouchDown(e);
+      if (e.pointerType === "pen" && this.shouldUseStylus?.()) {
+        e.preventDefault();
+        this.focus();
+        return this.handlePenDown(e);
+      }
+      if (e.pointerType === "touch") {
+        if (this.isPalmRejected()) {
+          e.preventDefault();
+          return;
+        }
+        return this.handleTouchDown(e);
+      }
       e.preventDefault(); this.focus();
       const androidMode = this.androidShortcuts?.() ?? null;
       if (androidMode !== null && (e.button === 1 || e.button === 2 || e.button === 3)) {
@@ -636,7 +702,17 @@ export class RemoteInput {
     });
     on("pointerup", e => {
       if (!this._interactive) return;
-      if (e.pointerType === "touch") return this.handleTouchUp(e);
+      if (e.pointerType === "pen" && (this.shouldUseStylus?.() || this.penInRange || this.penDown)) {
+        e.preventDefault();
+        return this.handlePenUp(e);
+      }
+      if (e.pointerType === "touch") {
+        if (this.isPalmRejected() && !this.touches.has(e.pointerId)) {
+          e.preventDefault();
+          return;
+        }
+        return this.handleTouchUp(e);
+      }
       e.preventDefault();
       const androidMode = this.androidShortcuts?.() ?? null;
       if (androidMode !== null && (e.button === 1 || e.button === 2 || e.button === 3)) {
@@ -652,7 +728,16 @@ export class RemoteInput {
       }
       this.pointer(e, true);
     });
+    on("pointerleave", e => {
+      if (e.pointerType === "pen" && this.penInRange && !this.penDown) {
+        this.handlePenCancel(e);
+      }
+    });
     on("pointercancel", e => {
+      if (e.pointerType === "pen" && (this.penInRange || this.penDown)) {
+        this.handlePenCancel(e);
+        return;
+      }
       if (e.pointerType === "touch") this.clearTouchState();
       this.releaseAll();
     });
@@ -803,6 +888,84 @@ export class RemoteInput {
 
   private tapCaps() {
     this.enqueue([{ type: "key", code: "CapsLock", down: true }, { type: "key", code: "CapsLock", down: false }], true);
+  }
+
+  private isPalmRejected(now = performance.now()): boolean {
+    if (!this.shouldUseStylus?.()) return false;
+    return this.penDown || now - this.penLastAt < PALM_REJECTION_MS;
+  }
+
+  private buildStylusEvent(e: PointerEvent, phase: StylusPhase): InputEvent {
+    const p = this.pos(e);
+    this.penLastPos = p;
+    const isEraser =
+      e.button === 5 || (e.buttons & 32) !== 0 || (phase === "up" && this.penEraser);
+    if (phase !== "up" && phase !== "cancel") {
+      this.penEraser = isEraser;
+    }
+    const rawPressure = typeof e.pressure === "number" && Number.isFinite(e.pressure) ? e.pressure : 0;
+    const pressure =
+      phase === "hover" || phase === "up" || phase === "cancel"
+        ? 0
+        : Math.max(0, Math.min(1, rawPressure > 0 ? rawPressure : 0.5));
+    const tiltX =
+      typeof e.tiltX === "number" && Number.isFinite(e.tiltX)
+        ? Math.max(-90, Math.min(90, Math.round(e.tiltX)))
+        : 0;
+    const tiltY =
+      typeof e.tiltY === "number" && Number.isFinite(e.tiltY)
+        ? Math.max(-90, Math.min(90, Math.round(e.tiltY)))
+        : 0;
+    const rawTwist = (e as PointerEvent & { twist?: number }).twist;
+    const twist =
+      typeof rawTwist === "number" && Number.isFinite(rawTwist)
+        ? ((Math.round(rawTwist) % 360) + 360) % 360
+        : 0;
+    const pointerId = e.pointerId > 0 ? Math.trunc(e.pointerId) : 1;
+    return {
+      type: "stylus",
+      ...p,
+      pressure,
+      tiltX,
+      tiltY,
+      twist,
+      phase,
+      eraser: isEraser,
+      pointerId,
+    };
+  }
+
+  private handlePenDown(e: PointerEvent) {
+    if (this.touches.size > 0) this.clearTouchState();
+    this.penInRange = true;
+    this.penDown = true;
+    this.penPointerId = e.pointerId > 0 ? Math.trunc(e.pointerId) : 1;
+    this.penLastAt = performance.now();
+    try { this.canvas.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    this.enqueue([this.buildStylusEvent(e, "down")], true);
+  }
+
+  private handlePenMove(e: PointerEvent) {
+    this.penInRange = true;
+    this.penPointerId = e.pointerId > 0 ? Math.trunc(e.pointerId) : 1;
+    this.penLastAt = performance.now();
+    const phase: StylusPhase = this.penDown ? "move" : "hover";
+    this.enqueue([this.buildStylusEvent(e, phase)], false);
+  }
+
+  private handlePenUp(e: PointerEvent) {
+    this.penDown = false;
+    this.penLastAt = performance.now();
+    this.enqueue([this.buildStylusEvent(e, "up")], true);
+    this.penEraser = false;
+  }
+
+  private handlePenCancel(e: PointerEvent) {
+    this.penInRange = false;
+    this.penDown = false;
+    this.penLastAt = performance.now();
+    this.enqueue([this.buildStylusEvent(e, "cancel")], true);
+    this.penEraser = false;
   }
 
   private clearTouchState() {

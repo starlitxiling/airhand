@@ -251,6 +251,8 @@ struct Desktop {
     shots: Option<super::automation::ScreenshotWorker>,
     /// 按需虚拟扩展副屏（macOS CGVirtualDisplay / Windows IddCx）
     vdisplay: Arc<Mutex<super::vdisplay::SessionVirtualDisplay>>,
+    /// 16-char lowercase hex prefix of `admitted.key` for per-device virtual display memory (Carbon C4)
+    controller_id: String,
     /// 合盖无物理显示器时的进程级无头兜底虚拟主屏租约（退出或物理屏恢复时自动卸载）
     headless_lease: Option<super::vdisplay::HeadlessVdLease>,
     /// 握手请求的首屏短边上限（用于延迟挂载无头兜底屏时匹配分辨率）
@@ -592,6 +594,7 @@ impl Desktop {
             vdisplay: Arc::new(Mutex::new(super::vdisplay::SessionVirtualDisplay::new(
                 session_id,
             ))),
+            controller_id: crate::config::controller_key_prefix(&controller),
             headless_lease: None,
             start_max_short: 1080,
             empty_display_ticks: 0,
@@ -1038,9 +1041,17 @@ impl Platform for Desktop {
             streams: MAX_STREAMS,
             mac,
             chroma_444,
+            stylus: cfg!(any(target_os = "macos", windows)),
         }))?;
         self.out.send(&HostMsg::McpReady { version: 4 })?;
-        let vd_init = self.vdisplay.lock().unwrap().initial_reply();
+        let mut vd_init = self.vdisplay.lock().unwrap().initial_reply();
+        if vd_init.state == VirtualDisplayState::Off
+            && let Some(saved) = crate::config::load_vdisplay_profile(&self.controller_id)
+        {
+            vd_init.width = saved.width;
+            vd_init.height = saved.height;
+            vd_init.hi_dpi = saved.hi_dpi;
+        }
         self.out.send(&HostMsg::VirtualDisplay(vd_init))?;
         if self.displays.is_empty() {
             self.out.send(&notice(Notice::NoDisplays))?;
@@ -1474,7 +1485,7 @@ impl Platform for Desktop {
                     self.arm_guard_lease();
                 }
             }
-            Request::VirtualDisplay(req) => {
+            Request::VirtualDisplay(mut req) => {
                 if self.is_read_only()
                     && (req.enabled || req.keep_warm.is_some() || req.placement.is_some())
                 {
@@ -1488,9 +1499,46 @@ impl Platform for Desktop {
                     }))?;
                     return Ok(());
                 }
+                let controller_id = self.controller_id.clone();
                 let vd = self.vdisplay.clone();
                 let (reply, now) = tokio::task::spawn_blocking(move || {
-                    let reply = vd.lock().unwrap().configure(&req);
+                    if req.enabled && (req.width == 0 || req.height == 0) {
+                        if let Some(saved) = crate::config::load_vdisplay_profile(&controller_id) {
+                            req.width = saved.width;
+                            req.height = saved.height;
+                            req.hi_dpi = saved.hi_dpi;
+                            if req.refresh_hz == 0 {
+                                req.refresh_hz = saved.refresh_hz;
+                            }
+                        }
+                    }
+                    let mut reply = vd.lock().unwrap().configure(&req);
+                    if req.enabled
+                        && reply.state == VirtualDisplayState::Active
+                        && reply.width > 0
+                        && reply.height > 0
+                    {
+                        let _ = crate::config::save_vdisplay_profile(
+                            &controller_id,
+                            crate::config::VirtualDisplayMemory {
+                                width: reply.width,
+                                height: reply.height,
+                                hi_dpi: reply.hi_dpi,
+                                refresh_hz: if req.refresh_hz > 0 {
+                                    req.refresh_hz.clamp(24, 240)
+                                } else {
+                                    60
+                                },
+                            },
+                        );
+                    } else if reply.state == VirtualDisplayState::Off
+                        && reply.width == 0
+                        && let Some(saved) = crate::config::load_vdisplay_profile(&controller_id)
+                    {
+                        reply.width = saved.width;
+                        reply.height = saved.height;
+                        reply.hi_dpi = saved.hi_dpi;
+                    }
                     let now = capture::displays();
                     (reply, now)
                 })

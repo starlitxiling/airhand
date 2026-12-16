@@ -173,7 +173,8 @@ function Console() {
         }
         if (sess.state === "live" && sess.virtualDisplay && sess.virtualDisplay.state !== "unsupported") {
           const initial = readIpadViewport();
-          const hiDpi = window.devicePixelRatio >= 1.5;
+          const hiDpi =
+            sess.virtualDisplay.width > 0 ? sess.virtualDisplay.hiDpi : window.devicePixelRatio >= 1.5;
           ipadSizeSyncRef.current.beginSession(sess.id, initial);
           sess.configureVirtualDisplay(true, initial.w, initial.h, hiDpi, 60);
           const vdDeadline = performance.now() + 7000;
@@ -197,7 +198,11 @@ function Console() {
                 readIpadViewport(),
               );
               if (due) {
-                sess.configureVirtualDisplay(true, due.w, due.h, window.devicePixelRatio >= 1.5, 60);
+                const hiDpi =
+                  sess.virtualDisplay && sess.virtualDisplay.width > 0
+                    ? sess.virtualDisplay.hiDpi
+                    : window.devicePixelRatio >= 1.5;
+                sess.configureVirtualDisplay(true, due.w, due.h, hiDpi, 60);
               }
               return;
             }
@@ -339,8 +344,12 @@ function Console() {
         ipadSizeSyncRef.current.noteViewport(sess.id, readIpadViewport(), false);
         const due = ipadSizeSyncRef.current.takeDueSync(sess.id, isActive);
         if (!due) return;
-        sess.configureVirtualDisplay(true, due.w, due.h, window.devicePixelRatio >= 1.5, 60);
-      }, forceExact ? 160 : 350);
+        const hiDpi =
+          sess.virtualDisplay && sess.virtualDisplay.width > 0
+            ? sess.virtualDisplay.hiDpi
+            : window.devicePixelRatio >= 1.5;
+        sess.configureVirtualDisplay(true, due.w, due.h, hiDpi, 60);
+      }, forceExact ? 160 : 500);
     };
     const onResize = () => scheduleSync(false);
     const onFsSync = () => scheduleSync(true);

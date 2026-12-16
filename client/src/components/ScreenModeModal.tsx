@@ -157,7 +157,11 @@ export function ScreenModeModal({ s, onClose }: { s: RemoteSession; onClose: () 
   );
 
   const [ipadHiDpi, setIpadHiDpi] = useState(() =>
-    typeof window !== "undefined" ? window.devicePixelRatio >= 1.5 : true,
+    s.virtualDisplay && s.virtualDisplay.width > 0
+      ? s.virtualDisplay.hiDpi
+      : typeof window !== "undefined"
+        ? window.devicePixelRatio >= 1.5
+        : true,
   );
 
   const vpW = typeof window !== "undefined" ? Math.max(640, Math.round(window.innerWidth) & ~1) : 1366;

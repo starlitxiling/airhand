@@ -506,6 +506,8 @@ export type SessionEvent =
       mac?: string;
       /** 被控端硬件编码器是否支持 HEVC 4:4:4 全色度编码 */
       chroma444?: boolean;
+      /** 被控端是否支持原生压感笔注入（iPad Apple Pencil） */
+      stylus?: boolean;
     }
   | { type: "displays"; displays: DisplayInfo[]; current: number; shown: number[] }
   | {
@@ -556,6 +558,8 @@ export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
 
 export type TouchPhase = "down" | "move" | "up" | "cancel";
 
+export type StylusPhase = "hover" | "down" | "move" | "up" | "cancel";
+
 /** 与 airhand_proto::session::InputEvent 对应（以 type 区分） */
 export type InputEvent =
   /** 移到这个位置（0..1，相对第 stream 路画面；第 0 路不写） */
@@ -568,6 +572,20 @@ export type InputEvent =
   | { type: "text"; text: string }
   /** 触摸点（只发给能接收触摸的被控端；控制台用鼠标，不发） */
   | { type: "touch"; id: number; phase: TouchPhase; x: number; y: number }
+  /** 压感笔输入（仅 iPad 无线扩展副屏且被控端声明 stylus 支持时发送） */
+  | {
+      type: "stylus";
+      x: number;
+      y: number;
+      pressure: number;
+      tiltX: number;
+      tiltY: number;
+      twist: number;
+      phase: StylusPhase;
+      eraser: boolean;
+      pointerId: number;
+      stream?: number;
+    }
   | { type: "system"; action: SystemAction }
   | { type: "releaseAll" }
   /**

@@ -225,7 +225,9 @@ fn run<I: Inject>(mut injector: I, jobs: mpsc::Receiver<Job>, shared: &Shared) {
 /// 绝对移动按它说的那一路（没有这一路的按第 0 路），别的（触摸）按第 0 路；键盘、相对移动用不到它
 fn display_for<'a>(event: &InputEvent, displays: &'a [DisplayInfo]) -> &'a DisplayInfo {
     let stream = match event {
-        InputEvent::MouseMove { stream, .. } => *stream as usize,
+        InputEvent::MouseMove { stream, .. } | InputEvent::Stylus { stream, .. } => {
+            *stream as usize
+        }
         _ => 0,
     };
     displays.get(stream).unwrap_or(&displays[0])

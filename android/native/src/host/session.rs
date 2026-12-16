@@ -159,6 +159,7 @@ impl Platform for Phone {
                 streams: 1,
                 mac: None,
                 chroma_444: false,
+                stylus: false,
             }))?;
             if !info.input {
                 self.out

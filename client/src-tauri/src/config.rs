@@ -669,8 +669,8 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     }) {
         put_trust(&mut doc, &server, &fp);
     }
-    // 端到端加密的身份、配对码、配对过的控制端：丢了的话控制端会认为本机"身份变了"，配对过的也要重新配对
-    for key in ["host", "controller"] {
+    // 端到端加密的身份、配对码、配对过的控制端与按设备记忆的虚拟屏配置
+    for key in ["host", "controller", "vdisplay_profiles"] {
         if let Some(item) = old.get(key).filter(|i| i.is_table()) {
             doc[key] = item.clone();
         }
@@ -1001,6 +1001,124 @@ fn put_secondary_placement(doc: &mut DocumentMut, val: &str) {
             .to_string()
         },
     );
+}
+
+/// Per-controller persisted virtual display resolution & DPI memory (Carbon C4),
+/// keyed by the 16-char lowercase hex prefix of `admitted.key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualDisplayMemory {
+    pub width: u32,
+    pub height: u32,
+    pub hi_dpi: bool,
+    pub refresh_hz: u16,
+}
+
+const MAX_VDISPLAY_PROFILES: usize = 32;
+
+/// Derive the stable 16-char lowercase hex controller ID prefix (`hex(&admitted.key)[..16]`).
+pub fn controller_key_prefix(key: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(16);
+    for b in &key[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn is_valid_controller_prefix(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_vdisplay_memory_val(raw: &str) -> Option<VirtualDisplayMemory> {
+    let (res_hz, dpi_part) = raw.trim().split_once(',')?;
+    let (res, hz_str) = res_hz.split_once('@')?;
+    let (w_str, h_str) = res.split_once('x')?;
+    let width: u32 = w_str.parse().ok()?;
+    let height: u32 = h_str.parse().ok()?;
+    let refresh_hz: u16 = hz_str.parse().ok()?;
+    let hi_dpi = match dpi_part.trim() {
+        "hidpi" => true,
+        "1x" => false,
+        _ => return None,
+    };
+    if !(640..=7680).contains(&width)
+        || !(480..=4320).contains(&height)
+        || !(24..=240).contains(&refresh_hz)
+    {
+        return None;
+    }
+    Some(VirtualDisplayMemory {
+        width,
+        height,
+        hi_dpi,
+        refresh_hz,
+    })
+}
+
+fn format_vdisplay_memory_val(mem: VirtualDisplayMemory) -> String {
+    let dpi = if mem.hi_dpi { "hidpi" } else { "1x" };
+    format!(
+        "{}x{}@{},{}",
+        mem.width.clamp(640, 7680),
+        mem.height.clamp(480, 4320),
+        mem.refresh_hz.clamp(24, 240),
+        dpi
+    )
+}
+
+fn load_vdisplay_profile_in(text: &str, controller_id: &str) -> Option<VirtualDisplayMemory> {
+    if !is_valid_controller_prefix(controller_id) {
+        return None;
+    }
+    let doc: DocumentMut = text.parse().ok()?;
+    let val = doc
+        .get("vdisplay_profiles")?
+        .as_table_like()?
+        .get(controller_id)?
+        .as_str()?;
+    parse_vdisplay_memory_val(val)
+}
+
+fn put_vdisplay_profile(doc: &mut DocumentMut, controller_id: &str, mem: VirtualDisplayMemory) {
+    if !is_valid_controller_prefix(controller_id) {
+        return;
+    }
+    if !doc.contains_key("vdisplay_profiles") || !doc["vdisplay_profiles"].is_table() {
+        let mut t = toml_edit::Table::new();
+        t.decor_mut().set_prefix(
+            "\n# Per-controller virtual display resolution/DPI memory (keyed by controller key prefix)\n",
+        );
+        doc["vdisplay_profiles"] = Item::Table(t);
+    }
+    if let Some(table) = doc["vdisplay_profiles"].as_table_mut() {
+        if !table.contains_key(controller_id) && table.len() >= MAX_VDISPLAY_PROFILES {
+            let oldest = table.iter().next().map(|(k, _)| k.to_string());
+            if let Some(oldest) = oldest {
+                table.remove(&oldest);
+            }
+        }
+        table[controller_id] = toml_edit::value(format_vdisplay_memory_val(mem));
+    }
+}
+
+/// Load the remembered virtual display resolution/DPI profile for `controller_id` (`hex(key)[..16]`).
+pub fn load_vdisplay_profile(controller_id: &str) -> Option<VirtualDisplayMemory> {
+    let text = read_text()?;
+    load_vdisplay_profile_in(&text, controller_id)
+}
+
+/// Save the remembered virtual display resolution/DPI profile for `controller_id` (`hex(key)[..16]`).
+pub fn save_vdisplay_profile(controller_id: &str, mem: VirtualDisplayMemory) -> Result<()> {
+    if !is_valid_controller_prefix(controller_id)
+        || !(640..=7680).contains(&mem.width)
+        || !(480..=4320).contains(&mem.height)
+    {
+        return Ok(());
+    }
+    edit(|doc| {
+        put_vdisplay_profile(doc, controller_id, mem);
+        Ok(())
+    })
 }
 
 /// 保存 iPad / 虚拟扩展副屏相对位置（`None` 或默认 `"right:0.50"` 时从文件中移除）
@@ -2251,5 +2369,44 @@ name = "mac-xiling (MCP)"
         assert!(!is_paired_controller_in(toml, "ffffffff"));
         assert_eq!(current_local_code_in("[code]\ncode = 42\n"), None);
         assert_eq!(current_local_code_in(""), None);
+    }
+
+    #[test]
+    fn vdisplay_profiles_roundtrip_per_controller_and_survive_regenerate() {
+        let mut key_a = [0u8; 32];
+        key_a[0] = 0xab;
+        key_a[7] = 0x0f;
+        let id_a = controller_key_prefix(&key_a);
+        assert_eq!(id_a, "ab0000000000000f");
+
+        let mut key_b = [0x11u8; 32];
+        key_b[0] = 0x22;
+        let id_b = controller_key_prefix(&key_b);
+        assert_eq!(id_b, "2211111111111111");
+
+        let mut doc: DocumentMut = template().parse().unwrap();
+        let prof_a = VirtualDisplayMemory {
+            width: 1194,
+            height: 834,
+            hi_dpi: true,
+            refresh_hz: 60,
+        };
+        let prof_b = VirtualDisplayMemory {
+            width: 2560,
+            height: 1440,
+            hi_dpi: false,
+            refresh_hz: 120,
+        };
+        put_vdisplay_profile(&mut doc, &id_a, prof_a);
+        put_vdisplay_profile(&mut doc, &id_b, prof_b);
+        let text = doc.to_string();
+
+        assert_eq!(load_vdisplay_profile_in(&text, &id_a), Some(prof_a));
+        assert_eq!(load_vdisplay_profile_in(&text, &id_b), Some(prof_b));
+        assert_eq!(load_vdisplay_profile_in(&text, "not-valid"), None);
+
+        let regen = regenerate(Some(&text)).unwrap().to_string();
+        assert_eq!(load_vdisplay_profile_in(&regen, &id_a), Some(prof_a));
+        assert_eq!(load_vdisplay_profile_in(&regen, &id_b), Some(prof_b));
     }
 }

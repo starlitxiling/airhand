@@ -734,6 +734,9 @@ pub struct HostHello {
     /// 被控端硬件编码器是否支持 HEVC 4:4:4 全色度编码
     #[cbor(n(12), default, skip_if = "is_false")]
     pub chroma_444: bool,
+    /// 被控端是否支持原生压感笔注入（[`InputEvent::Stylus`]），用于 iPad Apple Pencil 无线扩展副屏
+    #[cbor(n(13), default, skip_if = "is_false")]
+    pub stylus: bool,
 }
 
 impl HostHello {
@@ -1574,6 +1577,17 @@ open_enum! {
     }
 }
 
+open_enum! {
+    /// Apple Pencil / 压感笔事件阶段（仅在 iPad 无线扩展副屏且被控端声明 [`HostHello::stylus`] 时使用）
+    pub enum StylusPhase {
+        Hover = 0 => "hover",
+        Down = 1 => "down",
+        Move = 2 => "move",
+        Up = 3 => "up",
+        Cancel = 4 => "cancel",
+    }
+}
+
 /// 同时按下的触摸点上限（与 Android 手势的上限一致）
 pub const MAX_TOUCH_POINTS: u8 = 10;
 
@@ -1696,11 +1710,44 @@ pub enum InputEvent {
         #[n(0)]
         pad: u8,
     },
+    /// 压感笔输入（Apple Pencil / Stylus）：仅当被控端声明 [`HostHello::stylus`] 时发送。
+    /// 归一化坐标 `x, y`（0..=1）相对第 `stream` 路画面，`pressure` 为 0..=1，`tilt_x/y` 为 -90..=90 度，`twist` 为 0..=359 度。
+    #[n(11)]
+    Stylus {
+        #[n(0)]
+        x: f32,
+        #[n(1)]
+        y: f32,
+        #[n(2)]
+        #[serde(default)]
+        pressure: f32,
+        #[n(3)]
+        #[serde(default)]
+        tilt_x: i8,
+        #[n(4)]
+        #[serde(default)]
+        tilt_y: i8,
+        #[n(5)]
+        #[serde(default)]
+        twist: u16,
+        #[n(6)]
+        phase: StylusPhase,
+        #[n(7)]
+        #[serde(default)]
+        eraser: bool,
+        #[n(8)]
+        #[serde(default)]
+        pointer_id: u32,
+        #[cbor(n(9), skip_if = "is_zero")]
+        #[serde(default, skip_serializing_if = "is_zero")]
+        stream: u8,
+    },
 }
 
 impl InputEvent {
     /// 把一批输入里相邻的鼠标移动合并：绝对移动只留最后一个，相对移动相加；同一个手柄相邻的、按钮没变的状态
-    /// 只留最后一个（见模块说明的"手柄"）。按键、点击、按钮的先后顺序不变（移动不会越过点击）
+    /// 只留最后一个（见模块说明的"手柄"）；同一支压感笔相邻的 `Hover` 或 `Move`（同 `pointer_id`/`stream`/`eraser`）
+    /// 只留最后一个，绝不跨越 `Down`/`Up`/`Cancel`。按键、点击、按钮的先后顺序不变（移动不会越过点击）
     pub fn coalesce(events: &mut Vec<InputEvent>) {
         let mut out: Vec<InputEvent> = Vec::with_capacity(events.len());
         for e in events.drain(..) {
@@ -1723,6 +1770,7 @@ impl InputEvent {
                     *dy = dy.saturating_add(ndy);
                 }
                 (Some(last), e) if last.same_gamepad_buttons(&e) => *last = e,
+                (Some(last), e) if last.coalescable_stylus(&e) => *last = e,
                 (_, e) => out.push(e),
             }
         }
@@ -1739,8 +1787,38 @@ impl InputEvent {
             InputEvent::Gamepad { pad, .. } | InputEvent::GamepadRemoved { pad } => {
                 *pad < MAX_GAMEPADS
             }
+            InputEvent::Stylus {
+                phase,
+                x,
+                y,
+                pressure,
+                ..
+            } => phase.is_known() && x.is_finite() && y.is_finite() && pressure.is_finite(),
             _ => true,
         }
+    }
+
+    /// 同一支压感笔相邻且阶段同为 `Hover` 或同为 `Move`（且 `eraser`/`pointer_id`/`stream` 一致）：后一个取代前一个
+    fn coalescable_stylus(&self, next: &InputEvent) -> bool {
+        matches!(
+            (self, next),
+            (
+                InputEvent::Stylus {
+                    phase: p1 @ (StylusPhase::Hover | StylusPhase::Move),
+                    eraser: e1,
+                    pointer_id: id1,
+                    stream: s1,
+                    ..
+                },
+                InputEvent::Stylus {
+                    phase: p2,
+                    eraser: e2,
+                    pointer_id: id2,
+                    stream: s2,
+                    ..
+                },
+            ) if p1 == p2 && e1 == e2 && id1 == id2 && s1 == s2
+        )
     }
 
     /// 同一个手柄、按钮一样的两个状态（只有摇杆、扳机不一样）：后一个可以取代前一个
@@ -1970,6 +2048,7 @@ mod tests {
             streams: 9,
             mac: Some("AA:BB:CC:DD:EE:FF".into()),
             chroma_444: true,
+            stylus: true,
         };
         let back: HostHello = minicbor::decode(&minicbor::to_vec(&hello).unwrap()).unwrap();
         assert_eq!(back.codecs, hello.codecs);

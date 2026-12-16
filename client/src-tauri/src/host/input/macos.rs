@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use airhand_proto::session::{DisplayInfo, InputEvent, MouseButton};
+use airhand_proto::session::{DisplayInfo, InputEvent, MouseButton, StylusPhase};
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
@@ -68,6 +68,120 @@ struct Clicks {
     count: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StylusPointKind {
+    Moved,
+    Down,
+    Dragged,
+    Up,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct StylusStep {
+    /// Emit synthetic `LeftMouseUp` before switching tools or leaving proximity.
+    lift_before: bool,
+    /// Emit `TabletProximity(enter = false)` for the previous tool (`eraser` flag).
+    leave_before: Option<(bool, u32)>,
+    /// Emit `TabletProximity(enter = true)` for the new tool (`eraser` flag).
+    enter_proximity: Option<(bool, u32)>,
+    /// Main tablet-annotated mouse event to post.
+    point_event: Option<StylusPointKind>,
+    /// Emit `TabletProximity(enter = false)` after handling `Cancel`.
+    leave_after: Option<(bool, u32)>,
+}
+
+/// Pure macOS TabletProximity / stroke state machine (decoupled from `CGEvent` for unit tests).
+#[derive(Debug, Default)]
+struct StylusProximityState {
+    in_proximity: bool,
+    pen_down: bool,
+    eraser: bool,
+    pointer_id: u32,
+}
+
+impl StylusProximityState {
+    fn step(&mut self, phase: StylusPhase, eraser: bool, pointer_id: u32) -> StylusStep {
+        let mut out = StylusStep::default();
+        if self.in_proximity && (self.eraser != eraser || self.pointer_id != pointer_id) {
+            if self.pen_down {
+                out.lift_before = true;
+                self.pen_down = false;
+            }
+            out.leave_before = Some((self.eraser, self.pointer_id));
+            self.in_proximity = false;
+        }
+        match phase {
+            StylusPhase::Hover => {
+                if !self.in_proximity {
+                    self.in_proximity = true;
+                    self.eraser = eraser;
+                    self.pointer_id = pointer_id;
+                    out.enter_proximity = Some((eraser, pointer_id));
+                }
+                if self.pen_down {
+                    out.lift_before = true;
+                    self.pen_down = false;
+                }
+                out.point_event = Some(StylusPointKind::Moved);
+            }
+            StylusPhase::Down => {
+                if !self.in_proximity {
+                    self.in_proximity = true;
+                    self.eraser = eraser;
+                    self.pointer_id = pointer_id;
+                    out.enter_proximity = Some((eraser, pointer_id));
+                }
+                self.pen_down = true;
+                out.point_event = Some(StylusPointKind::Down);
+            }
+            StylusPhase::Move => {
+                if !self.in_proximity {
+                    self.in_proximity = true;
+                    self.eraser = eraser;
+                    self.pointer_id = pointer_id;
+                    out.enter_proximity = Some((eraser, pointer_id));
+                }
+                out.point_event = Some(if self.pen_down {
+                    StylusPointKind::Dragged
+                } else {
+                    StylusPointKind::Moved
+                });
+            }
+            StylusPhase::Up => {
+                if self.pen_down {
+                    self.pen_down = false;
+                    out.point_event = Some(StylusPointKind::Up);
+                }
+            }
+            StylusPhase::Cancel => {
+                if self.pen_down {
+                    self.pen_down = false;
+                    out.point_event = Some(StylusPointKind::Up);
+                }
+                if self.in_proximity {
+                    out.leave_after = Some((self.eraser, self.pointer_id));
+                    self.in_proximity = false;
+                }
+            }
+            StylusPhase::Unknown(_) => {}
+        }
+        out
+    }
+
+    fn reset(&mut self) -> StylusStep {
+        let mut out = StylusStep::default();
+        if self.pen_down {
+            self.pen_down = false;
+            out.point_event = Some(StylusPointKind::Up);
+        }
+        if self.in_proximity {
+            out.leave_after = Some((self.eraser, self.pointer_id));
+            self.in_proximity = false;
+        }
+        out
+    }
+}
+
 #[derive(Default)]
 pub struct MacInjector {
     source: Option<Source>,
@@ -76,6 +190,8 @@ pub struct MacInjector {
     buttons: HashSet<MouseButton>,
     /// Caps Lock 短按（中/英输入法切换）与长按（真·大写锁定）状态机
     caps: CapsTracker,
+    /// Apple Pencil / 压感笔近场与笔触状态机
+    stylus: StylusProximityState,
     pos: Option<CGPoint>,
     clicks: Option<Clicks>,
     /// 还不够一像素的滚动量 (水平, 垂直)
@@ -150,6 +266,34 @@ impl MacInjector {
                 }
                 InputEvent::Text { text } => self.type_text(text),
                 InputEvent::ReleaseAll => self.release_all(),
+                InputEvent::Stylus {
+                    x,
+                    y,
+                    pressure,
+                    tilt_x,
+                    tilt_y,
+                    twist,
+                    phase,
+                    eraser,
+                    pointer_id,
+                    ..
+                } => {
+                    if !phase.is_known() || !x.is_finite() || !y.is_finite() || !pressure.is_finite()
+                    {
+                        continue;
+                    }
+                    let p = self.global_point(display, *x, *y);
+                    self.stylus_event(
+                        p,
+                        *pressure,
+                        *tilt_x,
+                        *tilt_y,
+                        *twist,
+                        *phase,
+                        *eraser,
+                        *pointer_id,
+                    );
+                }
                 // 桌面被控端不声明触摸和系统操作（HostHello），控制端不会发；手柄由会话交给虚拟手柄（见 gamepad），不到这里
                 InputEvent::Touch { .. }
                 | InputEvent::System { .. }
@@ -160,6 +304,7 @@ impl MacInjector {
     }
 
     pub fn release_all(&mut self) {
+        self.release_stylus();
         self.caps.reset();
         self.keys.remove(&0x39);
         // 先抬起普通键，再抬起修饰键（修饰键抬起时 flags 跟着清掉）
@@ -263,6 +408,159 @@ impl MacInjector {
                 .map(|e| CGEvent::location(Some(&e)))
                 .unwrap_or(CGPoint::new(0.0, 0.0))
         })
+    }
+
+    fn post_stylus_proximity(&mut self, enter: bool, eraser: bool, pointer_id: u32) {
+        let flags = self.flags();
+        let src = self.source();
+        let Some(ev) = CGEvent::new(src.as_deref()) else {
+            return;
+        };
+        CGEvent::set_type(Some(&ev), CGEventType::TabletProximity);
+        CGEvent::set_integer_value_field(
+            Some(&ev),
+            CGEventField::TabletProximityEventEnterProximity,
+            i64::from(enter),
+        );
+        // CoreGraphics NX_TABLET_POINTER_PEN = 1, NX_TABLET_POINTER_ERASER = 3
+        CGEvent::set_integer_value_field(
+            Some(&ev),
+            CGEventField::TabletProximityEventPointerType,
+            if eraser { 3 } else { 1 },
+        );
+        CGEvent::set_integer_value_field(Some(&ev), CGEventField::TabletProximityEventDeviceID, 1);
+        CGEvent::set_integer_value_field(
+            Some(&ev),
+            CGEventField::TabletProximityEventPointerID,
+            i64::from(pointer_id),
+        );
+        // Capability mask: pressure | tiltX | tiltY | rotation | deviceID
+        CGEvent::set_integer_value_field(
+            Some(&ev),
+            CGEventField::TabletProximityEventCapabilityMask,
+            0x181F,
+        );
+        self.post(&ev, flags);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn post_stylus_point(
+        &mut self,
+        kind: StylusPointKind,
+        p: CGPoint,
+        dx: i64,
+        dy: i64,
+        pressure: f32,
+        tilt_x: i8,
+        tilt_y: i8,
+        twist: u16,
+    ) {
+        let click_state = match kind {
+            StylusPointKind::Down => Some(self.click_count(MouseButton::Left, p)),
+            StylusPointKind::Up => Some(
+                self.clicks
+                    .as_ref()
+                    .filter(|c| c.button == MouseButton::Left)
+                    .map_or(1, |c| c.count),
+            ),
+            StylusPointKind::Moved | StylusPointKind::Dragged => None,
+        };
+        let ty = match kind {
+            StylusPointKind::Moved => CGEventType::MouseMoved,
+            StylusPointKind::Down => CGEventType::LeftMouseDown,
+            StylusPointKind::Dragged => CGEventType::LeftMouseDragged,
+            StylusPointKind::Up => CGEventType::LeftMouseUp,
+        };
+        let flags = self.flags();
+        let src = self.source();
+        let Some(ev) = CGEvent::new_mouse_event(src.as_deref(), ty, p, CGMouseButton::Left) else {
+            return;
+        };
+        if let Some(count) = click_state {
+            CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventClickState, count);
+        }
+        if matches!(kind, StylusPointKind::Moved | StylusPointKind::Dragged) {
+            CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventDeltaX, dx);
+            CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventDeltaY, dy);
+        }
+        let eff_pressure = match kind {
+            StylusPointKind::Moved | StylusPointKind::Up => 0.0,
+            StylusPointKind::Down | StylusPointKind::Dragged => f64::from(pressure.clamp(0.0, 1.0)),
+        };
+        // kCGEventMouseSubtypeTabletPoint = 1
+        CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventSubtype, 1);
+        CGEvent::set_integer_value_field(Some(&ev), CGEventField::TabletEventDeviceID, 1);
+        CGEvent::set_integer_value_field(
+            Some(&ev),
+            CGEventField::TabletEventPointButtons,
+            i64::from(matches!(kind, StylusPointKind::Down | StylusPointKind::Dragged)),
+        );
+        CGEvent::set_double_value_field(Some(&ev), CGEventField::MouseEventPressure, eff_pressure);
+        CGEvent::set_double_value_field(
+            Some(&ev),
+            CGEventField::TabletEventPointPressure,
+            eff_pressure,
+        );
+        CGEvent::set_double_value_field(
+            Some(&ev),
+            CGEventField::TabletEventTiltX,
+            (f64::from(tilt_x) / 90.0).clamp(-1.0, 1.0),
+        );
+        CGEvent::set_double_value_field(
+            Some(&ev),
+            CGEventField::TabletEventTiltY,
+            (f64::from(tilt_y) / 90.0).clamp(-1.0, 1.0),
+        );
+        CGEvent::set_double_value_field(
+            Some(&ev),
+            CGEventField::TabletEventRotation,
+            f64::from(twist % 360),
+        );
+        self.post(&ev, flags);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stylus_event(
+        &mut self,
+        p: CGPoint,
+        pressure: f32,
+        tilt_x: i8,
+        tilt_y: i8,
+        twist: u16,
+        phase: StylusPhase,
+        eraser: bool,
+        pointer_id: u32,
+    ) {
+        let prev = self.cursor();
+        let (dx, dy) = ((p.x - prev.x).round() as i64, (p.y - prev.y).round() as i64);
+        self.pos = Some(p);
+        let step = self.stylus.step(phase, eraser, pointer_id);
+        if step.lift_before {
+            self.post_stylus_point(StylusPointKind::Up, p, 0, 0, 0.0, tilt_x, tilt_y, twist);
+        }
+        if let Some((old_eraser, old_id)) = step.leave_before {
+            self.post_stylus_proximity(false, old_eraser, old_id);
+        }
+        if let Some((new_eraser, new_id)) = step.enter_proximity {
+            self.post_stylus_proximity(true, new_eraser, new_id);
+        }
+        if let Some(kind) = step.point_event {
+            self.post_stylus_point(kind, p, dx, dy, pressure, tilt_x, tilt_y, twist);
+        }
+        if let Some((leave_eraser, leave_id)) = step.leave_after {
+            self.post_stylus_proximity(false, leave_eraser, leave_id);
+        }
+    }
+
+    fn release_stylus(&mut self) {
+        let step = self.stylus.reset();
+        if let Some(kind) = step.point_event {
+            let p = self.cursor();
+            self.post_stylus_point(kind, p, 0, 0, 0.0, 0, 0, 0);
+        }
+        if let Some((eraser, id)) = step.leave_after {
+            self.post_stylus_proximity(false, eraser, id);
+        }
     }
 
     fn mouse_move(&mut self, p: CGPoint) {
@@ -543,6 +841,52 @@ mod tests {
             1,
             "离得太远"
         );
+    }
+
+    #[test]
+    fn stylus_proximity_state_machine_handles_stroke_tool_switch_and_reset() {
+        let mut st = StylusProximityState::default();
+
+        // 1. Hover enters proximity and posts Moved
+        let s1 = st.step(StylusPhase::Hover, false, 1);
+        assert_eq!(s1.enter_proximity, Some((false, 1)));
+        assert_eq!(s1.point_event, Some(StylusPointKind::Moved));
+        assert!(st.in_proximity && !st.pen_down);
+
+        // 2. Down starts stroke without re-entering proximity
+        let s2 = st.step(StylusPhase::Down, false, 1);
+        assert_eq!(s2.enter_proximity, None);
+        assert_eq!(s2.point_event, Some(StylusPointKind::Down));
+        assert!(st.pen_down);
+
+        // 3. Move while down posts Dragged
+        let s3 = st.step(StylusPhase::Move, false, 1);
+        assert_eq!(s3.point_event, Some(StylusPointKind::Dragged));
+
+        // 4. Switching to eraser mid-stroke cleanly lifts pen, leaves old tool, enters eraser
+        let s4 = st.step(StylusPhase::Down, true, 1);
+        assert!(s4.lift_before);
+        assert_eq!(s4.leave_before, Some((false, 1)));
+        assert_eq!(s4.enter_proximity, Some((true, 1)));
+        assert_eq!(s4.point_event, Some(StylusPointKind::Down));
+
+        // 5. Up lifts pen but stays in proximity
+        let s5 = st.step(StylusPhase::Up, true, 1);
+        assert_eq!(s5.point_event, Some(StylusPointKind::Up));
+        assert_eq!(s5.leave_after, None);
+        assert!(st.in_proximity && !st.pen_down);
+
+        // 6. Cancel leaves proximity cleanly
+        let s6 = st.step(StylusPhase::Cancel, true, 1);
+        assert_eq!(s6.leave_after, Some((true, 1)));
+        assert!(!st.in_proximity && !st.pen_down);
+
+        // 7. Reset mid-stroke lifts pen and leaves proximity
+        let _ = st.step(StylusPhase::Down, false, 2);
+        let r = st.reset();
+        assert_eq!(r.point_event, Some(StylusPointKind::Up));
+        assert_eq!(r.leave_after, Some((false, 2)));
+        assert!(!st.in_proximity && !st.pen_down);
     }
 
     /// 需要"辅助功能"权限：把鼠标移到主显示器中心，然后恢复原位置。
