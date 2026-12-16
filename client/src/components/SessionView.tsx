@@ -727,7 +727,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
         </div>
 
         <div className="tb-right">
-          {live && !s.application && s.hostPlatform === "windows" && (
+          {live && !s.application && (s.hostPlatform === "windows" || s.hostPlatform === "mac") && (
             <button
               className="tb-btn icon"
               title={t("apps.alongside")}

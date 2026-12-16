@@ -58,6 +58,10 @@ unsafe impl Send for GpuFrame {}
 unsafe impl Sync for GpuFrame {}
 
 impl GpuFrame {
+    pub(super) fn from_pixel_buffer(source: u64, buffer: CFRetained<CVPixelBuffer>) -> Self {
+        Self { source, buffer }
+    }
+
     /// 采集的编号（见 [`super::next_source`]）
     pub fn source(&self) -> u64 {
         self.source

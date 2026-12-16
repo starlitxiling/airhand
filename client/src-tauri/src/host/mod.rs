@@ -1,6 +1,6 @@
 //! 被控端服务：保持与服务器的连接（自动重连、取回原控制码），并为每个控制端请求启动会话。
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod application;
 pub(crate) mod audio;
 pub(crate) mod automation;
@@ -9,6 +9,10 @@ pub(crate) mod clock;
 mod cursor;
 #[cfg(windows)]
 pub(crate) mod desktop;
+#[cfg(target_os = "macos")]
+pub(crate) mod desktop {
+    pub use super::macos::{DisplayWakeGuard, user_desktop};
+}
 pub mod encoder;
 pub(crate) mod fs_mgr;
 pub(crate) mod gamepad;
@@ -50,7 +54,7 @@ use crate::status::StatusHub;
 ///
 /// DXGI 返回的是物理像素坐标，而 DPI 未感知的线程调用 `GetSystemMetrics` 等 API 会得到
 /// 缩放后的逻辑坐标，两者混用会导致鼠标位置错位。所有涉及坐标的调用都包在这里面。
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn dpi_aware<T>(f: impl FnOnce() -> T) -> T {
     #[cfg(windows)]
     unsafe {

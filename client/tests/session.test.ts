@@ -1565,11 +1565,14 @@ test("应用会话：不选屏，弹窗被拦截时在标签内接收，弹窗�
   assert.equal(s.appWindow, null);
 });
 
-test("应用会话：旧版被控端返回非空 shown/displays 或多流时立即以 applicationUnavailable 断开", async () => {
+test("应用会话：支持 Windows / macOS，旧版被控端返回非空 shown/displays、多流或非支持平台时立即以 applicationUnavailable 断开", async () => {
   for (const badHello of [
     { platform: "windows", displays: [], current: 0, shown: [0], maxStreams: 1 },
     { platform: "windows", displays: [], current: 0, shown: [], maxStreams: 4 },
-    { platform: "mac", displays: [], current: 0, shown: [], maxStreams: 1 },
+    { platform: "mac", displays: [], current: 0, shown: [0], maxStreams: 1 },
+    { platform: "mac", displays: [], current: 0, shown: [], maxStreams: 2 },
+    { platform: "linux", displays: [], current: 0, shown: [], maxStreams: 1 },
+    { platform: "android", displays: [], current: 0, shown: [], maxStreams: 1 },
   ]) {
     const h = sessionHarness(async () => ({ sid: 9, resume: [], hostName: "OldPC", hostOs: "Windows" }));
     const s = h.session;
@@ -1592,6 +1595,32 @@ test("应用会话：旧版被控端返回非空 shown/displays 或多流时立�
     assert.deepEqual(plain(s.closedReason), { kind: "applicationUnavailable" });
     assert.deepEqual(h.calls.at(-1), ["disconnect", 9]);
   }
+
+  // macOS 12.3+ 被控端返回空 displays/shown 与 maxStreams=1 时正常进入应用会话
+  const okMac = sessionHarness(async () => ({ sid: 10, resume: [], hostName: "MacStudio", hostOs: "macOS 15.3" }));
+  const macSession = okMac.session;
+  Object.assign(macSession, {
+    application: true, audioEnabled: false, clipboardSync: false, foreground: true,
+    input: { mode: "desktop", reset() {}, releaseAll() {} },
+    applyCursor() {},
+  });
+  await macSession.start();
+  okMac.event({
+    type: "hello",
+    hostname: "MacStudio",
+    os: "macOS 15.3",
+    version: "0.5.3",
+    platform: "mac",
+    displays: [],
+    current: 0,
+    shown: [],
+    maxStreams: 1,
+    codecs: ["h264", "h265"],
+    actions: [],
+  });
+  assert.equal(macSession.state, "live");
+  assert.equal(macSession.hostPlatform, "mac");
+  assert.equal(macSession.closedReason, null);
 });
 
 test("虚拟副屏重连与左侧排布切屏：start 清空旧 virtualDisplay，且主屏顺移至 index 1 时 selectDisplay(0) 必发 view 且锁定虚拟屏", async () => {

@@ -1014,10 +1014,10 @@ export class RemoteSession implements GamepadTarget {
           this.closedReason = { kind: "terminalUnavailable" };
           break;
         }
-        // 旧版被控端忽略了应用模式字段并退回桌面会话（或非 Windows / 多流）时立即断开，绝不泄漏整个桌面
+        // 旧版被控端忽略了应用模式字段并退回桌面会话（或非 Windows / macOS / 多流）时立即断开，绝不泄漏整个桌面
         if (
           this.application &&
-          (ev.platform !== "windows" || ev.displays.length > 0 || ev.shown.length > 0 || (ev.maxStreams ?? 1) !== 1)
+          ((ev.platform !== "windows" && ev.platform !== "mac") || ev.displays.length > 0 || ev.shown.length > 0 || (ev.maxStreams ?? 1) !== 1)
         ) {
           if (this.sid !== null) this.command({ cmd: "disconnect", sid: this.sid });
           this.sid = null;

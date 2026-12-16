@@ -221,7 +221,7 @@ impl Gate for DesktopGate {
         self.pairing.is_known(key)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn application(&self) -> bool {
         super::capture::window::supported()
     }

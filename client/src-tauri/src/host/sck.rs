@@ -90,8 +90,55 @@ impl StreamOutput {
     }
 }
 
+/// ScreenCaptureKit 枚举到的窗口快照（只保留跨线程安全的基础字段）。
+#[derive(Debug, Clone)]
+pub(crate) struct ShareableWindow {
+    pub window_id: u32,
+    pub title: String,
+    pub owner: String,
+    pub layer: isize,
+    pub frame: objc2_core_foundation::CGRect,
+    pub on_screen: bool,
+}
+
+/// 枚举 ScreenCaptureKit 可共享窗口（自动排除桌面元素）。调用前应确保已授予屏幕录制权限。
+pub(crate) fn shareable_windows(on_screen_only: bool) -> Result<Vec<ShareableWindow>> {
+    let content = shareable_content_filtered(true, on_screen_only)?;
+    let windows = unsafe { content.windows() };
+    let mut out = Vec::with_capacity(windows.count());
+    for i in 0..windows.count() {
+        let w = windows.objectAtIndex(i);
+        let window_id = unsafe { w.windowID() };
+        let title = unsafe { w.title() }
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let owner = unsafe { w.owningApplication() }
+            .map(|a| unsafe { a.applicationName() }.to_string())
+            .unwrap_or_default();
+        let layer = unsafe { w.windowLayer() };
+        let frame = unsafe { w.frame() };
+        let on_screen = unsafe { w.isOnScreen() };
+        out.push(ShareableWindow {
+            window_id,
+            title,
+            owner,
+            layer,
+            frame,
+            on_screen,
+        });
+    }
+    Ok(out)
+}
+
 /// 查询 ScreenCaptureKit 可共享内容（显示器与窗口列表）。
 fn shareable_content(on_screen_only: bool) -> Result<Retained<SCShareableContent>> {
+    shareable_content_filtered(false, on_screen_only)
+}
+
+fn shareable_content_filtered(
+    exclude_desktop: bool,
+    on_screen_only: bool,
+) -> Result<Retained<SCShareableContent>> {
     let (tx, rx) = mpsc::channel::<Result<Handoff<Retained<SCShareableContent>>, String>>();
     let block = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -106,7 +153,7 @@ fn shareable_content(on_screen_only: bool) -> Result<Retained<SCShareableContent
     );
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-            false,
+            exclude_desktop,
             on_screen_only,
             &block,
         );
@@ -476,12 +523,50 @@ impl Stream {
         })
     }
 
+    /// 采集单个独立窗口（遮挡安全，不纳入全屏隐私屏排除过滤器更新列表）。
+    /// 使用 `on_screen_only = false` 查找，兼容被完全遮挡或最小化的目标窗口。
+    pub fn start_window_video(
+        window_id: u32,
+        config: &SCStreamConfiguration,
+        label: &str,
+        on_sample: impl Fn(&CMSampleBuffer, SCStreamOutputType) + Send + Sync + 'static,
+        on_stop: impl Fn(String) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let content = shareable_content(false)?;
+        let windows = unsafe { content.windows() };
+        let window = (0..windows.count())
+            .map(|i| windows.objectAtIndex(i))
+            .find(|w| unsafe { w.windowID() } == window_id)
+            .ok_or_else(|| anyhow!("ScreenCaptureKit doesn't know window {window_id}"))?;
+        let filter = unsafe {
+            SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
+        };
+        Self::start_with_filter(
+            &filter,
+            config,
+            &[SCStreamOutputType::Screen],
+            label,
+            None,
+            on_sample,
+            on_stop,
+        )
+    }
+
     /// 修改配置（例如帧率），不中断采集。
     pub fn update(&self, config: &SCStreamConfiguration) {
         unsafe {
             self.stream
                 .updateConfiguration_completionHandler(config, None)
         };
+    }
+
+    /// 同步修改配置并等待完成（例如单窗口实时缩放），失败时返回错误供调用方重建流。
+    pub fn update_sync(&self, config: &SCStreamConfiguration) -> Result<()> {
+        wait(|done| unsafe {
+            self.stream
+                .updateConfiguration_completionHandler(config, Some(done))
+        })
+        .map_err(|e| anyhow!("SCStream updateConfiguration failed ({e})"))
     }
 }
 

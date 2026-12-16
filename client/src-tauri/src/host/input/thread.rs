@@ -82,9 +82,16 @@ impl InjectorThread {
         Self::spawn_with_epoch(Injector::with_cancel_epoch)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn window(target: Arc<crate::host::capture::window::Target>) -> Self {
-        Self::spawn(move || super::windows::WindowInput::new(target))
+        #[cfg(windows)]
+        {
+            Self::spawn(move || super::windows::WindowInput::new(target))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::spawn(move || super::macos_window::WindowInput::new(target))
+        }
     }
 
     /// `make` 在注入线程上调用：注入器不用能在线程之间传

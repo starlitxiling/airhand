@@ -35,6 +35,17 @@ const MAX_QUEUED = 120;
 const MAX_BYTES = 32 * 1024 * 1024;
 /** Maximum hardware superblock padding (e.g. AV1 64px superblock) tolerated when cropping padded frames (#198). */
 const MAX_HW_PAD_PX = 64;
+/**
+ * WebCodecs `VideoDecoder.configure` 回退顺序：
+ * 先尝试 `optimizeForLatency: true`（硬件优先 -> 无偏好），若被 Safari / iPadOS WebKit 拒绝则去掉
+ * `optimizeForLatency` 再按硬件优先 -> 无偏好尝试，全部失败后才上报 `unsupported`。
+ */
+const CONFIG_TIERS: readonly { optimizeForLatency: boolean; hardwareAcceleration: HardwareAcceleration }[] = [
+  { optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" },
+  { optimizeForLatency: true, hardwareAcceleration: "no-preference" },
+  { optimizeForLatency: false, hardwareAcceleration: "prefer-hardware" },
+  { optimizeForLatency: false, hardwareAcceleration: "no-preference" },
+];
 
 /**
  * Compute visible source dimensions for a decoded VideoFrame when hardware encoders (notably AV1
@@ -68,8 +79,9 @@ export class VideoPlayer {
   private configKey = "";
   private codec: Codec = "h264";
   private framing: "annexb" | "avcc" | "hvcc" = "annexb";
-  private hwFallback = new Set<Codec>();
-  private usedPreferHardware = false;
+  private configTier = new Map<Codec, number>();
+  private activeTier = 0;
+  private hasActiveTier = false;
   private waitKey = true;
   private chunks = 0;
   private decoded = 0;
@@ -97,7 +109,7 @@ export class VideoPlayer {
     this.decoder = null; // reject any late callback from the old decoder
     if (decoder && decoder.state !== "closed") decoder.close();
     this.configKey = "";
-    this.usedPreferHardware = false;
+    this.hasActiveTier = false;
     this.waitKey = true;
     this.pending.clear();
     clearTimeout(this.timer);
@@ -170,11 +182,17 @@ export class VideoPlayer {
   }
 
   private unsupported(codec: Codec) {
-    const retrySoftware = this.usedPreferHardware && !this.hwFallback.has(codec);
+    const nextTier = this.activeTier + 1;
+    const retryNext = this.hasActiveTier && nextTier < CONFIG_TIERS.length;
     this.reset();
-    if (retrySoftware) this.hwFallback.add(codec);
-    else if (codec === "h264" && !h264NeedsAvc()) markH264NeedsAvc();
-    else this.options.unsupported(codec);
+    if (retryNext) {
+      this.configTier.set(codec, nextTier);
+    } else if (codec === "h264" && !h264NeedsAvc()) {
+      this.configTier.delete(codec);
+      markH264NeedsAvc();
+    } else {
+      this.options.unsupported(codec);
+    }
     this.options.requestKeyframe();
   }
 
@@ -229,24 +247,61 @@ export class VideoPlayer {
     }
   }
 
-  private verifyHardwareSupport(decoder: VideoDecoder, kind: Codec, hwConfig: VideoDecoderConfig) {
+  private buildDecoderConfig(
+    codec: string,
+    width: number,
+    height: number,
+    tier: number,
+    description?: Uint8Array,
+  ): VideoDecoderConfig {
+    const { optimizeForLatency, hardwareAcceleration } = CONFIG_TIERS[tier];
+    return {
+      codec,
+      codedWidth: width,
+      codedHeight: height,
+      hardwareAcceleration,
+      ...(optimizeForLatency ? { optimizeForLatency: true } : {}),
+      ...(description ? { description } : {}),
+    };
+  }
+
+  private verifyConfigSupport(
+    decoder: VideoDecoder,
+    kind: Codec,
+    tier: number,
+    codec: string,
+    width: number,
+    height: number,
+    description?: Uint8Array,
+  ) {
     if (typeof VideoDecoder.isConfigSupported !== "function") return;
-    void VideoDecoder.isConfigSupported(hwConfig).then(
-      (res) => {
-        if (!res?.supported && this.decoder === decoder && this.decoded === 0) {
-          this.hwFallback.add(kind);
-          this.reset();
-          this.options.requestKeyframe();
+    if (tier + 1 >= CONFIG_TIERS.length) return;
+    const check = async (t: number): Promise<boolean> => {
+      try {
+        const res = await VideoDecoder.isConfigSupported(
+          this.buildDecoderConfig(codec, width, height, t, description),
+        );
+        return Boolean(res?.supported);
+      } catch {
+        return false;
+      }
+    };
+    void (async () => {
+      if (await check(tier)) return;
+      if (this.decoder !== decoder || this.decoded > 0) return;
+      let nextTier = CONFIG_TIERS.length - 1;
+      for (let t = tier + 1; t < CONFIG_TIERS.length; t++) {
+        if (await check(t)) {
+          nextTier = t;
+          break;
         }
-      },
-      () => {
-        if (this.decoder === decoder && this.decoded === 0) {
-          this.hwFallback.add(kind);
-          this.reset();
-          this.options.requestKeyframe();
-        }
-      },
-    );
+        if (this.decoder !== decoder || this.decoded > 0) return;
+      }
+      if (this.decoder !== decoder || this.decoded > 0) return;
+      this.configTier.set(kind, nextTier);
+      this.reset();
+      this.options.requestKeyframe();
+    })();
   }
 
   private configure(
@@ -266,14 +321,8 @@ export class VideoPlayer {
     this.framing = framing;
     this.chunks = this.decoded = 0;
     this.configuredAt = performance.now();
-    const baseConfig: VideoDecoderConfig = {
-      codec,
-      codedWidth: width,
-      codedHeight: height,
-      optimizeForLatency: true,
-      ...(description ? { description } : {}),
-    };
-    const tryHardware = !this.hwFallback.has(kind);
+    this.hasActiveTier = false;
+    const startTier = Math.min(this.configTier.get(kind) ?? 0, CONFIG_TIERS.length - 1);
     let decoder: VideoDecoder | null = null;
     try {
       decoder = new VideoDecoder({
@@ -290,31 +339,35 @@ export class VideoPlayer {
         },
       });
       this.decoder = decoder;
-      if (tryHardware) {
-        const hwConfig: VideoDecoderConfig = { ...baseConfig, hardwareAcceleration: "prefer-hardware" };
+      let lastErr: unknown = null;
+      for (let tier = startTier; tier < CONFIG_TIERS.length; tier++) {
+        const cfg = this.buildDecoderConfig(codec, width, height, tier, description);
         try {
-          decoder.configure(hwConfig);
-          this.usedPreferHardware = true;
-          this.verifyHardwareSupport(decoder, kind, hwConfig);
-        } catch {
-          this.hwFallback.add(kind);
-          this.usedPreferHardware = false;
+          decoder.configure(cfg);
+          this.activeTier = tier;
+          this.hasActiveTier = true;
+          this.configTier.set(kind, tier);
+          this.verifyConfigSupport(decoder, kind, tier, codec, width, height, description);
+          this.configKey = key;
+          this.waitKey = false;
+          return true;
+        } catch (err) {
+          lastErr = err;
           if (decoder.state === "closed") {
-            this.reset();
-            this.options.requestKeyframe();
-            return false;
+            if (tier + 1 < CONFIG_TIERS.length) {
+              this.configTier.set(kind, tier + 1);
+              this.reset();
+              this.options.requestKeyframe();
+              return false;
+            }
+            break;
           }
-          decoder.configure({ ...baseConfig, hardwareAcceleration: "no-preference" });
         }
-      } else {
-        this.usedPreferHardware = false;
-        decoder.configure({ ...baseConfig, hardwareAcceleration: "no-preference" });
       }
-      this.configKey = key;
-      this.waitKey = false;
-      return true;
+      throw lastErr ?? new Error("unsupported video decoder configuration");
     } catch (e) {
       console.warn("can't configure video decoder", e);
+      this.hasActiveTier = false;
       this.unsupported(kind);
       return false;
     }

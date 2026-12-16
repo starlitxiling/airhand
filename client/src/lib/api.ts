@@ -234,7 +234,7 @@ export interface ConnectOptions {
   audio: boolean;
   /** 开始时看哪几个显示器（第 i 项是第 i 路画面）；不带、空的是只看主显示器（第一次连时还不知道对方有哪些显示器） */
   view?: StreamView[];
-  /** 单窗口应用会话（仅 Windows 被控端支持） */
+  /** 单窗口应用会话（支持 Windows / macOS 被控端） */
   application?: boolean;
 }
 

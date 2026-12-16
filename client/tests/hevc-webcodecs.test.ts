@@ -6,6 +6,7 @@ import vm from "node:vm";
 import { ACK_INTERVAL_MS, AckCoalescer } from "../src/lib/ack.ts";
 import type { Codec, QualitySettings, SavedDevice } from "../src/lib/api.ts";
 import { annexBToHvcc, codecString, hvcC, parseHevcSps } from "../src/lib/codec.ts";
+import { supportsRemoteAppOs } from "../src/lib/devices.ts";
 import { ipadPresetSettings, resolveIpadQuality } from "../src/lib/presets.ts";
 import { VideoPlayer } from "../src/lib/video.ts";
 
@@ -281,14 +282,19 @@ test("HEVC delta frame conversion length-prefixes multiple slices without corrup
 
 // ───────────────────── 2. codec.ts supportedDecoders h265 probing ─────────────────────
 
-test("supportedDecoders tries prefer-hardware first for h265 and falls back to no-preference", async () => {
+test("supportedDecoders tries prefer-hardware first for h265 (with hvcC description) and falls back to no-preference", async () => {
   const previous = (globalThis as any).VideoDecoder;
   try {
-    // Case A: prefer-hardware succeeds directly on Safari/VideoToolbox
-    const callsA: Array<{ codec: string; hw: string }> = [];
+    // Case A: prefer-hardware succeeds directly on Safari/VideoToolbox with hvc1 L120 + hvcC
+    const callsA: Array<{ codec: string; hw: string; hasDesc: boolean; opt?: boolean }> = [];
     (globalThis as any).VideoDecoder = {
       isConfigSupported: async (cfg: any) => {
-        callsA.push({ codec: cfg.codec, hw: cfg.hardwareAcceleration });
+        callsA.push({
+          codec: cfg.codec,
+          hw: cfg.hardwareAcceleration,
+          hasDesc: cfg.description instanceof Uint8Array && cfg.description.length > 23,
+          opt: cfg.optimizeForLatency,
+        });
         return { supported: cfg.codec.startsWith("hvc1") || cfg.codec.startsWith("avc1") };
       },
     };
@@ -296,15 +302,20 @@ test("supportedDecoders tries prefer-hardware first for h265 and falls back to n
     const decsA: Codec[] = await modA.supportedDecoders();
     assert.deepEqual(decsA, ["h264", "h265"]);
     assert.deepEqual(
-      callsA.filter((c) => c.codec.startsWith("hvc1")),
-      [{ codec: "hvc1.1.6.L153.B0", hw: "prefer-hardware" }],
+      callsA.filter((c) => c.codec.startsWith("hvc1") || c.codec.startsWith("hev1")),
+      [{ codec: "hvc1.1.6.L120.90", hw: "prefer-hardware", hasDesc: true, opt: true }],
     );
 
     // Case B: prefer-hardware returns supported:false for h265, no-preference succeeds
-    const callsB: Array<{ codec: string; hw: string }> = [];
+    const callsB: Array<{ codec: string; hw: string; hasDesc: boolean; opt?: boolean }> = [];
     (globalThis as any).VideoDecoder = {
       isConfigSupported: async (cfg: any) => {
-        callsB.push({ codec: cfg.codec, hw: cfg.hardwareAcceleration });
+        callsB.push({
+          codec: cfg.codec,
+          hw: cfg.hardwareAcceleration,
+          hasDesc: cfg.description instanceof Uint8Array && cfg.description.length > 23,
+          opt: cfg.optimizeForLatency,
+        });
         if (cfg.hardwareAcceleration === "prefer-hardware") return { supported: false };
         return { supported: cfg.codec.startsWith("hvc1") || cfg.codec.startsWith("avc1") };
       },
@@ -312,18 +323,72 @@ test("supportedDecoders tries prefer-hardware first for h265 and falls back to n
     const modB = await import(`../src/lib/codec.ts?probe-case=b-${Date.now()}`);
     const decsB: Codec[] = await modB.supportedDecoders();
     assert.deepEqual(decsB, ["h264", "h265"]);
-    assert.deepEqual(
-      callsB.filter((c) => c.codec.startsWith("hvc1")),
-      [
-        { codec: "hvc1.1.6.L153.B0", hw: "prefer-hardware" },
-        { codec: "hvc1.1.6.L153.B0", hw: "no-preference" },
-      ],
-    );
+    const hevcB = callsB.filter((c) => c.codec.startsWith("hvc1") || c.codec.startsWith("hev1"));
+    assert.ok(hevcB.some((c) => c.hw === "prefer-hardware"));
+    assert.deepEqual(hevcB.at(-1), {
+      codec: "hvc1.1.6.L120.90",
+      hw: "no-preference",
+      hasDesc: true,
+      opt: true,
+    });
     // AV1 must NOT fall back to software no-preference
-    assert.deepEqual(
-      callsB.filter((c) => c.codec.startsWith("av01")),
-      [{ codec: "av01.0.13M.08", hw: "prefer-hardware" }],
+    const av1B = callsB.filter((c) => c.codec.startsWith("av01"));
+    assert.ok(av1B.length >= 1 && av1B.every((c) => c.hw === "prefer-hardware"));
+  } finally {
+    (globalThis as any).VideoDecoder = previous;
+  }
+});
+
+test("supportedDecoders and supportedChroma444 detect HEVC on iPadOS Safari mocks rejecting bare hvc1, L153, and optimizeForLatency", async () => {
+  const previous = (globalThis as any).VideoDecoder;
+  try {
+    // Subcase 1: iPadOS Safari rejects bare hvc1 (no hvcC description), rejects L153, and rejects/throws on optimizeForLatency:true
+    const seen1: any[] = [];
+    (globalThis as any).VideoDecoder = {
+      isConfigSupported: async (cfg: any) => {
+        seen1.push(cfg);
+        if (cfg.optimizeForLatency === true) {
+          if (cfg.codec.startsWith("hvc1")) throw new TypeError("optimizeForLatency unsupported");
+          return { supported: false };
+        }
+        if (cfg.codec.startsWith("avc1")) return { supported: true };
+        if (cfg.codec.startsWith("hvc1.")) {
+          if (cfg.codec.includes("L153")) return { supported: false };
+          const d = cfg.description;
+          const validHvcc = d instanceof Uint8Array && d.length > 23 && d[0] === 1 && d[12] === 120 && d[22] === 3;
+          return { supported: validHvcc };
+        }
+        return { supported: false };
+      },
+    };
+    const mod1 = await import(`../src/lib/codec.ts?ipad-safari-1-${Date.now()}`);
+    assert.deepEqual(await mod1.supportedDecoders(), ["h264", "h265"]);
+    assert.equal(await mod1.supportedChroma444(), true);
+    const winningMain = seen1.find(
+      (c) => c.codec === "hvc1.1.6.L120.90" && c.optimizeForLatency === undefined && c.description instanceof Uint8Array,
     );
+    assert.ok(winningMain, "expected hvc1.1.6.L120.90 with valid hvcC and without optimizeForLatency");
+    assert.equal(winningMain.hardwareAcceleration, "prefer-hardware");
+    assert.equal(winningMain.description[16] & 0x03, 1, "Main 4:2:0 hvcC chromaFormat = 1");
+
+    const winning444 = seen1.find(
+      (c) => c.codec.startsWith("hvc1.4.") && c.optimizeForLatency === undefined && c.description instanceof Uint8Array,
+    );
+    assert.ok(winning444, "expected Main 4:4:4 hvc1.4.* with valid hvcC and without optimizeForLatency");
+    assert.equal(winning444.description[16] & 0x03, 3, "Main 4:4:4 hvcC chromaFormat = 3");
+
+    // Subcase 2: Browser rejects out-of-band hvc1.* but accepts in-band hev1.1.6.L120.90
+    (globalThis as any).VideoDecoder = {
+      isConfigSupported: async (cfg: any) => {
+        if (cfg.codec.startsWith("avc1")) return { supported: true };
+        if (cfg.codec === "hev1.1.6.L120.90" && !cfg.description && cfg.hardwareAcceleration === "prefer-hardware") {
+          return { supported: true };
+        }
+        return { supported: false };
+      },
+    };
+    const mod2 = await import(`../src/lib/codec.ts?ipad-safari-2-${Date.now()}`);
+    assert.deepEqual(await mod2.supportedDecoders(), ["h264", "h265"]);
   } finally {
     (globalThis as any).VideoDecoder = previous;
   }
@@ -534,6 +599,178 @@ test("VideoPlayer gracefully falls back from prefer-hardware to no-preference on
   } finally {
     (globalThis as any).VideoDecoder = prevDecoder;
     (globalThis as any).EncodedVideoChunk = prevChunk;
+  }
+});
+
+test("VideoPlayer falls back cleanly when VideoDecoder rejects optimizeForLatency:true on hvc1 + hvcC", async () => {
+  const prevDecoder = (globalThis as any).VideoDecoder;
+  const prevChunk = (globalThis as any).EncodedVideoChunk;
+  const sps = buildHevcSpsNal({
+    profileIdc: 1,
+    compatFlags: 0x60000000,
+    constraintFlags: [0x90, 0, 0, 0, 0, 0],
+    levelIdc: 120,
+    chromaFormatIdc: 1,
+    width: 1920,
+    height: 1080,
+  });
+  const keyframe = packAnnexB([
+    { startCode: [0, 0, 0, 1], nal: SAMPLE_VPS },
+    { startCode: [0, 0, 0, 1], nal: sps },
+    { startCode: [0, 0, 0, 1], nal: SAMPLE_PPS },
+    { startCode: [0, 0, 0, 1], nal: SAMPLE_IDR },
+  ]);
+
+  try {
+    (globalThis as any).EncodedVideoChunk = class {
+      constructor(_init: any) {}
+    };
+
+    // Subcase A: synchronous configure() throws whenever optimizeForLatency:true, accepts prefer-hardware without it
+    const attemptsA: Array<{ opt?: boolean; hw: string }> = [];
+    let unsupportedA = 0;
+    (globalThis as any).VideoDecoder = class {
+      state = "unconfigured";
+      decodeQueueSize = 0;
+      constructor(_cb: any) {}
+      configure(cfg: any) {
+        attemptsA.push({ opt: cfg.optimizeForLatency, hw: cfg.hardwareAcceleration });
+        if (cfg.optimizeForLatency === true) throw new Error("optimizeForLatency rejected");
+        this.state = "configured";
+      }
+      decode() {}
+      close() {
+        this.state = "closed";
+      }
+    };
+    const pA = new VideoPlayer({
+      canvas: { width: 0, height: 0 } as any,
+      ctx: { drawImage() {} } as any,
+      sync: { onVideo: (_h: number, now: number) => now } as any,
+      requestKeyframe() {},
+      unsupported() {
+        unsupportedA++;
+      },
+      recovered() {},
+      resized() {},
+    });
+    pA.push({ seq: 1, key: true, codec: "h265", width: 1920, height: 1080, captureUs: 0 }, keyframe);
+    assert.deepEqual(attemptsA, [
+      { opt: true, hw: "prefer-hardware" },
+      { opt: true, hw: "no-preference" },
+      { opt: undefined, hw: "prefer-hardware" },
+    ]);
+    assert.equal(unsupportedA, 0);
+    pA.dispose();
+
+    // Subcase B: isConfigSupported asynchronously rejects optimizeForLatency:true and accepts prefer-hardware without it
+    const attemptsB: Array<{ opt?: boolean; hw: string; hasDesc: boolean }> = [];
+    let keyReqsB = 0;
+    (globalThis as any).VideoDecoder = class {
+      static isConfigSupported = async (cfg: any) => ({
+        supported: cfg.optimizeForLatency !== true && cfg.description instanceof Uint8Array,
+      });
+      state = "unconfigured";
+      decodeQueueSize = 0;
+      constructor(_cb: any) {}
+      configure(cfg: any) {
+        attemptsB.push({
+          opt: cfg.optimizeForLatency,
+          hw: cfg.hardwareAcceleration,
+          hasDesc: cfg.description instanceof Uint8Array,
+        });
+        this.state = "configured";
+      }
+      decode() {}
+      close() {
+        this.state = "closed";
+      }
+    };
+    const pB = new VideoPlayer({
+      canvas: { width: 0, height: 0 } as any,
+      ctx: { drawImage() {} } as any,
+      sync: { onVideo: (_h: number, now: number) => now } as any,
+      requestKeyframe() {
+        keyReqsB++;
+      },
+      unsupported() {
+        throw new Error("should fall back to non-optimizeForLatency before reporting unsupported");
+      },
+      recovered() {},
+      resized() {},
+    });
+    pB.push({ seq: 1, key: true, codec: "h265", width: 1920, height: 1080, captureUs: 0 }, keyframe);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(keyReqsB, 1);
+    pB.push({ seq: 2, key: true, codec: "h265", width: 1920, height: 1080, captureUs: 16_000 }, keyframe);
+    assert.deepEqual(attemptsB, [
+      { opt: true, hw: "prefer-hardware", hasDesc: true },
+      { opt: undefined, hw: "prefer-hardware", hasDesc: true },
+    ]);
+    pB.dispose();
+
+    // Subcase C: rejects optimizeForLatency:true and prefer-hardware, accepts no-preference without optimizeForLatency
+    const attemptsC: Array<{ opt?: boolean; hw: string }> = [];
+    let unsupportedC = 0;
+    (globalThis as any).VideoDecoder = class {
+      state = "unconfigured";
+      decodeQueueSize = 0;
+      constructor(_cb: any) {}
+      configure(cfg: any) {
+        attemptsC.push({ opt: cfg.optimizeForLatency, hw: cfg.hardwareAcceleration });
+        if (cfg.optimizeForLatency === true || cfg.hardwareAcceleration === "prefer-hardware") {
+          throw new Error("rejected");
+        }
+        this.state = "configured";
+      }
+      decode() {}
+      close() {
+        this.state = "closed";
+      }
+    };
+    const pC = new VideoPlayer({
+      canvas: { width: 0, height: 0 } as any,
+      ctx: { drawImage() {} } as any,
+      sync: { onVideo: (_h: number, now: number) => now } as any,
+      requestKeyframe() {},
+      unsupported() {
+        unsupportedC++;
+      },
+      recovered() {},
+      resized() {},
+    });
+    pC.push({ seq: 1, key: true, codec: "h265", width: 1920, height: 1080, captureUs: 0 }, keyframe);
+    assert.deepEqual(attemptsC, [
+      { opt: true, hw: "prefer-hardware" },
+      { opt: true, hw: "no-preference" },
+      { opt: undefined, hw: "prefer-hardware" },
+      { opt: undefined, hw: "no-preference" },
+    ]);
+    assert.equal(unsupportedC, 0);
+    pC.dispose();
+  } finally {
+    (globalThis as any).VideoDecoder = prevDecoder;
+    (globalThis as any).EncodedVideoChunk = prevChunk;
+  }
+});
+
+// ───────────────────── 3b. Remote Application OS gate (Windows & macOS) ─────────────────────
+
+test("supportsRemoteAppOs enables Windows and macOS devices while rejecting Android and Linux", () => {
+  for (const os of [
+    "Windows 11",
+    "Windows 10 Pro",
+    "windows",
+    "macOS 15.3",
+    "macOS",
+    "Mac OS X 10.15",
+    "OS X",
+    "Darwin 24.1.0",
+  ]) {
+    assert.equal(supportsRemoteAppOs(os), true, `expected true for ${os}`);
+  }
+  for (const os of ["Android 15", "Android", "Linux", "Ubuntu 24.04", "Debian 12", "Fedora 41", ""]) {
+    assert.equal(supportsRemoteAppOs(os), false, `expected false for ${os}`);
   }
 });
 

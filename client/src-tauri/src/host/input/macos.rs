@@ -40,9 +40,9 @@ const FLAG_CONTROL: u64 = 0x0004_0000;
 const FLAG_OPTION: u64 = 0x0008_0000;
 const FLAG_COMMAND: u64 = 0x0010_0000;
 const FLAG_FN: u64 = 0x0080_0000;
-const FLAG_CAPS: u64 = 0x0001_0000;
+pub(super) const FLAG_CAPS: u64 = 0x0001_0000;
 
-fn modifier_flags(m: Modifier, right: bool) -> u64 {
+pub(super) fn modifier_flags(m: Modifier, right: bool) -> u64 {
     match (m, right) {
         (Modifier::Shift, false) => FLAG_SHIFT | 0x02,
         (Modifier::Shift, true) => FLAG_SHIFT | 0x04,
@@ -761,7 +761,7 @@ impl MacInjector {
     }
 }
 
-fn cg_button(b: MouseButton) -> CGMouseButton {
+pub(super) fn cg_button(b: MouseButton) -> CGMouseButton {
     match b {
         MouseButton::Left => CGMouseButton::Left,
         MouseButton::Right => CGMouseButton::Right,

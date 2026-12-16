@@ -8,6 +8,11 @@ export const MAX_DEVICES = 50;
 /** 控制码显示成 "123 456" */
 export const fmtCode = (code: string) => (code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code);
 
+/** 判断已保存设备的系统是否支持远程应用单窗口采集（Windows / macOS，排除 Android / Linux） */
+export function supportsRemoteAppOs(os: string): boolean {
+  return /windows|mac|darwin|os\s*x/i.test(os);
+}
+
 /** 显示的名字：自己起的名字 > 对方的设备名 > 控制码 */
 export const deviceTitle = (d: SavedDevice) => d.alias?.trim() || d.name.trim() || fmtCode(d.code);
 

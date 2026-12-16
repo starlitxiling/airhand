@@ -269,18 +269,42 @@ pub fn input_allowed() -> bool {
 /// 锁屏期间避免触发会弹在 `loginwindow` 背后的 TCC 授权框（如 CoreAudio Process Tap），
 /// 否则系统弹窗不可见且会长时间阻塞调用线程。
 pub fn is_screen_locked() -> bool {
+    session_bool("CGSSessionScreenIsLocked", false)
+}
+
+/// 应用会话只在已解锁且位于当前控制台的图形桌面上工作；锁屏或快速切换用户离开时返回 false。
+pub fn user_desktop() -> bool {
     unsafe {
         let dict = CGSessionCopyCurrentDictionary();
         if dict.is_null() {
             return false;
         }
-        let key = CFString::from_static_str("CGSSessionScreenIsLocked");
-        let val = CFDictionaryGetValue(dict, CFRetained::as_ptr(&key).as_ptr().cast());
-        let locked = !val.is_null()
-            && CFGetTypeID(val) == CFBooleanGetTypeID()
-            && CFBooleanGetValue(val) != 0;
+        let locked = dict_bool(dict, "CGSSessionScreenIsLocked", false);
+        let on_console = dict_bool(dict, "kCGSSessionOnConsoleKey", true);
         CFRelease(dict);
-        locked
+        !locked && on_console
+    }
+}
+
+unsafe fn dict_bool(dict: *const c_void, key_name: &'static str, default: bool) -> bool {
+    let key = CFString::from_static_str(key_name);
+    let val = unsafe { CFDictionaryGetValue(dict, CFRetained::as_ptr(&key).as_ptr().cast()) };
+    if !val.is_null() && unsafe { CFGetTypeID(val) == CFBooleanGetTypeID() } {
+        unsafe { CFBooleanGetValue(val) != 0 }
+    } else {
+        default
+    }
+}
+
+fn session_bool(key_name: &'static str, default: bool) -> bool {
+    unsafe {
+        let dict = CGSessionCopyCurrentDictionary();
+        if dict.is_null() {
+            return default;
+        }
+        let val = dict_bool(dict, key_name, default);
+        CFRelease(dict);
+        val
     }
 }
 

@@ -13,6 +13,8 @@ mod mac_caps;
 mod mackeys;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_window;
 mod thread;
 #[cfg(windows)]
 mod windows;

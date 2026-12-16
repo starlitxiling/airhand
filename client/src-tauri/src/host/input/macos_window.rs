@@ -1,0 +1,663 @@
+//! macOS 单窗口会话输入注入：只向目标可见窗口注入键鼠与文本事件，拦截跨应用的桌面级逃逸快捷键。
+//!
+//! * 每次点击/滚轮/移动前实时执行 `Target::point` Z 序遮挡检查，防止点穿到上层其他程序；
+//! * 维护已按下的键鼠状态：切换为非活跃、最小化、锁屏、断线或 `Drop` 时按“普通键 → 修饰键 → 鼠标键”顺序全部释放，绝不粘键；
+//! * 所有合成 `CGEvent` 均携带 `AIRHAND_INJECTED_TAG` 并包裹 `idle::begin_synthetic()`。
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use airhand_proto::session::{ApplicationState as State, DisplayInfo, InputEvent, MouseButton};
+use objc2_core_foundation::{CFRetained, CGPoint};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGEventType, CGMouseButton, CGScrollEventUnit,
+};
+use tracing::warn;
+
+use super::mac_caps::{self, CapsTracker};
+use super::mackeys;
+use super::macos::{FLAG_CAPS, cg_button, modifier_flags};
+use super::thread::Inject;
+use crate::host::capture::window::Target;
+use crate::host::macos;
+
+const UNITS_PER_PIXEL: f64 = 1.2;
+const PIXELS_PER_LINE: f64 = 100.0 / 3.0;
+const MULTI_CLICK_TIME: Duration = Duration::from_millis(500);
+const MULTI_CLICK_DISTANCE: f64 = 4.0;
+const TEXT_CHUNK: usize = 20;
+const PERMISSION_CHECK: Duration = Duration::from_secs(10);
+const ACTIVATE_SETTLE_STEP: Duration = Duration::from_millis(10);
+const ACTIVATE_SETTLE_ATTEMPTS: usize = 4;
+
+const VK_COMMAND_LEFT: u16 = 0x37;
+const VK_COMMAND_RIGHT: u16 = 0x36;
+const VK_OPTION_LEFT: u16 = 0x3A;
+const VK_OPTION_RIGHT: u16 = 0x3D;
+const VK_CONTROL_LEFT: u16 = 0x3B;
+const VK_CONTROL_RIGHT: u16 = 0x3E;
+const VK_CAPS_LOCK: u16 = 0x39;
+
+struct Source(CFRetained<CGEventSource>);
+unsafe impl Send for Source {}
+
+struct Clicks {
+    button: MouseButton,
+    at: Instant,
+    pos: CGPoint,
+    count: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Control {
+    Key(u16),
+    Button(MouseButton),
+}
+
+/// 已按下键鼠控制项集合（与 CGEvent 解耦以便单测验证释放顺序与粘键防护）。
+#[derive(Default)]
+struct HeldControls {
+    controls: HashSet<Control>,
+}
+
+impl HeldControls {
+    fn press(&mut self, control: Control) -> bool {
+        self.controls.insert(control)
+    }
+
+    fn release(&mut self, control: Control) -> bool {
+        self.controls.remove(&control)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, kc: u16) -> bool {
+        self.controls.contains(&Control::Key(kc))
+    }
+
+    fn contains_button(&self, b: MouseButton) -> bool {
+        self.controls.contains(&Control::Button(b))
+    }
+
+    fn any_button(&self) -> Option<MouseButton> {
+        self.controls.iter().find_map(|c| match *c {
+            Control::Button(b) => Some(b),
+            Control::Key(_) => None,
+        })
+    }
+
+    fn modifier_flags(&self) -> u64 {
+        self.controls
+            .iter()
+            .filter_map(|c| match *c {
+                Control::Key(kc) => mackeys::modifier(kc),
+                Control::Button(_) => None,
+            })
+            .fold(0u64, |acc, (m, right)| acc | modifier_flags(m, right))
+    }
+
+    /// 取出全部需要释放的键鼠控制项，按“普通键 → 修饰键 → 鼠标键”顺序排列，避免释放期间触发误快捷键或粘键。
+    fn drain_release_order(&mut self) -> Vec<Control> {
+        let mut keys = Vec::new();
+        let mut buttons = Vec::new();
+        for c in self.controls.drain() {
+            match c {
+                Control::Key(VK_CAPS_LOCK) => {}
+                Control::Key(kc) => keys.push(kc),
+                Control::Button(b) => buttons.push(b),
+            }
+        }
+        keys.sort_by_key(|&k| (mackeys::modifier(k).is_some(), k));
+        let mut out = Vec::with_capacity(keys.len() + buttons.len());
+        out.extend(keys.into_iter().map(Control::Key));
+        out.extend(buttons.into_iter().map(Control::Button));
+        out
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.controls.is_empty()
+    }
+}
+
+/// 拦截会逃逸出目标单窗口的 macOS 桌面级/系统级快捷键，同时放行标准应用内快捷键
+/// （如 `Cmd+C/V/X/Z/A/S/F/T/W/N`）。
+fn is_blocked_shortcut(code: &str, held_keys: &HashSet<u16>) -> bool {
+    let cmd = held_keys.contains(&VK_COMMAND_LEFT) || held_keys.contains(&VK_COMMAND_RIGHT);
+    let opt = held_keys.contains(&VK_OPTION_LEFT) || held_keys.contains(&VK_OPTION_RIGHT);
+    let ctrl = held_keys.contains(&VK_CONTROL_LEFT) || held_keys.contains(&VK_CONTROL_RIGHT);
+
+    matches!(
+        code,
+        "Sleep" | "Power" | "Eject" | "WakeUp" | "PrintScreen"
+    ) || code.starts_with("Audio")
+        || code.starts_with("Media")
+        || code.starts_with("Launch")
+        || code.starts_with("Brightness")
+        || (cmd && matches!(code, "Tab" | "Space" | "KeyH"))
+        || (cmd && opt && code == "Escape")
+        || (cmd && ctrl && code == "KeyQ")
+        || (ctrl && matches!(code, "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight"))
+}
+
+pub(crate) struct WindowInput {
+    target: Arc<Target>,
+    source: Option<Source>,
+    held: HeldControls,
+    caps: CapsTracker,
+    position: Option<(f32, f32)>,
+    last_point: Option<CGPoint>,
+    clicks: Option<Clicks>,
+    wheel: (f64, f64),
+    permission_checked: Option<Instant>,
+    warned: bool,
+}
+
+impl WindowInput {
+    pub(crate) fn new(target: Arc<Target>) -> Self {
+        Self {
+            target,
+            source: None,
+            held: HeldControls::default(),
+            caps: CapsTracker::default(),
+            position: None,
+            last_point: None,
+            clicks: None,
+            wheel: (0.0, 0.0),
+            permission_checked: None,
+            warned: false,
+        }
+    }
+
+    fn check_permission(&mut self) {
+        if self
+            .permission_checked
+            .is_some_and(|t| t.elapsed() < PERMISSION_CHECK)
+        {
+            return;
+        }
+        self.permission_checked = Some(Instant::now());
+        let allowed = macos::input_allowed();
+        if !allowed && !self.warned {
+            warn!(
+                "the Accessibility permission isn't granted, window input is ignored (System Settings → Privacy & Security → Accessibility)"
+            );
+        }
+        self.warned = !allowed;
+    }
+
+    fn source(&mut self) -> Option<CFRetained<CGEventSource>> {
+        if self.source.is_none() {
+            let s = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)?;
+            CGEventSource::set_local_events_suppression_interval(Some(&s), 0.0);
+            CGEventSource::set_pixels_per_line(Some(&s), PIXELS_PER_LINE);
+            self.source = Some(Source(s));
+        }
+        self.source.as_ref().map(|s| s.0.clone())
+    }
+
+    fn flags(&self) -> u64 {
+        let mut f = self.held.modifier_flags();
+        if mac_caps::is_system_caps_lock_on() {
+            f |= FLAG_CAPS;
+        }
+        f
+    }
+
+    fn post(&self, ev: &CGEvent, flags: u64) {
+        let _synth = crate::host::automation::idle::begin_synthetic();
+        CGEvent::set_integer_value_field(
+            Some(ev),
+            CGEventField::EventSourceUserData,
+            crate::host::privacy::macos::AIRHAND_INJECTED_TAG,
+        );
+        CGEvent::set_flags(Some(ev), CGEventFlags(flags));
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(ev));
+    }
+
+    fn held_key_set(&self) -> HashSet<u16> {
+        self.held
+            .controls
+            .iter()
+            .filter_map(|c| match *c {
+                Control::Key(kc) => Some(kc),
+                Control::Button(_) => None,
+            })
+            .collect()
+    }
+
+    fn cursor_point(&self) -> CGPoint {
+        self.last_point.unwrap_or_else(|| {
+            CGEvent::new(None)
+                .map(|e| CGEvent::location(Some(&e)))
+                .unwrap_or(CGPoint::new(0.0, 0.0))
+        })
+    }
+
+    /// 校验当前归一化坐标是否落在未被遮挡的目标窗口内，并将光标移至该点（按住鼠标键时发送 Dragged）。
+    fn move_to_target(&mut self) -> Option<CGPoint> {
+        let (x, y) = self.position?;
+        let pt = self.target.point(x, y)?;
+        let prev = self.cursor_point();
+        self.last_point = Some(pt);
+        let (dx, dy) = (
+            (pt.x - prev.x).round() as i64,
+            (pt.y - prev.y).round() as i64,
+        );
+        self.post_move(pt, dx, dy);
+        Some(pt)
+    }
+
+    fn post_move(&mut self, p: CGPoint, dx: i64, dy: i64) {
+        let (ty, button) = if self.held.contains_button(MouseButton::Left) {
+            (CGEventType::LeftMouseDragged, CGMouseButton::Left)
+        } else if self.held.contains_button(MouseButton::Right) {
+            (CGEventType::RightMouseDragged, CGMouseButton::Right)
+        } else if let Some(b) = self.held.any_button() {
+            (CGEventType::OtherMouseDragged, cg_button(b))
+        } else {
+            (CGEventType::MouseMoved, CGMouseButton::Left)
+        };
+        let flags = self.flags();
+        let src = self.source();
+        let Some(ev) = CGEvent::new_mouse_event(src.as_deref(), ty, p, button) else {
+            return;
+        };
+        CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventDeltaX, dx);
+        CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventDeltaY, dy);
+        self.post(&ev, flags);
+    }
+
+    fn click_count(&mut self, b: MouseButton, p: CGPoint) -> i64 {
+        let now = Instant::now();
+        let count = match &self.clicks {
+            Some(c)
+                if c.button == b
+                    && now.duration_since(c.at) <= MULTI_CLICK_TIME
+                    && (c.pos.x - p.x).abs() <= MULTI_CLICK_DISTANCE
+                    && (c.pos.y - p.y).abs() <= MULTI_CLICK_DISTANCE =>
+            {
+                c.count + 1
+            }
+            _ => 1,
+        };
+        self.clicks = Some(Clicks {
+            button: b,
+            at: now,
+            pos: p,
+            count,
+        });
+        count
+    }
+
+    fn post_mouse_button(&mut self, b: MouseButton, down: bool, p: CGPoint) {
+        let count = if down {
+            self.click_count(b, p)
+        } else {
+            self.clicks
+                .as_ref()
+                .filter(|c| c.button == b)
+                .map_or(1, |c| c.count)
+        };
+        let ty = match (b, down) {
+            (MouseButton::Left, true) => CGEventType::LeftMouseDown,
+            (MouseButton::Left, false) => CGEventType::LeftMouseUp,
+            (MouseButton::Right, true) => CGEventType::RightMouseDown,
+            (MouseButton::Right, false) => CGEventType::RightMouseUp,
+            (_, true) => CGEventType::OtherMouseDown,
+            (_, false) => CGEventType::OtherMouseUp,
+        };
+        let flags = self.flags();
+        let src = self.source();
+        let button = cg_button(b);
+        let Some(ev) = CGEvent::new_mouse_event(src.as_deref(), ty, p, button) else {
+            return;
+        };
+        CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventClickState, count);
+        CGEvent::set_integer_value_field(
+            Some(&ev),
+            CGEventField::MouseEventButtonNumber,
+            button.0 as i64,
+        );
+        self.post(&ev, flags);
+    }
+
+    fn post_wheel(&mut self, dx: f64, dy: f64) {
+        let acc = |a: f64, d: f64| if a * d < 0.0 { d } else { a + d };
+        self.wheel.0 = acc(self.wheel.0, dx / UNITS_PER_PIXEL);
+        self.wheel.1 = acc(self.wheel.1, dy / UNITS_PER_PIXEL);
+        let (px, py) = (self.wheel.0.trunc(), self.wheel.1.trunc());
+        if px == 0.0 && py == 0.0 {
+            return;
+        }
+        self.wheel.0 -= px;
+        self.wheel.1 -= py;
+        let flags = self.flags();
+        let src = self.source();
+        let Some(ev) = CGEvent::new_scroll_wheel_event2(
+            src.as_deref(),
+            CGScrollEventUnit::Pixel,
+            2,
+            py as i32,
+            -px as i32,
+            0,
+        ) else {
+            return;
+        };
+        self.post(&ev, flags);
+    }
+
+    fn post_key(&mut self, kc: u16, down: bool, repeat: bool) {
+        let flags = self.flags() | mackeys::extra_flags(kc);
+        let src = self.source();
+        let Some(ev) = CGEvent::new_keyboard_event(src.as_deref(), kc, down) else {
+            return;
+        };
+        if repeat {
+            CGEvent::set_integer_value_field(Some(&ev), CGEventField::KeyboardEventAutorepeat, 1);
+        }
+        self.post(&ev, flags);
+    }
+
+    fn type_text(&mut self, text: &str) {
+        let mut chunk: Vec<u16> = Vec::with_capacity(TEXT_CHUNK + 1);
+        for ch in text.chars() {
+            let special = match ch {
+                '\r' | '\n' => Some(0x24u16), // Return
+                '\t' => Some(0x30),           // Tab
+                c if c.is_control() => continue,
+                _ => None,
+            };
+            if let Some(kc) = special {
+                self.post_unicode(&chunk);
+                chunk.clear();
+                self.tap_key(kc);
+                continue;
+            }
+            let mut buf = [0u16; 2];
+            let units = ch.encode_utf16(&mut buf);
+            if chunk.len() + units.len() > TEXT_CHUNK {
+                self.post_unicode(&chunk);
+                chunk.clear();
+            }
+            chunk.extend_from_slice(units);
+        }
+        self.post_unicode(&chunk);
+    }
+
+    fn tap_key(&mut self, kc: u16) {
+        let src = self.source();
+        for down in [true, false] {
+            if let Some(ev) = CGEvent::new_keyboard_event(src.as_deref(), kc, down) {
+                self.post(&ev, 0);
+            }
+        }
+    }
+
+    fn post_unicode(&mut self, units: &[u16]) {
+        if units.is_empty() {
+            return;
+        }
+        let src = self.source();
+        for (i, down) in [true, false].into_iter().enumerate() {
+            if i == 1 {
+                std::thread::sleep(Duration::from_millis(18));
+            }
+            if let Some(ev) = CGEvent::new_keyboard_event(src.as_deref(), 0, down) {
+                unsafe {
+                    CGEvent::keyboard_set_unicode_string(
+                        Some(&ev),
+                        units.len() as _,
+                        units.as_ptr(),
+                    )
+                };
+                self.post(&ev, 0);
+            }
+        }
+    }
+
+    fn release_controls(&mut self) {
+        self.caps.reset();
+        let to_release = self.held.drain_release_order();
+        let p = self.cursor_point();
+        for control in to_release {
+            match control {
+                Control::Key(kc) => self.post_key(kc, false, false),
+                Control::Button(b) => self.post_mouse_button(b, false, p),
+            }
+        }
+    }
+
+    fn activate_and_settle(&self) {
+        self.target.activate();
+        let Some((x, y)) = self.position else {
+            return;
+        };
+        // macOS 的 AXRaise + activateWithOptions 经 WindowServer 异步生效，短暂等待目标浮出到顶层。
+        for _ in 0..ACTIVATE_SETTLE_ATTEMPTS {
+            if self.target.state() == State::Active && self.target.point(x, y).is_some() {
+                break;
+            }
+            std::thread::sleep(ACTIVATE_SETTLE_STEP);
+        }
+    }
+
+    fn event(&mut self, event: &InputEvent) {
+        if matches!(event, InputEvent::ReleaseAll) || !self.target.ready() {
+            self.release_all();
+            return;
+        }
+        let state = self.target.state();
+        if !matches!(state, State::Active | State::Inactive) {
+            self.release_all();
+            return;
+        }
+        if state != State::Active {
+            // 焦点离开目标窗口时先释放全部按住的键鼠，防止 Command/Shift 粘键。
+            self.release_controls();
+        }
+        match event {
+            InputEvent::MouseMove { stream: 0, x, y } => {
+                self.position = Some((*x, *y));
+                if state == State::Active {
+                    let _ = self.move_to_target();
+                }
+            }
+            InputEvent::MouseButton { button, down } if button.is_known() => {
+                if *down {
+                    if state == State::Inactive {
+                        self.activate_and_settle();
+                    }
+                    let Some(pt) = self.move_to_target() else {
+                        return;
+                    };
+                    self.held.press(Control::Button(*button));
+                    self.post_mouse_button(*button, true, pt);
+                } else if self.held.release(Control::Button(*button)) {
+                    let pt = self
+                        .position
+                        .and_then(|(x, y)| self.target.point(x, y))
+                        .unwrap_or_else(|| self.cursor_point());
+                    self.last_point = Some(pt);
+                    self.post_mouse_button(*button, false, pt);
+                }
+            }
+            InputEvent::Wheel { dx, dy } if state == State::Active => {
+                if self.move_to_target().is_some() {
+                    self.post_wheel(*dx as f64, *dy as f64);
+                }
+            }
+            InputEvent::Key { code, down } if state == State::Active => {
+                let Some(kc) = mackeys::lookup(code) else {
+                    return;
+                };
+                if *down && is_blocked_shortcut(code, &self.held_key_set()) {
+                    return;
+                }
+                if kc == VK_CAPS_LOCK {
+                    let now = Instant::now();
+                    let action = if *down {
+                        let repeat = !self.held.press(Control::Key(kc));
+                        self.caps.on_down(now, repeat)
+                    } else {
+                        self.held.release(Control::Key(kc));
+                        self.caps.on_up(now)
+                    };
+                    mac_caps::execute(action);
+                    return;
+                }
+                let repeat = if *down {
+                    !self.held.press(Control::Key(kc))
+                } else if self.held.release(Control::Key(kc)) {
+                    false
+                } else {
+                    return;
+                };
+                self.post_key(kc, *down, repeat);
+            }
+            InputEvent::Text { text } if state == State::Active => {
+                self.type_text(text);
+            }
+            // 不转发相对鼠标、压感笔、手柄、系统操作等桌面级输入。
+            _ => {}
+        }
+    }
+}
+
+impl Inject for WindowInput {
+    fn handle(&mut self, events: &[InputEvent], _: &DisplayInfo) {
+        self.check_permission();
+        for event in events {
+            self.event(event);
+        }
+    }
+
+    fn release_all(&mut self) {
+        self.release_controls();
+        self.position = None;
+        self.last_point = None;
+        self.wheel = (0.0, 0.0);
+    }
+}
+
+impl Drop for WindowInput {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_filter_blocks_global_escapes_and_allows_in_app_shortcuts() {
+        let cmd_only = HashSet::from([VK_COMMAND_LEFT]);
+        let cmd_right = HashSet::from([VK_COMMAND_RIGHT]);
+        let cmd_opt = HashSet::from([VK_COMMAND_LEFT, VK_OPTION_LEFT]);
+        let cmd_ctrl = HashSet::from([VK_COMMAND_LEFT, VK_CONTROL_LEFT]);
+        let ctrl_only = HashSet::from([VK_CONTROL_LEFT]);
+        let empty = HashSet::new();
+
+        // Standard in-app Cmd shortcuts MUST be allowed
+        for code in [
+            "KeyC", "KeyV", "KeyX", "KeyZ", "KeyA", "KeyS", "KeyF", "KeyT", "KeyW", "KeyN",
+        ] {
+            assert!(
+                !is_blocked_shortcut(code, &cmd_only),
+                "Cmd+{code} should be allowed"
+            );
+            assert!(
+                !is_blocked_shortcut(code, &cmd_right),
+                "RightCmd+{code} should be allowed"
+            );
+        }
+
+        // Plain keys without Cmd/Ctrl modifiers must be allowed
+        for code in ["Tab", "Space", "KeyH", "Escape", "KeyQ"] {
+            assert!(
+                !is_blocked_shortcut(code, &empty),
+                "plain {code} should be allowed"
+            );
+        }
+
+        // Desktop / system escape shortcuts MUST be blocked
+        assert!(is_blocked_shortcut("Tab", &cmd_only));
+        assert!(is_blocked_shortcut("Tab", &HashSet::from([VK_COMMAND_LEFT, 0x38]))); // Cmd+Shift+Tab
+        assert!(is_blocked_shortcut("Space", &cmd_only));
+        assert!(is_blocked_shortcut("KeyH", &cmd_only));
+        assert!(is_blocked_shortcut("KeyH", &cmd_opt)); // Cmd+Opt+H Hide Others
+        assert!(is_blocked_shortcut("Escape", &cmd_opt));
+        assert!(is_blocked_shortcut("KeyQ", &cmd_ctrl));
+        for arrow in ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"] {
+            assert!(
+                is_blocked_shortcut(arrow, &ctrl_only),
+                "Ctrl+{arrow} Mission Control/Spaces should be blocked"
+            );
+            // Plain arrows without Ctrl are allowed
+            assert!(!is_blocked_shortcut(arrow, &empty));
+        }
+
+        // Media / power / sleep keys blocked regardless of modifiers
+        for code in [
+            "Sleep",
+            "Power",
+            "AudioVolumeUp",
+            "AudioVolumeMute",
+            "MediaPlayPause",
+            "LaunchApp1",
+            "BrightnessUp",
+            "PrintScreen",
+        ] {
+            assert!(
+                is_blocked_shortcut(code, &empty),
+                "{code} should be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn held_controls_release_regular_keys_before_modifiers_and_buttons() {
+        let mut held = HeldControls::default();
+        assert!(held.press(Control::Key(VK_COMMAND_LEFT)));
+        assert!(held.press(Control::Key(0x38))); // ShiftLeft
+        assert!(held.press(Control::Key(0x08))); // KeyC
+        assert!(held.press(Control::Key(VK_CAPS_LOCK)));
+        assert!(held.press(Control::Button(MouseButton::Left)));
+        assert!(held.contains_key(VK_COMMAND_LEFT));
+        assert!(held.contains_button(MouseButton::Left));
+        assert_ne!(held.modifier_flags(), 0);
+
+        let order = held.drain_release_order();
+        assert!(held.is_empty());
+        assert_eq!(held.modifier_flags(), 0);
+        // CapsLock is never synthesized as a key-up; regular KeyC must precede modifiers; mouse button last.
+        assert_eq!(
+            order,
+            vec![
+                Control::Key(0x08),
+                Control::Key(VK_COMMAND_LEFT),
+                Control::Key(0x38),
+                Control::Button(MouseButton::Left),
+            ]
+        );
+    }
+
+    #[test]
+    fn unready_target_releases_all_without_injecting() {
+        let target = Target::new(crate::host::capture::window::Window::from_parts(999_999, 999_999), 1);
+        assert!(!target.ready());
+        let mut input = WindowInput::new(target);
+        input.position = Some((0.5, 0.5));
+        input.wheel = (1.5, 2.5);
+        input.event(&InputEvent::MouseMove {
+            stream: 0,
+            x: 0.25,
+            y: 0.25,
+        });
+        assert!(input.position.is_none());
+        assert_eq!(input.wheel, (0.0, 0.0));
+        assert!(input.held.is_empty());
+    }
+}

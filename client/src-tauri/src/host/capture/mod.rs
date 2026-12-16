@@ -23,6 +23,9 @@
 mod dxgi;
 #[cfg(windows)]
 pub(crate) mod window;
+#[cfg(target_os = "macos")]
+#[path = "window_macos.rs"]
+pub(crate) mod window;
 // macOS 由系统画光标，用不到；Linux 只用彩色的（黑白、带掩码的是 Windows 的格式）
 #[cfg_attr(not(windows), allow(dead_code))]
 mod overlay;
@@ -456,11 +459,11 @@ pub(crate) trait Capturer {
     fn set_fps(&mut self, _fps: u8) {}
 }
 
-/// 采集源：物理/虚拟显示器，或 Windows 单窗口（WGC）
+/// 采集源：物理/虚拟显示器，或单窗口（Windows WGC / macOS ScreenCaptureKit）
 #[derive(Clone)]
 pub(crate) enum Source {
     Display(u8),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Window(Arc<window::Target>),
 }
 
@@ -471,6 +474,8 @@ impl Source {
             Self::Display(i) => (*i, 0, false, false, 0),
             #[cfg(windows)]
             Self::Window(target) => (0, 0, false, false, target.source),
+            #[cfg(target_os = "macos")]
+            Self::Window(target) => (0, max_short, false, chroma_444, target.source),
         }
     }
 
@@ -485,13 +490,17 @@ impl Source {
             Self::Display(i) => open(*i, fps, max_short, draw, chroma_444),
             #[cfg(windows)]
             Self::Window(target) => window::open_capturer(target.clone()),
+            #[cfg(target_os = "macos")]
+            Self::Window(target) => {
+                window::open_capturer(target.clone(), fps, max_short, chroma_444)
+            }
         }
     }
 
     fn thread_name(&self) -> String {
         match self {
             Self::Display(i) => format!("airhand-capture-{i}"),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Self::Window(target) => format!("airhand-capture-win-{}", target.id),
         }
     }
@@ -649,7 +658,7 @@ fn capture_loop(shared: Arc<CaptureShared>, source: Source) {
                     cap.insert(c)
                 }
                 Err(e) => {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     if let Source::Window(target) = &source {
                         warn!("can't capture the selected window: {e:#}");
                         target.fail();
@@ -703,7 +712,7 @@ fn capture_loop(shared: Arc<CaptureShared>, source: Source) {
                 }
             }
             Err(e) => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if let Source::Window(target) = &source {
                     // 不按句柄重新打开：这个窗口可能已经销毁、句柄被另一个窗口复用了。
                     warn!("window capture interrupted: {e:#}");

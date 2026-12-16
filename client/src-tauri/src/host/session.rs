@@ -143,7 +143,7 @@ pub async fn run(inc: Incoming, gate: Arc<DesktopGate>) -> Result<()> {
     let ip = inc.peer.ip;
     // 端到端握手：没配对过、又没有配对码的控制端，在这里就被拒绝了（见 gate）。
     // 握手通过就开始采集（不等控制端的确认，省一个往返），确认了才在托盘里显示它（见 Platform::confirmed）
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let result = {
         use airhand_link::host::Either;
         use airhand_proto::handshake::SessionMode;
@@ -166,7 +166,7 @@ pub async fn run(inc: Incoming, gate: Arc<DesktopGate>) -> Result<()> {
         })
         .await
     };
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let result = serve(
         inc,
         &*gate,

@@ -14,7 +14,7 @@ import {
   setDeviceMac,
   wakeDeviceWithRelay,
 } from "../lib/actions";
-import { deviceTitle, matchDevice, relativeTime } from "../lib/devices";
+import { deviceTitle, matchDevice, relativeTime, supportsRemoteAppOs } from "../lib/devices";
 import { getLang, useT } from "../lib/i18n";
 import { errorText, problemText, sessionStateText } from "../lib/messages";
 import { bestCodec } from "../lib/codec";
@@ -622,7 +622,7 @@ function DeviceItem({
       </span>
       {!editing && (
         <span className="device-actions">
-          {!application && /windows/i.test(d.os) && (
+          {!application && supportsRemoteAppOs(d.os) && (
             <button
               className="icon-btn subtle"
               title={t("apps.choose")}

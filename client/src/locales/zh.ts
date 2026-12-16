@@ -88,7 +88,7 @@ export default {
   "connect.mode": "连接方式",
   "connect.desktop": "远程桌面",
   "connect.application": "远程应用",
-  "connect.applicationTip": "连接 Windows 电脑后选择一个已打开的窗口，无需先打开远程桌面。",
+  "connect.applicationTip": "连接 Windows 或 macOS 电脑后选择一个已打开的窗口，无需先打开远程桌面。",
   "apps.choose": "选择远程应用",
   "apps.alongside": "另开一个远程应用（保留当前桌面连接）",
   "apps.switch": "切换应用",
@@ -463,7 +463,7 @@ export default {
 
   // 问题（类型，见 Rust 的 problem.rs）：与中转服务器的连接
   "problem.serverUnreachable": "无法连接服务器：{detail}",
-  "problem.applicationUnavailable": "对方不支持远程应用。请使用支持窗口采集的 Windows 10 或 11，并更新两端的 Airhand。",
+  "problem.applicationUnavailable": "对方不支持远程应用。请使用支持窗口采集的 Windows 10/11 或 macOS 12.3+，并更新两端的 Airhand。",
   "problem.certMismatch": "服务器证书与固定的指纹（或第一次连接时记住的证书）不一致，连接可能被人拦截。服务器确实换了证书的话，更新指纹或删掉记住的证书（config.toml 里的 server_fp / [server_trust]；网页控制台是 AIRHAND_SERVER_FP / server-trust.txt）",
   "problem.incompatible": (p) =>
     Number(p.server) > Number(p.client) ? "与服务器版本不兼容：服务器较新，请更新 Airhand" : "与服务器版本不兼容：服务器较旧，请更新服务器",

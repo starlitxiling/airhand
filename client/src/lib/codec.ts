@@ -484,25 +484,91 @@ export function bestCodec(decoders: Codec[], hostCodecs?: Codec[]): Codec {
   return CODEC_PRIORITY.find((c) => codecUsable(c, decoders, hostCodecs)) ?? "h264";
 }
 
+/**
+ * 1920x1080 HEVC Main Profile Level 4.0（L120）最小合法 Annex-B 参数集（VPS/SPS/PPS），
+ * 经由 `annexBToHvcc` 自洽生成 `hvc1.1.6.L120.90` 与 ISO/IEC 14496-15 `hvcC` `description`，
+ * 供 iPadOS/iOS Safari WebKit `VideoDecoder.isConfigSupported` 探测硬件 HEVC 解码能力。
+ */
+const HEVC_MAIN_L120_PROBE_ANNEXB = new Uint8Array([
+  // VPS (NAL type 32)
+  0x00, 0x00, 0x00, 0x01,
+  0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x95, 0x98, 0x09,
+  // SPS (NAL type 33, Main Profile L4.0 1920x1080 4:2:0 8-bit)
+  0x00, 0x00, 0x00, 0x01,
+  0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0xa0, 0x03, 0xc0, 0x80, 0x10, 0xe5, 0x96, 0x56, 0x69, 0x24, 0xca, 0xf0, 0x16, 0x80, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x0f, 0x04,
+  // PPS (NAL type 34)
+  0x00, 0x00, 0x00, 0x01,
+  0x44, 0x01, 0xc1, 0x72, 0xb4, 0x62, 0x40,
+]);
+
+/** 1920x1080 HEVC Main 4:4:4 Level 4.0（Range Extensions, profile_idc=4）最小合法 Annex-B 参数集 */
+const HEVC_444_L120_PROBE_ANNEXB = new Uint8Array([
+  // VPS (NAL type 32)
+  0x00, 0x00, 0x00, 0x01,
+  0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9e, 0x08, 0x00, 0x00, 0x03, 0x00, 0x00, 0x78, 0x95, 0x98, 0x09,
+  // SPS (NAL type 33, Main 4:4:4 8-bit L4.0 1920x1080)
+  0x00, 0x00, 0x00, 0x01,
+  0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9e, 0x08, 0x00, 0x00, 0x03, 0x00, 0x00, 0x78, 0x90, 0x00, 0x78, 0x10, 0x02, 0x1c, 0xb2, 0xca, 0xcd, 0x24, 0x99, 0x5e, 0x02, 0xd0, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x01, 0xe0, 0x80,
+  // PPS (NAL type 34)
+  0x00, 0x00, 0x00, 0x01,
+  0x44, 0x01, 0xc1, 0x72, 0x86, 0x0c, 0x46, 0x24,
+]);
+
+interface ProbeCandidate {
+  codec: string;
+  description?: Uint8Array;
+}
+
+function hevcProbeCandidates(): ProbeCandidate[] {
+  const parsed = annexBToHvcc(HEVC_MAIN_L120_PROBE_ANNEXB);
+  const mainCodec = parsed.codec ?? "hvc1.1.6.L120.90";
+  const inBandCodec = mainCodec.startsWith("hvc1.") ? `hev1.${mainCodec.slice(5)}` : "hev1.1.6.L120.90";
+  const candidates: ProbeCandidate[] = [];
+  if (parsed.description) candidates.push({ codec: mainCodec, description: parsed.description });
+  candidates.push({ codec: inBandCodec });
+  candidates.push({ codec: mainCodec });
+  if (PROBE.h265 !== mainCodec) candidates.push({ codec: PROBE.h265 });
+  return candidates;
+}
+
+function hevc444ProbeCandidates(): ProbeCandidate[] {
+  const parsed = annexBToHvcc(HEVC_444_L120_PROBE_ANNEXB);
+  const c444 = parsed.codec ?? "hvc1.4.10.L120.9E.08";
+  const candidates: ProbeCandidate[] = [];
+  if (parsed.description) candidates.push({ codec: c444, description: parsed.description });
+  candidates.push({ codec: c444 });
+  if (HEVC_444_CODEC !== c444) candidates.push({ codec: HEVC_444_CODEC });
+  return candidates;
+}
+
 let probeCache: Promise<Codec[]> | null = null;
 let probe444Cache: Promise<boolean> | null = null;
 
 async function isCodecSupported(
-  codecStr: string,
+  candidates: readonly ProbeCandidate[],
   modes: readonly HardwareAcceleration[],
 ): Promise<boolean> {
+  if (typeof VideoDecoder === "undefined" || typeof VideoDecoder.isConfigSupported !== "function") {
+    return false;
+  }
   for (const hardwareAcceleration of modes) {
-    try {
-      const r = await VideoDecoder.isConfigSupported({
-        codec: codecStr,
-        codedWidth: 1920,
-        codedHeight: 1080,
-        hardwareAcceleration,
-        optimizeForLatency: true,
-      });
-      if (r.supported) return true;
-    } catch {
-      /* 尝试下一种硬件加速偏好 */
+    for (const candidate of candidates) {
+      for (const optimizeForLatency of [true, false] as const) {
+        const cfg: VideoDecoderConfig = {
+          codec: candidate.codec,
+          codedWidth: 1920,
+          codedHeight: 1080,
+          hardwareAcceleration,
+          ...(optimizeForLatency ? { optimizeForLatency: true } : {}),
+          ...(candidate.description ? { description: candidate.description } : {}),
+        };
+        try {
+          const r = await VideoDecoder.isConfigSupported(cfg);
+          if (r?.supported) return true;
+        } catch {
+          /* 尝试下一个探测配置 */
+        }
+      }
     }
   }
   return false;
@@ -517,8 +583,13 @@ export function supportedDecoders(): Promise<Codec[]> {
       h265: ["prefer-hardware", "no-preference"],
       av1: ["prefer-hardware"],
     };
+    const probeCandidates: Record<Codec, ProbeCandidate[]> = {
+      h264: [{ codec: PROBE.h264 }],
+      h265: hevcProbeCandidates(),
+      av1: [{ codec: PROBE.av1 }],
+    };
     for (const c of ["h264", "h265", "av1"] as Codec[]) {
-      if (await isCodecSupported(PROBE[c], probeModes[c])) out.push(c);
+      if (await isCodecSupported(probeCandidates[c], probeModes[c])) out.push(c);
     }
     if (!out.includes("h264")) out.unshift("h264");
     return out;
@@ -528,6 +599,6 @@ export function supportedDecoders(): Promise<Codec[]> {
 
 /** 探测本机 WebCodecs 解码器是否支持 HEVC Main 4:4:4（Range Extensions） */
 export function supportedChroma444(): Promise<boolean> {
-  probe444Cache ??= isCodecSupported(HEVC_444_CODEC, ["prefer-hardware", "no-preference"]);
+  probe444Cache ??= isCodecSupported(hevc444ProbeCandidates(), ["prefer-hardware", "no-preference"]);
   return probe444Cache;
 }

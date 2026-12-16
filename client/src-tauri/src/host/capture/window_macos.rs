@@ -1,0 +1,1542 @@
+//! macOS 单窗口采集（ScreenCaptureKit `SCContentFilter::initWithDesktopIndependentWindow`，macOS 12.3+）。
+//!
+//! * 窗口 ID 与 PID 只留在本机；每次选择都有独立的采集源、关闭/失败标记与首帧就绪状态；
+//! * 使用 `initWithDesktopIndependentWindow` 遮挡安全地采集单窗口，输出 GPU 零拷贝 `CVPixelBuffer`（`420f` 或 `32BGRA`）；
+//! * 坐标命中测试按 `CGWindowListCopyWindowInfo` 前到后 Z 序实时判断遮挡，防止点穿到上层其他程序。
+
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use airhand_proto::session::{AppWindow, ApplicationState};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CGPoint, CGSize,
+};
+use objc2_core_graphics::{kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2};
+use objc2_core_media::{CMSampleBuffer, CMTime};
+use objc2_core_video::{
+    CVPixelBufferGetPixelFormatType, kCVPixelFormatType_32BGRA,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+};
+use objc2_screen_capture_kit::{
+    SCCaptureResolutionType, SCFrameStatus, SCStreamConfiguration, SCStreamOutputType,
+};
+
+use super::sck::GpuFrame;
+use super::{CaptureUpdate, Capturer, Frame, FramePool};
+use crate::host::desktop;
+use crate::host::macos::{self, Display};
+use crate::host::sck::{self, Sample};
+
+/// 最多返回 96 个窗口（与 Windows 保持一致，控制帧大小可控）
+const MAX_WINDOWS: usize = 96;
+/// 标题最长字符数（与 Windows 160 UTF-16 码元上限对齐）
+const MAX_TITLE_CHARS: usize = 160;
+/// 过滤掉过小的辅助/工具窗口（逻辑点）
+const MIN_WINDOW_WIDTH: f64 = 64.0;
+const MIN_WINDOW_HEIGHT: f64 = 48.0;
+/// 采集缓冲队列深度（与全屏 SCK 一致）
+const QUEUE_DEPTH: isize = 7;
+/// 检查窗口尺寸变化与屏幕缩放变化的间隔
+const RESIZE_CHECK: Duration = Duration::from_millis(150);
+
+const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+const K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW: u32 = 1 << 3;
+const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+
+const K_AX_ERROR_SUCCESS: i32 = 0;
+const K_AX_VALUE_CGPOINT: u32 = 1;
+const K_AX_VALUE_CGSIZE: u32 = 2;
+
+const EXCLUDED_OWNERS: &[&str] = &[
+    "Dock",
+    "WindowServer",
+    "SystemUIServer",
+    "ControlCenter",
+    "Control Center",
+    "NotificationCenter",
+    "Notification Center",
+    "Spotlight",
+    "loginwindow",
+];
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const CFArray;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const c_void);
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(boolean: *const c_void) -> u8;
+    fn CFStringGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFDictionaryGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFArrayGetCount(arr: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(arr: *const c_void, idx: isize) -> *const c_void;
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+    fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
+    fn AXUIElementSetMessagingTimeout(element: *const c_void, timeout_in_seconds: f32) -> i32;
+    fn AXUIElementCopyAttributeValue(
+        element: *const c_void,
+        attribute: *const c_void,
+        value: *mut *const c_void,
+    ) -> i32;
+    fn AXUIElementSetAttributeValue(
+        element: *const c_void,
+        attribute: *const c_void,
+        value: *const c_void,
+    ) -> i32;
+    fn AXUIElementPerformAction(element: *const c_void, action: *const c_void) -> i32;
+    fn AXValueGetValue(value: *const c_void, value_type: u32, value_ptr: *mut c_void) -> bool;
+    fn _AXUIElementGetWindow(element: *const c_void, wid: *mut u32) -> i32;
+}
+
+/// macOS 12.3+ 才具备 ScreenCaptureKit 单窗口采集能力。
+/// 不在此检查屏幕录制权限，确保锁屏态可正常进入 `ApplicationState::Locked`；
+/// 真正启动采集时在 [`open_capturer`] 里校验 `macos::check_screen_permission()`。
+pub(crate) fn supported() -> bool {
+    objc2::available!(macos = 12.3)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Window {
+    window_id: u32,
+    pid: u32,
+}
+
+impl Window {
+    #[cfg(test)]
+    pub(crate) fn from_parts(window_id: u32, pid: u32) -> Self {
+        Self { window_id, pid }
+    }
+
+    pub(crate) fn describe(self, id: u32) -> Option<AppWindow> {
+        let info = cg_window_info(self.window_id)?;
+        if info.pid != self.pid || info.layer != 0 {
+            return None;
+        }
+        let title = format_window_title(&info.owner, &info.name)?;
+        let displays = display_rects();
+        let (width, height) = if info.bounds.w > 0.0 && info.bounds.h > 0.0 {
+            let scale = scale_for_rect(info.bounds, &displays);
+            even_physical_size(info.bounds.w, info.bounds.h, scale)?
+        } else if !info.on_screen {
+            // 最小化期间若系统暂报空矩形，返回占位尺寸，application.rs 会保留上次正常宽高。
+            (2, 2)
+        } else {
+            return None;
+        };
+        Some(AppWindow {
+            id,
+            title,
+            width,
+            height,
+        })
+    }
+
+    fn physical_size(self) -> Option<(u32, u32)> {
+        let info = cg_window_info(self.window_id)?;
+        if info.pid != self.pid || info.layer != 0 || info.bounds.w <= 0.0 || info.bounds.h <= 0.0 {
+            return None;
+        }
+        let displays = display_rects();
+        let scale = scale_for_rect(info.bounds, &displays);
+        even_physical_size(info.bounds.w, info.bounds.h, scale)
+    }
+}
+
+/// 逻辑坐标系矩形（点，主显示器左上角为原点，副屏坐标可为负值）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LogicalRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl LogicalRect {
+    fn contains(self, pt: CGPoint) -> bool {
+        self.w > 0.0
+            && self.h > 0.0
+            && pt.x >= self.x
+            && pt.x < self.x + self.w
+            && pt.y >= self.y
+            && pt.y < self.y + self.h
+    }
+
+    fn intersection_area(self, other: Self) -> f64 {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.w).min(other.x + other.w);
+        let y1 = (self.y + self.h).min(other.y + other.h);
+        if x1 > x0 && y1 > y0 {
+            (x1 - x0) * (y1 - y0)
+        } else {
+            0.0
+        }
+    }
+
+    fn center(self) -> CGPoint {
+        CGPoint::new(self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DisplayRect {
+    bounds: LogicalRect,
+    scale: f64,
+    primary: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CgWindowInfo {
+    window_id: u32,
+    pid: u32,
+    layer: i64,
+    owner: String,
+    name: String,
+    bounds: LogicalRect,
+    alpha: f64,
+    on_screen: bool,
+}
+
+fn display_rects() -> Vec<DisplayRect> {
+    display_rects_from(&macos::displays())
+}
+
+fn display_rects_from(displays: &[Display]) -> Vec<DisplayRect> {
+    displays
+        .iter()
+        .map(|d| DisplayRect {
+            bounds: LogicalRect {
+                x: d.x,
+                y: d.y,
+                w: d.points_w,
+                h: d.points_h,
+            },
+            scale: d.scale().clamp(1.0, 4.0),
+            primary: d.primary,
+        })
+        .collect()
+}
+
+/// 按与窗口相交面积最大的显示器取 Retina 像素缩放系数（兼容跨屏与负坐标副屏）。
+fn scale_for_rect(rect: LogicalRect, displays: &[DisplayRect]) -> f64 {
+    if displays.is_empty() {
+        return 1.0;
+    }
+    let mut best: Option<(f64, f64)> = None;
+    for d in displays {
+        let area = rect.intersection_area(d.bounds);
+        if area > 0.0 && best.is_none_or(|(best_area, _)| area > best_area) {
+            best = Some((area, d.scale));
+        }
+    }
+    if let Some((_, scale)) = best {
+        return scale;
+    }
+    let center = rect.center();
+    if let Some(d) = displays.iter().find(|d| d.bounds.contains(center)) {
+        return d.scale;
+    }
+    displays
+        .iter()
+        .find(|d| d.primary)
+        .or_else(|| displays.first())
+        .map_or(1.0, |d| d.scale)
+}
+
+/// 逻辑点尺寸乘以 Retina 缩放系数，并取偶数物理像素（`>= 2` 且不超过 8K 像素预算）。
+fn even_physical_size(logical_w: f64, logical_h: f64, scale: f64) -> Option<(u32, u32)> {
+    if !logical_w.is_finite()
+        || !logical_h.is_finite()
+        || !scale.is_finite()
+        || logical_w <= 0.0
+        || logical_h <= 0.0
+    {
+        return None;
+    }
+    let s = scale.clamp(1.0, 4.0);
+    let round_even = |v: f64| -> u32 {
+        let px = (v * s).round().clamp(2.0, 16384.0) as u32;
+        (px & !1).max(2)
+    };
+    let (w, h) = (round_even(logical_w), round_even(logical_h));
+    if u64::from(w) * u64::from(h) > 8192 * 4320 {
+        return None;
+    }
+    Some((w, h))
+}
+
+fn is_excluded_owner(owner: &str) -> bool {
+    let trimmed = owner.trim();
+    EXCLUDED_OWNERS
+        .iter()
+        .any(|&ex| trimmed.eq_ignore_ascii_case(ex))
+}
+
+fn title_starts_with_owner(title: &str, owner: &str) -> bool {
+    if title == owner {
+        return true;
+    }
+    title
+        .strip_prefix(owner)
+        .is_some_and(|rest| rest.starts_with(|c: char| !c.is_alphanumeric()))
+}
+
+/// 智能标题格式化：
+/// * 有非空窗口标题且不以应用名开头时格式化为 `"{owner} — {title}"`；
+/// * 已以应用名开头或相同则直接保留 `title`；
+/// * 标题为空（未授权屏幕录制或无标题窗口）时回退为 `owner`。
+fn format_window_title(owner: &str, raw_title: &str) -> Option<String> {
+    let owner = owner.trim();
+    let title = raw_title.trim();
+    let combined = match (owner.is_empty(), title.is_empty()) {
+        (true, true) => return None,
+        (false, true) => owner.to_owned(),
+        (true, false) => title.to_owned(),
+        (false, false) => {
+            if title_starts_with_owner(title, owner) {
+                title.to_owned()
+            } else {
+                format!("{owner} — {title}")
+            }
+        }
+    };
+    let truncated: String = combined.chars().take(MAX_TITLE_CHARS).collect();
+    let trimmed = truncated.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn is_listable_window(w: &CgWindowInfo, self_pid: u32) -> bool {
+    w.window_id != 0
+        && w.pid != 0
+        && w.pid != self_pid
+        && w.layer == 0
+        && w.alpha > 0.0
+        && w.bounds.w >= MIN_WINDOW_WIDTH
+        && w.bounds.h >= MIN_WINDOW_HEIGHT
+        && !is_excluded_owner(&w.owner)
+}
+
+fn is_non_interactive_system_overlay(w: &CgWindowInfo) -> bool {
+    // 仅跳过 WindowServer 极高层（如光标、系统录屏指示条等非交互图层）；
+    // 常规浮动面板（layer=3）、菜单/弹窗（layer=101）、Spotlight/通知中心仍视为可拦截点击的遮挡层。
+    w.layer > 0 && w.owner.eq_ignore_ascii_case("WindowServer") && w.layer >= 1000
+}
+
+/// 将目标窗口内归一化坐标 `[0.0, 1.0]` 映射为全局逻辑点坐标（兼容负坐标副屏）。
+fn map_normalized_point(bounds: LogicalRect, norm_x: f32, norm_y: f32) -> Option<CGPoint> {
+    if !norm_x.is_finite()
+        || !norm_y.is_finite()
+        || !bounds.x.is_finite()
+        || !bounds.y.is_finite()
+        || !bounds.w.is_finite()
+        || !bounds.h.is_finite()
+        || bounds.w <= 0.0
+        || bounds.h <= 0.0
+    {
+        return None;
+    }
+    let eps = 0.5_f64.min(bounds.w * 0.5).min(bounds.h * 0.5);
+    let x = bounds.x + f64::from(norm_x.clamp(0.0, 1.0)) * (bounds.w - eps).max(0.0);
+    let y = bounds.y + f64::from(norm_y.clamp(0.0, 1.0)) * (bounds.h - eps).max(0.0);
+    Some(CGPoint::new(x, y))
+}
+
+/// 前到后 Z 序遮挡命中测试：
+/// * 忽略本进程（Airhand 标注/隐私遮罩）窗口、`layer < 0` 桌面底层、`alpha <= 0` 透明占位及非交互高层系统覆盖；
+/// * 若覆盖 `pt` 的最顶层交互窗口是 `target_wid`，返回 `true`；
+/// * 若最顶层覆盖 `pt` 的是紧邻 `target_wid` 上方的同进程子面板/Sheet/Popover（`layer > 0`，或紧挨着目标且无独立标题的附属层）
+///   且 `target_wid` 位于其下方并覆盖 `pt`，同样允许点击；
+/// * 若被其他进程窗口或同进程的独立命名兄弟窗口遮挡，返回 `false` 防止点穿。
+fn z_order_hit_test(
+    windows_front_to_back: &[CgWindowInfo],
+    target_wid: u32,
+    target_pid: u32,
+    self_pid: u32,
+    pt: CGPoint,
+) -> bool {
+    for w in windows_front_to_back {
+        if w.pid == self_pid || w.alpha <= 0.0 || w.layer < 0 {
+            continue;
+        }
+        if !w.bounds.contains(pt) {
+            continue;
+        }
+        if is_non_interactive_system_overlay(w) {
+            continue;
+        }
+        if w.window_id == target_wid && w.pid == target_pid {
+            return true;
+        }
+        if w.pid == target_pid {
+            // 同进程的浮动菜单/弹出框/Sheet（layer > 0）或紧邻目标上方的无独立标题附属 sheet：
+            // 允许继续向下确认目标窗口是否紧随其后且覆盖该点。
+            let is_child_overlay = w.layer > 0 || w.name.trim().is_empty();
+            if is_child_overlay {
+                continue;
+            }
+            // 同进程另一个独立命名兄弟窗口覆盖在目标之上：禁止点穿。
+            return false;
+        }
+        // 其他进程（或系统交互菜单/Spotlight/浮动窗）覆盖在目标之上：禁止点穿。
+        return false;
+    }
+    false
+}
+
+/// 基于前到后可见窗口列表与前台应用 PID 判定目标是 `Active` 还是 `Inactive`。
+fn classify_active_state(
+    on_screen_front_to_back: &[CgWindowInfo],
+    target_wid: u32,
+    target_pid: u32,
+    self_pid: u32,
+    frontmost_pid: Option<u32>,
+) -> ApplicationState {
+    for w in on_screen_front_to_back {
+        if w.pid == self_pid || w.alpha <= 0.0 || w.layer != 0 || is_excluded_owner(&w.owner) {
+            continue;
+        }
+        if w.window_id == target_wid && w.pid == target_pid {
+            return ApplicationState::Active;
+        }
+        // 若最顶层标准窗口属于其他进程，则目标一定不是前台活跃窗口。
+        if w.pid != target_pid {
+            return ApplicationState::Inactive;
+        }
+        // 属于同一进程但不是目标窗口：
+        // 若是无标题的附属 sheet/popover 且该进程正是前台应用，继续向下看紧邻的目标窗；
+        // 若是带独立标题的同进程兄弟窗口，则兄弟窗口在前台，目标为 Inactive。
+        if frontmost_pid == Some(target_pid) && w.name.trim().is_empty() {
+            continue;
+        }
+        return ApplicationState::Inactive;
+    }
+    ApplicationState::Inactive
+}
+
+// ───────────────────────────── CoreGraphics 窗口查询 ─────────────────────────────
+
+fn parse_cg_window_dict(dict: &CFDictionary) -> Option<CgWindowInfo> {
+    let get_val = |k: &'static str| -> *const c_void {
+        let key = CFString::from_static_str(k);
+        unsafe { dict.value(CFRetained::as_ptr(&key).as_ptr().cast::<c_void>()) }
+    };
+    let get_i64 = |k: &'static str| -> Option<i64> {
+        let v = get_val(k);
+        if v.is_null() || unsafe { CFGetTypeID(v) != CFNumberGetTypeID() } {
+            return None;
+        }
+        unsafe { (&*(v as *const CFNumber)).as_i64() }
+    };
+    let get_f64 = |k: &'static str| -> Option<f64> {
+        let v = get_val(k);
+        if v.is_null() || unsafe { CFGetTypeID(v) != CFNumberGetTypeID() } {
+            return None;
+        }
+        unsafe { (&*(v as *const CFNumber)).as_f64() }
+    };
+    let get_bool = |k: &'static str, default: bool| -> bool {
+        let v = get_val(k);
+        if v.is_null() || unsafe { CFGetTypeID(v) != CFBooleanGetTypeID() } {
+            return default;
+        }
+        unsafe { CFBooleanGetValue(v) != 0 }
+    };
+    let get_str = |k: &'static str| -> String {
+        let v = get_val(k);
+        if v.is_null() || unsafe { CFGetTypeID(v) != CFStringGetTypeID() } {
+            return String::new();
+        }
+        unsafe { (&*(v as *const CFString)).to_string() }
+    };
+
+    let wid = get_i64("kCGWindowNumber")?;
+    let pid = get_i64("kCGWindowOwnerPID")?;
+    if wid <= 0 || pid <= 0 {
+        return None;
+    }
+    let layer = get_i64("kCGWindowLayer").unwrap_or(0);
+    let alpha = get_f64("kCGWindowAlpha").unwrap_or(1.0);
+    let on_screen = get_bool("kCGWindowIsOnscreen", false);
+    let owner = get_str("kCGWindowOwnerName");
+    let name = get_str("kCGWindowName");
+
+    let mut bounds = LogicalRect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    };
+    let bval = get_val("kCGWindowBounds");
+    if !bval.is_null() && unsafe { CFGetTypeID(bval) == CFDictionaryGetTypeID() } {
+        let bdict = unsafe { &*(bval as *const CFDictionary) };
+        let coord = |ck: &'static str| -> f64 {
+            let key = CFString::from_static_str(ck);
+            let v = unsafe { bdict.value(CFRetained::as_ptr(&key).as_ptr().cast::<c_void>()) };
+            if v.is_null() || unsafe { CFGetTypeID(v) != CFNumberGetTypeID() } {
+                0.0
+            } else {
+                unsafe { (&*(v as *const CFNumber)).as_f64().unwrap_or(0.0) }
+            }
+        };
+        bounds = LogicalRect {
+            x: coord("X"),
+            y: coord("Y"),
+            w: coord("Width"),
+            h: coord("Height"),
+        };
+    }
+
+    Some(CgWindowInfo {
+        window_id: wid as u32,
+        pid: pid as u32,
+        layer,
+        owner,
+        name,
+        bounds,
+        alpha,
+        on_screen,
+    })
+}
+
+fn cg_window_list(option: u32, relative_to: u32) -> Vec<CgWindowInfo> {
+    let mut out = Vec::new();
+    unsafe {
+        let raw = CGWindowListCopyWindowInfo(option, relative_to);
+        if raw.is_null() {
+            return out;
+        }
+        let list: CFRetained<CFArray> =
+            CFRetained::from_raw(NonNull::new_unchecked(raw.cast_mut()));
+        let count = list.len();
+        out.reserve(count);
+        for i in 0..count {
+            let item_ptr = list.value_at_index(i as isize);
+            if item_ptr.is_null() || CFGetTypeID(item_ptr) != CFDictionaryGetTypeID() {
+                continue;
+            }
+            let dict = &*(item_ptr as *const CFDictionary);
+            if let Some(info) = parse_cg_window_dict(dict) {
+                out.push(info);
+            }
+        }
+    }
+    out
+}
+
+fn cg_on_screen_windows() -> Vec<CgWindowInfo> {
+    cg_window_list(
+        K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+        0,
+    )
+}
+
+fn cg_window_info(window_id: u32) -> Option<CgWindowInfo> {
+    cg_window_list(K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, window_id)
+        .into_iter()
+        .find(|w| w.window_id == window_id)
+}
+
+fn frontmost_app_pid() -> Option<u32> {
+    autoreleasepool(|_| {
+        let ws = NSWorkspace::sharedWorkspace();
+        let app = ws.frontmostApplication()?;
+        let pid = app.processIdentifier();
+        (pid > 0).then_some(pid as u32)
+    })
+}
+
+/// 列出可共享的标准应用窗口（按前到后 Z 序，含已授权时的最小化窗口补充，最多 96 个）。
+pub(crate) fn list() -> Vec<(Window, AppWindow)> {
+    if !desktop::user_desktop() {
+        return Vec::new();
+    }
+    let self_pid = std::process::id();
+    let displays = display_rects();
+    let on_screen = cg_on_screen_windows();
+
+    // 若已授予屏幕录制权限，从 SCShareableContent 补充更完整的标题以及已最小化/其他空间的标准窗口。
+    let sck_windows = if macos::screen_allowed() {
+        sck::shareable_windows(false).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    for w in &on_screen {
+        if out.len() >= MAX_WINDOWS {
+            break;
+        }
+        if !is_listable_window(w, self_pid) || !seen.insert(w.window_id) {
+            continue;
+        }
+        let sck_match = sck_windows.iter().find(|sw| sw.window_id == w.window_id);
+        let raw_title = if !w.name.trim().is_empty() {
+            w.name.as_str()
+        } else if let Some(sw) = sck_match {
+            sw.title.as_str()
+        } else {
+            ""
+        };
+        let owner = if !w.owner.trim().is_empty() {
+            w.owner.as_str()
+        } else if let Some(sw) = sck_match {
+            sw.owner.as_str()
+        } else {
+            ""
+        };
+        let Some(title) = format_window_title(owner, raw_title) else {
+            continue;
+        };
+        let scale = scale_for_rect(w.bounds, &displays);
+        let Some((width, height)) = even_physical_size(w.bounds.w, w.bounds.h, scale) else {
+            continue;
+        };
+        out.push((
+            Window {
+                window_id: w.window_id,
+                pid: w.pid,
+            },
+            AppWindow {
+                id: 0,
+                title,
+                width,
+                height,
+            },
+        ));
+    }
+
+    // 补充已最小化 / 其他空间的真实标准窗口（仅保留有非空标题、layer == 0、尺寸达标的窗口，避免混入后台隐藏 Helper）。
+    for sw in &sck_windows {
+        if out.len() >= MAX_WINDOWS {
+            break;
+        }
+        if sw.on_screen || sw.layer != 0 || sw.title.trim().is_empty() || seen.contains(&sw.window_id)
+        {
+            continue;
+        }
+        let Some(cg) = cg_window_info(sw.window_id) else {
+            continue;
+        };
+        if !is_listable_window(&cg, self_pid) || !seen.insert(cg.window_id) {
+            continue;
+        }
+        let owner = if !cg.owner.trim().is_empty() {
+            cg.owner.as_str()
+        } else {
+            sw.owner.as_str()
+        };
+        let Some(title) = format_window_title(owner, &sw.title) else {
+            continue;
+        };
+        let rect = if cg.bounds.w > 0.0 && cg.bounds.h > 0.0 {
+            cg.bounds
+        } else {
+            LogicalRect {
+                x: sw.frame.origin.x,
+                y: sw.frame.origin.y,
+                w: sw.frame.size.width,
+                h: sw.frame.size.height,
+            }
+        };
+        let scale = scale_for_rect(rect, &displays);
+        let Some((width, height)) = even_physical_size(rect.w, rect.h, scale) else {
+            continue;
+        };
+        out.push((
+            Window {
+                window_id: cg.window_id,
+                pid: cg.pid,
+            },
+            AppWindow {
+                id: 0,
+                title,
+                width,
+                height,
+            },
+        ));
+    }
+
+    out
+}
+
+// ───────────────────────────── AXUIElement 激活与取消最小化 ─────────────────────────────
+
+struct CfOwned(*const c_void);
+
+impl Drop for CfOwned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+fn ax_copy_attr(elem: *const c_void, attr: &'static str) -> Option<CfOwned> {
+    let key = CFString::from_static_str(attr);
+    let mut out: *const c_void = std::ptr::null();
+    let err = unsafe {
+        AXUIElementCopyAttributeValue(elem, CFRetained::as_ptr(&key).as_ptr().cast(), &mut out)
+    };
+    (err == K_AX_ERROR_SUCCESS && !out.is_null()).then_some(CfOwned(out))
+}
+
+fn ax_attr_bool(elem: *const c_void, attr: &'static str) -> Option<bool> {
+    let val = ax_copy_attr(elem, attr)?;
+    if unsafe { CFGetTypeID(val.0) == CFBooleanGetTypeID() } {
+        Some(unsafe { CFBooleanGetValue(val.0) != 0 })
+    } else {
+        None
+    }
+}
+
+fn ax_attr_string(elem: *const c_void, attr: &'static str) -> Option<String> {
+    let val = ax_copy_attr(elem, attr)?;
+    if unsafe { CFGetTypeID(val.0) == CFStringGetTypeID() } {
+        Some(unsafe { (&*(val.0 as *const CFString)).to_string() })
+    } else {
+        None
+    }
+}
+
+fn ax_attr_rect(elem: *const c_void) -> Option<LogicalRect> {
+    let pos_v = ax_copy_attr(elem, "AXPosition")?;
+    let sz_v = ax_copy_attr(elem, "AXSize")?;
+    let mut pt = CGPoint::new(0.0, 0.0);
+    let mut sz = CGSize::new(0.0, 0.0);
+    let ok_p = unsafe { AXValueGetValue(pos_v.0, K_AX_VALUE_CGPOINT, (&raw mut pt).cast()) };
+    let ok_s = unsafe { AXValueGetValue(sz_v.0, K_AX_VALUE_CGSIZE, (&raw mut sz).cast()) };
+    (ok_p && ok_s && sz.width > 0.0 && sz.height > 0.0).then_some(LogicalRect {
+        x: pt.x,
+        y: pt.y,
+        w: sz.width,
+        h: sz.height,
+    })
+}
+
+/// 经 Accessibility 定位具体窗口：先取消最小化，再置为主窗口并执行 `AXRaise`。
+/// 返回是否精确定位并操作到了目标窗口。
+fn ax_raise_and_unminimize(window: Window, cg_hint: Option<&CgWindowInfo>) -> bool {
+    if unsafe { AXIsProcessTrusted() } == 0 {
+        return false;
+    }
+    let app_ax = CfOwned(unsafe { AXUIElementCreateApplication(window.pid as i32) });
+    if app_ax.0.is_null() {
+        return false;
+    }
+    unsafe { AXUIElementSetMessagingTimeout(app_ax.0, 0.35) };
+    let Some(arr) = ax_copy_attr(app_ax.0, "AXWindows") else {
+        return false;
+    };
+    if unsafe { CFGetTypeID(arr.0) != CFArrayGetTypeID() } {
+        return false;
+    }
+
+    let count = unsafe { CFArrayGetCount(arr.0) };
+    let mut matched: Option<*const c_void> = None;
+    let mut fallback: Option<*const c_void> = None;
+
+    for i in 0..count {
+        let item = unsafe { CFArrayGetValueAtIndex(arr.0, i) };
+        if item.is_null() {
+            continue;
+        }
+        let mut got_wid = 0u32;
+        if unsafe { _AXUIElementGetWindow(item, &mut got_wid) } == K_AX_ERROR_SUCCESS
+            && got_wid == window.window_id
+        {
+            matched = Some(item);
+            break;
+        }
+        if fallback.is_none()
+            && let Some(hint) = cg_hint
+        {
+            let rect_ok = ax_attr_rect(item).is_some_and(|r| {
+                (r.x - hint.bounds.x).abs() <= 2.0
+                    && (r.y - hint.bounds.y).abs() <= 2.0
+                    && (r.w - hint.bounds.w).abs() <= 2.0
+                    && (r.h - hint.bounds.h).abs() <= 2.0
+            });
+            let title_ok = !hint.name.trim().is_empty()
+                && ax_attr_string(item, "AXTitle")
+                    .is_some_and(|t| t.trim() == hint.name.trim());
+            if rect_ok || title_ok {
+                fallback = Some(item);
+            }
+        }
+    }
+
+    let Some(win_ax) = matched.or(fallback) else {
+        return false;
+    };
+
+    if ax_attr_bool(win_ax, "AXMinimized") == Some(true) {
+        let key = CFString::from_static_str("AXMinimized");
+        let val = CFBoolean::new(false);
+        let _ = unsafe {
+            AXUIElementSetAttributeValue(
+                win_ax,
+                CFRetained::as_ptr(&key).as_ptr().cast(),
+                (val as *const CFBoolean).cast(),
+            )
+        };
+    }
+
+    let main_key = CFString::from_static_str("AXMain");
+    let main_val = CFBoolean::new(true);
+    let _ = unsafe {
+        AXUIElementSetAttributeValue(
+            win_ax,
+            CFRetained::as_ptr(&main_key).as_ptr().cast(),
+            (main_val as *const CFBoolean).cast(),
+        )
+    };
+
+    let raise_action = CFString::from_static_str("AXRaise");
+    let _ = unsafe {
+        AXUIElementPerformAction(win_ax, CFRetained::as_ptr(&raise_action).as_ptr().cast())
+    };
+    true
+}
+
+// ───────────────────────────── Target ─────────────────────────────
+
+pub(crate) struct Target {
+    pub(crate) source: u64,
+    pub(crate) window: Window,
+    pub(crate) id: u32,
+    ready: AtomicBool,
+    closed: AtomicBool,
+    failed: AtomicBool,
+}
+
+impl Target {
+    pub(crate) fn new(window: Window, id: u32) -> Arc<Self> {
+        Arc::new(Self {
+            source: super::next_source(),
+            window,
+            id,
+            ready: false.into(),
+            closed: false.into(),
+            failed: false.into(),
+        })
+    }
+
+    pub(super) fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn state(&self) -> ApplicationState {
+        if !desktop::user_desktop() {
+            return ApplicationState::Locked;
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return ApplicationState::Closed;
+        }
+        let Some(info) = cg_window_info(self.window.window_id) else {
+            return ApplicationState::Closed;
+        };
+        if info.pid != self.window.pid || info.layer != 0 {
+            return ApplicationState::Closed;
+        }
+        if self.failed.load(Ordering::Acquire) {
+            return ApplicationState::Failed;
+        }
+        // macOS 上被其他应用遮挡的同空间窗口仍保持 kCGWindowIsOnscreen == true；
+        // 最小化到 Dock、应用隐藏（Cmd+H）或位于其他空间时为 false。
+        if !info.on_screen {
+            return ApplicationState::Minimized;
+        }
+        let on_screen = cg_on_screen_windows();
+        let front_pid = frontmost_app_pid();
+        classify_active_state(
+            &on_screen,
+            self.window.window_id,
+            self.window.pid,
+            std::process::id(),
+            front_pid,
+        )
+    }
+
+    /// 仅在用户明确选择、还原或点击激活时尝试，不持续抢占前台。
+    pub(crate) fn activate(&self) {
+        if !desktop::user_desktop() {
+            return;
+        }
+        let Some(cg) = cg_window_info(self.window.window_id) else {
+            return;
+        };
+        if cg.pid != self.window.pid || cg.layer != 0 {
+            return;
+        }
+        let raised = ax_raise_and_unminimize(self.window, Some(&cg));
+        let pid = self.window.pid as libc::pid_t;
+        let minimized = !cg.on_screen;
+        autoreleasepool(|_| {
+            let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            else {
+                return;
+            };
+            if app.isHidden() {
+                let _ = app.unhide();
+            }
+            #[allow(deprecated)]
+            let opts = if !raised && minimized {
+                NSApplicationActivationOptions::ActivateAllWindows
+                    | NSApplicationActivationOptions::ActivateIgnoringOtherApps
+            } else {
+                NSApplicationActivationOptions::ActivateIgnoringOtherApps
+            };
+            #[allow(deprecated)]
+            let _ = app.activateWithOptions(opts);
+        });
+    }
+
+    /// 在注入线程上实时换算目标窗口逻辑坐标并执行前到后 Z 序遮挡校验。
+    /// 若该点被其他程序遮挡或目标不在屏幕上，返回 `None`，杜绝点穿。
+    pub(crate) fn point(&self, norm_x: f32, norm_y: f32) -> Option<CGPoint> {
+        if !norm_x.is_finite() || !norm_y.is_finite() {
+            return None;
+        }
+        let windows = cg_on_screen_windows();
+        let target_win = windows
+            .iter()
+            .find(|w| w.window_id == self.window.window_id && w.pid == self.window.pid)?;
+        let pt = map_normalized_point(target_win.bounds, norm_x, norm_y)?;
+        z_order_hit_test(
+            &windows,
+            self.window.window_id,
+            self.window.pid,
+            std::process::id(),
+            pt,
+        )
+        .then_some(pt)
+    }
+}
+
+// ───────────────────────────── ScreenCaptureKit 单窗口采集器 ─────────────────────────────
+
+#[derive(Default)]
+struct Inbox {
+    st: Mutex<InboxState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct InboxState {
+    sample: Option<Sample>,
+    stopped: Option<String>,
+}
+
+fn frame_interval(fps: u8) -> CMTime {
+    unsafe { CMTime::new(1, fps.max(1) as i32) }
+}
+
+fn make_stream_config(
+    (w, h): (u32, u32),
+    fps: u8,
+    pixel_format: u32,
+    chroma_444: bool,
+) -> Retained<SCStreamConfiguration> {
+    unsafe {
+        let c = SCStreamConfiguration::new();
+        c.setWidth(w as usize);
+        c.setHeight(h as usize);
+        c.setPixelFormat(pixel_format);
+        if !chroma_444 {
+            c.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
+        }
+        c.setQueueDepth(QUEUE_DEPTH);
+        c.setScalesToFit(true);
+        if objc2::available!(macos = 14.0) {
+            c.setPreservesAspectRatio(false);
+            c.setIgnoreShadowsSingleWindow(true);
+            c.setShouldBeOpaque(true);
+            c.setCaptureResolution(SCCaptureResolutionType::Best);
+        }
+        c.setColorSpaceName(kCGColorSpaceSRGB);
+        c.setShowsCursor(false);
+        c.setMinimumFrameInterval(frame_interval(fps));
+        c
+    }
+}
+
+pub(super) fn open_capturer(
+    target: Arc<Target>,
+    fps: u8,
+    max_short: u16,
+    chroma_444: bool,
+) -> Result<Box<dyn Capturer>> {
+    Ok(Box::new(WindowCapture::open(
+        target, fps, max_short, chroma_444,
+    )?))
+}
+
+struct WindowCapture {
+    target: Arc<Target>,
+    source: u64,
+    config: Retained<SCStreamConfiguration>,
+    stream: Option<sck::Stream>,
+    inbox: Arc<Inbox>,
+    fps: u8,
+    max_short: u16,
+    chroma_444: bool,
+    pixel_format: u32,
+    output_size: (u32, u32),
+    size_checked: Instant,
+}
+
+impl WindowCapture {
+    fn open(target: Arc<Target>, fps: u8, max_short: u16, chroma_444: bool) -> Result<Self> {
+        macos::check_screen_permission()?;
+        let state = target.state();
+        ensure!(
+            matches!(
+                state,
+                ApplicationState::Active
+                    | ApplicationState::Inactive
+                    | ApplicationState::Minimized
+            ),
+            "window is unavailable"
+        );
+        let pixel_format = if chroma_444 {
+            kCVPixelFormatType_32BGRA
+        } else {
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        };
+        let raw_size = target.window.physical_size().unwrap_or((64, 64));
+        let output_size = crate::host::encoder::target_size(raw_size.0, raw_size.1, max_short);
+        let config = make_stream_config(output_size, fps, pixel_format, chroma_444);
+        let (stream, inbox) = match Self::start_stream(target.window.window_id, &config) {
+            Ok((s, inbox)) => (Some(s), inbox),
+            Err(e) if state == ApplicationState::Minimized => {
+                tracing::debug!(
+                    wid = target.window.window_id,
+                    "deferring SCStream start while window is minimized: {e:#}"
+                );
+                (None, Arc::new(Inbox::default()))
+            }
+            Err(e) => return Err(e),
+        };
+        tracing::info!(
+            wid = target.window.window_id,
+            pid = target.window.pid,
+            output_w = output_size.0,
+            output_h = output_size.1,
+            fps,
+            chroma_444,
+            "ScreenCaptureKit window capture opened"
+        );
+        Ok(Self {
+            target,
+            source: super::next_source(),
+            config,
+            stream,
+            inbox,
+            fps,
+            max_short,
+            chroma_444,
+            pixel_format,
+            output_size,
+            size_checked: Instant::now(),
+        })
+    }
+
+    fn start_stream(
+        window_id: u32,
+        config: &SCStreamConfiguration,
+    ) -> Result<(sck::Stream, Arc<Inbox>)> {
+        let inbox = Arc::new(Inbox::default());
+        let (rx, stop) = (inbox.clone(), inbox.clone());
+        let stream = sck::Stream::start_window_video(
+            window_id,
+            config,
+            "app.airhand.capture.window",
+            move |sb, kind| {
+                if kind != SCStreamOutputType::Screen
+                    || sck::frame_status(sb) != Some(SCFrameStatus::Complete.0)
+                {
+                    return;
+                }
+                let mut st = rx.st.lock().unwrap();
+                st.sample = Some(Sample::retain(sb));
+                rx.cv.notify_all();
+            },
+            move |e| {
+                let mut st = stop.st.lock().unwrap();
+                st.stopped = Some(e);
+                stop.cv.notify_all();
+            },
+        )?;
+        Ok((stream, inbox))
+    }
+
+    fn reopen_stream(&mut self) -> Result<()> {
+        self.stream = None;
+        let raw_size = self.target.window.physical_size().unwrap_or(self.output_size);
+        let output_size =
+            crate::host::encoder::target_size(raw_size.0, raw_size.1, self.max_short);
+        self.config =
+            make_stream_config(output_size, self.fps, self.pixel_format, self.chroma_444);
+        self.output_size = output_size;
+        let (stream, inbox) = Self::start_stream(self.target.window.window_id, &self.config)?;
+        self.source = super::next_source();
+        self.stream = Some(stream);
+        self.inbox = inbox;
+        self.size_checked = Instant::now();
+        Ok(())
+    }
+
+    fn sync_window_size(&mut self) -> Result<()> {
+        if self.size_checked.elapsed() < RESIZE_CHECK {
+            return Ok(());
+        }
+        self.size_checked = Instant::now();
+        let Some((phys_w, phys_h)) = self.target.window.physical_size() else {
+            return Ok(());
+        };
+        let next_size = crate::host::encoder::target_size(phys_w, phys_h, self.max_short);
+        if next_size == self.output_size {
+            return Ok(());
+        }
+        tracing::debug!(
+            wid = self.target.window.window_id,
+            old_w = self.output_size.0,
+            old_h = self.output_size.1,
+            new_w = next_size.0,
+            new_h = next_size.1,
+            "updating SCStream window capture dimensions"
+        );
+        unsafe {
+            self.config.setWidth(next_size.0 as usize);
+            self.config.setHeight(next_size.1 as usize);
+        }
+        self.output_size = next_size;
+        if let Some(stream) = &self.stream
+            && let Err(e) = stream.update_sync(&self.config)
+        {
+            tracing::warn!(
+                wid = self.target.window.window_id,
+                "SCStream window resize update failed, reopening stream: {e:#}"
+            );
+            self.reopen_stream()?;
+        }
+        Ok(())
+    }
+
+    fn frame(&self, sb: &CMSampleBuffer) -> Result<Arc<Frame>> {
+        let pb = unsafe { sb.image_buffer() }.ok_or_else(|| anyhow!("the frame has no image"))?;
+        let fmt = CVPixelBufferGetPixelFormatType(&pb);
+        if fmt != self.pixel_format
+            && fmt != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            && fmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            && fmt != kCVPixelFormatType_32BGRA
+        {
+            bail!("unexpected pixel format from ScreenCaptureKit: 0x{fmt:08x}");
+        }
+        let gpu = GpuFrame::from_pixel_buffer(self.source, pb);
+        let (w, h) = gpu.size();
+        let mut frame = Frame::empty(w, h);
+        if let Some(t) = macos::instant_from_host_time(unsafe { sb.presentation_time_stamp() }) {
+            frame.captured = t;
+        }
+        frame.gpu = Some(gpu);
+        Ok(Arc::new(frame))
+    }
+}
+
+impl Capturer for WindowCapture {
+    fn next(
+        &mut self,
+        timeout: Duration,
+        _pool: &mut FramePool,
+        _draw: bool,
+    ) -> Result<CaptureUpdate> {
+        let state = self.target.state();
+        if state == ApplicationState::Minimized {
+            let stopped = self
+                .inbox
+                .st
+                .lock()
+                .ok()
+                .is_some_and(|mut st| st.stopped.take().is_some());
+            if stopped {
+                self.stream = None;
+            }
+            std::thread::sleep(timeout.min(Duration::from_millis(50)));
+            return Ok(CaptureUpdate::default());
+        }
+        ensure!(
+            matches!(state, ApplicationState::Active | ApplicationState::Inactive),
+            "window is unavailable"
+        );
+        if self.stream.is_none() {
+            self.reopen_stream()?;
+        }
+        self.sync_window_size()?;
+
+        let sample = {
+            let st = self.inbox.st.lock().unwrap();
+            let (mut st, _) = self
+                .inbox
+                .cv
+                .wait_timeout_while(st, timeout, |s| s.sample.is_none() && s.stopped.is_none())
+                .unwrap();
+            if let Some(e) = st.stopped.take() {
+                drop(st);
+                if self.target.state() == ApplicationState::Minimized {
+                    self.stream = None;
+                    return Ok(CaptureUpdate::default());
+                }
+                bail!("the system stopped the window capture ({e})");
+            }
+            st.sample.take()
+        };
+
+        if let Some(s) = sample {
+            let frame = self.frame(&s.0).context("reading the window frame")?;
+            if frame.width < 2 || frame.height < 2 {
+                return Ok(CaptureUpdate::default());
+            }
+            self.target.mark_ready();
+            return Ok(CaptureUpdate {
+                frame: Some(frame),
+                ..Default::default()
+            });
+        }
+        Ok(CaptureUpdate::default())
+    }
+
+    fn set_fps(&mut self, fps: u8) {
+        if fps != self.fps {
+            self.fps = fps;
+            unsafe { self.config.setMinimumFrameInterval(frame_interval(fps)) };
+            if let Some(stream) = &self.stream {
+                stream.update(&self.config);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(
+        wid: u32,
+        pid: u32,
+        layer: i64,
+        owner: &str,
+        name: &str,
+        (x, y, w, h): (f64, f64, f64, f64),
+    ) -> CgWindowInfo {
+        CgWindowInfo {
+            window_id: wid,
+            pid,
+            layer,
+            owner: owner.into(),
+            name: name.into(),
+            bounds: LogicalRect { x, y, w, h },
+            alpha: 1.0,
+            on_screen: true,
+        }
+    }
+
+    #[test]
+    fn title_formatting_handles_owner_prefix_and_empty_titles() {
+        assert_eq!(
+            format_window_title("Safari", "Apple").as_deref(),
+            Some("Safari — Apple")
+        );
+        assert_eq!(
+            format_window_title("Safari", "Safari — Apple").as_deref(),
+            Some("Safari — Apple")
+        );
+        assert_eq!(
+            format_window_title("Safari", "Safari").as_deref(),
+            Some("Safari")
+        );
+        assert_eq!(
+            format_window_title("Terminal", "").as_deref(),
+            Some("Terminal")
+        );
+        assert_eq!(
+            format_window_title("Terminal", "   ").as_deref(),
+            Some("Terminal")
+        );
+        assert_eq!(
+            format_window_title("Mail", "Mailbox").as_deref(),
+            Some("Mail — Mailbox")
+        );
+        assert_eq!(
+            format_window_title("", "Untitled").as_deref(),
+            Some("Untitled")
+        );
+        assert_eq!(format_window_title("   ", ""), None);
+    }
+
+    #[test]
+    fn retina_even_physical_dimensions_and_display_scale_selection() {
+        assert_eq!(even_physical_size(800.0, 600.0, 2.0), Some((1600, 1200)));
+        assert_eq!(even_physical_size(801.0, 603.0, 1.0), Some((800, 602)));
+        assert_eq!(even_physical_size(801.0, 603.0, 2.0), Some((1602, 1206)));
+        assert_eq!(even_physical_size(1.0, 1.0, 1.0), Some((2, 2)));
+        assert_eq!(even_physical_size(0.0, 600.0, 2.0), None);
+        assert_eq!(even_physical_size(-10.0, 600.0, 2.0), None);
+        assert_eq!(even_physical_size(f64::NAN, 600.0, 2.0), None);
+
+        let displays = vec![
+            DisplayRect {
+                bounds: LogicalRect {
+                    x: -1920.0,
+                    y: 0.0,
+                    w: 1920.0,
+                    h: 1080.0,
+                },
+                scale: 1.0,
+                primary: false,
+            },
+            DisplayRect {
+                bounds: LogicalRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1512.0,
+                    h: 982.0,
+                },
+                scale: 2.0,
+                primary: true,
+            },
+        ];
+        // Predominantly on the negative-origin 1x external monitor
+        assert_eq!(
+            scale_for_rect(
+                LogicalRect {
+                    x: -1000.0,
+                    y: 100.0,
+                    w: 900.0,
+                    h: 600.0
+                },
+                &displays
+            ),
+            1.0
+        );
+        // Straddling boundary, mostly on 2x Retina main display
+        assert_eq!(
+            scale_for_rect(
+                LogicalRect {
+                    x: -100.0,
+                    y: 100.0,
+                    w: 800.0,
+                    h: 600.0
+                },
+                &displays
+            ),
+            2.0
+        );
+    }
+
+    #[test]
+    fn z_order_hit_test_blocks_overlap_and_allows_child_sheets_and_negative_displays() {
+        let self_pid = 9999;
+        let target_wid = 100;
+        let target_pid = 200;
+
+        // Window on a negative-origin left secondary display (-1512, 50, 800x600)
+        let target = win(
+            target_wid,
+            target_pid,
+            0,
+            "Safari",
+            "Docs",
+            (-1512.0, 50.0, 800.0, 600.0),
+        );
+        // Overlapping foreign window covering the right half of target
+        let foreign = win(
+            101,
+            300,
+            0,
+            "Terminal",
+            "zsh",
+            (-1112.0, 50.0, 600.0, 600.0),
+        );
+        // Airhand's own overlay above everything (must be ignored)
+        let airhand_overlay = win(
+            102,
+            self_pid,
+            1000,
+            "Airhand",
+            "Overlay",
+            (-1512.0, 0.0, 3000.0, 1200.0),
+        );
+        // Non-interactive WindowServer cursor layer above everything (must be ignored)
+        let cursor_layer = win(
+            103,
+            88,
+            2000,
+            "WindowServer",
+            "",
+            (-1512.0, 0.0, 3000.0, 1200.0),
+        );
+
+        let stack = vec![cursor_layer, airhand_overlay, foreign, target.clone()];
+
+        // Left half (-1400, 300) is unoccluded -> allowed
+        let left_pt = map_normalized_point(target.bounds, 0.1, 0.5).unwrap();
+        assert!(left_pt.x < -1112.0);
+        assert!(z_order_hit_test(
+            &stack,
+            target_wid,
+            target_pid,
+            self_pid,
+            left_pt
+        ));
+
+        // Right half (-900, 300) is covered by Terminal -> blocked
+        let right_pt = map_normalized_point(target.bounds, 0.8, 0.5).unwrap();
+        assert!(right_pt.x > -1112.0);
+        assert!(!z_order_hit_test(
+            &stack,
+            target_wid,
+            target_pid,
+            self_pid,
+            right_pt
+        ));
+
+        // Same-PID child popover / sheet (layer > 0) right above target -> allowed
+        let popover = win(
+            104,
+            target_pid,
+            8,
+            "Safari",
+            "Save Sheet",
+            (-1450.0, 100.0, 300.0, 200.0),
+        );
+        let stack_with_sheet = vec![popover, target.clone()];
+        let sheet_pt = CGPoint::new(-1350.0, 180.0);
+        assert!(z_order_hit_test(
+            &stack_with_sheet,
+            target_wid,
+            target_pid,
+            self_pid,
+            sheet_pt
+        ));
+
+        // Same-PID independent named sibling window covering target -> blocked!
+        let sibling = win(
+            105,
+            target_pid,
+            0,
+            "Safari",
+            "Other Tab Window",
+            (-1500.0, 50.0, 800.0, 600.0),
+        );
+        let stack_with_sibling = vec![sibling, target];
+        assert!(!z_order_hit_test(
+            &stack_with_sibling,
+            target_wid,
+            target_pid,
+            self_pid,
+            sheet_pt
+        ));
+    }
+
+    #[test]
+    fn active_state_classification_distinguishes_front_sibling_and_foreign() {
+        let self_pid = 9999;
+        let target = win(10, 200, 0, "Safari", "Main", (0.0, 0.0, 800.0, 600.0));
+        let sibling = win(11, 200, 0, "Safari", "Other", (50.0, 50.0, 800.0, 600.0));
+        let sheet = win(12, 200, 0, "Safari", "", (100.0, 100.0, 300.0, 200.0));
+        let foreign = win(20, 300, 0, "Terminal", "zsh", (0.0, 0.0, 800.0, 600.0));
+        let dock = win(30, 50, 0, "Dock", "", (0.0, 900.0, 1512.0, 80.0));
+        let own = win(40, self_pid, 0, "Airhand", "Airhand", (0.0, 0.0, 400.0, 300.0));
+
+        // Target is topmost standard window (ignoring own & Dock) -> Active
+        assert_eq!(
+            classify_active_state(&[own.clone(), dock.clone(), target.clone(), foreign.clone()], 10, 200, self_pid, Some(200)),
+            ApplicationState::Active
+        );
+        // Foreign window on top -> Inactive
+        assert_eq!(
+            classify_active_state(&[foreign.clone(), target.clone()], 10, 200, self_pid, Some(300)),
+            ApplicationState::Inactive
+        );
+        // Same-PID unnamed sheet above target while app is frontmost -> Active
+        assert_eq!(
+            classify_active_state(&[sheet, target.clone()], 10, 200, self_pid, Some(200)),
+            ApplicationState::Active
+        );
+        // Same-PID named sibling window above target -> Inactive
+        assert_eq!(
+            classify_active_state(&[sibling, target], 10, 200, self_pid, Some(200)),
+            ApplicationState::Inactive
+        );
+    }
+
+    #[test]
+    fn listable_window_filters_system_processes_self_and_tiny_helpers() {
+        let self_pid = 9999;
+        assert!(is_listable_window(
+            &win(1, 200, 0, "Safari", "Docs", (0.0, 0.0, 800.0, 600.0)),
+            self_pid
+        ));
+        assert!(!is_listable_window(
+            &win(2, self_pid, 0, "Airhand", "Main", (0.0, 0.0, 800.0, 600.0)),
+            self_pid
+        ));
+        assert!(!is_listable_window(
+            &win(3, 50, 0, "Dock", "", (0.0, 0.0, 800.0, 600.0)),
+            self_pid
+        ));
+        assert!(!is_listable_window(
+            &win(4, 51, 0, "Control Center", "", (0.0, 0.0, 800.0, 600.0)),
+            self_pid
+        ));
+        assert!(!is_listable_window(
+            &win(5, 200, 3, "Safari", "Popup", (0.0, 0.0, 800.0, 600.0)),
+            self_pid
+        ));
+        assert!(!is_listable_window(
+            &win(6, 200, 0, "Safari", "Tiny", (0.0, 0.0, 40.0, 40.0)),
+            self_pid
+        ));
+    }
+
+    #[test]
+    fn macos_host_support_and_window_listing_smoke() {
+        assert!(supported(), "macOS 12.3+ must report supported()");
+        let windows = list();
+        assert!(windows.len() <= MAX_WINDOWS);
+        for (w, info) in &windows {
+            assert_ne!(w.pid, std::process::id());
+            assert!(!info.title.trim().is_empty());
+            assert!(info.width >= 2 && info.width.is_multiple_of(2));
+            assert!(info.height >= 2 && info.height.is_multiple_of(2));
+        }
+    }
+}
