@@ -31,8 +31,13 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 [target.'cfg(target_os = "android")'.dependencies]
 android_log-sys = "0.3"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+lto = "thin"
 strip = true

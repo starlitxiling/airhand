@@ -294,5 +294,14 @@ for rel_dir in "${LOCK_DIRS[@]}"; do
   fi
 done
 
+# Prune previous version hashes of first-party Airhand crates while keeping all third-party
+# dependencies warm so repeated version bumps do not accumulate tens of GB in target/debug.
+if [[ -d "$REPO_ROOT/client/src-tauri/target" ]]; then
+  (cd "$REPO_ROOT/client/src-tauri" && cargo clean -p airhand -p airhand-proto -p airhand-link >/dev/null 2>&1 || true)
+fi
+if [[ -d "$REPO_ROOT/target" ]]; then
+  (cd "$REPO_ROOT" && cargo clean -p airhand-proto -p airhand-link -p airhand-server >/dev/null 2>&1 || true)
+fi
+
 echo ""
 echo "Done. Review changes with 'git diff' before committing and tagging v${NEW_VERSION}."

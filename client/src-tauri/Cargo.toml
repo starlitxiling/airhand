@@ -209,13 +209,31 @@ objc2-video-toolbox = { version = "0.3", default-features = false, features = [
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tempfile = "3"
 
+[profile.dev]
+# Keep file:line backtraces while cutting debug symbol size & link time dramatically.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Third-party crates do not need full DWARF symbols in dev/test builds.
+debug = 0
+
+# Only optimize hot media codec & pixel-processing crates in dev mode so software encoding
+# stays fast without compiling all 400+ dependencies at -O3.
+[profile.dev.package.openh264]
+opt-level = 3
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+[profile.dev.package.yuvutils-rs]
+opt-level = 3
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.opus]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+lto = "thin"
 panic = "abort"
 strip = true
-
-# 开发模式下也优化编解码相关依赖，否则软件编码会很慢
-[profile.dev.package."*"]
-opt-level = 3
