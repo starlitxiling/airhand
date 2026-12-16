@@ -1593,3 +1593,108 @@ test("应用会话：旧版被控端返回非空 shown/displays 或多流时立�
     assert.deepEqual(h.calls.at(-1), ["disconnect", 9]);
   }
 });
+
+test("虚拟副屏重连与左侧排布切屏：start 清空旧 virtualDisplay，且主屏顺移至 index 1 时 selectDisplay(0) 必发 view 且锁定虚拟屏", async () => {
+  let nextSid = 20;
+  const h = sessionHarness(async () => ({
+    sid: nextSid++,
+    resume: [1, 2, 3],
+    hostName: "Mac",
+    hostOs: "macOS",
+  }));
+  const s = h.session;
+  Object.assign(s, {
+    scaleMode: "fit",
+    interactive: true,
+    viewport: { w: 2388, h: 1668 },
+    input: { mode: "auto", reset() {}, releaseAll() {}, setRemoteCursorHidden() {} },
+    applyCursor() {},
+  });
+  const views = () => h.calls.filter((c) => c[0] === "view").map((c) => c[2]);
+
+  // 1. 首次连接：仅 Main(0)，Hello 先到后收到 vd_init(off, 带 v0.5.0 记忆尺寸)
+  await s.start();
+  const mainOnly = [
+    { index: 0, name: "Main", x: 0, y: 0, width: 2880, height: 1800, primary: true },
+  ];
+  h.event({
+    type: "hello",
+    hostname: "Mac",
+    os: "macOS",
+    version: "0.5.1",
+    platform: "mac",
+    displays: mainOnly,
+    current: 0,
+    shown: [0],
+    maxStreams: 4,
+    codecs: ["h264"],
+    touch: false,
+    actions: [],
+  });
+  h.event({
+    type: "virtualDisplay",
+    state: "off",
+    displayIndex: null,
+    width: 1194,
+    height: 834,
+    hiDpi: true,
+    detail: null,
+  });
+  assert.equal(s.state, "live");
+  assert.equal(s.virtualDisplay?.state, "off");
+
+  // 2. 模拟左侧排布导致 Virtual 成为 index 0、Main 顺移到 index 1，被控端 follow_view 仍推 Main (shown=[1])
+  const virtualAtZero = [
+    { index: 0, name: "Display 42", x: -1194, y: 0, width: 2388, height: 1668, primary: false },
+    { index: 1, name: "Main", x: 0, y: 0, width: 2880, height: 1800, primary: true },
+  ];
+  h.event({ type: "displays", displays: virtualAtZero, current: 1, shown: [1] });
+  h.event({
+    type: "virtualDisplay",
+    state: "active",
+    displayIndex: 0,
+    width: 1194,
+    height: 834,
+    hiDpi: true,
+    detail: null,
+  });
+  s.selectDisplay(0);
+  assert.deepEqual(views().at(-1), [{ display: 0, maxShort: 0 }], "切到 index 0 虚拟屏必须发出 view");
+  // 被控端确认切换至 Display 42 (0)
+  h.event({ type: "displays", displays: virtualAtZero, current: 0, shown: [0] });
+  assert.equal(s.currentDisplay, 0);
+
+  // 3. 模拟重连：start() 必须清空旧 virtualDisplay，避免 mountIpadVirtualDisplay 误读上次连接的 Active
+  await s.start();
+  assert.equal(s.virtualDisplay, null);
+
+  // 4. 即使重连后 Hello 仅含 Main(0)（sentView=[0]），随后左侧新挂同名 Display 42 到 index 0 且
+  //    被控端 follow_view 推 shown=[1] (Main)，客户端绝不能因 sentView=[0] 吞掉切回 0 的 view 命令
+  h.event({
+    type: "hello",
+    hostname: "Mac",
+    os: "macOS",
+    version: "0.5.1",
+    platform: "mac",
+    displays: mainOnly,
+    current: 0,
+    shown: [0],
+    maxStreams: 4,
+    codecs: ["h264"],
+    touch: false,
+    actions: [],
+  });
+  const beforeMountViews = views().length;
+  h.event({ type: "displays", displays: virtualAtZero, current: 1, shown: [1] });
+  assert.ok(
+    views().length > beforeMountViews,
+    "shown=[1] 与旧 sentView=[0] 冲突时必须重发 view 追回 Display 42 (0)",
+  );
+  assert.deepEqual(views().at(-1), [{ display: 0, maxShort: 0 }]);
+
+  // 即使后续再触发一次 selectDisplay(0)（例如收到 VirtualDisplay(Active, 0)），在 shown 仍是 [1] 时也必须发 view
+  const beforeSelectViews = views().length;
+  s.selectDisplay(0);
+  assert.ok(views().length > beforeSelectViews);
+  assert.deepEqual(views().at(-1), [{ display: 0, maxShort: 0 }]);
+});

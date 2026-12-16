@@ -1087,6 +1087,31 @@ fn is_safe_relative_asset_path(rel: &str) -> bool {
         .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
+const IPAD_DISPLAY_META: &str = r#"<meta name="airhand-ipad-display" content="1" />"#;
+
+/// Marks HTML served by the embedded iPad wireless display server so direct visits to
+/// `https://<host>:18443/` (Safari autocomplete, manual URL entry, or PWA Home Screen launch
+/// with `start_url: "/"`) auto-enter iPad mode even when `#ipad=1` is stripped.
+fn inject_ipad_display_meta(bytes: Vec<u8>) -> Vec<u8> {
+    match String::from_utf8(bytes) {
+        Ok(html) => {
+            if html.contains(r#"name="airhand-ipad-display""#) {
+                return html.into_bytes();
+            }
+            if let Some(pos) = html.find("</head>") {
+                let mut out = String::with_capacity(html.len() + IPAD_DISPLAY_META.len() + 1);
+                out.push_str(&html[..pos]);
+                out.push_str(IPAD_DISPLAY_META);
+                out.push('\n');
+                out.push_str(&html[pos..]);
+                return out.into_bytes();
+            }
+            html.into_bytes()
+        }
+        Err(e) => e.into_bytes(),
+    }
+}
+
 fn load_embedded_asset(app: &AppHandle, raw_path: &str) -> Option<(Vec<u8>, String)> {
     let clean = raw_path.trim_start_matches('/');
     let rel = if clean.is_empty() { "index.html" } else { clean };
@@ -1329,7 +1354,10 @@ async fn handle_conn(
     let asset = load_embedded_asset(&app, path)
         .or_else(|| load_embedded_asset(&app, "index.html"));
     match asset {
-        Some((bytes, mime)) => {
+        Some((mut bytes, mime)) => {
+            if mime.starts_with("text/html") {
+                bytes = inject_ipad_display_meta(bytes);
+            }
             let cache = if path.starts_with("/assets/") || path.starts_with("/fonts/") {
                 "public, max-age=31536000, immutable"
             } else {
@@ -1461,5 +1489,19 @@ mod tests {
         let ips = vec![Ipv4Addr::new(192, 168, 1, 88)];
         assert!(load_or_create_tls_in(&dir, &ips, Some("mac-test.local")).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn injects_ipad_display_meta_into_index_html() {
+        let src = b"<!doctype html><html><head><title>Airhand</title></head><body></body></html>"
+            .to_vec();
+        let injected = inject_ipad_display_meta(src);
+        let text = String::from_utf8(injected.clone()).unwrap();
+        assert!(text.contains(IPAD_DISPLAY_META));
+        assert!(text.contains("</head>"));
+        // Idempotent if called again.
+        let again = inject_ipad_display_meta(injected);
+        let text2 = String::from_utf8(again).unwrap();
+        assert_eq!(text2.matches(r#"name="airhand-ipad-display""#).count(), 1);
     }
 }

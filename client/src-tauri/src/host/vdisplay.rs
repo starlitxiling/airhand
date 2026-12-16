@@ -833,6 +833,49 @@ impl SessionVirtualDisplay {
     pub fn clear(&mut self) -> bool {
         self.release_active(false)
     }
+
+    /// Reconciles `reply.display_index` against a freshly enumerated `displays` snapshot so the
+    /// index reported in `HostMsg::VirtualDisplay` always matches the preceding `HostMsg::Displays`
+    /// even if `position_virtual_display` shifted display ordering (e.g. `left:0.50`).
+    pub(crate) fn display_index_in(
+        &self,
+        displays: &[airhand_proto::session::DisplayInfo],
+    ) -> Option<u8> {
+        #[cfg(target_os = "macos")]
+        {
+            let display_id = if self.using_warm {
+                WARM_SCREEN.lock().unwrap().as_ref().map(|s| s._display_id)
+            } else {
+                self.active.as_ref().map(|s| s._display_id)
+            }?;
+            find_macos_virtual_display_index(
+                displays,
+                display_id,
+                macos::is_airhand_virtual_id(display_id),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = displays;
+            None
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn find_macos_virtual_display_index(
+    displays: &[airhand_proto::session::DisplayInfo],
+    display_id: u32,
+    is_virtual: bool,
+) -> Option<u8> {
+    let expected_name = format!("Display {display_id}");
+    if let Some(pos) = displays.iter().position(|d| d.name == expected_name) {
+        return u8::try_from(pos).ok();
+    }
+    if displays.len() == 1 && is_virtual {
+        return Some(0);
+    }
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -2503,5 +2546,50 @@ mod tests {
             rep.state,
             VirtualDisplayState::Off | VirtualDisplayState::Unsupported
         ));
+    }
+
+    #[test]
+    fn finds_macos_virtual_display_index_after_left_placement_reorder() {
+        let displays = vec![
+            airhand_proto::session::DisplayInfo {
+                index: 0,
+                name: "Main".into(),
+                x: 0,
+                y: 0,
+                width: 2880,
+                height: 1800,
+                primary: true,
+            },
+            airhand_proto::session::DisplayInfo {
+                index: 1,
+                name: "Display 42".into(),
+                x: -1194,
+                y: 0,
+                width: 2388,
+                height: 1668,
+                primary: false,
+            },
+            airhand_proto::session::DisplayInfo {
+                index: 2,
+                name: "Display 99".into(),
+                x: 1440,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                primary: false,
+            },
+        ];
+        assert_eq!(find_macos_virtual_display_index(&displays, 42, true), Some(1));
+        assert_eq!(find_macos_virtual_display_index(&displays, 99, true), Some(2));
+        assert_eq!(find_macos_virtual_display_index(&displays, 77, true), None);
+        // Single-display headless case where the virtual display itself is primary ("Main").
+        assert_eq!(
+            find_macos_virtual_display_index(&displays[..1], 42, true),
+            Some(0)
+        );
+        assert_eq!(
+            find_macos_virtual_display_index(&displays[..1], 42, false),
+            None
+        );
     }
 }

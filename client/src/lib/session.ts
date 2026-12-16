@@ -660,6 +660,7 @@ export class RemoteSession implements GamepadTarget {
     if (this.application) this.clearApplication();
     this.hostChroma444 = false;
     this.hostStylus = false;
+    this.virtualDisplay = null;
     this.videoReady = false;
     this.renegotiating = false;
     clearTimeout(this.revealTimer);
@@ -1592,6 +1593,16 @@ export class RemoteSession implements GamepadTarget {
     this.displays = displays;
     this.currentDisplay = current;
     this.shown = shown?.length ? shown : [current];
+    // If the host's reported streams disagree with `sentView` (e.g. host `follow_view` shifted
+    // display indices after mounting a left-side virtual display), invalidate `sentView` so
+    // `updateView()` / `selectDisplay()` never suppress sending the desired `view` command.
+    if (
+      this.sentView &&
+      (this.sentView.length !== this.shown.length ||
+        this.sentView.some((s, i) => s.display !== this.shown[i]))
+    ) {
+      this.sentView = null;
+    }
     // 第一次：只看一个显示器时就看对方开始时给的那个（主显示器）
     if (this.wantName === null) this.wantName = displays[current]?.name ?? null;
     // 弹出去的显示器没了（对方拔掉了）、对方不能同时发好几路了：关掉它的窗口（手机小窗与副屏单屏借用豁免）
@@ -2551,6 +2562,7 @@ export class RemoteSession implements GamepadTarget {
     this.releaseAll();
     this.allDisplays = false;
     this.wantName = d.name;
+    if (this.currentDisplay !== index) this.sentView = null;
     this.updateView(true);
     this.emit();
   }

@@ -18,8 +18,77 @@ export type IpadLaunchFetchResult =
   | { ok: false; reason: "unauthorized" | "not_ready" | "offline" };
 
 const IPAD_TOKEN_KEY = "airhand.ipad.token";
+const IPAD_EXITED_KEY = "airhand.ipad.exited";
 
 let cachedIpadToken: string | null = null;
+let cachedIpadExited = false;
+
+function setIpadExitedFlag(exited: boolean): void {
+  cachedIpadExited = exited;
+  try {
+    if (typeof sessionStorage === "undefined") return;
+    if (exited) sessionStorage.setItem(IPAD_EXITED_KEY, "1");
+    else sessionStorage.removeItem(IPAD_EXITED_KEY);
+  } catch (err) {
+    console.debug("ipad-launch: sessionStorage write unavailable", err);
+  }
+}
+
+function isIpadServerDocument(): boolean {
+  if (typeof document === "undefined" || typeof document.querySelector !== "function") return false;
+  return Boolean(document.querySelector('meta[name="airhand-ipad-display"][content="1"]'));
+}
+
+/** Returns true when the user explicitly exited iPad wireless display mode in this tab (N3). */
+export function isIpadModeExited(): boolean {
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      const exited = sessionStorage.getItem(IPAD_EXITED_KEY) === "1";
+      cachedIpadExited = exited;
+      return exited;
+    }
+  } catch (err) {
+    console.debug("ipad-launch: sessionStorage read unavailable", err);
+  }
+  return cachedIpadExited;
+}
+
+/**
+ * Enters iPad wireless display mode and normalizes `location.hash` to `#ipad=1` (preserving any
+ * saved token in the fragment) so downstream checks (`isIpadMode()`, Apple Pencil stylus,
+ * fullscreen recovery) work identically even when opened via bare `https://<host>:18443/`.
+ */
+export function enterIpadMode(): void {
+  setIpadExitedFlag(false);
+  if (typeof history === "undefined" || typeof location === "undefined" || isIpadMode()) return;
+  const tok = getIpadToken();
+  const nextHash = tok ? `#ipad=1&token=${encodeURIComponent(tok)}` : "#ipad=1";
+  try {
+    history.replaceState(null, "", `${location.pathname}${location.search}${nextHash}`);
+  } catch (err) {
+    console.debug("ipad-launch: history.replaceState failed", err);
+  }
+}
+
+/**
+ * Startup iPad-mode bootstrap:
+ * - Explicit `#ipad=1` URLs always enter iPad mode and clear any prior tab exit flag.
+ * - Bare `https://<host>:18443/` visits served by the embedded iPad display server (marked via
+ *   `<meta name="airhand-ipad-display" content="1">`) also enter iPad mode unless the user
+ *   explicitly exited to the home console in this tab (preserving N3).
+ */
+export function bootstrapIpadMode(): boolean {
+  if (isIpadMode()) {
+    setIpadExitedFlag(false);
+    return true;
+  }
+  if (isIpadModeExited()) return false;
+  if (isIpadServerDocument()) {
+    enterIpadMode();
+    return true;
+  }
+  return false;
+}
 
 function parseHashParams(): URLSearchParams {
   if (typeof location === "undefined" || !location.hash) return new URLSearchParams();
@@ -80,6 +149,7 @@ export function setIpadToken(token: string | null): void {
 /** 主动退出 iPad 无线副屏模式并清除 URL Hash（N3：返回首页后刷新不再重新锁回 iPad 模式） */
 export function exitIpadMode(): void {
   cachedIpadToken = null;
+  setIpadExitedFlag(true);
   if (typeof history !== "undefined" && typeof location !== "undefined") {
     try {
       history.replaceState(null, "", `${location.pathname}${location.search}`);
@@ -244,6 +314,94 @@ export function resolveImmersiveOnFullscreenChange(
 ): boolean {
   if (inFullscreen) return true;
   return ipadMode ? currentImmersive : false;
+}
+
+/**
+ * Returns true when `connectIpadSession()` should kick off `mountIpadVirtualDisplay()`.
+ *
+ * Over fast LAN Direct-First (`v0.5.0`), `openSession()` resolves as soon as the Noise handshake
+ * completes — typically ~100ms BEFORE `HostMsg::Hello` transitions `sess.state` from `"connecting"`
+ * to `"live"`, and after `sess.onConnected` has already fired inside `RemoteSession.start()`.
+ * Starting the mount loop for any non-closed session lets its wait loop catch `Hello` + `VirtualDisplay`.
+ */
+export function shouldStartIpadVirtualDisplayMount(
+  state: "connecting" | "live" | "reconnecting" | "waiting" | "closed",
+  extendDisplay: boolean,
+): boolean {
+  return extendDisplay && state !== "closed";
+}
+
+/**
+ * Resolves the `hiDpi` flag for `configureVirtualDisplay` in iPad mode.
+ *
+ * Since v0.5.0, the host pre-populates `vd_init.width`/`height`/`hiDpi` from `[vdisplay_profiles]`
+ * even while `state === "off"`. Only an `active` host reply represents the negotiated active mode
+ * (e.g. Windows forcing `hiDpi: false`); cold mounts (`state !== "active"`) must honor the live
+ * iPad viewport's `devicePixelRatio >= 1.5` so a stale 1x profile cannot downgrade a Retina iPad.
+ */
+export function resolveIpadVirtualDisplayHiDpi(
+  vd: { state: string; width: number; hiDpi: boolean } | null | undefined,
+  devicePixelRatio: number,
+): boolean {
+  if (vd?.state === "active" && vd.width > 0) {
+    return vd.hiDpi;
+  }
+  return devicePixelRatio >= 1.5;
+}
+
+/**
+ * Per-session mount generation tracker for `mountIpadVirtualDisplay()`:
+ * - Deduplicates concurrent non-forced triggers (e.g. `dup` connect) for the same active `sid`.
+ * - Lets `force = true` (`RemoteSession.onConnected` on a newly established connection) ALWAYS
+ *   supersede any prior loop with a fresh generation & deadline — even when a fresh `:18443/ws`
+ *   reconnection resets `next_sid` and reuses `sid = 1`.
+ */
+export class IpadMountGuard<K extends object = object> {
+  private readonly states = new WeakMap<K, { gen: number; activeSid: number | null }>();
+
+  /** Cancels any active mount loop for `key`. */
+  cancel(key: K): void {
+    const prev = this.states.get(key);
+    if (prev) {
+      prev.gen += 1;
+      prev.activeSid = null;
+    }
+  }
+
+  /**
+   * Attempts to start a mount run for `key`. Returns a positive generation token, or `null` when
+   * an identical non-forced `sid` mount is already active.
+   */
+  begin(key: K, sid: number | null, force: boolean): number | null {
+    const prev = this.states.get(key);
+    if (!force && prev && sid !== null && prev.activeSid === sid) {
+      return null;
+    }
+    const gen = (prev?.gen ?? 0) + 1;
+    this.states.set(key, { gen, activeSid: sid });
+    return gen;
+  }
+
+  /** Updates the active `sid` tracked by generation `gen` (e.g. cleared when `sess.sid === null`). */
+  setSid(key: K, gen: number, sid: number | null): void {
+    const cur = this.states.get(key);
+    if (cur && cur.gen === gen) {
+      cur.activeSid = sid;
+    }
+  }
+
+  /** Returns true if generation `gen` is still the latest active run for `key`. */
+  isCurrent(key: K, gen: number): boolean {
+    return this.states.get(key)?.gen === gen;
+  }
+
+  /** Releases `activeSid` when generation `gen` finishes (no-op if already superseded). */
+  finish(key: K, gen: number): void {
+    const cur = this.states.get(key);
+    if (cur && cur.gen === gen) {
+      cur.activeSid = null;
+    }
+  }
 }
 
 /**

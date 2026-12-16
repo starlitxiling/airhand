@@ -1540,6 +1540,11 @@ impl Platform for Desktop {
                         reply.hi_dpi = saved.hi_dpi;
                     }
                     let now = capture::displays();
+                    if reply.state == VirtualDisplayState::Active
+                        && let Some(idx) = vd.lock().unwrap().display_index_in(&now)
+                    {
+                        reply.display_index = Some(idx);
+                    }
                     (reply, now)
                 })
                 .await
