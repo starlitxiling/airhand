@@ -65,6 +65,7 @@ fn signal_and_handshake_layout() {
             audio: true,
             view: vec![],
             mode: airhand_proto::handshake::SessionMode::Desktop,
+            cursor_pos: false,
         },
         "8601625043615785181e190fa0190438f500f580",
     );
@@ -77,6 +78,7 @@ fn signal_and_handshake_layout() {
             audio: false,
             view: vec![],
             mode: airhand_proto::handshake::SessionMode::Application,
+            cursor_pos: false,
         },
         "8701625043615785181e190fa0190438f500f48002",
     );
@@ -1230,4 +1232,93 @@ fn mcp_v4_delta_screenshot_interrupt_annotate_and_ui_tree_compat() {
     assert!(matches!(batch[1], InputEvent::Stylus { phase: StylusPhase::Down, .. }));
     assert!(matches!(batch[2], InputEvent::Stylus { x, phase: StylusPhase::Move, .. } if (x - 0.4).abs() < 1e-6));
     assert!(matches!(batch[3], InputEvent::Stylus { phase: StylusPhase::Up, .. }));
+}
+
+#[test]
+fn cursor_pos_wire_compat_with_v051_peers() {
+    use airhand_proto::handshake::SessionMode;
+    use airhand_proto::minicbor::{Decode, Encode};
+
+    // Exact v0.5.1 wire layouts (without `cursor_pos` trailing field / variant 2)
+    #[derive(Encode, Decode, Debug, PartialEq)]
+    struct V051ControllerIntro {
+        #[n(0)]
+        version: u16,
+        #[n(1)]
+        name: String,
+        #[n(2)]
+        os: String,
+        #[n(3)]
+        settings: QualitySettings,
+        #[n(4)]
+        audio: bool,
+        #[n(5)]
+        view: Vec<StreamView>,
+        #[cbor(n(6), default)]
+        mode: SessionMode,
+    }
+
+    #[derive(Encode, Decode, Debug, PartialEq)]
+    enum V051HostDatagram {
+        #[n(0)]
+        Pong {
+            #[n(0)]
+            t: u64,
+        },
+        #[n(1)]
+        Probe {
+            #[n(0)]
+            t: u64,
+        },
+    }
+
+    // 1. New v0.5.2 ControllerIntro with cursor_pos=true (both Desktop & Application modes)
+    //    must decode cleanly on an old v0.5.1 host without error!
+    for mode in [SessionMode::Desktop, SessionMode::Application] {
+        let new_intro = ControllerIntro {
+            version: SESSION_VERSION,
+            name: "iPad".into(),
+            os: "iPadOS".into(),
+            settings: QualitySettings::default(),
+            audio: false,
+            view: vec![],
+            mode,
+            cursor_pos: true,
+        };
+        let bytes = framing::to_vec(&new_intro);
+        let decoded_new: ControllerIntro = framing::decode_known(&bytes).unwrap();
+        assert_eq!(decoded_new, new_intro);
+
+        let decoded_old: V051ControllerIntro = framing::decode_known(&bytes).unwrap();
+        assert_eq!(decoded_old.name, "iPad");
+        assert_eq!(decoded_old.mode, mode);
+    }
+
+    // 2. Old v0.5.1 ControllerIntro decodes on new v0.5.2 host with cursor_pos == false
+    let old_bytes = framing::to_vec(&V051ControllerIntro {
+        version: SESSION_VERSION,
+        name: "OldWin".into(),
+        os: "Windows".into(),
+        settings: QualitySettings::default(),
+        audio: true,
+        view: vec![],
+        mode: SessionMode::Desktop,
+    });
+    let decoded_from_old: ControllerIntro = framing::decode_known(&old_bytes).unwrap();
+    assert!(!decoded_from_old.cursor_pos);
+
+    // 3. HostDatagram::CursorPos roundtrip + safe Unknown(2) on old v0.5.1 decoder
+    let dg = HostDatagram::CursorPos {
+        display: 1,
+        x: 32768,
+        y: 65535,
+        inside: true,
+    };
+    let dg_bytes = framing::to_vec(&dg);
+    let back: HostDatagram = framing::decode_known(&dg_bytes).unwrap();
+    assert_eq!(back, dg);
+    assert!(matches!(
+        framing::decode::<V051HostDatagram>(&dg_bytes).unwrap(),
+        framing::Decoded::Unknown(2)
+    ));
 }

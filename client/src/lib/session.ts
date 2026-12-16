@@ -125,6 +125,17 @@ const MIN_BITRATE_KBPS = 100;
 const MAX_STREAMS = 4;
 /** 一个光标形状按几种比例生成的 CSS 留着（主窗口和弹出窗口里的比例可能不一样） */
 const MADE_CURSORS = 4;
+/** 宿主尚未发送光标形状时的默认箭头 SVG 兜底（20×24，热点 (2, 2)，高对比白边黑底） */
+const DEFAULT_CURSOR_SVG =
+  `url("data:image/svg+xml;utf8,${encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="24" viewBox="0 0 20 24"><path d="M2 2L2 20L6.8 15.6L10.3 22.4L13.1 21L9.6 14.2L16.4 14.2Z" fill="#000" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg>',
+  )}")`;
+const DEFAULT_CURSOR_W = 20;
+const DEFAULT_CURSOR_H = 24;
+const DEFAULT_CURSOR_HX = 2;
+const DEFAULT_CURSOR_HY = 2;
+/** 本机触控 / Apple Pencil / 鼠标主动操作期间抑制宿主回显坐标的时长（毫秒） */
+const LOCAL_POINTER_SUPPRESS_MS = 220;
 /** 显示区域的大小停下来这么久才按新大小请求分辨率（拖动窗口边框时不要每一下都让对方重建编码器） */
 const VIEW_LIMIT_DELAY_MS = 400;
 const MAX_RETRIES = 30;
@@ -193,6 +204,19 @@ export function isCrossPlatformMac(hostPlatform: Platform | null, localOs: Os = 
   return (localOs === "mac") !== (hostPlatform === "mac");
 }
 
+/** 是否运行在 iPad 无线扩展副屏模式下（`#ipad=1` 或 `:18443` 注入的 `<meta name="airhand-ipad-display">`） */
+function isIpadDisplayMode(): boolean {
+  if (typeof isIpadMode === "function" && isIpadMode()) return true;
+  if (typeof location !== "undefined" && typeof location.hash === "string") {
+    const raw = location.hash.startsWith("#") ? location.hash.slice(1) : location.hash;
+    if (new URLSearchParams(raw).get("ipad") === "1") return true;
+  }
+  if (typeof document !== "undefined" && typeof document.querySelector === "function") {
+    return Boolean(document.querySelector('meta[name="airhand-ipad-display"][content="1"]'));
+  }
+  return false;
+}
+
 export class RemoteSession implements GamepadTarget {
   readonly id = `s${nextId++}`;
   readonly kind: "desktop" | "terminal";
@@ -230,6 +254,8 @@ export class RemoteSession implements GamepadTarget {
   hostChroma444 = false;
   /** 被控端是否支持原生压感笔注入（iPad Apple Pencil） */
   hostStylus = false;
+  /** 被控端是否支持独立的 120Hz 物理光标位置数据报（用于前端 GPU 叠加层） */
+  hostCursorPos = false;
   /** 对方报告的平台（hello 之前为 null，这时按 hostOs 猜） */
   hostPlatform: Platform | null = null;
   /** 对方支持的系统操作（手机的返回、主页……）；电脑为空 */
@@ -475,6 +501,16 @@ export class RemoteSession implements GamepadTarget {
   private cursorInFrame = false;
   /** 每个画面（主窗口的、弹出窗口的）现在的 CSS cursor */
   private cursorCss = new WeakMap<object, string>();
+  /** 独立的 GPU 合成光标叠加层 DOM（挂在 `this.screen` 内，120Hz 热路径仅更新 `translate3d`） */
+  private remoteCursorEl: HTMLDivElement | null = null;
+  private remoteCursorPos: media.CursorPos | null = null;
+  private remoteCursorStyleKey = "";
+  /** 主窗口每路画布的 CSS 像素矩形缓存（由 `layoutMain` 更新，避免 120Hz 热路径同步触发布局回流） */
+  private canvasRects: ({ left: number; top: number; width: number; height: number } | null)[] = [];
+  /** 本机触控 / 压感笔 / 鼠标主动交互抑制状态 */
+  private localPointerSuppressed = false;
+  private localPointerUntil = -Infinity;
+  private localPointerDisplay: number | null = null;
 
   /**
    * `saved`：我的设备里记着的这台电脑。带着上次的重连凭证连，对方不在线时等它上线（见 [`open`]），
@@ -579,6 +615,7 @@ export class RemoteSession implements GamepadTarget {
           if (!events.some((e) => e.type === "releaseAll")) return;
           events = [{ type: "releaseAll" }];
         }
+        this.noteLocalPointerActivity(events);
         if (this.sid !== null && !this.viewOnly) this.command({ cmd: "input", sid: this.sid, events });
       },
       locate,
@@ -660,6 +697,12 @@ export class RemoteSession implements GamepadTarget {
     if (this.application) this.clearApplication();
     this.hostChroma444 = false;
     this.hostStylus = false;
+    this.hostCursorPos = false;
+    this.remoteCursorPos = null;
+    this.localPointerSuppressed = false;
+    this.localPointerUntil = -Infinity;
+    this.localPointerDisplay = null;
+    this.hideRemoteCursorOverlay();
     this.virtualDisplay = null;
     this.videoReady = false;
     this.renegotiating = false;
@@ -949,6 +992,10 @@ export class RemoteSession implements GamepadTarget {
     this.syncMic();
     this.syncGamepads();
     this.detach();
+    this.remoteCursorEl?.remove();
+    this.remoteCursorEl = null;
+    this.remoteCursorPos = null;
+    this.remoteCursorStyleKey = "";
     for (const name of [...this.popouts.keys()]) this.dropPopout(name);
     for (const p of this.opening.values()) p.close();
     this.opening.clear();
@@ -1004,9 +1051,11 @@ export class RemoteSession implements GamepadTarget {
         this.hostCodecs = ev.codecs;
         this.hostChroma444 = Boolean(ev.chroma444);
         this.hostStylus = Boolean(ev.stylus);
+        this.hostCursorPos = Boolean((ev as { cursorPos?: boolean }).cursorPos);
         this.renegotiating = false;
         this.fitCodec();
         if (this.settings.chroma444 && this.canChroma444) this.pushSettings();
+        if (this.hostCursorPos && isIpadDisplayMode()) this.pushSettings();
         this.layout();
         this.updateView();
         if (!this.application) this.syncLockOnDisconnect();
@@ -1159,6 +1208,12 @@ export class RemoteSession implements GamepadTarget {
       }
       case "closed":
         if (this.disposed) return;
+        this.hostCursorPos = false;
+        this.remoteCursorPos = null;
+        this.localPointerSuppressed = false;
+        this.localPointerUntil = -Infinity;
+        this.localPointerDisplay = null;
+        this.hideRemoteCursorOverlay();
         this.attempt.invalidate();
         clearTimeout(this.retryTimer);
         for (const input of this.inputs) input.reset();
@@ -1245,29 +1300,199 @@ export class RemoteSession implements GamepadTarget {
   private onCursor(pkt: Uint8Array) {
     const dv = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
     const c = media.cursorHeader(dv);
-    // 负载从头里写的长度处开始（以后的版本可能把头加长）
-    const rgba = media.payload(pkt, dv);
+    const hasPos = c.pos !== undefined;
+    const hasShapeUpdate = Boolean(c.shape) || c.cached;
+    const visChanged = c.visible !== this.cursorVisible || c.inFrame !== this.cursorInFrame;
     this.cursorVisible = c.visible;
     this.cursorInFrame = c.inFrame;
-    const s = c.shape;
-    if (s && s.width > 0 && s.height > 0 && rgba.byteLength >= s.width * s.height * 4) {
-      // 新的形状：存进被控端指定的槽位。复制一份，不一直占着整个包的缓冲区
-      const img: CursorImage = {
-        w: s.width,
-        h: s.height,
-        hx: s.hotX,
-        hy: s.hotY,
-        rgba: new Uint8ClampedArray(rgba.subarray(0, s.width * s.height * 4)),
-      };
-      this.cursorSlots.set(c.slot, img);
-      this.cursorRaw = img;
-    } else if (c.cached) {
-      // 槽位里已有的形状（例如动画光标的下一帧）；万一没有（不应该发生）就保持原样
-      this.cursorRaw = this.cursorSlots.get(c.slot) ?? this.cursorRaw;
+
+    if (hasPos) {
+      const pos = c.pos!;
+      if (!this.hostCursorPos) {
+        this.hostCursorPos = true;
+        if (isIpadDisplayMode()) this.pushSettings();
+      }
+      this.remoteCursorPos = pos;
+      if (this.localPointerSuppressed && pos.inside) {
+        const now = performance.now();
+        const otherDisplay =
+          this.localPointerDisplay !== null && this.localPointerDisplay !== pos.display;
+        if (now >= this.localPointerUntil || otherDisplay) {
+          this.localPointerSuppressed = false;
+        }
+      }
     }
-    // 被控端的光标隐藏了：鼠标改发相对移动（会回调 onModeChange 刷新指针）
-    for (const input of this.inputs) input.setRemoteCursorHidden(!c.visible);
-    this.applyCursor();
+
+    if (hasShapeUpdate) {
+      // 负载从头里写的长度处开始（以后的版本可能把头加长）
+      const rgba = media.payload(pkt, dv);
+      const s = c.shape;
+      if (s && s.width > 0 && s.height > 0 && rgba.byteLength >= s.width * s.height * 4) {
+        // 新的形状：存进被控端指定的槽位。复制一份，不一直占着整个包的缓冲区
+        const img: CursorImage = {
+          w: s.width,
+          h: s.height,
+          hx: s.hotX,
+          hy: s.hotY,
+          rgba: new Uint8ClampedArray(rgba.subarray(0, s.width * s.height * 4)),
+        };
+        this.cursorSlots.set(c.slot, img);
+        this.cursorRaw = img;
+      } else if (c.cached) {
+        // 槽位里已有的形状（例如动画光标的下一帧）；万一没有（不应该发生）就保持原样
+        this.cursorRaw = this.cursorSlots.get(c.slot) ?? this.cursorRaw;
+      }
+    }
+
+    // 120Hz 纯位置更新热路径：可见性与形状未变时跳过 CSS cursor 与输入模式刷新，仅更新 GPU translate3d
+    if (!hasPos || hasShapeUpdate || visChanged) {
+      // 被控端的光标隐藏了：鼠标改发相对移动（会回调 onModeChange 刷新指针）
+      for (const input of this.inputs) input.setRemoteCursorHidden(!c.visible);
+      this.applyCursor();
+    } else {
+      this.updateRemoteCursorOverlay();
+    }
+  }
+
+  /** 本机触控 / Apple Pencil / 鼠标主动交互时隐藏 GPU 叠加层并记录最近交互的显示器，抑制同屏短时宿主回显 */
+  private noteLocalPointerActivity(events: InputEvent[]) {
+    let sawPointer = false;
+    for (const ev of events) {
+      if (ev.type === "mouseMove" || ev.type === "stylus") {
+        sawPointer = true;
+        const stream = ev.stream ?? 0;
+        this.localPointerDisplay = this.shown[stream] ?? this.currentDisplay;
+      } else if (ev.type === "touch") {
+        sawPointer = true;
+        this.localPointerDisplay = this.shown[0] ?? this.currentDisplay;
+      } else if (ev.type === "mouseButton") {
+        sawPointer = true;
+      }
+    }
+    if (sawPointer) {
+      this.localPointerSuppressed = true;
+      this.localPointerUntil = performance.now() + LOCAL_POINTER_SUPPRESS_MS;
+      this.hideRemoteCursorOverlay();
+    }
+  }
+
+  private hideRemoteCursorOverlay() {
+    if (this.remoteCursorEl && this.remoteCursorEl.style.display !== "none") {
+      this.remoteCursorEl.style.display = "none";
+    }
+  }
+
+  private ensureRemoteCursorEl(): HTMLDivElement | null {
+    if (this.remoteCursorEl) return this.remoteCursorEl;
+    if (typeof document === "undefined" || typeof document.createElement !== "function") return null;
+    if (typeof this.screen?.appendChild !== "function") return null;
+    const el = document.createElement("div");
+    el.className = "airhand-remote-cursor";
+    el.style.position = "absolute";
+    el.style.left = "0px";
+    el.style.top = "0px";
+    el.style.pointerEvents = "none";
+    el.style.zIndex = "20";
+    el.style.willChange = "transform";
+    el.style.backgroundRepeat = "no-repeat";
+    el.style.backgroundSize = "100% 100%";
+    el.style.display = "none";
+    this.screen.appendChild(el);
+    this.remoteCursorEl = el;
+    return el;
+  }
+
+  private streamCanvasRect(streamIndex: number): { left: number; top: number; width: number; height: number } | null {
+    const cached = this.canvasRects?.[streamIndex];
+    if (cached && cached.width > 0 && cached.height > 0) return cached;
+    const canvas = this.canvases[streamIndex];
+    if (!canvas) return null;
+    const cr = canvas.getBoundingClientRect();
+    if (!(cr.width > 0 && cr.height > 0)) return null;
+    const sr = this.screen.getBoundingClientRect();
+    return {
+      left: cr.left - sr.left,
+      top: cr.top - sr.top,
+      width: cr.width,
+      height: cr.height,
+    };
+  }
+
+  private overlayCursorAsset(scale: number): { bg: string; w: number; h: number; hx: number; hy: number; key: string } {
+    const c = this.cursorRaw;
+    if (!c) {
+      return {
+        bg: DEFAULT_CURSOR_SVG,
+        w: DEFAULT_CURSOR_W,
+        h: DEFAULT_CURSOR_H,
+        hx: DEFAULT_CURSOR_HX,
+        hy: DEFAULT_CURSOR_HY,
+        key: "default",
+      };
+    }
+    const clamped = Math.min(Math.max(scale, 0.35), 2, 128 / Math.max(c.w, c.h));
+    const cached = c.overlay?.find((m) => Math.abs(clamped - m.scale) < 0.02);
+    if (cached) return cached;
+    const w = Math.max(1, Math.round(c.w * clamped));
+    const h = Math.max(1, Math.round(c.h * clamped));
+    const hx = Math.min(w - 1, Math.round(c.hx * clamped));
+    const hy = Math.min(h - 1, Math.round(c.hy * clamped));
+    let bg = DEFAULT_CURSOR_SVG;
+    if (typeof OffscreenCanvas !== "undefined" && typeof ImageData !== "undefined" && typeof document !== "undefined") {
+      const src = new OffscreenCanvas(c.w, c.h);
+      src.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(c.rgba), c.w, c.h), 0, 0);
+      const out = document.createElement("canvas");
+      out.width = w;
+      out.height = h;
+      const octx = out.getContext("2d");
+      if (octx) {
+        octx.imageSmoothingQuality = "high";
+        octx.drawImage(src, 0, 0, w, h);
+        bg = `url(${out.toDataURL("image/png")})`;
+      }
+    }
+    const entry = { scale: clamped, bg, w, h, hx, hy, key: `${w}x${h}:${hx},${hy}:${bg}` };
+    c.overlay = [entry, ...(c.overlay ?? [])].slice(0, MADE_CURSORS);
+    return entry;
+  }
+
+  private updateRemoteCursorOverlay() {
+    const pos = this.remoteCursorPos;
+    if (
+      !pos ||
+      !pos.inside ||
+      !this.cursorVisible ||
+      this.cursorInFrame ||
+      this.input?.mode === "game" ||
+      this.localPointerSuppressed
+    ) {
+      this.hideRemoteCursorOverlay();
+      return;
+    }
+    const streamIndex = this.shown.indexOf(pos.display);
+    if (streamIndex < 0 || this.canvasHome[streamIndex]) {
+      this.hideRemoteCursorOverlay();
+      return;
+    }
+    const rect = this.streamCanvasRect(streamIndex);
+    if (!rect) {
+      this.hideRemoteCursorOverlay();
+      return;
+    }
+    const el = this.ensureRemoteCursorEl();
+    if (!el) return;
+    const scale = this.streamScale(streamIndex);
+    const asset = this.overlayCursorAsset(scale);
+    if (this.remoteCursorStyleKey !== asset.key) {
+      this.remoteCursorStyleKey = asset.key;
+      el.style.width = `${asset.w}px`;
+      el.style.height = `${asset.h}px`;
+      el.style.backgroundImage = asset.bg;
+    }
+    const px = rect.left + (pos.x / 65535) * rect.width - asset.hx;
+    const py = rect.top + (pos.y / 65535) * rect.height - asset.hy;
+    el.style.transform = `translate3d(${px}px, ${py}px, 0)`;
+    if (el.style.display !== "block") el.style.display = "block";
   }
 
   /** 按每个画面（主窗口的、弹出窗口的）的显示比例缩放远端光标，生成它们的 CSS cursor */
@@ -1277,6 +1502,7 @@ export class RemoteSession implements GamepadTarget {
       const i = this.canvasHome.indexOf(d.popout);
       this.setCursor(d.popout.screen, this.cursorFor(d.input, () => this.streamScale(Math.max(0, i))));
     }
+    this.updateRemoteCursorOverlay();
   }
 
   /** 一个画面上的本机指针：`input` 是这个画面上的鼠标，`scaleOf` 量出对方的一个物理像素在这里是几个 CSS 像素 */
@@ -1319,7 +1545,7 @@ export class RemoteSession implements GamepadTarget {
     const display = this.displays[this.shown[i]] ?? this.displays[this.currentDisplay];
     const frame = this.frames[i] ?? this.frames[0];
     const srcWidth = display?.width || frame.w;
-    const cssWidth = this.canvases[i]?.getBoundingClientRect().width || frame.w;
+    const cssWidth = this.canvasRects?.[i]?.width || this.canvases[i]?.getBoundingClientRect().width || frame.w;
     return cssWidth / srcWidth;
   }
 
@@ -1333,6 +1559,10 @@ export class RemoteSession implements GamepadTarget {
 
   attach(host: HTMLElement, mount: HTMLElement = host) {
     this.detach();
+    this.remoteCursorEl?.remove();
+    this.remoteCursorEl = null;
+    this.remoteCursorPos = null;
+    this.remoteCursorStyleKey = "";
     this.hostEl = host;
     this.mountEl = mount;
     mount.appendChild(this.screen);
@@ -1482,14 +1712,19 @@ export class RemoteSession implements GamepadTarget {
     ss.width = `${box.w / dpr}px`;
     ss.height = `${box.h / dpr}px`;
     const nextTiles: TileRect[] = [];
+    if (!this.canvasRects) this.canvasRects = [];
     this.canvases.forEach((c, i) => {
       // 在弹出窗口里：在那边摆
-      if (this.canvasHome[i]) return;
+      if (this.canvasHome[i]) {
+        this.canvasRects[i] = null;
+        return;
+      }
       const st = c.style;
       const k = main.indexOf(i);
       const tile = tiles[k];
       if (k < 0 || !tile) {
         st.display = "none";
+        this.canvasRects[i] = null;
         return;
       }
       st.display = "";
@@ -1508,6 +1743,7 @@ export class RemoteSession implements GamepadTarget {
       st.top = `${top}px`;
       st.width = `${width}px`;
       st.height = `${height}px`;
+      this.canvasRects[i] = { left, top, width, height };
       if (showingAll) {
         const disp = this.displays[this.shown[i]];
         nextTiles.push({ index: disp?.index ?? this.shown[i], left, top, width, height });
@@ -2496,10 +2732,12 @@ export class RemoteSession implements GamepadTarget {
    */
   private effectiveSettings(): QualitySettings {
     const s = { ...this.settings };
-    // 游戏模式：让对方把光标画进画面里（本机指针锁定着、不显示，看到的就是对方真实的光标）。它跟着鼠标模式走，
-    // 不算画质：保存的画质里就算带着也不用
+    // 游戏模式，或 iPad 无线副屏模式下尚未确认宿主支持独立光标位置数据报（兼容旧宿主/Windows）时，由被控端画入视频帧；
+    // 一旦确认宿主支持 `cursorPos`，关闭 `drawCursor`（SCK showsCursor=false），彻底消除双光标与静止画面重编码。
     delete s.drawCursor;
-    if (this.input.mode === "game") s.drawCursor = true;
+    if (this.input.mode === "game" || (isIpadDisplayMode() && !this.hostCursorPos)) {
+      s.drawCursor = true;
+    }
     // 仅在双方均支持 HEVC 4:4:4 且当前为 HEVC 时下发 chroma444，避免老版本或不支持设备误请求
     if (s.chroma444 && (s.codec !== "h265" || !this.canChroma444)) {
       delete s.chroma444;
@@ -3313,6 +3551,8 @@ interface CursorImage {
   rgba: Uint8ClampedArray;
   /** 按几种比例缩放、生成好的 CSS cursor（最近用的在前面） */
   made?: { scale: number; css: string }[];
+  /** 按比例缓存好的 GPU 叠加层光标贴图（最近用的在前面） */
+  overlay?: { scale: number; bg: string; w: number; h: number; hx: number; hy: number; key: string }[];
 }
 
 function sameView(a: StreamView[], b: StreamView[]): boolean {

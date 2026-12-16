@@ -974,6 +974,7 @@ pub fn controller_intro(
         audio,
         view,
         mode: SessionMode::Desktop,
+        cursor_pos: false,
     }
 }
 

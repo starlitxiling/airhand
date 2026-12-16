@@ -453,6 +453,7 @@ mod tests {
             mac: None,
             chroma_444: false,
             stylus: false,
+            cursor_pos: false,
         })));
         let mut r = &wire[..];
         let b: HostMsg = next(&mut r);

@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use airhand_link::host::{
-    Acks, Flows, Incoming, MicSink, Outbox, Platform, Request, SendError, Senders, Start,
-    resolve_view, serve,
+    Acks, CursorPosSender, Flows, Incoming, MicSink, Outbox, Platform, Request, SendError, Senders,
+    Start, resolve_view, serve,
 };
 use airhand_link::tunnel::HostTunnels;
 use airhand_proto::MAX_STREAMS;
@@ -219,6 +219,11 @@ struct Desktop {
     flows: Arc<Flows>,
     /// 光标：整个会话一份，换显示器（重建管线）时接着用；几路画面谁报的算数见 [`SharedCursor`]
     cursor: Arc<Mutex<SharedCursor>>,
+    /// 独立 120Hz 宿主光标位置数据报发送端（仅控制端握手声明 `cursor_pos: true` 时非空）
+    #[cfg(target_os = "macos")]
+    cursor_pos_sender: Option<CursorPosSender>,
+    #[cfg(target_os = "macos")]
+    cursor_pos_lease: Option<super::cursor::CursorPosLease>,
     /// 每一路画面的编码管线（第 `i` 项是第 `i` 路，一共 [`MAX_STREAMS`] 项）
     pipelines: Vec<Option<Pipeline>>,
     /// 注入输入的线程：注入可能很慢（X11 上输入文字），会话的任务不等它
@@ -547,6 +552,10 @@ impl Desktop {
             settings: QualitySettings::default(),
             flows: Arc::default(),
             cursor: Arc::default(),
+            #[cfg(target_os = "macos")]
+            cursor_pos_sender: senders.cursor_pos,
+            #[cfg(target_os = "macos")]
+            cursor_pos_lease: None,
             pipelines: (0..MAX_STREAMS).map(|_| None).collect(),
             injector: InjectorThread::new(),
             sound: None,
@@ -845,6 +854,10 @@ impl Desktop {
             }
             info!(session_id = self.session_id, view = ?self.view, "showing displays");
         }
+        #[cfg(target_os = "macos")]
+        if let Some(lease) = &self.cursor_pos_lease {
+            lease.set_watched(self.shown());
+        }
         self.sync_video().await;
         moved
     }
@@ -1042,6 +1055,7 @@ impl Platform for Desktop {
             mac,
             chroma_444,
             stylus: cfg!(any(target_os = "macos", windows)),
+            cursor_pos: cfg!(target_os = "macos"),
         }))?;
         self.out.send(&HostMsg::McpReady { version: 4 })?;
         let mut vd_init = self.vdisplay.lock().unwrap().initial_reply();
@@ -1067,6 +1081,13 @@ impl Platform for Desktop {
         // 开始时的画质和看哪几个显示器在握手里：编码器一开始就按它建，不用先建一个默认的、等设置到了再重建
         self.settings = start.settings;
         self.apply_view(view).await;
+        #[cfg(target_os = "macos")]
+        if let Some(sender) = self.cursor_pos_sender.take() {
+            self.cursor_pos_lease = Some(super::cursor::CursorPosLease::subscribe(
+                sender,
+                self.shown(),
+            ));
+        }
         if start.audio {
             self.subscribe_audio()?;
         }
@@ -1565,6 +1586,10 @@ impl Platform for Desktop {
                     let next = follow_view(&self.displays, &self.view, &now);
                     self.displays = now;
                     self.apply_view(next).await;
+                    #[cfg(target_os = "macos")]
+                    if let Some(lease) = &self.cursor_pos_lease {
+                        lease.refresh_displays();
+                    }
                     self.out.send(&self.displays_msg())?;
                     let _ = tokio::task::spawn_blocking(privacy::sync_displays).await;
                 }
@@ -1781,6 +1806,10 @@ impl Platform for Desktop {
                     self.displays = now;
                     // 序号没变的那几路接着编：采集线程自己会重新打开（旋转、改分辨率……）
                     self.apply_view(next).await;
+                    #[cfg(target_os = "macos")]
+                    if let Some(lease) = &self.cursor_pos_lease {
+                        lease.refresh_displays();
+                    }
                     // 只留最新的一个（见 airhand_link::host::queue）
                     self.out.send(&self.displays_msg())?;
                     let _ = tokio::task::spawn_blocking(privacy::sync_displays).await;
@@ -1881,6 +1910,10 @@ impl Platform for Desktop {
     }
 
     async fn stop(mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.cursor_pos_lease = None;
+        }
         self.guard_lease = None;
         self.injector.abort_and_release_all();
         self.injector.cancel();

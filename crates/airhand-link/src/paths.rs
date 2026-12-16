@@ -223,6 +223,16 @@ impl DatagramSender {
         }
     }
 
+    /// 优先走直连（直连未通时走中转）：高频单向状态（如 120Hz 宿主光标位置）只发一条路，避免额外占用中转带宽
+    pub(crate) fn send_best<T: Encode<()>>(&self, msg: &T) {
+        let Some(d) = self.seal(msg) else { return };
+        let direct = self.0.paths.direct();
+        let target = direct.as_ref().unwrap_or_else(|| self.0.paths.relay());
+        if let Err(e) = target.send_datagram(d) {
+            debug!("dropped a best-path datagram: {e}");
+        }
+    }
+
     /// 只发在 `via` 这条路上（探测、回声：量的就是这条路）。直连没通时什么也不发
     pub fn send_on<T: Encode<()>>(&self, via: Via, msg: &T) {
         let paths = &self.0.paths;

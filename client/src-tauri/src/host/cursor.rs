@@ -15,6 +15,244 @@
 use airhand_link::host::{CursorCache, Outbox, SendError};
 use airhand_proto::session::{CursorShape, CursorVisibility};
 
+/// 显示器在宿主全局坐标系（macOS 点坐标）下的矩形区域，用于将全局物理光标精确归一化到对应显示器。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayBounds {
+    pub index: u8,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// 归一化后的宿主物理光标位置（直接对应 `HostDatagram::CursorPos`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorPosSample {
+    pub display: u8,
+    pub x: u16,
+    pub y: u16,
+    pub inside: bool,
+}
+
+/// 将宿主全局点坐标 `pt` 映射到所在显示器的归一化 `0..=65535` 坐标。
+/// 正确处理负 X/Y 显示器原点（例如 `left:0.50` 虚拟副屏 `x = -1080..0`）与 Retina HiDPI 点坐标系。
+pub fn map_cursor_point(pt: (f64, f64), displays: &[DisplayBounds]) -> Option<(u8, u16, u16)> {
+    if !pt.0.is_finite() || !pt.1.is_finite() {
+        return None;
+    }
+    let hit = displays
+        .iter()
+        .find(|d| {
+            d.width > 0.0
+                && d.height > 0.0
+                && pt.0 >= d.x
+                && pt.0 < d.x + d.width
+                && pt.1 >= d.y
+                && pt.1 < d.y + d.height
+        })
+        .or_else(|| {
+            displays.iter().find(|d| {
+                d.width > 0.0
+                    && d.height > 0.0
+                    && pt.0 >= d.x
+                    && pt.0 <= d.x + d.width
+                    && pt.1 >= d.y
+                    && pt.1 <= d.y + d.height
+            })
+        })?;
+    let nx = ((pt.0 - hit.x) / hit.width).clamp(0.0, 1.0);
+    let ny = ((pt.1 - hit.y) / hit.height).clamp(0.0, 1.0);
+    Some((
+        hit.index,
+        (nx * 65535.0).round() as u16,
+        (ny * 65535.0).round() as u16,
+    ))
+}
+
+/// 单会话光标位置去重与离开状态机：
+/// * 光标静止时返回 `None`（0 B/s）；
+/// * 光标在会话正在观看的显示器（`watched`）上移动时仅在 `(display, x, y, true)` 变化时输出；
+/// * 光标移出 `watched`（例如移回 Mac 主屏）时仅输出一次 `inside: false`，随后在主屏上活动期间保持 0 B/s。
+#[derive(Default)]
+pub struct CursorPosFilter {
+    watched: Vec<u8>,
+    last: Option<CursorPosSample>,
+}
+
+impl CursorPosFilter {
+    pub fn set_watched(&mut self, watched: Vec<u8>) {
+        if self.watched == watched {
+            return;
+        }
+        self.watched = watched;
+        if let Some(prev) = self.last
+            && prev.inside
+            && !self.watched.contains(&prev.display)
+        {
+            return;
+        }
+        self.last = None;
+    }
+
+    pub fn step(&mut self, mapped: Option<(u8, u16, u16)>) -> Option<CursorPosSample> {
+        let next = match mapped {
+            Some((display, x, y)) if self.watched.contains(&display) => Some(CursorPosSample {
+                display,
+                x,
+                y,
+                inside: true,
+            }),
+            _ => match self.last {
+                Some(prev) if prev.inside => Some(CursorPosSample {
+                    display: prev.display,
+                    x: prev.x,
+                    y: prev.y,
+                    inside: false,
+                }),
+                _ => None,
+            },
+        }?;
+        if self.last == Some(next) {
+            return None;
+        }
+        self.last = Some(next);
+        Some(next)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_sampler {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    use airhand_link::host::CursorPosSender;
+
+    use super::{CursorPosFilter, CursorPosSample, DisplayBounds, map_cursor_point};
+    use crate::host::macos;
+
+    const POLL_PERIOD: Duration = Duration::from_millis(8);
+    const DISPLAY_REFRESH: Duration = Duration::from_millis(500);
+
+    struct Sub {
+        sender: CursorPosSender,
+        filter: CursorPosFilter,
+    }
+
+    #[derive(Default)]
+    struct Hub {
+        next_id: u64,
+        subs: HashMap<u64, Sub>,
+        dirty_displays: bool,
+        running: bool,
+    }
+
+    static HUB: LazyLock<Mutex<Hub>> = LazyLock::new(Default::default);
+
+    /// 订阅 macOS 120Hz 全局光标采样；最后一个订阅释放时采样线程自动退出（空闲 0% CPU）。
+    pub struct CursorPosLease {
+        id: u64,
+    }
+
+    impl CursorPosLease {
+        pub fn subscribe(sender: CursorPosSender, watched: Vec<u8>) -> Self {
+            let mut filter = CursorPosFilter::default();
+            filter.set_watched(watched);
+            let mut hub = HUB.lock().unwrap();
+            hub.next_id = hub.next_id.wrapping_add(1).max(1);
+            let id = hub.next_id;
+            hub.subs.insert(id, Sub { sender, filter });
+            hub.dirty_displays = true;
+            if !hub.running {
+                hub.running = true;
+                if let Err(e) = std::thread::Builder::new()
+                    .name("airhand-cursor-pos".into())
+                    .spawn(sampler_loop)
+                {
+                    hub.running = false;
+                    tracing::warn!("can't spawn cursor position sampler thread: {e}");
+                }
+            }
+            Self { id }
+        }
+
+        pub fn set_watched(&self, watched: Vec<u8>) {
+            let mut hub = HUB.lock().unwrap();
+            if let Some(sub) = hub.subs.get_mut(&self.id) {
+                sub.filter.set_watched(watched);
+            }
+            hub.dirty_displays = true;
+        }
+
+        pub fn refresh_displays(&self) {
+            HUB.lock().unwrap().dirty_displays = true;
+        }
+    }
+
+    impl Drop for CursorPosLease {
+        fn drop(&mut self) {
+            HUB.lock().unwrap().subs.remove(&self.id);
+        }
+    }
+
+    fn current_bounds() -> Vec<DisplayBounds> {
+        macos::displays()
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| DisplayBounds {
+                index: i as u8,
+                x: d.x,
+                y: d.y,
+                width: d.points_w,
+                height: d.points_h,
+            })
+            .collect()
+    }
+
+    fn sampler_loop() {
+        macos::raise_thread_qos();
+        let mut bounds = current_bounds();
+        let mut refreshed_at = Instant::now();
+        let mut to_send: Vec<(CursorPosSender, CursorPosSample)> = Vec::new();
+        loop {
+            let need_refresh = {
+                let mut hub = HUB.lock().unwrap();
+                if hub.subs.is_empty() {
+                    hub.running = false;
+                    return;
+                }
+                let dirty = std::mem::take(&mut hub.dirty_displays);
+                dirty || refreshed_at.elapsed() >= DISPLAY_REFRESH
+            };
+            if need_refresh {
+                bounds = current_bounds();
+                refreshed_at = Instant::now();
+            }
+            let mapped = macos::cursor_location().and_then(|pt| map_cursor_point(pt, &bounds));
+            to_send.clear();
+            {
+                let mut hub = HUB.lock().unwrap();
+                if hub.subs.is_empty() {
+                    hub.running = false;
+                    return;
+                }
+                for sub in hub.subs.values_mut() {
+                    if let Some(sample) = sub.filter.step(mapped) {
+                        to_send.push((sub.sender.clone(), sample));
+                    }
+                }
+            }
+            for (sender, sample) in to_send.drain(..) {
+                sender.send(sample.display, sample.x, sample.y, sample.inside);
+            }
+            std::thread::sleep(POLL_PERIOD);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos_sampler::CursorPosLease;
+
 /// 一个会话的光标：形状缓存，以及现在听哪一路（见模块说明）
 #[derive(Default)]
 pub struct SharedCursor {
@@ -111,5 +349,99 @@ mod tests {
         // 只剩一路：它报什么发什么
         c.set_streams(1);
         assert_eq!(c.report(0, false, &out, Shown, None), Ok(Reported::Sent));
+    }
+
+    /// 关键场景：`left:0.50` 虚拟副屏位于负 X 原点（`x = -1080..0, y = 135..945` 点，Retina 2x 物理 `2160×1620`），
+    /// 主屏位于 `(0, 0, 1920, 1080)` 点。验证负原点归一化映射、边角钳位、静止去重（0 B/s）与移回主屏时的单次 `inside=false` 过渡。
+    #[test]
+    fn maps_negative_origin_virtual_display_and_deduplicates_transitions() {
+        let displays = [
+            DisplayBounds {
+                index: 0,
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+            DisplayBounds {
+                index: 1,
+                x: -1080.0,
+                y: 135.0,
+                width: 1080.0,
+                height: 810.0,
+            },
+        ];
+
+        // 副屏中心 (-540, 540) -> (32768, 32768)
+        assert_eq!(map_cursor_point((-540.0, 540.0), &displays), Some((1, 32768, 32768)));
+        // 副屏左上角 (-1080, 135) -> (0, 0)
+        assert_eq!(map_cursor_point((-1080.0, 135.0), &displays), Some((1, 0, 0)));
+        // 接缝处 x = 0.0 归属主屏（半开区间 [x, x+w)）
+        assert_eq!(map_cursor_point((0.0, 540.0), &displays), Some((0, 0, 32768)));
+        // 副屏紧贴右边界 (-1.0, 944.0) 归属副屏 1
+        let (d, x, y) = map_cursor_point((-1.0, 944.0), &displays).unwrap();
+        assert_eq!(d, 1);
+        assert!(x > 65_400 && y > 65_400, "got ({x}, {y})");
+        // 主屏最右下外沿（闭区间兜底）
+        assert_eq!(map_cursor_point((1920.0, 1080.0), &displays), Some((0, 65535, 65535)));
+        // 负 Y 上方副屏 (`top:0.50`: y = -810..0)
+        let top_displays = [
+            displays[0],
+            DisplayBounds {
+                index: 1,
+                x: 420.0,
+                y: -810.0,
+                width: 1080.0,
+                height: 810.0,
+            },
+        ];
+        assert_eq!(
+            map_cursor_point((960.0, -405.0), &top_displays),
+            Some((1, 32768, 32768))
+        );
+
+        // 会话只观看 iPad 虚拟副屏（index 1）
+        let mut filter = CursorPosFilter::default();
+        filter.set_watched(vec![1]);
+
+        // 初始在 Mac 主屏上移动：0 B/s（不发送）
+        assert_eq!(filter.step(map_cursor_point((500.0, 500.0), &displays)), None);
+        assert_eq!(filter.step(map_cursor_point((600.0, 500.0), &displays)), None);
+
+        // 移入 iPad 虚拟副屏：立即发出 inside=true
+        assert_eq!(
+            filter.step(map_cursor_point((-540.0, 540.0), &displays)),
+            Some(CursorPosSample {
+                display: 1,
+                x: 32768,
+                y: 32768,
+                inside: true,
+            })
+        );
+        // 静止不动：0 B/s
+        assert_eq!(filter.step(map_cursor_point((-540.0, 540.0), &displays)), None);
+
+        // 移回 Mac 主屏：仅发出一次 inside=false，之后在主屏移动保持 0 B/s
+        assert_eq!(
+            filter.step(map_cursor_point((100.0, 500.0), &displays)),
+            Some(CursorPosSample {
+                display: 1,
+                x: 32768,
+                y: 32768,
+                inside: false,
+            })
+        );
+        assert_eq!(filter.step(map_cursor_point((200.0, 500.0), &displays)), None);
+
+        // 再次移回 iPad 虚拟副屏同一点：inside 从 false -> true，重新发出
+        assert_eq!(
+            filter.step(map_cursor_point((-540.0, 540.0), &displays)),
+            Some(CursorPosSample {
+                display: 1,
+                x: 32768,
+                y: 32768,
+                inside: true,
+            })
+        );
     }
 }

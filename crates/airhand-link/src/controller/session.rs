@@ -269,6 +269,9 @@ pub enum SessionEvent {
         /// 被控端是否支持原生压感笔注入（Apple Pencil / Stylus）
         #[serde(default, skip_serializing_if = "is_false")]
         stylus: bool,
+        /// 被控端是否支持发送独立的宿主光标位置数据报（用于 120Hz GPU 叠加层）
+        #[serde(default, skip_serializing_if = "is_false")]
+        cursor_pos: bool,
     },
     /// 第 `stream` 路画面的编码器（重新）建好了
     Encoder {
@@ -720,6 +723,25 @@ pub(super) async fn run(
                     recv.set_rtt(rtt as f64);
                     continue;
                 }
+                FromHost::CursorPos {
+                    display,
+                    x,
+                    y,
+                    inside,
+                } => {
+                    st.lock().unwrap().last_msg = Instant::now();
+                    out.packet(media::cursor_pos_packet(
+                        cursor.visibility(),
+                        media::CursorPos {
+                            display,
+                            x,
+                            y,
+                            inside,
+                        },
+                    ))
+                    .map_err(|_| ui_closed())?;
+                    continue;
+                }
                 FromHost::Control(m) => m,
             };
             st.lock().unwrap().last_msg = Instant::now();
@@ -756,6 +778,7 @@ pub(super) async fn run(
                         mac: h.mac,
                         chroma_444: h.chroma_444,
                         stylus: h.stylus,
+                        cursor_pos: h.cursor_pos,
                     });
                 }
                 HostMsg::Displays {
@@ -1349,8 +1372,10 @@ mod tests {
             mac: None,
             chroma_444: false,
             stylus: false,
+            cursor_pos: false,
         };
         let v = serde_json::to_value(&h).unwrap();
+        assert!(v.get("cursorPos").is_none());
         assert_eq!(v["platform"], json!("android"));
         assert_eq!(v["touch"], json!(true));
         assert_eq!(v["actions"], json!(["back", "quickSettings"]));
@@ -1372,11 +1397,11 @@ mod tests {
             mac: Some("AA:BB:CC:DD:EE:FF".into()),
             chroma_444: true,
             stylus: true,
+            cursor_pos: true,
         };
-        assert_eq!(
-            serde_json::to_value(&h_with_mac).unwrap()["mac"],
-            json!("AA:BB:CC:DD:EE:FF")
-        );
+        let v_mac = serde_json::to_value(&h_with_mac).unwrap();
+        assert_eq!(v_mac["mac"], json!("AA:BB:CC:DD:EE:FF"));
+        assert_eq!(v_mac["cursorPos"], json!(true));
         let d = SessionEvent::Displays {
             displays: vec![],
             current: 1,

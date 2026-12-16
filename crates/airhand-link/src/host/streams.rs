@@ -62,6 +62,8 @@ pub struct HostStreams {
     pub video: Vec<mpsc::Sender<Bytes>>,
     /// 声音包（同上）
     pub audio: mpsc::Sender<Bytes>,
+    /// 控制数据报发送端（仅当控制端声明支持时包装为 [`CursorPosSender`] 交给平台）
+    pub(super) datagrams: DatagramSender,
     /// 控制端的请求、确认
     pub incoming: ControllerReceiver,
     /// 写任务：意外结束就是连接出了问题
@@ -395,6 +397,8 @@ pub struct Admitted {
     pub view: Vec<StreamView>,
     /// 会话模式（桌面 / 远程应用窗口）
     pub mode: airhand_proto::handshake::SessionMode,
+    /// 控制端是否支持接收独立的宿主光标位置数据报（[`HostDatagram::CursorPos`]）
+    pub cursor_pos: bool,
 }
 
 impl HostStreams {
@@ -437,6 +441,7 @@ impl HostStreams {
                 .take(MAX_STREAMS as usize)
                 .collect(),
             mode: r.intro.mode,
+            cursor_pos: r.intro.cursor_pos,
         };
         info!(
             session_id,
@@ -486,6 +491,7 @@ impl HostStreams {
         let (confirm_tx, confirm_rx) = oneshot::channel();
         let datagrams = DatagramSender::new(session_id, paths.clone(), secured.datagrams.sealer);
         let pong = datagrams.clone();
+        let host_datagrams = datagrams.clone();
         let express =
             Express::new(move |t| pong.send(&HostDatagram::Pong { t })).with_frames(frames);
         let incoming = ControllerReceiver::new(
@@ -540,6 +546,7 @@ impl HostStreams {
                 out,
                 video: video_tx,
                 audio: audio_tx,
+                datagrams: host_datagrams,
                 incoming,
                 writer: Writer(writer),
                 reader,
@@ -565,6 +572,7 @@ impl HostStreams {
             out,
             video,
             audio,
+            datagrams: _,
             incoming,
             mut writer,
             mut reader,

@@ -26,6 +26,10 @@ impl Default for CursorReceiver {
 }
 
 impl CursorReceiver {
+    pub fn visibility(&self) -> CursorVisibility {
+        self.visibility
+    }
+
     pub fn update(
         &mut self,
         visibility: CursorVisibility,

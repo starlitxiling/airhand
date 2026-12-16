@@ -225,6 +225,9 @@ pub struct ControllerIntro {
     /// 会话种类在握手时确定。应用会话在选定窗口之前不发画面，也不能切到桌面。
     #[cbor(n(6), default, skip_if = "SessionMode::is_desktop")]
     pub mode: SessionMode,
+    /// 控制端支持接收独立的宿主光标位置数据报（[`crate::session::HostDatagram::CursorPos`]），用于 120Hz GPU 叠加层。
+    #[cbor(n(7), default, skip_if = "crate::session::is_false")]
+    pub cursor_pos: bool,
 }
 
 /// 会话模式：桌面（省略 / false）、终端（true）、应用窗口（整数 2）。

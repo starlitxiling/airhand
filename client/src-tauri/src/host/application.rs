@@ -250,6 +250,7 @@ impl Platform for Application {
             mac: None,
             chroma_444: false,
             stylus: false,
+            cursor_pos: false,
         }))?;
         Ok(())
     }

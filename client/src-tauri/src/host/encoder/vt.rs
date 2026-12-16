@@ -1,6 +1,6 @@
 //! macOS VideoToolbox 硬件编码（Apple 芯片的媒体引擎 / Intel 核显），支持 H.264 和 HEVC。
 //!
-//! * 实时模式、低延迟码率控制（H.264）、无 B 帧、超长 GOP（只在需要时插入关键帧）；
+//! * 实时模式、低延迟码率控制（H.264 / HEVC）、无 B 帧、超长 GOP（只在需要时插入关键帧）；
 //! * 画面的两种来路：ScreenCaptureKit 已经缩放好的 NV12（GPU 零拷贝，`CVPixelBuffer` 原样交给编码器，见
 //!   `capture/sck.rs`）；内存里的 BGRA 直接转换进编码器自己缓冲池里的 NV12 缓冲（IOSurface），没有多余拷贝；
 //! * 编码器是异步的：提交一帧后等它完成（`CompleteFrames`），变成"一进一出"的同步调用；
@@ -228,7 +228,7 @@ impl VtEncoder {
         };
         // 低延迟码率控制（为视频会议设计：没有缓冲、码率更平稳）。不支持的格式退回普通的实时模式
         let mut session = None;
-        let mut low_latency = codec == Codec::H264;
+        let mut low_latency = matches!(codec, Codec::H264 | Codec::H265);
         for attempt in [low_latency, false] {
             let spec = hardware_spec(attempt);
             let mut ptr: *mut VTCompressionSession = std::ptr::null_mut();

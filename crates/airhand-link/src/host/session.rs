@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use airhand_proto::session::{
-    ByeReason, HostMsg, InputEvent, PowerAction, QualitySettings, StreamView,
+    ByeReason, HostDatagram, HostMsg, InputEvent, PowerAction, QualitySettings, StreamView,
 };
 use anyhow::{Result, bail};
 use bytes::Bytes;
@@ -245,6 +245,21 @@ pub struct Start {
     pub view: Vec<StreamView>,
 }
 
+/// 向支持独立光标坐标的控制端发送宿主物理光标位置（仅当控制端在握手声明 `cursor_pos: true` 时提供）。
+#[derive(Clone)]
+pub struct CursorPosSender(crate::paths::DatagramSender);
+
+impl CursorPosSender {
+    pub fn send(&self, display: u8, x: u16, y: u16, inside: bool) {
+        self.0.send_best(&HostDatagram::CursorPos {
+            display,
+            x,
+            y,
+            inside,
+        });
+    }
+}
+
 /// 交给平台的发送端（[`serve`] 的 `platform` 拿到它们）
 pub struct Senders {
     /// 控制消息：Hello、提示、显示器列表、光标、剪贴板……（按消息挑通道，见 [`super::queue`]）
@@ -255,6 +270,8 @@ pub struct Senders {
     pub audio: mpsc::Sender<Bytes>,
     /// 剪贴板文件处理端（见 [`crate::files`]）。
     pub files: Option<crate::files::Files>,
+    /// 独立的宿主物理光标位置数据报发送端；旧版控制端（`cursor_pos == false`）为 `None`，绝不发送未知数据报。
+    pub cursor_pos: Option<CursorPosSender>,
 }
 
 /// 一个会话里各平台不同的事。方法都在会话的任务里依次调用，不会同时进来两个。
@@ -414,6 +431,9 @@ where
             video: io.video.clone(),
             audio: io.audio.clone(),
             files: io.files.clone(),
+            cursor_pos: admitted
+                .cursor_pos
+                .then(|| CursorPosSender(io.datagrams.clone())),
         },
     );
     let result = drive(
@@ -623,6 +643,7 @@ mod tests {
             audio: true,
             view: Vec::new(),
             mode: Default::default(),
+            cursor_pos: false,
         }
     }
 

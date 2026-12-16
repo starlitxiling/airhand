@@ -468,6 +468,13 @@ pub fn display_infos() -> Vec<DisplayInfo> {
         .collect()
 }
 
+/// 读取当前全局物理光标位置（CoreGraphics 点坐标，主显示器左上角为原点，Y 轴向下）。
+pub fn cursor_location() -> Option<(f64, f64)> {
+    let ev = objc2_core_graphics::CGEvent::new(None)?;
+    let pt = objc2_core_graphics::CGEvent::location(Some(&ev));
+    (pt.x.is_finite() && pt.y.is_finite()).then_some((pt.x, pt.y))
+}
+
 // ───────────────────────────── 时间 ─────────────────────────────
 
 /// CoreMedia 时间戳（ScreenCaptureKit 的画面帧和声音包都用主机时钟）对应的时刻。

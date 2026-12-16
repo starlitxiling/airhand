@@ -5,7 +5,7 @@
 // 在显卡上放大、锐化之后画上去（见 enhance.ts）。最后一帧留着：显示区域变了、开关增强时画面静止也能马上重画。
 import type { Codec } from "./api";
 import type { AvSync } from "./avsync";
-import { annexBToAvc, avcC, codecString, h264NeedsAvc, markH264NeedsAvc } from "./codec.ts";
+import { annexBToAvc, annexBToHvcc, avcC, codecString, h264NeedsAvc, markH264NeedsAvc } from "./codec.ts";
 import { enhance as enhanceFrame, renderPlan, type Area, type EnhanceLevel } from "./enhance.ts";
 import type { VideoHeader } from "./media.ts";
 
@@ -67,7 +67,9 @@ export class VideoPlayer {
   private decoder: VideoDecoder | null = null;
   private configKey = "";
   private codec: Codec = "h264";
-  private avc = false;
+  private framing: "annexb" | "avcc" | "hvcc" = "annexb";
+  private hwFallback = new Set<Codec>();
+  private usedPreferHardware = false;
   private waitKey = true;
   private chunks = 0;
   private decoded = 0;
@@ -95,6 +97,7 @@ export class VideoPlayer {
     this.decoder = null; // reject any late callback from the old decoder
     if (decoder && decoder.state !== "closed") decoder.close();
     this.configKey = "";
+    this.usedPreferHardware = false;
     this.waitKey = true;
     this.pending.clear();
     clearTimeout(this.timer);
@@ -167,8 +170,10 @@ export class VideoPlayer {
   }
 
   private unsupported(codec: Codec) {
+    const retrySoftware = this.usedPreferHardware && !this.hwFallback.has(codec);
     this.reset();
-    if (codec === "h264" && !h264NeedsAvc()) markH264NeedsAvc();
+    if (retrySoftware) this.hwFallback.add(codec);
+    else if (codec === "h264" && !h264NeedsAvc()) markH264NeedsAvc();
     else this.options.unsupported(codec);
     this.options.requestKeyframe();
   }
@@ -176,19 +181,28 @@ export class VideoPlayer {
   private decode(v: PendingVideo) {
     let data = v.data;
     if (v.key) {
-      const codec = codecString(v.codec, v.data);
+      let codec = codecString(v.codec, v.data);
       let description: Uint8Array | undefined;
+      let framing: "annexb" | "avcc" | "hvcc" = "annexb";
       if (v.codec === "h264" && h264NeedsAvc()) {
         const conv = annexBToAvc(v.data);
         if (!conv.sps || !conv.pps) { this.waitKey = true; this.options.requestKeyframe(); return; }
         description = avcC(conv.sps, conv.pps);
         data = conv.data;
+        framing = "avcc";
+      } else if (v.codec === "h265") {
+        const conv = annexBToHvcc(v.data);
+        if (!conv.description) { this.waitKey = true; this.options.requestKeyframe(); return; }
+        description = conv.description;
+        if (conv.codec) codec = conv.codec;
+        data = conv.data;
+        framing = "hvcc";
       }
       const key = `${codec}/${v.width}x${v.height}/${description?.join(",") ?? "annexb"}`;
       if (!this.decoder || this.decoder.state === "closed" || key !== this.configKey) {
-        if (!this.configure(v.codec, codec, v.width, v.height, key, description)) return;
+        if (!this.configure(v.codec, codec, v.width, v.height, key, framing, description)) return;
       }
-    } else if (this.waitKey || !this.decoder || this.decoder.state === "closed") {
+    } else if (this.waitKey || !this.decoder || this.decoder.state === "closed" || v.codec !== this.codec) {
       this.waitKey = true;
       this.options.requestKeyframe();
       return;
@@ -199,7 +213,11 @@ export class VideoPlayer {
       return;
     }
     if (decoder.decodeQueueSize > 8) { this.reset(); this.options.requestKeyframe(); return; }
-    if (this.avc && !v.key) data = annexBToAvc(data).data;
+    if (!v.key) {
+      if (this.framing === "avcc") data = annexBToAvc(data).data;
+      else if (this.framing === "hvcc") data = annexBToHvcc(data).data;
+    }
+    if (data.byteLength === 0) return;
     this.chunks++;
     const timestamp = v.seq * 1000;
     this.pending.set(timestamp, { at: performance.now(), width: v.width, height: v.height });
@@ -211,15 +229,51 @@ export class VideoPlayer {
     }
   }
 
-  private configure(kind: Codec, codec: string, width: number, height: number, key: string, description?: Uint8Array): boolean {
+  private verifyHardwareSupport(decoder: VideoDecoder, kind: Codec, hwConfig: VideoDecoderConfig) {
+    if (typeof VideoDecoder.isConfigSupported !== "function") return;
+    void VideoDecoder.isConfigSupported(hwConfig).then(
+      (res) => {
+        if (!res?.supported && this.decoder === decoder && this.decoded === 0) {
+          this.hwFallback.add(kind);
+          this.reset();
+          this.options.requestKeyframe();
+        }
+      },
+      () => {
+        if (this.decoder === decoder && this.decoded === 0) {
+          this.hwFallback.add(kind);
+          this.reset();
+          this.options.requestKeyframe();
+        }
+      },
+    );
+  }
+
+  private configure(
+    kind: Codec,
+    codec: string,
+    width: number,
+    height: number,
+    key: string,
+    framing: "annexb" | "avcc" | "hvcc",
+    description?: Uint8Array,
+  ): boolean {
     const old = this.decoder;
     this.decoder = null;
     if (old && old.state !== "closed") old.close();
     this.pending.clear();
     this.codec = kind;
-    this.avc = description !== undefined;
+    this.framing = framing;
     this.chunks = this.decoded = 0;
     this.configuredAt = performance.now();
+    const baseConfig: VideoDecoderConfig = {
+      codec,
+      codedWidth: width,
+      codedHeight: height,
+      optimizeForLatency: true,
+      ...(description ? { description } : {}),
+    };
+    const tryHardware = !this.hwFallback.has(kind);
     let decoder: VideoDecoder | null = null;
     try {
       decoder = new VideoDecoder({
@@ -236,8 +290,26 @@ export class VideoPlayer {
         },
       });
       this.decoder = decoder;
-      decoder.configure({ codec, codedWidth: width, codedHeight: height, optimizeForLatency: true,
-        hardwareAcceleration: "no-preference", ...(description ? { description } : {}) });
+      if (tryHardware) {
+        const hwConfig: VideoDecoderConfig = { ...baseConfig, hardwareAcceleration: "prefer-hardware" };
+        try {
+          decoder.configure(hwConfig);
+          this.usedPreferHardware = true;
+          this.verifyHardwareSupport(decoder, kind, hwConfig);
+        } catch {
+          this.hwFallback.add(kind);
+          this.usedPreferHardware = false;
+          if (decoder.state === "closed") {
+            this.reset();
+            this.options.requestKeyframe();
+            return false;
+          }
+          decoder.configure({ ...baseConfig, hardwareAcceleration: "no-preference" });
+        }
+      } else {
+        this.usedPreferHardware = false;
+        decoder.configure({ ...baseConfig, hardwareAcceleration: "no-preference" });
+      }
       this.configKey = key;
       this.waitKey = false;
       return true;

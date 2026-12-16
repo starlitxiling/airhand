@@ -30,6 +30,13 @@ pub enum FromHost {
     Control(HostMsg),
     /// 回应 Ping（`HostDatagram::Pong`）：`t` 是 Ping 里的时刻
     Pong(u64),
+    /// 宿主物理光标位置（`HostDatagram::CursorPos`）：相对 `display` 的归一化坐标（`0..=65535`）
+    CursorPos {
+        display: u8,
+        x: u16,
+        y: u16,
+        inside: bool,
+    },
     /// 第 `stream` 路的画面包（`airhand_proto::media` 格式：头 + 码流），解得了，原样交给界面。`arrived`：开始从网络上
     /// 到达的时刻（控制端的时钟，微秒，见 [`crate::wire::read_packet_timed`]），确认时带给被控端（见 `ControllerDatagram::Ack`）。
     /// `direct`：从直连来的
@@ -124,6 +131,19 @@ impl HostReceiver {
                         Some(HostDatagram::Pong { t }) => return Ok(FromHost::Pong(t)),
                         Some(HostDatagram::Probe { t }) => {
                             self.echo.send_on(via, &ControllerDatagram::Echo { t });
+                        }
+                        Some(HostDatagram::CursorPos {
+                            display,
+                            x,
+                            y,
+                            inside,
+                        }) => {
+                            return Ok(FromHost::CursorPos {
+                                display,
+                                x,
+                                y,
+                                inside,
+                            });
                         }
                         None => {}
                     },

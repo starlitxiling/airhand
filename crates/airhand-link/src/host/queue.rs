@@ -317,6 +317,7 @@ mod tests {
             mac: None,
             chroma_444: false,
             stylus: false,
+            cursor_pos: false,
         })
     }
 

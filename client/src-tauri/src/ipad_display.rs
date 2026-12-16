@@ -1385,6 +1385,8 @@ fn from_tungstenite(m: Message) -> WsMessage {
         Message::Text(t) => WsMessage::Text(t.as_str().to_owned()),
         Message::Binary(b) => WsMessage::Binary(b),
         Message::Close(_) => WsMessage::Close,
+        // Transport-level Ping/Pong only refreshes transport liveness in `console::serve`
+        // (preserving active static-screen sessions) without keeping sessionless orphans alive.
         Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => WsMessage::Ping,
     }
 }

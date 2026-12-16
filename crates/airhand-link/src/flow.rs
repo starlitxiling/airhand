@@ -85,6 +85,8 @@ pub const STANDING: usize = 3;
 const DEFAULT_RTT_MS: f64 = 100.0;
 /// 在途字节至少允许这么多
 const MIN_WINDOW_BYTES: usize = 16 * 1024;
+/// 直连路径在途字节下限（256 KiB）：配合 4×平均帧大小，确保 60fps Retina 始终具备多帧在途流水线
+const MIN_DIRECT_WINDOW_BYTES: usize = 256 * 1024;
 /// 编码器用了多少码率看最近这么久（控制端的时钟，微秒）；中间空了这么久（画面静止）就从头算
 const RATE_SPAN_US: u64 = 1_000_000;
 /// 至少这么长（微秒）才算得出编码器用了多少码率
@@ -171,8 +173,12 @@ pub struct FlowState {
     adaptive: bool,
     /// 当前媒体是否走直连路径（`false` 时硬钳位到 [`MAX_RELAY_BITRATE_KBPS`] 与 [`MAX_INFLIGHT_BYTES`]）
     media_direct: bool,
+    /// 最近一次编码管线请求的帧率（用于计算直连路径 4 帧在途窗口下限）
+    fps: u8,
     /// 上次调码率以来，在途字节挡住过要发的帧（[`FlowState::note_blocked`]）
     blocked: bool,
+    /// 连续多少个确认周期出现过在途窗口受阻（用于过滤直连路径偶发单帧突发的误降）
+    blocked_streak: u8,
     /// 换了路（[`FlowState::path_changed`]）：这一帧和之前发的走的是旧路，确认时不算时延样本
     old_path: Option<u32>,
     /// 每一帧参考哪一帧、等不到帧时怎么恢复（见 [`crate::refs`]）
@@ -198,7 +204,9 @@ impl Default for FlowState {
             rate: Rate::new(QualitySettings::default().bitrate_kbps),
             adaptive: true,
             media_direct: false,
+            fps: 60,
             blocked: false,
+            blocked_streak: 0,
             old_path: None,
             refs: Refs::default(),
             packets_per_frame: 1.0,
@@ -308,12 +316,26 @@ impl FlowState {
             .range(n - STANDING..)
             .map(|s| s.queue)
             .fold(f64::INFINITY, f64::min);
+        let blocked = std::mem::take(&mut self.blocked);
+        if blocked {
+            self.blocked_streak = self.blocked_streak.saturating_add(1);
+        } else {
+            self.blocked_streak = 0;
+        }
+        let busy = self.busy_kbps();
+        // 直连路径下，单帧突发受阻且未量到持续链路排队（busy=None）时，不触发 0.8x 盲降；
+        // 真正的持续拥塞会由 standing > QUEUE_HIGH_MS、连续受阻且链路繁忙或丢包报告触发退避。
+        let effective_blocked = if self.media_direct {
+            blocked && self.blocked_streak >= STANDING as u8 && busy.is_some()
+        } else {
+            blocked
+        };
         let signals = Signals {
             standing,
-            busy: self.busy_kbps(),
+            busy,
             used: self.used_kbps(),
             srtt: self.srtt_ms,
-            blocked: std::mem::take(&mut self.blocked),
+            blocked: effective_blocked,
         };
         if self.rate.update(now, signals) == Verdict::Rebase {
             self.min_owd = WindowMin::default();
@@ -411,7 +433,7 @@ impl FlowState {
             .is_some_and(|f| f.at.elapsed() > ACK_TIMEOUT)
     }
 
-    /// 在途字节的上限：码率 × (基础 RTT + [`QUEUE_ALLOWANCE_MS`])，按直连/中转路径动态选择上限。
+    /// 在途字节的上限：码率 × (基础 RTT + [`QUEUE_ALLOWANCE_MS`])，按直连/中转路径动态选择上下限。
     pub fn window_bytes(&self) -> usize {
         let rtt = self.min_rtt.get().unwrap_or(DEFAULT_RTT_MS);
         let max_inflight = if self.media_direct {
@@ -419,10 +441,18 @@ impl FlowState {
         } else {
             MAX_INFLIGHT_BYTES
         };
+        let min_inflight = if self.media_direct {
+            self.frame_bytes(self.fps)
+                .saturating_mul(4)
+                .max(MIN_DIRECT_WINDOW_BYTES)
+                .min(max_inflight)
+        } else {
+            MIN_WINDOW_BYTES
+        };
         let eff_rate = self.rate.estimate.min(self.effective_target() as f64);
         // kbps × ms / 8 = 字节
         let bytes = eff_rate * (rtt + QUEUE_ALLOWANCE_MS) / 8.0;
-        (bytes as usize).clamp(MIN_WINDOW_BYTES, max_inflight)
+        (bytes as usize).clamp(min_inflight, max_inflight)
     }
 
     /// 在途字节挡住了要发的帧（编码器得等、这个会话跳过一帧）：码率控制把它算作拥塞的迹象（见模块说明）
@@ -474,6 +504,8 @@ impl FlowState {
         self.pending.clear();
         self.pending_bytes = 0;
         self.acked = self.sent;
+        self.blocked = false;
+        self.blocked_streak = 0;
     }
 
     /// 画面换了一条路（见模块说明的"换路"）。`lost`：旧路断了，在途的帧不会确认了
@@ -491,6 +523,8 @@ impl FlowState {
         self.old_path = Some(self.sent);
         self.last_report = None;
         self.packets_per_frame = 1.0;
+        self.blocked = false;
+        self.blocked_streak = 0;
         if lost {
             self.pending.clear();
             self.pending_bytes = 0;
@@ -737,6 +771,8 @@ impl Flow {
     }
     /// 编码之前：等到在途的少到能再发平均大小的一帧（按现在的码率和 `fps` 估计）
     pub fn wait_window(&self, fps: u8, stop: &AtomicBool, timeout: Duration) -> bool {
+        let fps = fps.max(1);
+        self.state.lock().unwrap().fps = fps;
         self.wait_until(stop, timeout, |s| s.can_send(s.frame_bytes(fps)))
     }
     /// 编码后知道真实大小，再等字节预算；等待期间必须保留这一帧，否则后续增量帧失去参考。
@@ -1532,8 +1568,104 @@ mod tests {
                         win <= MAX_DIRECT_INFLIGHT_BYTES,
                         "seed={seed} step={step}: direct window exceeded 16 MiB ({win} > {MAX_DIRECT_INFLIGHT_BYTES})"
                     );
+                    let expected_floor = flow
+                        .frame_bytes(flow.fps)
+                        .saturating_mul(4)
+                        .max(MIN_DIRECT_WINDOW_BYTES)
+                        .min(MAX_DIRECT_INFLIGHT_BYTES);
+                    assert!(
+                        win >= expected_floor,
+                        "seed={seed} step={step}: direct window below floor ({win} < {expected_floor})"
+                    );
                 }
             }
         }
+    }
+
+    /// 直连路径在低 RTT 或低初始码率下，在途窗口不低于 max(4 * frame_bytes, 256 KiB) 且不超过上限
+    #[test]
+    fn direct_window_enforces_multi_frame_and_256k_floor() {
+        use crate::lanes::Via;
+
+        let mut f = FlowState::default();
+        f.set_target(4_000, true);
+        f.path_changed_via(Via::Direct, false);
+        f.min_rtt.push(5.0, Instant::now());
+        // 4 Mbps @ 60fps: 4 * 8333 B = 33 KB < 256 KiB -> floor 256 KiB (不再缩成 ~27.5 KB 单帧停等)
+        assert_eq!(f.window_bytes(), MIN_DIRECT_WINDOW_BYTES);
+
+        // 25 Mbps @ 30fps: frame_bytes = 104,166 B -> 4 * frame_bytes = 416,664 B (> 256 KiB)
+        f.set_target(25_000, true);
+        f.fps = 30;
+        let expected_4x = f.frame_bytes(30) * 4;
+        assert!(expected_4x > MIN_DIRECT_WINDOW_BYTES);
+        assert_eq!(f.window_bytes(), expected_4x);
+
+        // 500 Mbps @ 60fps with 5ms RTT: clamped to MAX_DIRECT_INFLIGHT_BYTES
+        f.set_target(500_000, false);
+        f.fps = 60;
+        assert!(f.window_bytes() >= f.frame_bytes(60) * 4);
+        assert!(f.window_bytes() <= MAX_DIRECT_INFLIGHT_BYTES);
+
+        // 回退中转路径后立即恢复原有中转窗口下限与上限
+        f.path_changed_via(Via::Relay, true);
+        f.set_target(4_000, true);
+        f.min_rtt.push(5.0, Instant::now() + MIN_RTT_WINDOW * 2);
+        assert_eq!(f.window_bytes(), 27_500);
+    }
+
+    /// 直连路径偶发单帧受阻（例如主机瞬时调度抖动导致 15ms OWD 且 busy=None）：不得触发 0.8x 误降
+    #[test]
+    fn direct_transient_single_block_without_sustained_congestion_does_not_slash_bitrate() {
+        use crate::lanes::Via;
+
+        let mut f = FlowState::default();
+        f.set_target(25_000, true);
+        f.path_changed_via(Via::Direct, false);
+        let t0 = f.epoch;
+        // 模拟 60fps 帧（每 16.6ms 一帧），前 2 帧 OWD 基准为 4ms，随后 3 帧出现 15ms 轻度抖动（> QUEUE_LOW_MS=10ms 但 < QUEUE_HIGH_MS=30ms 且 < 16.6ms 帧间隔，故 busy=None）
+        let frames = [
+            (1u32, 0u64, 4_000u64, false),
+            (2, 16_667, 20_667, false),
+            (3, 33_333, 52_333, false),
+            (4, 50_000, 69_000, false),
+            (5, 66_667, 85_667, true), // 单帧瞬时受阻
+        ];
+        for (seq, sent_us, arrived_us, block) in frames {
+            let sent_at = t0 + Duration::from_micros(sent_us);
+            let ack_at = sent_at + Duration::from_millis(8);
+            f.on_sent_at(seq, 50_000, sent_at);
+            if block {
+                f.note_blocked();
+            }
+            f.on_ack_at(seq, Some(arrived_us), ack_at);
+        }
+        assert_eq!(
+            f.bitrate_kbps(),
+            25_000,
+            "single transient block on direct path with modest OWD and no busy bottleneck must not slash bitrate by 0.8x"
+        );
+    }
+
+    /// 直连路径遇到真实持续拥塞（带宽骤降）或丢包时，仍能迅速降码率并在带宽恢复后爬回目标
+    #[test]
+    fn direct_genuine_congestion_still_backs_off_and_recovers() {
+        use crate::lanes::Via;
+
+        let mut s = Sim::new(25_000, Link::new(100_000.0, 3.0));
+        s.f.path_changed_via(Via::Direct, false);
+        s.run(2.0);
+        assert_eq!(s.f.bitrate_kbps(), 25_000);
+
+        // 带宽骤降到 5 Mbps：持续排队 > QUEUE_HIGH_MS，必须快速退避
+        s.link.kbps = 5_000.0;
+        s.run(1.0);
+        let backed_off = s.f.bitrate_kbps();
+        assert!(backed_off <= 5_500, "direct path failed to back off: {backed_off}");
+
+        // 带宽恢复到 100 Mbps：逐步爬回 25 Mbps
+        s.link.kbps = 100_000.0;
+        s.run(15.0);
+        assert_eq!(s.f.bitrate_kbps(), 25_000);
     }
 }

@@ -1,5 +1,5 @@
 import type { Codec, QualitySettings } from "./api";
-import { t } from "./i18n";
+import { t } from "./i18n.ts";
 
 export type PresetId = "saver" | "balanced" | "smooth" | "hd" | "native";
 
@@ -26,6 +26,37 @@ export const codecHint = (c: Codec) => t(`codec.hint.${c}`);
 export function presetSettings(id: PresetId, codec: Codec, chroma444?: boolean): QualitySettings {
   const p = PRESETS.find((p) => p.id === id) ?? PRESETS[1];
   return { ...p.settings, codec, ...(chroma444 ? { chroma444: true } : {}) };
+}
+
+/** iPad 无线扩展副屏默认高流畅原生视网膜画质（60fps、25Mbps、原生分辨率） */
+export function ipadPresetSettings(codec: Codec, chroma444?: boolean): QualitySettings {
+  return {
+    fps: 60,
+    bitrateKbps: 25000,
+    maxShort: 0,
+    adaptive: true,
+    codec,
+    ...(chroma444 ? { chroma444: true } : {}),
+  };
+}
+
+/**
+ * 解析 iPad 连接初始画质：若已有该设备的保存画质则沿用（校验编码格式仍被本机解码器支持），
+ * 否则使用 60fps Retina 默认预设。
+ */
+export function resolveIpadQuality(
+  savedQuality: QualitySettings | null | undefined,
+  decoders: Codec[],
+  fallbackCodec: Codec,
+): QualitySettings {
+  if (!savedQuality) return ipadPresetSettings(fallbackCodec);
+  const validCodec =
+    savedQuality.codec === "h264" ||
+    ((savedQuality.codec === "h265" || savedQuality.codec === "av1") && decoders.includes(savedQuality.codec));
+  return {
+    ...savedQuality,
+    codec: validCodec ? savedQuality.codec : fallbackCodec,
+  };
 }
 
 /** 判断当前设置是否与某个预设一致 */

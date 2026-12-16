@@ -224,11 +224,27 @@ function send(data: string | ArrayBuffer) {
 }
 
 function open(url: string) {
+  const prev = ws;
+  if (prev) {
+    prev.onopen = null;
+    prev.onmessage = null;
+    prev.onclose = null;
+    prev.onerror = null;
+    try {
+      prev.close(1000, "superseded");
+    } catch {
+      // ignore close errors on already-closed sockets
+    }
+  }
   const s = new WebSocket(url);
   s.binaryType = "arraybuffer";
   ws = s;
-  s.onopen = () => post({ t: "open" });
+  s.onopen = () => {
+    if (ws !== s) return;
+    post({ t: "open" });
+  };
   s.onmessage = (e: MessageEvent<string | ArrayBuffer>) => {
+    if (ws !== s) return;
     if (typeof e.data === "string") post({ t: "text", text: e.data });
     else onBinary(e.data);
   };

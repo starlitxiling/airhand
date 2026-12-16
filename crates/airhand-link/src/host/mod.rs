@@ -55,8 +55,8 @@ pub use cursor::CursorCache;
 pub use pairing::{Paired, Pairing, PairingState, PairingStore};
 pub use queue::{Encoded, Outbox, SendError};
 pub use session::{
-    Acks, Either, Flows, MicSink, PEER_TIMEOUT, Platform, Request, Senders, Start, resolve_view,
-    serve,
+    Acks, CursorPosSender, Either, Flows, MicSink, PEER_TIMEOUT, Platform, Request, Senders, Start,
+    resolve_view, serve,
 };
 pub use streams::{Admitted, ControllerReceiver, HostStreams, Writer};
 

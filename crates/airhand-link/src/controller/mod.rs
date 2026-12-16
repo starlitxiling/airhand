@@ -570,6 +570,8 @@ impl ControllerService {
         );
         if opts.application {
             intro.mode = airhand_proto::handshake::SessionMode::Application;
+        } else {
+            intro.cursor_pos = true;
         }
         let resume = opts.resume;
 
@@ -889,6 +891,11 @@ impl ControllerService {
     /// Returns `true` if `sid` is still an active session in this controller service.
     pub fn session_alive(&self, sid: u32) -> bool {
         self.inner.sessions.lock().unwrap().contains_key(&sid)
+    }
+
+    /// Returns the number of currently active remote sessions managed by this controller service.
+    pub fn active_sessions(&self) -> usize {
+        self.inner.sessions.lock().unwrap().len()
     }
 
     /// 执行界面的命令

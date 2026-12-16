@@ -2,8 +2,18 @@
 //
 // 会话和桌面版一样走 WebSocket（console.ts），连的是同一个端口的 `/ws`。网页版自己的：
 // * 剪贴板在浏览器里同步（navigator.clipboard），规则与桌面版相同：只同步连接之后的变化，并抑制回声；
-// * 没有被控端模式、托盘和窗口；"我的设备"不保存。
-import type { AppInfo, Backend, Command, ConnectOptions, Problem, SessionEvent, SessionInfo } from "../api";
+// * 没有被控端模式、托盘和窗口；"我的设备"保存在浏览器 localStorage 中（隐私模式/配额不足时回退到内存）。
+import type {
+  AppInfo,
+  Backend,
+  Command,
+  ConnectOptions,
+  Problem,
+  QualitySettings,
+  SavedDevice,
+  SessionEvent,
+  SessionInfo,
+} from "../api";
 import { ConsoleLink, type MediaView } from "../console";
 import { getLang } from "../i18n";
 import { getIpadToken } from "../ipad-launch";
@@ -21,6 +31,41 @@ interface Clip {
 /** 与 airhand_proto::session::MAX_CLIPBOARD_TEXT 相同（按字符数粗略限制，服务端还会按字节检查） */
 const MAX_CLIPBOARD = 1 << 20;
 const CLIPBOARD_POLL_MS = 1000;
+const WEB_DEVICES_KEY = "airhand_web_devices_v1";
+
+function isValidQuality(q: unknown): q is QualitySettings {
+  if (typeof q !== "object" || q === null) return false;
+  const v = q as Record<string, unknown>;
+  return (
+    typeof v.fps === "number" &&
+    Number.isFinite(v.fps) &&
+    v.fps > 0 &&
+    typeof v.bitrateKbps === "number" &&
+    Number.isFinite(v.bitrateKbps) &&
+    v.bitrateKbps > 0 &&
+    typeof v.maxShort === "number" &&
+    Number.isFinite(v.maxShort) &&
+    v.maxShort >= 0 &&
+    typeof v.adaptive === "boolean" &&
+    (v.codec === "h264" || v.codec === "h265" || v.codec === "av1")
+  );
+}
+
+function isValidSavedDevice(d: unknown): d is SavedDevice {
+  if (typeof d !== "object" || d === null) return false;
+  const v = d as Record<string, unknown>;
+  if (typeof v.code !== "string" || !v.code) return false;
+  if (typeof v.name !== "string") return false;
+  if (typeof v.os !== "string") return false;
+  if (typeof v.lastUsed !== "number" || !Number.isFinite(v.lastUsed)) return false;
+  if (v.alias !== null && typeof v.alias !== "string") return false;
+  if (v.hostKey !== null && typeof v.hostKey !== "string") return false;
+  if (v.resume !== null && (!Array.isArray(v.resume) || !v.resume.every((b) => typeof b === "number"))) {
+    return false;
+  }
+  if (v.quality !== null && !isValidQuality(v.quality)) return false;
+  return true;
+}
 
 /** 同一个地址（也可能在反向代理的子路径下）的 `ws` */
 function consoleUrl(): string {
@@ -211,11 +256,32 @@ class WebConsole extends ConsoleLink implements Backend {
   onWindowFullscreenExit() {
     return () => {};
   }
-  // 网页版不保存"我的设备"（不写浏览器的存储）：只在本页面的内存里，刷新后清空
-  async loadDevices() {
-    return null;
+  // 网页版通过 localStorage 持久化"我的设备"（Safari 隐私模式或存储受限时静默回退到内存）
+  async loadDevices(): Promise<SavedDevice[] | null> {
+    let raw: string | null;
+    try {
+      const storage = globalThis.localStorage;
+      if (!storage) return null;
+      raw = storage.getItem(WEB_DEVICES_KEY);
+    } catch {
+      return null;
+    }
+    if (raw === null) return [];
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter(isValidSavedDevice);
+    } catch {
+      return [];
+    }
   }
-  async saveDevices() {}
+  async saveDevices(devices: SavedDevice[]): Promise<void> {
+    try {
+      globalThis.localStorage?.setItem(WEB_DEVICES_KEY, JSON.stringify(devices));
+    } catch {
+      // Safari 隐私模式或配额溢出：忽略写入失败，保持内存态可用
+    }
+  }
 }
 
 export function webBackend(): Backend {

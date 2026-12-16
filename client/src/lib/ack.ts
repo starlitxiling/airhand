@@ -6,7 +6,7 @@
 // 确认少发很多（每次确认是一条 WebSocket 消息），被控端测到的往返最多多 ACK_INTERVAL_MS。
 
 /** 两次确认之间至少隔这么久（毫秒） */
-export const ACK_INTERVAL_MS = 8;
+export const ACK_INTERVAL_MS = 1;
 
 /**
  * 发给控制端服务的二进制确认：`1 | sid u32 LE | seq u32 LE | 第几路 u8`（crates/airhand-link/src/console.rs 的 parse_ack），

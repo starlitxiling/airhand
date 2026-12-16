@@ -103,6 +103,8 @@ pub const HEADER_LEN: usize = 24;
 pub const MAX_HEADER_LEN: usize = 32;
 /// 扩展：参考帧（见模块说明的"参考帧"）
 const EXT_REFERENCE: u8 = 1;
+/// 扩展：宿主物理光标位置（用在光标包，长度 6：`display u8 | inside u8 | x u16 LE | y u16 LE`）
+pub const EXT_CURSOR_POS: u8 = 2;
 /// 画面包上限（一个 4K 关键帧也远小于这个值）
 pub const MAX_VIDEO_PACKET: usize = 32 * 1024 * 1024;
 /// 声音数据报的明文（[`audio_datagram`]）上限：加密之后正好放得进一个数据报（[`crate::datagram::MAX`]）
@@ -168,6 +170,7 @@ const FLAG_VISIBLE: u8 = 1;
 const FLAG_SHAPE: u8 = 2;
 const FLAG_CACHED: u8 = 4;
 const FLAG_IN_FRAME: u8 = 8;
+const FLAG_POS: u8 = 16;
 
 fn u16_at(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([b[i], b[i + 1]])
@@ -378,6 +381,53 @@ pub struct CursorSlot {
     pub slot: u8,
     /// 新的形状：存进这个槽位（替换掉原来的）。`None` 表示槽位里已经是它了
     pub image: Option<CursorShape>,
+}
+
+/// 交给界面的宿主物理光标位置（扩展 TLV [`EXT_CURSOR_POS`]，由 [`cursor_pos_packet`] 打包）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorPos {
+    pub display: u8,
+    /// 归一化坐标 `0..=65535`（相对 `display` 显示器宽/高）
+    pub x: u16,
+    pub y: u16,
+    /// 光标当前是否落在该显示器范围内（移回宿主主屏时发送一次 `false`）
+    pub inside: bool,
+}
+
+/// 光标位置包（控制端收到 [`crate::session::HostDatagram::CursorPos`] 后打包交给界面，不在线上传）。
+/// 复用 `Kind::Cursor` 与第 3 字节可扩展头长度（32 字节 = 24 定长头 + 8 字节 TLV 扩展），对旧版解析器完全向后兼容。
+pub fn cursor_pos_packet(visibility: CursorVisibility, pos: CursorPos) -> Vec<u8> {
+    let mut h = new_header(Kind::Cursor);
+    h[1] = match visibility {
+        CursorVisibility::Hidden => 0,
+        CursorVisibility::InFrame => FLAG_VISIBLE | FLAG_IN_FRAME,
+        CursorVisibility::Shown | CursorVisibility::Unknown(_) => FLAG_VISIBLE,
+    } | FLAG_POS;
+    h[3] = (HEADER_LEN + 8) as u8;
+    let mut buf = Vec::with_capacity(HEADER_LEN + 8);
+    buf.extend_from_slice(&h);
+    buf.push(EXT_CURSOR_POS);
+    buf.push(6);
+    buf.push(pos.display);
+    buf.push(u8::from(pos.inside));
+    buf.extend_from_slice(&pos.x.to_le_bytes());
+    buf.extend_from_slice(&pos.y.to_le_bytes());
+    buf
+}
+
+/// 从光标包的可扩展头里读出宿主物理光标位置（仅带 [`EXT_CURSOR_POS`] 扩展的包返回 `Some`）。
+pub fn cursor_pos(packet: &[u8]) -> Option<CursorPos> {
+    if Kind::of(packet)? != Kind::Cursor {
+        return None;
+    }
+    extensions(packet)
+        .find(|(t, v)| *t == EXT_CURSOR_POS && v.len() == 6)
+        .map(|(_, v)| CursorPos {
+            display: v[0],
+            inside: v[1] != 0,
+            x: u16::from_le_bytes([v[2], v[3]]),
+            y: u16::from_le_bytes([v[4], v[5]]),
+        })
 }
 
 /// 光标包（控制端交给界面，不在线上传）
@@ -687,5 +737,30 @@ mod tests {
             shape: None,
         });
         assert_eq!(newer[1], FLAG_VISIBLE);
+        assert_eq!(cursor_pos(&newer), None);
+
+        // 带宿主物理位置扩展的光标包：32 字节可扩展头 + 空负载，可完整往返解析
+        let pos = CursorPos {
+            display: 1,
+            x: 32768,
+            y: 49151,
+            inside: true,
+        };
+        let pos_pkt = cursor_pos_packet(CursorVisibility::Shown, pos);
+        assert_eq!(Kind::of(&pos_pkt), Some(Kind::Cursor));
+        assert_eq!(header_len(&pos_pkt), Some(32));
+        assert_eq!(payload(&pos_pkt), Some(&[][..]));
+        assert_eq!(pos_pkt[1], FLAG_VISIBLE | FLAG_POS);
+        assert_eq!(cursor_pos(&pos_pkt), Some(pos));
+
+        let left = CursorPos {
+            display: 1,
+            x: 0,
+            y: 65535,
+            inside: false,
+        };
+        let left_pkt = cursor_pos_packet(CursorVisibility::Hidden, left);
+        assert_eq!(left_pkt[1], FLAG_POS);
+        assert_eq!(cursor_pos(&left_pkt), Some(left));
     }
 }

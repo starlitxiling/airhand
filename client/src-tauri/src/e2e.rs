@@ -393,6 +393,7 @@ async fn e2e_roundtrip() {
                 rep.pongs += 1;
                 continue;
             }
+            FromHost::CursorPos { .. } => continue,
             FromHost::Control(m) => m,
         };
         match msg {

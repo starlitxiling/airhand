@@ -21,6 +21,8 @@ export const HEADER_LEN = 24;
 export const VIDEO = 1;
 export const CURSOR = 2;
 export const AUDIO = 3;
+/** 光标包头可扩展 TLV：宿主物理光标位置（长度 6：`display u8 | inside u8 | x u16 LE | y u16 LE`） */
+const EXT_CURSOR_POS = 2;
 
 /** 头里的编码格式编号 → 格式（编号和 Rust 的 Codec 一样） */
 const CODECS: Codec[] = ["h264", "h265", "av1"];
@@ -44,6 +46,15 @@ export interface AudioHeader {
   captureUs: number;
 }
 
+export interface CursorPos {
+  display: number;
+  /** 归一化坐标 `0..=65535`（相对 `display` 显示器宽/高） */
+  x: number;
+  y: number;
+  /** 光标是否落在当前被观看的显示器范围内（移回宿主主屏时为 false） */
+  inside: boolean;
+}
+
 export interface CursorHeader {
   visible: boolean;
   /** 光标已经画在画面里了：鼠标照常用绝对坐标，本地光标看设置（只在 visible 时有意义） */
@@ -54,6 +65,8 @@ export interface CursorHeader {
   shape: { width: number; height: number; hotX: number; hotY: number } | null;
   /** 换成 slot 里已有的形状 */
   cached: boolean;
+  /** 可选：宿主物理光标位置（仅带位置扩展的包才存在；缺省不写入该键以保持与旧格式完全一致） */
+  pos?: CursorPos;
 }
 
 /** 头的长度（第 3 个字节）；不到 24、或者比包还长时为 0（不是合法的包） */
@@ -98,7 +111,27 @@ export function audioHeader(dv: DataView): AudioHeader {
 
 export function cursorHeader(dv: DataView): CursorHeader {
   const flags = dv.getUint8(1);
-  return {
+  const hLen = headerLen(dv);
+  let pos: CursorPos | undefined;
+  if (hLen > HEADER_LEN) {
+    let off = HEADER_LEN;
+    while (off + 2 <= hLen) {
+      const t = dv.getUint8(off);
+      const l = dv.getUint8(off + 1);
+      off += 2;
+      if (off + l > hLen) break;
+      if (t === EXT_CURSOR_POS && l === 6) {
+        pos = {
+          display: dv.getUint8(off),
+          inside: dv.getUint8(off + 1) !== 0,
+          x: dv.getUint16(off + 2, true),
+          y: dv.getUint16(off + 4, true),
+        };
+      }
+      off += l;
+    }
+  }
+  const base: CursorHeader = {
     visible: (flags & 1) !== 0,
     inFrame: (flags & 8) !== 0,
     slot: dv.getUint8(2),
@@ -107,6 +140,8 @@ export function cursorHeader(dv: DataView): CursorHeader {
       : null,
     cached: (flags & 4) !== 0,
   };
+  if (pos) base.pos = pos;
+  return base;
 }
 
 /** 画面包是第几路画面的（编码格式不认识也读得出来：收到就要确认） */

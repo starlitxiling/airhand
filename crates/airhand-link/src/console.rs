@@ -378,6 +378,23 @@ where
     S: Stream<Item = Result<WsMessage, E>> + Sink<WsMessage, Error = E> + Send,
     E: std::fmt::Display,
 {
+    serve_with(socket, setup, IDLE_TIMEOUT, |svc, tasks| {
+        svc.active_sessions() > 0 || !tasks.is_empty()
+    })
+    .await
+}
+
+async fn serve_with<S, E, F>(
+    socket: S,
+    setup: Setup,
+    idle_timeout: Duration,
+    has_activity: F,
+) -> Result<()>
+where
+    S: Stream<Item = Result<WsMessage, E>> + Sink<WsMessage, Error = E> + Send,
+    E: std::fmt::Display,
+    F: Fn(&ControllerService, &JoinSet<()>) -> bool,
+{
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Queued>(OUTBOX);
     let overflow = Arc::new(Notify::new());
@@ -465,9 +482,42 @@ where
     };
 
     let reader = async {
+        let mut last_any = tokio::time::Instant::now();
+        // 空会话空闲起点：存在活跃会话或进行中任务时为 `None`；收到应用层消息（Text/Binary）时重置；
+        // 被动 WebSocket Ping/Pong（WsMessage::Ping）仅刷新传输层存活（last_any），绝不延续无会话孤儿连接。
+        let mut sessionless_since: Option<tokio::time::Instant> = Some(last_any);
         loop {
-            let msg = match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
-                Err(_) => bail!("the console stopped responding"),
+            while console.tasks.try_join_next().is_some() {}
+            let now = tokio::time::Instant::now();
+            let active = has_activity(&console.svc, &console.tasks);
+            if active {
+                sessionless_since = None;
+            }
+            let transport_deadline = last_any + idle_timeout;
+            let sessionless_deadline = if active {
+                None
+            } else {
+                Some(*sessionless_since.get_or_insert(now) + idle_timeout)
+            };
+            let deadline =
+                sessionless_deadline.map_or(transport_deadline, |s| s.min(transport_deadline));
+
+            let msg = match tokio::time::timeout_at(deadline, stream.next()).await {
+                Err(_) => {
+                    while console.tasks.try_join_next().is_some() {}
+                    let now = tokio::time::Instant::now();
+                    if now >= transport_deadline {
+                        bail!("the console stopped responding");
+                    }
+                    if has_activity(&console.svc, &console.tasks) {
+                        sessionless_since = None;
+                        continue;
+                    }
+                    if sessionless_deadline.is_some_and(|d| now >= d) {
+                        bail!("idle sessionless console closed");
+                    }
+                    continue;
+                }
                 Ok(None) => return Ok(()),
                 Ok(Some(Ok(m))) => m,
                 // 多半是标签页被关掉、网络断了（没有正常的关闭握手），和正常关闭一样处理
@@ -476,9 +526,15 @@ where
                     return Ok(());
                 }
             };
+            let now = tokio::time::Instant::now();
+            last_any = now;
             match msg {
-                WsMessage::Text(text) => console.handle(&text),
+                WsMessage::Text(text) => {
+                    sessionless_since = None;
+                    console.handle(&text);
+                }
                 WsMessage::Binary(b) => {
+                    sessionless_since = None;
                     if let Some((sid, stream, seq)) = parse_ack(&b) {
                         let _ = console.svc.ack(sid, stream, seq);
                     } else if let Some((sid, packet)) = parse_mic(&b) {
@@ -1536,5 +1592,96 @@ mod tests {
         );
         to_service.send(WsMessage::Close).unwrap();
         served.await.unwrap().unwrap();
+    }
+
+    fn test_setup() -> Setup {
+        let link = Arc::new(LinkConfig::new("127.0.0.1:9", "", "test", "test").unwrap());
+        Setup {
+            link,
+            identity: Identity::generate(),
+            info: json!({ "version": "1" }),
+            report: None,
+            clipboard: None,
+            local_code: None,
+            unlock: None,
+            on_service: None,
+        }
+    }
+
+    /// 孤儿空会话 WebSocket 仅靠浏览器自动回复 WS Pong（WsMessage::Ping），不得无限续命；
+    /// 超过空闲超时后必须自动回收（释放 TCP / QUIC / mDNS 句柄）。
+    #[tokio::test(start_paused = true)]
+    async fn sessionless_orphan_with_only_ws_pongs_is_reaped() {
+        let (to_console, _from_service) = mpsc::unbounded_channel();
+        let (to_service, from_console) = mpsc::unbounded_channel();
+        let pipe = Pipe {
+            rx: from_console,
+            tx: to_console,
+        };
+        let mut served = tokio::spawn(serve(pipe, test_setup()));
+
+        // 每 10 秒发送一次被动 WS Pong（映射到 WsMessage::Ping），绝不发应用层 Text/Binary
+        for _ in 0..4 {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            tokio::task::yield_now().await;
+            let _ = to_service.send(WsMessage::Ping);
+            tokio::task::yield_now().await;
+            assert!(!served.is_finished(), "must not reap before IDLE_TIMEOUT");
+        }
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let res = (&mut served).await.unwrap();
+        let err = res.expect_err("sessionless orphan must be reaped past IDLE_TIMEOUT");
+        assert!(
+            err.to_string().contains("sessionless"),
+            "unexpected reap error: {err}"
+        );
+    }
+
+    /// 有活跃会话（例如 iPad 扩展副屏长时间显示静止 PDF）时，只要底层 WS Pong 保活正常就绝不超时；
+    /// 会话结束后若变为空会话孤儿，给足一个完整空闲窗口后再回收；底层彻底断连则正常超时断开。
+    #[tokio::test(start_paused = true)]
+    async fn active_session_survives_static_screen_with_only_ws_pongs_and_reaps_after_end() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (to_console, _from_service) = mpsc::unbounded_channel();
+        let (to_service, from_console) = mpsc::unbounded_channel();
+        let pipe = Pipe {
+            rx: from_console,
+            tx: to_console,
+        };
+        let active = Arc::new(AtomicBool::new(true));
+        let active_check = active.clone();
+        let mut served = tokio::spawn(serve_with(pipe, test_setup(), IDLE_TIMEOUT, move |_, _| {
+            active_check.load(Ordering::Acquire)
+        }));
+
+        // 连续 3 分钟（4×IDLE_TIMEOUT）无任何应用层消息，仅有 15s 一次的 WS Pong：绝不能断开
+        for _ in 0..12 {
+            tokio::time::advance(Duration::from_secs(15)).await;
+            tokio::task::yield_now().await;
+            to_service.send(WsMessage::Ping).unwrap();
+            tokio::task::yield_now().await;
+            assert!(
+                !served.is_finished(),
+                "active session must never time out while WS Pong heartbeats arrive"
+            );
+        }
+
+        // 会话结束变为无会话：在刚结束后的前 30s 内应保留完整宽限期，超过 45s 后被回收
+        active.store(false, Ordering::Release);
+        to_service.send(WsMessage::Ping).unwrap();
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            tokio::task::yield_now().await;
+            to_service.send(WsMessage::Ping).unwrap();
+            tokio::task::yield_now().await;
+            assert!(
+                !served.is_finished(),
+                "freshly sessionless console must get a full IDLE_TIMEOUT grace period"
+            );
+        }
+        tokio::time::advance(Duration::from_secs(16)).await;
+        let res = (&mut served).await.unwrap();
+        assert!(res.is_err(), "sessionless console must reap after grace period");
     }
 }

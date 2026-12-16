@@ -42,7 +42,7 @@ import {
   type IpadLaunchParams,
 } from "./lib/ipad-launch";
 import { bestCodec, supportedChroma444, supportedDecoders } from "./lib/codec";
-import { presetSettings } from "./lib/presets";
+import { resolveIpadQuality } from "./lib/presets";
 import { setLang, t, useLang } from "./lib/i18n";
 import { markPlatform } from "./lib/platform";
 import type { RemoteSession } from "./lib/session";
@@ -335,9 +335,11 @@ function Console() {
       // M3：唤醒可能处于 403/断网退避中的 WebSocket 通道，避免 openSession 首帧被 consoleLost 拒绝
       api.reconnectConsole?.(false);
 
+      if (!store.get().devicesSaved) await loadDevices();
       const decs = await supportedDecoders();
       const codec = bestCodec(decs);
-      await openSession(launch.code, presetSettings("balanced", codec), {
+      const savedQuality = store.get().devices.find((d) => d.code === launch.code)?.quality ?? null;
+      await openSession(launch.code, resolveIpadQuality(savedQuality, decs, codec), {
         pairing: launch.pairing,
         hostKey: launch.hostKey,
         resume: launch.resume,

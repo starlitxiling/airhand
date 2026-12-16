@@ -737,6 +737,9 @@ pub struct HostHello {
     /// 被控端是否支持原生压感笔注入（[`InputEvent::Stylus`]），用于 iPad Apple Pencil 无线扩展副屏
     #[cbor(n(13), default, skip_if = "is_false")]
     pub stylus: bool,
+    /// 被控端是否支持发送独立的宿主光标位置数据报（[`HostDatagram::CursorPos`]），用于高刷 GPU 叠加层
+    #[cbor(n(14), default, skip_if = "is_false")]
+    pub cursor_pos: bool,
 }
 
 impl HostHello {
@@ -1183,6 +1186,19 @@ pub enum HostDatagram {
     Probe {
         #[n(0)]
         t: u64,
+    },
+    /// 被控端物理光标位置（仅当控制端在 [`crate::handshake::ControllerIntro::cursor_pos`] 声明支持时发送）。
+    /// `x`/`y` 为第 `display` 块显示器内的归一化坐标（`0..=65535`）；`inside = false` 表示光标已离开该显示器。
+    #[n(2)]
+    CursorPos {
+        #[n(0)]
+        display: u8,
+        #[n(1)]
+        x: u16,
+        #[n(2)]
+        y: u16,
+        #[n(3)]
+        inside: bool,
     },
 }
 
@@ -2049,6 +2065,7 @@ mod tests {
             mac: Some("AA:BB:CC:DD:EE:FF".into()),
             chroma_444: true,
             stylus: true,
+            cursor_pos: true,
         };
         let back: HostHello = minicbor::decode(&minicbor::to_vec(&hello).unwrap()).unwrap();
         assert_eq!(back.codecs, hello.codecs);

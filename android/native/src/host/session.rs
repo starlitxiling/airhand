@@ -160,6 +160,7 @@ impl Platform for Phone {
                 mac: None,
                 chroma_444: false,
                 stylus: false,
+                cursor_pos: false,
             }))?;
             if !info.input {
                 self.out
@@ -303,6 +304,7 @@ mod tests {
                     video: vec![video_tx],
                     audio: audio_tx,
                     files: None,
+                    cursor_pos: None,
                 },
             );
             phone
@@ -369,6 +371,7 @@ mod tests {
                 video: vec![video_tx],
                 audio: audio_tx,
                 files: None,
+                cursor_pos: None,
             },
         );
         phone.publish = Some((
@@ -383,6 +386,7 @@ mod tests {
                 audio: false,
                 view: Vec::new(),
                 mode: Default::default(),
+                cursor_pos: false,
             },
         ));
         let lists = |host: &Host| -> Vec<serde_json::Value> {
