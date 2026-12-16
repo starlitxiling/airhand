@@ -307,6 +307,34 @@ end run
 
 const BACKUP_PRESERVED_PREFIX: &str = "AIRHAND_BACKUP_PRESERVED=";
 
+/// SIP-compatible `coreaudiod` reload helper for macOS 13–27.
+/// Starting with macOS 14.4+, `launchctl kickstart -kp system/com.apple.audio.coreaudiod` fails
+/// with exit 150 ("Operation not permitted while System Integrity Protection is engaged").
+/// Terminating `coreaudiod` via `killall -9` (with fallback `kill -9 $OLD_PID`) is permitted
+/// under SIP and triggers immediate `launchd` respawn with refreshed `/Library/Audio/Plug-Ins/HAL/`.
+const RELOAD_COREAUDIOD_FN: &str = r#"
+reload_coreaudiod() {
+    OLD_PID="$(/usr/bin/pgrep -x coreaudiod 2>/dev/null | /usr/bin/head -n1 || true)"
+    if [ -z "$OLD_PID" ]; then
+        return 0
+    fi
+    if ! /usr/bin/killall -9 coreaudiod 2>/dev/null; then
+        /bin/kill -9 "$OLD_PID" 2>/dev/null || true
+    fi
+    I=0
+    while [ "$I" -lt 20 ]; do
+        CUR_PID="$(/usr/bin/pgrep -x coreaudiod 2>/dev/null | /usr/bin/head -n1 || true)"
+        if [ "$CUR_PID" != "$OLD_PID" ]; then
+            return 0
+        fi
+        /bin/sleep 0.1
+        I=$((I + 1))
+    done
+    echo "coreaudiod (pid $OLD_PID) did not exit within 2s" >&2
+    return 1
+}
+"#;
+
 fn parse_backup_preserved_marker(stdout: &str) -> Option<String> {
     stdout.lines().find_map(|line| {
         line.trim()
@@ -428,19 +456,24 @@ pub(crate) fn install(restart_coreaudiod: bool) -> Result<MacMicDriverStatus> {
     }
 
     let preserved_backup = if action == InstallAction::ReloadOnlyPreserveBackup {
-        let reload_only_script = r#"
+        let reload_only_script = format!(
+            r#"
 set -eu
+{RELOAD_COREAUDIOD_FN}
 BACKUP_DRV="/Library/Application Support/Airhand/HALBackup/AirhandAudio.driver"
 if [ -d "$BACKUP_DRV" ] && [ ! -L "$BACKUP_DRV" ]; then
     echo "AIRHAND_BACKUP_PRESERVED=$BACKUP_DRV"
 fi
-/bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod
-"#;
-        let out = run_elevated_script(reload_only_script, &[])?;
+reload_coreaudiod
+"#
+        );
+        let out = run_elevated_script(&reload_only_script, &[])?;
         parse_backup_preserved_marker(&out)
     } else {
-        let script = r#"
+        let script = format!(
+            r#"
 set -eu
+{RELOAD_COREAUDIOD_FN}
 SRC="$1"
 EXPECTED_BID="$2"
 EXPECTED_VER="$3"
@@ -497,7 +530,7 @@ if [ "$HAD_PREV" = "1" ] && [ "$EXISTING_VER" = "$EXPECTED_VER" ]; then
             echo "AIRHAND_BACKUP_PRESERVED=$BACKUP_DRV"
         fi
         if [ "$DO_RESTART" = "1" ]; then
-            /bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod
+            reload_coreaudiod
         fi
         exit 0
     fi
@@ -592,11 +625,11 @@ if [ "$HAD_PREV" = "1" ]; then
 fi
 
 STAGE="$(/usr/bin/mktemp -d "$HAL_DIR/.airhand-stage-XXXXXX")"
-cleanup() {
+cleanup() {{
     if [ -n "$STAGE" ] && [ -d "$STAGE" ]; then
         /bin/rm -rf "$STAGE" || true
     fi
-}
+}}
 trap cleanup EXIT
 
 /bin/chmod 700 "$STAGE"
@@ -619,7 +652,10 @@ if [ "$BID" != "$EXPECTED_BID" ] || [ "$VER" != "$EXPECTED_VER" ]; then
     echo "driver metadata mismatch: $BID $VER" >&2
     exit 1
 fi
-/usr/bin/codesign --verify --strict --verbose=2 "$STAGED_DRV"
+if ! CS_OUT="$(/usr/bin/codesign --verify --strict --verbose=2 "$STAGED_DRV" 2>&1)"; then
+    echo "staged driver codesign verification failed: $CS_OUT" >&2
+    exit 1
+fi
 
 CERT_DIR="$STAGE/certs"
 /bin/mkdir -p "$CERT_DIR"
@@ -635,10 +671,10 @@ if [ "$STAGED_SHA256" != "$EXPECTED_SHA256" ]; then
     exit 1
 fi
 
-atomic_swap() {
+atomic_swap() {{
     /usr/bin/osascript -l JavaScript -e '
 ObjC.import("Foundation");
-function run(argv) {
+function run(argv) {{
   var fm = $.NSFileManager.defaultManager;
   var dst = $.NSURL.fileURLWithPath(argv[0]);
   var src = $.NSURL.fileURLWithPath(argv[1]);
@@ -649,10 +685,10 @@ function run(argv) {
   var ok = fm.replaceItemAtURLWithItemAtURLBackupItemNameOptionsResultingItemURLError(
     dst, src, backupName, opts, null, err
   );
-  if (!ok) { throw new Error(ObjC.unwrap(err[0].localizedDescription)); }
-}
+  if (!ok) {{ throw new Error(ObjC.unwrap(err[0].localizedDescription)); }}
+}}
 ' "$1" "$2" "$3"
-}
+}}
 
 # All ownership/mode mutations on $STAGED_DRV are complete BEFORE publishing below.
 # From atomic_swap onwards, every fallible step is guarded by explicit rollback.
@@ -671,7 +707,7 @@ if [ "$HAD_PREV" = "1" ]; then
     # Migrate displaced prior bundle into $BACKUP_DIR WITHOUT deleting any existing $BACKUP_DRV
     # until the new backup has committed. Roll back $TARGET on any migration failure.
     # For same-version repair while a historical $BACKUP_DRV already exists, keep the displaced
-    # pre-transaction bundle ($SWAP_BACKUP_PATH) as $TX_ROLLBACK_SRC until kickstart completes,
+    # pre-transaction bundle ($SWAP_BACKUP_PATH) as $TX_ROLLBACK_SRC until reload completes,
     # leaving historical $BACKUP_DRV untouched.
     INCOMING_BACKUP="$BACKUP_DIR/.incoming-$TX_ID"
     MIGRATED=0
@@ -722,7 +758,7 @@ else
 fi
 
 if [ "$DO_RESTART" = "1" ]; then
-    if ! /bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod; then
+    if ! reload_coreaudiod; then
         if [ "$HAD_PREV" = "1" ] && [ -n "$TX_ROLLBACK_SRC" ] && [ -d "$TX_ROLLBACK_SRC" ]; then
             ROLLBACK_NAME=".airhand-failed-new-$(/usr/bin/uuidgen)"
             if atomic_swap "$TARGET" "$TX_ROLLBACK_SRC" "$ROLLBACK_NAME"; then
@@ -746,10 +782,11 @@ fi
 if [ -n "$HISTORICAL_BACKUP" ] && [ -d "$HISTORICAL_BACKUP" ]; then
     echo "AIRHAND_BACKUP_PRESERVED=$HISTORICAL_BACKUP"
 fi
-"#;
+"#
+        );
         let restart_arg = if restart_coreaudiod { "1" } else { "0" };
         let out = run_elevated_script(
-            script,
+            &script,
             &[
                 src_str,
                 DRIVER_BUNDLE_ID,
@@ -794,15 +831,18 @@ pub(crate) fn reload() -> Result<MacMicDriverStatus> {
     let maint = super::try_begin_driver_maintenance()?;
     let expected_installed = read_installed_version();
 
-    let script = r#"
+    let script = format!(
+        r#"
 set -eu
+{RELOAD_COREAUDIOD_FN}
 BACKUP_DRV="/Library/Application Support/Airhand/HALBackup/AirhandAudio.driver"
 if [ -d "$BACKUP_DRV" ] && [ ! -L "$BACKUP_DRV" ]; then
     echo "AIRHAND_BACKUP_PRESERVED=$BACKUP_DRV"
 fi
-/bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod
-"#;
-    let out = run_elevated_script(script, &[])?;
+reload_coreaudiod
+"#
+    );
+    let out = run_elevated_script(&script, &[])?;
     let preserved_backup = parse_backup_preserved_marker(&out);
     super::native::invalidate_hal_cache();
 
@@ -839,8 +879,10 @@ fi
 /// Also safely cleans only the verified `AirhandAudio.driver` backup bundle inside `HALBackup`.
 pub(crate) fn uninstall(restart_coreaudiod: bool) -> Result<MacMicDriverStatus> {
     let maint = super::try_begin_driver_maintenance()?;
-    let script = r#"
+    let script = format!(
+        r#"
 set -eu
+{RELOAD_COREAUDIOD_FN}
 EXPECTED_BID="$1"
 DO_RESTART="$2"
 TARGET="/Library/Audio/Plug-Ins/HAL/AirhandAudio.driver"
@@ -879,11 +921,12 @@ if [ ! -L "$APP_SUPPORT" ] && [ ! -L "$AIRHAND_SUPPORT" ] && [ ! -L "$BACKUP_DIR
 fi
 
 if [ "$DO_RESTART" = "1" ]; then
-    /bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod
+    reload_coreaudiod
 fi
-"#;
+"#
+    );
     let restart_arg = if restart_coreaudiod { "1" } else { "0" };
-    let _ = run_elevated_script(script, &[DRIVER_BUNDLE_ID, restart_arg])?;
+    let _ = run_elevated_script(&script, &[DRIVER_BUNDLE_ID, restart_arg])?;
 
     super::native::invalidate_hal_cache();
 
@@ -1314,6 +1357,15 @@ mod tests {
             Some("/Library/Application Support/Airhand/HALBackup/AirhandAudio.driver")
         );
         assert_eq!(parse_backup_preserved_marker("no marker here\n"), None);
+
+        // Verify the SIP-compatible reload helper passes POSIX `/bin/sh -n` syntax validation
+        // and no longer invokes SIP-blocked `launchctl kickstart`.
+        assert!(!RELOAD_COREAUDIOD_FN.contains("launchctl kickstart"));
+        let status = Command::new("/bin/sh")
+            .args(["-n", "-c", RELOAD_COREAUDIOD_FN])
+            .status()
+            .expect("run /bin/sh -n");
+        assert!(status.success(), "RELOAD_COREAUDIOD_FN failed /bin/sh -n");
     }
 
     /// Regression test (Codex v0.4.20 R2 P1 #5): exercises the REAL production C cryptographic
