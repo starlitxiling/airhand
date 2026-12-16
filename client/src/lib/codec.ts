@@ -428,8 +428,9 @@ export function annexBToHvcc(data: Uint8Array): {
     if (type === 32) vpsList.push(nal);
     else if (type === 33) spsList.push(nal);
     else if (type === 34) ppsList.push(nal);
-    // 访问单元分隔符（AUD = 35）在 HVCC 格式里去掉
-    else if (type !== 35) keep.push(nal);
+    // Strip AUD (35), EOS_NUT (36), EOB_NUT (37), and FD_NUT filler data (38) in HVCC samples
+    // so Windows CBR/VBR hardware encoders never inject stream-end or filler NALUs into hvc1.
+    else if (type !== 35 && type !== 36 && type !== 37 && type !== 38) keep.push(nal);
   }
   const out = new Uint8Array(keep.reduce((n, k) => n + 4 + k.length, 0));
   let o = 0;

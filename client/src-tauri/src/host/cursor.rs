@@ -13,9 +13,10 @@
 //! 形状按 [`CursorCache`] 的槽位发：一路刚开始归它管时把它的形状重发一遍（多半已经在控制端的槽位里了，只发引用）。
 
 use airhand_link::host::{CursorCache, Outbox, SendError};
-use airhand_proto::session::{CursorShape, CursorVisibility};
+use airhand_proto::session::{CursorShape, CursorVisibility, DisplayInfo};
 
-/// 显示器在宿主全局坐标系（macOS 点坐标）下的矩形区域，用于将全局物理光标精确归一化到对应显示器。
+/// 显示器在宿主全局坐标系（macOS 点坐标 / Windows 物理虚拟屏幕像素坐标）下的矩形区域，
+/// 用于将全局物理光标精确归一化到对应显示器。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DisplayBounds {
     pub index: u8,
@@ -23,6 +24,22 @@ pub struct DisplayBounds {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+/// 将 `capture::displays()` 返回的物理显示器列表转为 [`DisplayBounds`]（供 Windows 120Hz 光标采样与跨平台单测共用）。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn display_bounds_from_infos(displays: &[DisplayInfo]) -> Vec<DisplayBounds> {
+    displays
+        .iter()
+        .enumerate()
+        .map(|(i, d)| DisplayBounds {
+            index: i as u8,
+            x: f64::from(d.x),
+            y: f64::from(d.y),
+            width: f64::from(d.width),
+            height: f64::from(d.height),
+        })
+        .collect()
 }
 
 /// 归一化后的宿主物理光标位置（直接对应 `HostDatagram::CursorPos`）。
@@ -120,8 +137,8 @@ impl CursorPosFilter {
     }
 }
 
-#[cfg(target_os = "macos")]
-mod macos_sampler {
+#[cfg(any(target_os = "macos", windows))]
+mod sampler {
     use std::collections::HashMap;
     use std::sync::{LazyLock, Mutex};
     use std::time::{Duration, Instant};
@@ -129,7 +146,6 @@ mod macos_sampler {
     use airhand_link::host::CursorPosSender;
 
     use super::{CursorPosFilter, CursorPosSample, DisplayBounds, map_cursor_point};
-    use crate::host::macos;
 
     const POLL_PERIOD: Duration = Duration::from_millis(8);
     const DISPLAY_REFRESH: Duration = Duration::from_millis(500);
@@ -149,7 +165,7 @@ mod macos_sampler {
 
     static HUB: LazyLock<Mutex<Hub>> = LazyLock::new(Default::default);
 
-    /// 订阅 macOS 120Hz 全局光标采样；最后一个订阅释放时采样线程自动退出（空闲 0% CPU）。
+    /// 订阅 macOS / Windows 120Hz 全局光标采样；最后一个订阅释放时采样线程自动退出（空闲 0% CPU）。
     pub struct CursorPosLease {
         id: u64,
     }
@@ -195,22 +211,87 @@ mod macos_sampler {
         }
     }
 
+    fn init_sampler_thread() {
+        #[cfg(target_os = "macos")]
+        {
+            crate::host::macos::raise_thread_qos();
+        }
+        #[cfg(windows)]
+        {
+            unsafe {
+                use windows::Win32::UI::HiDpi::{
+                    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+                };
+                let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
+            crate::host::desktop::follow();
+        }
+    }
+
+    fn refresh_sampler_desktop() {
+        #[cfg(windows)]
+        {
+            crate::host::desktop::follow();
+        }
+    }
+
     fn current_bounds() -> Vec<DisplayBounds> {
-        macos::displays()
-            .into_iter()
-            .enumerate()
-            .map(|(i, d)| DisplayBounds {
-                index: i as u8,
-                x: d.x,
-                y: d.y,
-                width: d.points_w,
-                height: d.points_h,
-            })
-            .collect()
+        #[cfg(target_os = "macos")]
+        {
+            crate::host::macos::displays()
+                .into_iter()
+                .enumerate()
+                .map(|(i, d)| DisplayBounds {
+                    index: i as u8,
+                    x: d.x,
+                    y: d.y,
+                    width: d.points_w,
+                    height: d.points_h,
+                })
+                .collect()
+        }
+        #[cfg(windows)]
+        {
+            super::display_bounds_from_infos(&crate::host::capture::displays())
+        }
+    }
+
+    fn sample_cursor_location() -> Option<(f64, f64)> {
+        #[cfg(target_os = "macos")]
+        {
+            crate::host::macos::cursor_location()
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, GetCursorInfo,
+            };
+            let query = || -> windows::core::Result<CURSORINFO> {
+                let mut ci = CURSORINFO {
+                    cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                    ..Default::default()
+                };
+                unsafe { GetCursorInfo(&mut ci) }.map(|()| ci)
+            };
+            let ci = match query() {
+                Ok(ci) => ci,
+                Err(_) => {
+                    crate::host::desktop::follow();
+                    query().ok()?
+                }
+            };
+            if (ci.flags.0 & CURSOR_SHOWING.0) == 0
+                || (ci.flags.0 & CURSOR_SUPPRESSED.0) != 0
+                || ci.hCursor.is_invalid()
+            {
+                return None;
+            }
+            Some((f64::from(ci.ptScreenPos.x), f64::from(ci.ptScreenPos.y)))
+        }
     }
 
     fn sampler_loop() {
-        macos::raise_thread_qos();
+        init_sampler_thread();
         let mut bounds = current_bounds();
         let mut refreshed_at = Instant::now();
         let mut to_send: Vec<(CursorPosSender, CursorPosSample)> = Vec::new();
@@ -225,10 +306,11 @@ mod macos_sampler {
                 dirty || refreshed_at.elapsed() >= DISPLAY_REFRESH
             };
             if need_refresh {
+                refresh_sampler_desktop();
                 bounds = current_bounds();
                 refreshed_at = Instant::now();
             }
-            let mapped = macos::cursor_location().and_then(|pt| map_cursor_point(pt, &bounds));
+            let mapped = sample_cursor_location().and_then(|pt| map_cursor_point(pt, &bounds));
             to_send.clear();
             {
                 let mut hub = HUB.lock().unwrap();
@@ -250,8 +332,8 @@ mod macos_sampler {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub use macos_sampler::CursorPosLease;
+#[cfg(any(target_os = "macos", windows))]
+pub use sampler::CursorPosLease;
 
 /// 一个会话的光标：形状缓存，以及现在听哪一路（见模块说明）
 #[derive(Default)]
@@ -442,6 +524,44 @@ mod tests {
                 y: 32768,
                 inside: true,
             })
+        );
+    }
+
+    #[test]
+    fn converts_windows_physical_display_infos_with_negative_left_and_top_origins() {
+        let win_displays = vec![
+            DisplayInfo {
+                index: 0,
+                name: "DISPLAY1".into(),
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                primary: true,
+            },
+            DisplayInfo {
+                index: 1,
+                name: "DISPLAY2".into(),
+                x: -2388,
+                y: -1668,
+                width: 2388,
+                height: 1668,
+                primary: false,
+            },
+        ];
+        let bounds = display_bounds_from_infos(&win_displays);
+        assert_eq!(bounds.len(), 2);
+        // Center of negative (left, top) Windows virtual monitor (-1194, -834) -> (32768, 32768)
+        assert_eq!(
+            map_cursor_point((-1194.0, -834.0), &bounds),
+            Some((1, 32768, 32768))
+        );
+        // Top-left corner (-2388, -1668) -> (0, 0)
+        assert_eq!(map_cursor_point((-2388.0, -1668.0), &bounds), Some((1, 0, 0)));
+        // Primary monitor center (1920, 1080) -> (0, 32768, 32768)
+        assert_eq!(
+            map_cursor_point((1920.0, 1080.0), &bounds),
+            Some((0, 32768, 32768))
         );
     }
 }

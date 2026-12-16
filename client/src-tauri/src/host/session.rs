@@ -77,6 +77,60 @@ fn follow_view(old: &[DisplayInfo], view: &[StreamView], new: &[DisplayInfo]) ->
     resolve_view(&followed, new.len(), MAX_STREAMS)
 }
 
+/// Decides what logical profile dimensions to persist into `[vdisplay_profiles]`.
+///
+/// On Windows, `VirtualDisplayReply` carries physical DPI-multiplied pixels (e.g. `2388x1668` for a
+/// `1194x834` logical request at 200% host DPI). Persisting the physical reply would cause the next
+/// remembered-profile reconnect to multiply by `primary_dpi_scale_pct()` a second time; therefore on
+/// Windows we persist the logical requested dimensions (falling back to the previous logical profile
+/// when `req.width/height == 0`) instead of `reply.width/height`.
+fn profile_to_persist(
+    is_windows: bool,
+    req: &airhand_proto::tools::VirtualDisplayReq,
+    prev: Option<&crate::config::VirtualDisplayMemory>,
+    reply: &VirtualDisplayReply,
+) -> Option<crate::config::VirtualDisplayMemory> {
+    if !req.enabled
+        || reply.state != VirtualDisplayState::Active
+        || reply.width == 0
+        || reply.height == 0
+    {
+        return None;
+    }
+    let refresh_hz = if req.refresh_hz > 0 {
+        req.refresh_hz.clamp(24, 240)
+    } else if let Some(p) = prev {
+        p.refresh_hz
+    } else {
+        60
+    };
+    if is_windows {
+        let (width, height, hi_dpi) = if req.width >= 320 && req.height >= 240 {
+            (req.width, req.height, req.hi_dpi)
+        } else if let Some(p) = prev
+            && p.width >= 320
+            && p.height >= 240
+        {
+            (p.width, p.height, p.hi_dpi)
+        } else {
+            return None;
+        };
+        Some(crate::config::VirtualDisplayMemory {
+            width,
+            height,
+            hi_dpi,
+            refresh_hz,
+        })
+    } else {
+        Some(crate::config::VirtualDisplayMemory {
+            width: reply.width,
+            height: reply.height,
+            hi_dpi: reply.hi_dpi,
+            refresh_hz,
+        })
+    }
+}
+
 /// 等到声音采集的状态有变化；没有订阅声音时一直等下去
 async fn audio_failure(sound: &mut Option<AudioSubscription>) -> Option<String> {
     match sound {
@@ -220,9 +274,9 @@ struct Desktop {
     /// 光标：整个会话一份，换显示器（重建管线）时接着用；几路画面谁报的算数见 [`SharedCursor`]
     cursor: Arc<Mutex<SharedCursor>>,
     /// 独立 120Hz 宿主光标位置数据报发送端（仅控制端握手声明 `cursor_pos: true` 时非空）
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     cursor_pos_sender: Option<CursorPosSender>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     cursor_pos_lease: Option<super::cursor::CursorPosLease>,
     /// 每一路画面的编码管线（第 `i` 项是第 `i` 路，一共 [`MAX_STREAMS`] 项）
     pipelines: Vec<Option<Pipeline>>,
@@ -235,6 +289,8 @@ struct Desktop {
     files: Option<airhand_link::files::Files>,
     permission_tick: Interval,
     display_tick: Interval,
+    /// 屏幕排布变更实时监听（由 `reposition_active_virtual` 触发，立即刷新 `self.displays` 而无需等 2s 轮询）
+    arrangement_changes: watch::Receiver<u64>,
     /// 缺少的系统权限（macOS），见 [`super::missing_permissions`]
     missing: (bool, bool),
     /// macOS 远控会话期间的显示器唤醒与防息屏断言（断开时自动释放）
@@ -552,9 +608,9 @@ impl Desktop {
             settings: QualitySettings::default(),
             flows: Arc::default(),
             cursor: Arc::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             cursor_pos_sender: senders.cursor_pos,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             cursor_pos_lease: None,
             pipelines: (0..MAX_STREAMS).map(|_| None).collect(),
             injector: InjectorThread::new(),
@@ -564,6 +620,7 @@ impl Desktop {
             files: senders.files,
             permission_tick: ticker(PERMISSION_CHECK),
             display_tick: ticker(DISPLAY_CHECK),
+            arrangement_changes: crate::placement::subscribe_arrangement_generation(),
             missing: (false, false),
             #[cfg(target_os = "macos")]
             wake_guard: None,
@@ -854,7 +911,7 @@ impl Desktop {
             }
             info!(session_id = self.session_id, view = ?self.view, "showing displays");
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(lease) = &self.cursor_pos_lease {
             lease.set_watched(self.shown());
         }
@@ -1055,7 +1112,7 @@ impl Platform for Desktop {
             mac,
             chroma_444,
             stylus: cfg!(any(target_os = "macos", windows)),
-            cursor_pos: cfg!(target_os = "macos"),
+            cursor_pos: cfg!(any(target_os = "macos", windows)),
         }))?;
         self.out.send(&HostMsg::McpReady { version: 4 })?;
         let mut vd_init = self.vdisplay.lock().unwrap().initial_reply();
@@ -1081,7 +1138,7 @@ impl Platform for Desktop {
         // 开始时的画质和看哪几个显示器在握手里：编码器一开始就按它建，不用先建一个默认的、等设置到了再重建
         self.settings = start.settings;
         self.apply_view(view).await;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(sender) = self.cursor_pos_sender.take() {
             self.cursor_pos_lease = Some(super::cursor::CursorPosLease::subscribe(
                 sender,
@@ -1523,8 +1580,9 @@ impl Platform for Desktop {
                 let controller_id = self.controller_id.clone();
                 let vd = self.vdisplay.clone();
                 let (reply, now) = tokio::task::spawn_blocking(move || {
+                    let saved_profile = crate::config::load_vdisplay_profile(&controller_id);
                     if req.enabled && (req.width == 0 || req.height == 0) {
-                        if let Some(saved) = crate::config::load_vdisplay_profile(&controller_id) {
+                        if let Some(saved) = saved_profile.as_ref() {
                             req.width = saved.width;
                             req.height = saved.height;
                             req.hi_dpi = saved.hi_dpi;
@@ -1534,27 +1592,16 @@ impl Platform for Desktop {
                         }
                     }
                     let mut reply = vd.lock().unwrap().configure(&req);
-                    if req.enabled
-                        && reply.state == VirtualDisplayState::Active
-                        && reply.width > 0
-                        && reply.height > 0
-                    {
-                        let _ = crate::config::save_vdisplay_profile(
-                            &controller_id,
-                            crate::config::VirtualDisplayMemory {
-                                width: reply.width,
-                                height: reply.height,
-                                hi_dpi: reply.hi_dpi,
-                                refresh_hz: if req.refresh_hz > 0 {
-                                    req.refresh_hz.clamp(24, 240)
-                                } else {
-                                    60
-                                },
-                            },
-                        );
+                    if let Some(profile) = profile_to_persist(
+                        cfg!(windows),
+                        &req,
+                        saved_profile.as_ref(),
+                        &reply,
+                    ) {
+                        let _ = crate::config::save_vdisplay_profile(&controller_id, profile);
                     } else if reply.state == VirtualDisplayState::Off
                         && reply.width == 0
-                        && let Some(saved) = crate::config::load_vdisplay_profile(&controller_id)
+                        && let Some(saved) = saved_profile.as_ref()
                     {
                         reply.width = saved.width;
                         reply.height = saved.height;
@@ -1586,7 +1633,7 @@ impl Platform for Desktop {
                     let next = follow_view(&self.displays, &self.view, &now);
                     self.displays = now;
                     self.apply_view(next).await;
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", windows))]
                     if let Some(lease) = &self.cursor_pos_lease {
                         lease.refresh_displays();
                     }
@@ -1645,6 +1692,10 @@ impl Platform for Desktop {
                         let next = follow_view(&self.displays, &self.view, &now);
                         self.displays = now;
                         self.apply_view(next).await;
+                        #[cfg(any(target_os = "macos", windows))]
+                        if let Some(lease) = &self.cursor_pos_lease {
+                            lease.refresh_displays();
+                        }
                         self.out.send(&self.displays_msg())?;
                     }
                 }
@@ -1661,6 +1712,10 @@ impl Platform for Desktop {
             failure = audio_failure(&mut self.sound) => Tick::Audio(failure),
             _ = self.permission_tick.tick() => Tick::Permissions,
             _ = self.display_tick.tick() => Tick::Displays,
+            Ok(()) = self.arrangement_changes.changed() => {
+                let _ = *self.arrangement_changes.borrow_and_update();
+                Tick::Displays
+            }
             status = mic_changed(&mut self.mic.lease) => Tick::Mic(status),
             // 只关心别的会话放开了麦克风：自己打开、放开的时候不在等
             _ = self.mic.owner.changed(), if self.mic.waiting() => Tick::MicCheck,
@@ -1806,7 +1861,7 @@ impl Platform for Desktop {
                     self.displays = now;
                     // 序号没变的那几路接着编：采集线程自己会重新打开（旋转、改分辨率……）
                     self.apply_view(next).await;
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", windows))]
                     if let Some(lease) = &self.cursor_pos_lease {
                         lease.refresh_displays();
                     }
@@ -2179,6 +2234,75 @@ mod tests {
             let auto_flushed = b.filter(burst.clone());
             assert_eq!(auto_flushed, burst);
             assert!(b.deadline().is_none());
+        });
+    }
+
+    #[test]
+    fn windows_vdisplay_profile_persists_logical_size_not_dpi_multiplied_reply() {
+        let req = airhand_proto::tools::VirtualDisplayReq {
+            enabled: true,
+            width: 1194,
+            height: 834,
+            hi_dpi: true,
+            refresh_hz: 60,
+            keep_warm: None,
+            placement: None,
+        };
+        let win_reply = VirtualDisplayReply {
+            state: VirtualDisplayState::Active,
+            display_index: Some(1),
+            // 200% host DPI physical resolution
+            width: 2388,
+            height: 1668,
+            hi_dpi: false,
+            detail: None,
+        };
+        let saved = profile_to_persist(true, &req, None, &win_reply).unwrap();
+        assert_eq!((saved.width, saved.height), (1194, 834));
+        assert_eq!(saved.refresh_hz, 60);
+
+        // When re-enabling with 0x0, keep the previous logical profile instead of saving 2388x1668.
+        let zero_req = airhand_proto::tools::VirtualDisplayReq {
+            width: 0,
+            height: 0,
+            refresh_hz: 0,
+            ..req.clone()
+        };
+        let saved_from_prev = profile_to_persist(true, &zero_req, Some(&saved), &win_reply).unwrap();
+        assert_eq!((saved_from_prev.width, saved_from_prev.height), (1194, 834));
+
+        // 0x0 with no prior profile does not poison profile storage with physical DPI pixels.
+        assert!(profile_to_persist(true, &zero_req, None, &win_reply).is_none());
+
+        // On macOS, reply.width/height are already logical points.
+        let mac_reply = VirtualDisplayReply {
+            state: VirtualDisplayState::Active,
+            display_index: Some(1),
+            width: 1194,
+            height: 834,
+            hi_dpi: true,
+            detail: None,
+        };
+        let mac_saved = profile_to_persist(false, &req, None, &mac_reply).unwrap();
+        assert_eq!((mac_saved.width, mac_saved.height), (1194, 834));
+        assert!(mac_saved.hi_dpi);
+    }
+
+    #[test]
+    fn arrangement_generation_watch_wakes_immediately_on_bump() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rx = crate::placement::subscribe_arrangement_generation();
+            let before = *rx.borrow_and_update();
+            crate::placement::bump_arrangement_generation();
+            tokio::time::timeout(Duration::from_millis(200), rx.changed())
+                .await
+                .expect("arrangement watch should wake immediately")
+                .unwrap();
+            assert!(*rx.borrow() > before);
         });
     }
 }

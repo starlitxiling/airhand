@@ -415,3 +415,40 @@ test("Worker：发不出去的积压太多就断开", () => {
   assert.deepEqual(ws.sent, []);
   assert.equal(ws.closed[0], 1013);
 });
+
+test("MediaView.removeCanvas 和 Worker removeCanvas 释放收缩掉的多屏流解码器且不影响第 0 路", async () => {
+  const h = linkHarness();
+  await tick();
+  h.fromWorker({ t: "open" });
+  const view = h.link.view({ transferControlToOffscreen: () => ({}) }, {});
+  view.removeCanvas?.(1);
+  assert.deepEqual(plain(h.posted.at(-1)), { t: "removeCanvas", id: view.id, stream: 1 });
+
+  const w = workerHarness();
+  w.toWorker({ t: "open", url: "ws://x" });
+  const ws = w.sockets[0];
+  ws.readyState = 1;
+  const canvas = () => ({ width: 16, height: 9, getContext: () => ({}) });
+  w.toWorker({ t: "view", id: 1, canvas: canvas() });
+  w.toWorker({ t: "canvas", id: 1, stream: 1, canvas: canvas() });
+  w.toWorker({ t: "bind", ch: 3, id: 1 });
+  w.toWorker({ t: "sid", ch: 3, sid: 5 });
+  const [first, second] = w.players;
+  assert.equal(first.disposed, 0);
+  assert.equal(second.disposed, 0);
+
+  w.toWorker({ t: "removeCanvas", id: 1, stream: 1 });
+  assert.equal(second.disposed, 1, "已移除流的 VideoPlayer 必须被 dispose");
+  assert.equal(first.disposed, 0, "第 0 路不受影响");
+
+  // 后续第 1 路迟到帧被丢弃（但仍确认），第 0 路照常解码
+  const on = (stream: number, seq: number) => {
+    const b = packet(3, media.VIDEO, seq);
+    new Uint8Array(b)[6] = stream << 4;
+    return b;
+  };
+  ws.onmessage({ data: on(1, 9) });
+  ws.onmessage({ data: on(0, 4) });
+  assert.deepEqual(second.pushed, []);
+  assert.deepEqual(first.pushed, [4]);
+});

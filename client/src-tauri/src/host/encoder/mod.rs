@@ -448,6 +448,167 @@ pub(crate) fn annexb_nal_types(data: &[u8], hevc: bool) -> impl Iterator<Item = 
     })
 }
 
+/// Splits an Annex-B bitstream into `(nal_with_start_code, first_payload_byte)` segments,
+/// preserving both 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) start codes.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn annexb_nal_units(data: &[u8]) -> Vec<(&[u8], u8)> {
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i + 3 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            let sc_start = if i > 0
+                && data[i - 1] == 0
+                && starts
+                    .last()
+                    .is_none_or(|&(_, prev_payload)| i - 1 > prev_payload)
+            {
+                i - 1
+            } else {
+                i
+            };
+            let payload = i + 3;
+            starts.push((sc_start, payload));
+            i = payload;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(starts.len());
+    for idx in 0..starts.len() {
+        let (sc_start, payload) = starts[idx];
+        let end = starts
+            .get(idx + 1)
+            .map_or(data.len(), |&(next_sc, _)| next_sc);
+        if payload < end {
+            out.push((&data[sc_start..end], data[payload]));
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn annexb_nal_type(codec: Codec, header_byte: u8) -> Option<u8> {
+    match codec {
+        Codec::H264 => Some(header_byte & 0x1f),
+        Codec::H265 => Some((header_byte >> 1) & 0x3f),
+        Codec::AV1 | Codec::Unknown(_) => None,
+    }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn is_param_set_nal(codec: Codec, nal_ty: u8) -> bool {
+    match codec {
+        Codec::H264 => matches!(nal_ty, 7 | 8),
+        Codec::H265 => matches!(nal_ty, 32..=34),
+        Codec::AV1 | Codec::Unknown(_) => false,
+    }
+}
+
+/// Returns `true` when `data` contains all required parameter-set NALUs for `codec`:
+/// * H.264: SPS (7) + PPS (8)
+/// * H.265: VPS (32) + SPS (33) + PPS (34)
+/// * AV1 / other: `true` (Sequence Header OBUs are carried in-band)
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn has_complete_param_sets(codec: Codec, data: &[u8]) -> bool {
+    match codec {
+        Codec::H264 => {
+            let (mut sps, mut pps) = (false, false);
+            for t in annexb_nal_types(data, false) {
+                sps |= t == 7;
+                pps |= t == 8;
+            }
+            sps && pps
+        }
+        Codec::H265 => {
+            let (mut vps, mut sps, mut pps) = (false, false, false);
+            for t in annexb_nal_types(data, true) {
+                vps |= t == 32;
+                sps |= t == 33;
+                pps |= t == 34;
+            }
+            vps && sps && pps
+        }
+        Codec::AV1 | Codec::Unknown(_) => true,
+    }
+}
+
+/// Extracts complete Annex-B parameter-set NALUs (`SPS+PPS` for H.264, `VPS+SPS+PPS` for H.265).
+/// Returns `None` if any required parameter set is absent.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn extract_param_sets(codec: Codec, data: &[u8]) -> Option<Vec<u8>> {
+    if matches!(codec, Codec::AV1 | Codec::Unknown(_)) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let (mut has_vps, mut has_sps, mut has_pps) = (false, false, false);
+    for (nal, hdr) in annexb_nal_units(data) {
+        let Some(ty) = annexb_nal_type(codec, hdr) else {
+            continue;
+        };
+        if is_param_set_nal(codec, ty) {
+            match (codec, ty) {
+                (Codec::H264, 7) => has_sps = true,
+                (Codec::H264, 8) => has_pps = true,
+                (Codec::H265, 32) => has_vps = true,
+                (Codec::H265, 33) => has_sps = true,
+                (Codec::H265, 34) => has_pps = true,
+                _ => {}
+            }
+            out.extend_from_slice(nal);
+        }
+    }
+    let complete = match codec {
+        Codec::H264 => has_sps && has_pps,
+        Codec::H265 => has_vps && has_sps && has_pps,
+        Codec::AV1 | Codec::Unknown(_) => false,
+    };
+    complete.then_some(out)
+}
+
+/// Ensures keyframe `data` carries complete parameter sets (`VPS+SPS+PPS` for H.265, `SPS+PPS` for
+/// H.264). Caches complete parameter sets from keyframes into `seq_header`, and injects
+/// `seq_header` whenever any required parameter set is missing (deduplicating partial PS NALUs).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn ensure_keyframe_param_sets(
+    codec: Codec,
+    seq_header: &mut Vec<u8>,
+    data: &mut Vec<u8>,
+) {
+    if matches!(codec, Codec::AV1 | Codec::Unknown(_)) {
+        return;
+    }
+    if has_complete_param_sets(codec, data) {
+        if let Some(ps) = extract_param_sets(codec, data) {
+            *seq_header = ps;
+        }
+        return;
+    }
+    if seq_header.is_empty() {
+        return;
+    }
+    if has_complete_param_sets(codec, seq_header) {
+        let mut v = Vec::with_capacity(seq_header.len() + data.len());
+        v.extend_from_slice(seq_header);
+        let units = annexb_nal_units(data);
+        if units.is_empty() {
+            v.extend_from_slice(data);
+        } else {
+            for (nal, hdr) in units {
+                let is_ps = annexb_nal_type(codec, hdr).is_some_and(|ty| is_param_set_nal(codec, ty));
+                if !is_ps {
+                    v.extend_from_slice(nal);
+                }
+            }
+        }
+        *data = v;
+    } else {
+        let mut v = Vec::with_capacity(seq_header.len() + data.len());
+        v.extend_from_slice(seq_header);
+        v.extend_from_slice(data);
+        *data = v;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,6 +630,82 @@ mod tests {
         let d = [0, 0, 0, 1, 0x67, 9, 0, 0, 1, 0x68, 0, 0, 0, 1, 0x65, 1];
         assert_eq!(
             annexb_nal_types(&d, false).collect::<Vec<_>>(),
+            vec![7, 8, 5]
+        );
+    }
+
+    #[test]
+    fn hevc_param_set_extraction_and_repair_requires_vps_sps_and_pps() {
+        // HEVC NAL header byte = (nal_type << 1):
+        // VPS(32) = 0x40, SPS(33) = 0x42, PPS(34) = 0x44, IDR_W_RADL(19) = 0x26
+        let vps = [0u8, 0, 0, 1, 0x40, 0x01, 0xAA];
+        let sps = [0u8, 0, 0, 1, 0x42, 0x01, 0xBB];
+        let pps = [0u8, 0, 1, 0x44, 0x01, 0xCC];
+        let idr = [0u8, 0, 0, 1, 0x26, 0x01, 0xDD, 0xEE];
+
+        let mut smoke_idr = Vec::new();
+        smoke_idr.extend_from_slice(&vps);
+        smoke_idr.extend_from_slice(&sps);
+        smoke_idr.extend_from_slice(&pps);
+        smoke_idr.extend_from_slice(&idr);
+
+        assert!(has_complete_param_sets(Codec::H265, &smoke_idr));
+        let mut cached = Vec::new();
+        // Smoke-test IDR populates the cache even when MF_MT_MPEG_SEQUENCE_HEADER was initially empty.
+        ensure_keyframe_param_sets(Codec::H265, &mut cached, &mut smoke_idr);
+        assert!(has_complete_param_sets(Codec::H265, &cached));
+        assert_eq!(
+            annexb_nal_types(&cached, true).collect::<Vec<_>>(),
+            vec![32, 33, 34]
+        );
+
+        // Subsequent keyframe missing VPS (only SPS+PPS+IDR) must be detected as incomplete
+        // and repaired cleanly without duplicating SPS/PPS.
+        let mut missing_vps = Vec::new();
+        missing_vps.extend_from_slice(&sps);
+        missing_vps.extend_from_slice(&pps);
+        missing_vps.extend_from_slice(&idr);
+        assert!(!has_complete_param_sets(Codec::H265, &missing_vps));
+        ensure_keyframe_param_sets(Codec::H265, &mut cached, &mut missing_vps);
+        assert!(has_complete_param_sets(Codec::H265, &missing_vps));
+        assert_eq!(
+            annexb_nal_types(&missing_vps, true).collect::<Vec<_>>(),
+            vec![32, 33, 34, 19]
+        );
+
+        // Bare IDR with no parameter sets at all also gets VPS+SPS+PPS prepended.
+        let mut bare_idr = idr.to_vec();
+        ensure_keyframe_param_sets(Codec::H265, &mut cached, &mut bare_idr);
+        assert_eq!(
+            annexb_nal_types(&bare_idr, true).collect::<Vec<_>>(),
+            vec![32, 33, 34, 19]
+        );
+
+        // Partial PS (only VPS+SPS, missing PPS) must NOT be accepted by extract_param_sets.
+        let mut no_pps = Vec::new();
+        no_pps.extend_from_slice(&vps);
+        no_pps.extend_from_slice(&sps);
+        no_pps.extend_from_slice(&idr);
+        assert!(!has_complete_param_sets(Codec::H265, &no_pps));
+        assert!(extract_param_sets(Codec::H265, &no_pps).is_none());
+    }
+
+    #[test]
+    fn h264_param_set_repair_requires_both_sps_and_pps() {
+        let sps = [0u8, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E];
+        let pps = [0u8, 0, 0, 1, 0x68, 0xCE, 0x38, 0x80];
+        let idr = [0u8, 0, 0, 1, 0x65, 0x88, 0x84];
+
+        let mut full = [sps.as_slice(), pps.as_slice(), idr.as_slice()].concat();
+        let mut cached = Vec::new();
+        ensure_keyframe_param_sets(Codec::H264, &mut cached, &mut full);
+        assert!(has_complete_param_sets(Codec::H264, &cached));
+
+        let mut sps_only = [sps.as_slice(), idr.as_slice()].concat();
+        assert!(!has_complete_param_sets(Codec::H264, &sps_only));
+        ensure_keyframe_param_sets(Codec::H264, &mut cached, &mut sps_only);
+        assert_eq!(
+            annexb_nal_types(&sps_only, false).collect::<Vec<_>>(),
             vec![7, 8, 5]
         );
     }

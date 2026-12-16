@@ -87,14 +87,16 @@ export function IpadDisplayPanel({
   }, [targetCode, status?.isLocalHost]);
 
   const handleIpadPlacementCommit = async (next: RelativePlacement) => {
-    if (status && !status.isLocalHost && remoteSession) {
+    if (status && !status.isLocalHost) {
+      if (!remoteSession) return;
       setRemotePlacement(next);
       const vd = remoteSession.virtualDisplay;
-      // 始终同步排布给远端被控端（仅当本会话本身挂载了虚拟屏时才传 enabled: true，避免占用远端 ACTIVE_VD_SESSIONS 破坏热待命护栏）
+      // Pass 0x0 so the host reuses its remembered logical profile / LAST_WARM_MODE rather than
+      // feeding Windows DPI-scaled physical vd.width/height back into compute_target_mode.
       remoteSession.configureVirtualDisplay(
         vd?.state === "active",
-        vd?.width || 1194,
-        vd?.height || 834,
+        0,
+        0,
         vd?.hiDpi ?? remoteSession.hostPlatform === "mac",
         60,
         undefined,
@@ -116,14 +118,15 @@ export function IpadDisplayPanel({
   };
 
   const toggleWarmStandby = async (next: boolean) => {
-    setWarmStandby(next);
-    if (status && !status.isLocalHost && remoteSession) {
+    if (status && !status.isLocalHost) {
+      if (!remoteSession) return;
+      setWarmStandby(next);
       const vd = remoteSession.virtualDisplay;
-      // 传 enabled: vd?.state === "active" + keepWarm: next，在远端后台待命池挂载/卸载热待命虚拟屏而不占用活动会话计数
+      // Pass 0x0 so the host preserves its logical profile / LAST_WARM_MODE without double-DPI scaling.
       remoteSession.configureVirtualDisplay(
         vd?.state === "active",
-        vd?.width || 1194,
-        vd?.height || 834,
+        0,
+        0,
         vd?.hiDpi ?? remoteSession.hostPlatform === "mac",
         60,
         next,
@@ -132,6 +135,7 @@ export function IpadDisplayPanel({
       return;
     }
     if (!api.setIpadWarmStandby) return;
+    setWarmStandby(next);
     setWarmBusy(true);
     setError(null);
     try {
@@ -168,8 +172,8 @@ export function IpadDisplayPanel({
     [targetCode, remotePlatform],
   );
 
-  // M1 + S1：先串行开启 6 位手输临时配对码窗口，再拉起/刷新副屏服务（杜绝并发竞态抹掉 pairPin），
-  // 打开期间每 2 秒同步一次状态以便 5 次输错自动轮换后电脑端即时显示最新 6 位配对码，关闭弹窗立即撤销。
+  // M1 + S1：先串行开启 6 位手输临时配对码窗口，再查询现有服务状态回填 extendDisplay（避免重开弹窗把镜像模式覆盖回扩展模式），
+  // 最后拉起/刷新副屏服务；打开期间每 2 秒同步一次状态以便 5 次输错自动轮换后电脑端即时显示最新 6 位配对码，关闭弹窗立即撤销。
   useEffect(() => {
     let alive = true;
     void (async () => {
@@ -179,7 +183,20 @@ export function IpadDisplayPanel({
         } catch {}
       }
       if (!alive) return;
-      await startOrRefresh(extendDisplay);
+      let initialExtend = true;
+      if (api.ipadDisplayStatus) {
+        try {
+          const cur = await api.ipadDisplayStatus();
+          if (!alive) return;
+          if (cur.active) {
+            setStatus(cur);
+            initialExtend = cur.extendDisplay;
+            setExtendDisplay(cur.extendDisplay);
+          }
+        } catch {}
+      }
+      if (!alive) return;
+      await startOrRefresh(initialExtend);
     })();
     const poll = window.setInterval(() => {
       if (!api.ipadDisplayStatus) return;
@@ -260,6 +277,7 @@ export function IpadDisplayPanel({
   const activeEp = status?.endpoints[epIdx] ?? status?.endpoints[0] ?? null;
 
   const isLocal = status?.isLocalHost ?? !targetCode;
+  const canEditDisplaySettings = isLocal || Boolean(remoteSession);
   const remotePrimary =
     remoteSession?.displays.find((d) => d.primary) ?? remoteSession?.displays[0] ?? null;
   const ipadEditorPrimarySize = isLocal
@@ -346,7 +364,7 @@ export function IpadDisplayPanel({
                 primarySize={ipadEditorPrimarySize}
                 secondarySize={ipadEditorSecSize}
                 value={ipadEditorValue}
-                disabled={busy || placementBusy}
+                disabled={busy || placementBusy || !canEditDisplaySettings}
                 onCommit={(next) => void handleIpadPlacementCommit(next)}
               />
 
@@ -356,7 +374,7 @@ export function IpadDisplayPanel({
                     type="checkbox"
                     className="switch"
                     checked={warmStandby}
-                    disabled={warmBusy || busy}
+                    disabled={warmBusy || busy || !canEditDisplaySettings}
                     onChange={(e) => void toggleWarmStandby(e.target.checked)}
                   />
                   <span>{t("ipad.warmStandbyShort")}</span>

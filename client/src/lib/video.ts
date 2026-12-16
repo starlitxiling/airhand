@@ -86,6 +86,8 @@ export class VideoPlayer {
   private chunks = 0;
   private decoded = 0;
   private configuredAt = 0;
+  private missingConfigKeys = 0;
+  private missingConfigSince = 0;
   private pending = new Map<number, { at: number; width: number; height: number }>();
   private lastExpectedW = 0;
   private lastExpectedH = 0;
@@ -111,6 +113,8 @@ export class VideoPlayer {
     this.configKey = "";
     this.hasActiveTier = false;
     this.waitKey = true;
+    this.missingConfigKeys = 0;
+    this.missingConfigSince = 0;
     this.pending.clear();
     clearTimeout(this.timer);
     this.timer = undefined;
@@ -196,6 +200,23 @@ export class VideoPlayer {
     this.options.requestKeyframe();
   }
 
+  private noteMissingConfig(codec: Codec) {
+    this.waitKey = true;
+    const configuredForCodec = Boolean(this.decoder && this.decoder.state !== "closed" && this.codec === codec);
+    if (!configuredForCodec) {
+      const now = performance.now();
+      if (this.missingConfigKeys === 0) this.missingConfigSince = now;
+      this.missingConfigKeys++;
+      if (this.missingConfigKeys >= 3 || now - this.missingConfigSince >= 2000) {
+        this.missingConfigKeys = 0;
+        this.missingConfigSince = 0;
+        this.unsupported(codec);
+        return;
+      }
+    }
+    this.options.requestKeyframe();
+  }
+
   private decode(v: PendingVideo) {
     let data = v.data;
     if (v.key) {
@@ -204,18 +225,20 @@ export class VideoPlayer {
       let framing: "annexb" | "avcc" | "hvcc" = "annexb";
       if (v.codec === "h264" && h264NeedsAvc()) {
         const conv = annexBToAvc(v.data);
-        if (!conv.sps || !conv.pps) { this.waitKey = true; this.options.requestKeyframe(); return; }
+        if (!conv.sps || !conv.pps) { this.noteMissingConfig(v.codec); return; }
         description = avcC(conv.sps, conv.pps);
         data = conv.data;
         framing = "avcc";
       } else if (v.codec === "h265") {
         const conv = annexBToHvcc(v.data);
-        if (!conv.description) { this.waitKey = true; this.options.requestKeyframe(); return; }
+        if (!conv.description) { this.noteMissingConfig(v.codec); return; }
         description = conv.description;
         if (conv.codec) codec = conv.codec;
         data = conv.data;
         framing = "hvcc";
       }
+      this.missingConfigKeys = 0;
+      this.missingConfigSince = 0;
       const key = `${codec}/${v.width}x${v.height}/${description?.join(",") ?? "annexb"}`;
       if (!this.decoder || this.decoder.state === "closed" || key !== this.configKey) {
         if (!this.configure(v.codec, codec, v.width, v.height, key, framing, description)) return;

@@ -6,6 +6,7 @@ import {
   hitTest,
   layoutTiles,
   placeDisplays,
+  shouldEnableEdgeSwitch,
 } from "../src/lib/screens.ts";
 
 const d = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
@@ -150,4 +151,30 @@ test("decideStreamCanvasReplacement preserves untouched streams, replaces on dis
     replace: true,
     requestTargetedKeyframe: true,
   });
+  // Replacing a canvas when host's last-reported shown[i] already equals nextDisplay (e.g. index shift
+  // or host already switched to display 1): MUST request targeted keyframe so static screen paints.
+  assert.deepEqual(decideStreamCanvasReplacement(true, 0, 1, false, false, true), {
+    replace: true,
+    requestTargetedKeyframe: true,
+  });
+});
+
+test("shouldEnableEdgeSwitch is disabled in iPad display mode to prevent Pencil/trackpad edge hijacks", () => {
+  const base = {
+    ipadMode: false,
+    showingAll: false,
+    displayCount: 2,
+    edgeSwitchPref: true,
+    live: true,
+    gameMode: false,
+    pointerLocked: false,
+  };
+  assert.equal(shouldEnableEdgeSwitch(base), true);
+  assert.equal(shouldEnableEdgeSwitch({ ...base, ipadMode: true }), false);
+  assert.equal(shouldEnableEdgeSwitch({ ...base, showingAll: true }), false);
+  assert.equal(shouldEnableEdgeSwitch({ ...base, displayCount: 1 }), false);
+  assert.equal(shouldEnableEdgeSwitch({ ...base, edgeSwitchPref: false }), false);
+  assert.equal(shouldEnableEdgeSwitch({ ...base, live: false }), false);
+  assert.equal(shouldEnableEdgeSwitch({ ...base, gameMode: true }), false);
+  assert.equal(shouldEnableEdgeSwitch({ ...base, pointerLocked: true }), false);
 });

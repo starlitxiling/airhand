@@ -13,9 +13,10 @@ import { api, MOUSE_MODES, type MouseMode, type Platform, type PowerAction } fro
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { fmtBytes, fmtSpeed, LocalFiles } from "../lib/files";
 import { gamepads } from "../lib/gamepad";
+import { isIpadMode } from "../lib/ipad-launch";
 import { errorText, gamepadHint, noticeText, problemText, sessionStateText } from "../lib/messages";
 import { CODEC_LABEL } from "../lib/presets";
-import { findAdjacentDisplay, type DisplayEdge } from "../lib/screens";
+import { findAdjacentDisplay, shouldEnableEdgeSwitch, type DisplayEdge } from "../lib/screens";
 import { SCROLL_STYLES } from "../lib/scroll-style";
 import { SCALE_MODES, ZOOM_LEVELS, type RemoteSession } from "../lib/session";
 import { listMicDevices, type MicDevice } from "../lib/mic";
@@ -477,9 +478,17 @@ export function SessionView({ s }: { s: RemoteSession }) {
     };
   }, [s, panHeight]);
 
-  // 单屏边缘自动切屏：光标贴近有相邻显示器的边缘停留 200ms 后自动切换
-  const canEdgeSwitch =
-    !showingAll && s.displays.length > 1 && s.edgeSwitch && live && s.mouseMode !== "game" && !s.pointerLocked;
+  const ipadMode = isIpadMode();
+  // 单屏边缘自动切屏：光标贴近有相邻显示器的边缘停留 200ms 后自动切换（iPad 无线副屏模式下禁用，避免 Apple Pencil / 触控板靠边误切回主屏）
+  const canEdgeSwitch = shouldEnableEdgeSwitch({
+    ipadMode,
+    showingAll,
+    displayCount: s.displays.length,
+    edgeSwitchPref: s.edgeSwitch,
+    live,
+    gameMode: s.mouseMode === "game",
+    pointerLocked: s.pointerLocked,
+  });
   useEffect(() => {
     if (!canEdgeSwitch) {
       setEdgeHint(null);
@@ -931,21 +940,23 @@ export function SessionView({ s }: { s: RemoteSession }) {
                       </label>
                     </>
                   )}
-                  <label className="dd-item toggle">
-                    <span>
-                      {t("session.edgeSwitch")}
-                      <span className="muted small block">{t("session.edgeSwitchHint")}</span>
-                    </span>
-                    <input
-                      type="checkbox"
-                      className="switch"
-                      checked={s.edgeSwitch}
-                      onChange={(e) => {
-                        s.setEdgeSwitch(e.target.checked);
-                        s.focus();
-                      }}
-                    />
-                  </label>
+                  {!ipadMode && (
+                    <label className="dd-item toggle">
+                      <span>
+                        {t("session.edgeSwitch")}
+                        <span className="muted small block">{t("session.edgeSwitchHint")}</span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        className="switch"
+                        checked={s.edgeSwitch}
+                        onChange={(e) => {
+                          s.setEdgeSwitch(e.target.checked);
+                          s.focus();
+                        }}
+                      />
+                    </label>
+                  )}
                   <div className="dd-sep" />
                   <div className="dd-foot muted small">{t("session.displayShortcuts")}</div>
                 </Dropdown>

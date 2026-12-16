@@ -75,6 +75,9 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 /// 系统服务的名称
 pub const SERVICE_NAME: &str = "Airhand";
+/// Windows 防火墙入站规则名（与 `windows/hooks.nsh` 保持一致）
+const FIREWALL_RULE_NAME: &str = "Airhand";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 开机启动托盘的注册表位置（所有用户）
 const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 /// 服务的访问权限：在系统默认的基础上，允许交互登录的用户（IU）启动（RP）和停止（WP）服务——
@@ -373,6 +376,63 @@ fn set_run_key(on: bool) -> Result<()> {
     Ok(())
 }
 
+/// 幂等配置 Windows Defender 防火墙入站放行规则（覆盖 iPad HTTPS/WSS :18443 与 LanHub UDP 直连）。
+fn ensure_firewall_rule(exe: &Path) {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let name_arg = format!("name={FIREWALL_RULE_NAME}");
+    let program_arg = format!("program={}", exe.display());
+    let _ = Command::new("netsh.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["advfirewall", "firewall", "delete", "rule", &name_arg])
+        .output();
+    match Command::new("netsh.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &name_arg,
+            "dir=in",
+            "action=allow",
+            &program_arg,
+            "enable=yes",
+            "profile=private,domain,public",
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            info!(exe = %exe.display(), "configured Windows Firewall inbound rule");
+        }
+        Ok(out) => {
+            warn!(
+                status = ?out.status.code(),
+                stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                "netsh failed to add Windows Firewall inbound rule"
+            );
+        }
+        Err(e) => {
+            warn!("couldn't invoke netsh to configure Windows Firewall rule: {e}");
+        }
+    }
+}
+
+fn remove_firewall_rule() {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    if std::env::var_os("AIRHAND_UPGRADE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let name_arg = format!("name={FIREWALL_RULE_NAME}");
+    let _ = Command::new("netsh.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["advfirewall", "firewall", "delete", "rule", &name_arg])
+        .output();
+}
+
 // ───────────────────────────── 安装 / 卸载 ─────────────────────────────
 
 /// `--install`：注册（或更新）服务，按 config.toml 设置开机自动启动，然后启动服务。安装包在复制完文件后调用
@@ -475,6 +535,7 @@ fn install() -> Result<()> {
     }
 
     set_run_key(autostart)?;
+    ensure_firewall_rule(&exe);
     crate::host::vdisplay::stage_windows_driver();
     match unsafe { StartServiceW(svc.0, None) } {
         Err(e) if e.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => {}
@@ -501,6 +562,7 @@ fn uninstall() -> Result<()> {
         info!("the Airhand service is removed");
     }
     set_run_key(false)?;
+    remove_firewall_rule();
     crate::host::vdisplay::cleanup_windows_driver();
     wait_for_other_instances(Duration::from_secs(8));
     Ok(())

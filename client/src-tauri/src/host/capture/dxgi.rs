@@ -40,9 +40,12 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, DXGI_OUTPUT_DESC, IDXGIAdapter, IDXGIAdapter1,
     IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
+    GetMonitorInfoW, GetObjectW, HBITMAP, HDC, HGDIOBJ, MONITORINFO, ReleaseDC,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, GetCursorInfo,
+    CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, GetCursorInfo, GetIconInfo, HICON, ICONINFO,
 };
 use windows::core::Interface;
 
@@ -410,6 +413,8 @@ pub struct DxgiCapturer {
     rotation: Rotation,
     /// 硬件光标：带光标的画面把它画上去（见 `super` 的"带光标的画面"）
     pointer: Pointer,
+    /// 已尝试通过 Win32 `GetCursorInfo`/`GetIconInfo` 预填充初始光标位图（避免重复调用 GDI）
+    pointer_seed_tried: bool,
     /// 最新的原始画面：只有光标动了的时候，带光标的画面画在它上面
     last: Option<Arc<Frame>>,
     /// 上一帧带光标的画面是按现在的画面和光标画的（不要带光标的画面时不再跟着更新）
@@ -514,6 +519,7 @@ impl DxgiCapturer {
                 desktop: o.desc.DesktopCoordinates,
                 rotation,
                 pointer: Pointer::default(),
+                pointer_seed_tried: false,
                 last: None,
                 drawn_fresh: false,
                 pointer_staging: PointerStaging::default(),
@@ -575,16 +581,21 @@ impl Capturer for DxgiCapturer {
     ) -> Result<CaptureUpdate> {
         if !draw {
             self.drawn_fresh = false;
-        } else if !self.drawn_fresh
-            && let Some(base) = self.last.clone()
-        {
-            // 刚开始要带光标的画面：用最新的画面马上给一帧，不等画面变化
-            let drawn = self.draw_pointer(&base, Instant::now(), pool)?;
-            self.drawn_fresh = true;
-            return Ok(CaptureUpdate {
-                drawn: Some(drawn),
-                ..Default::default()
-            });
+        } else {
+            if self.pointer.bitmap.is_none() && !self.pointer_seed_tried {
+                self.seed_pointer_from_win32();
+            }
+            if !self.drawn_fresh
+                && let Some(base) = self.last.clone()
+            {
+                // 刚开始要带光标的画面：用最新的画面马上给一帧，不等画面变化
+                let drawn = self.draw_pointer(&base, Instant::now(), pool)?;
+                self.drawn_fresh = true;
+                return Ok(CaptureUpdate {
+                    drawn: Some(drawn),
+                    ..Default::default()
+                });
+            }
         }
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res: Option<IDXGIResource> = None;
@@ -629,6 +640,11 @@ impl Capturer for DxgiCapturer {
         if info.PointerShapeBufferSize > 0 {
             update.cursor_shape = self.pointer_shape(info.PointerShapeBufferSize);
             pointer_changed = true;
+        } else if draw && self.pointer.visible && self.pointer.bitmap.is_none() && !self.pointer_seed_tried {
+            self.seed_pointer_from_win32();
+            if self.pointer.bitmap.is_some() {
+                pointer_changed = true;
+            }
         }
 
         // 仅鼠标移动（画面未变）时 LastPresentTime 为 0
@@ -889,6 +905,66 @@ fn copy_rotated(src: &[u8], sw: usize, sh: usize, pitch: usize, rot: Rotation, d
 }
 
 impl DxgiCapturer {
+    /// 当 DXGI 打开时若光标已可见且尚未发生形状变化（`PointerShapeBufferSize == 0`），
+    /// 通过 `GetCursorInfo` + `GetIconInfo` 预填充初始光标位图，确保游戏模式 / `drawCursor` 首帧即显示光标。
+    fn seed_pointer_from_win32(&mut self) {
+        if self.pointer.bitmap.is_some() {
+            return;
+        }
+        let mut ci = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetCursorInfo(&mut ci) }.is_err()
+            || (ci.flags.0 & CURSOR_SHOWING.0) == 0
+            || (ci.flags.0 & CURSOR_SUPPRESSED.0) != 0
+            || ci.hCursor.is_invalid()
+        {
+            return;
+        }
+        self.pointer_seed_tried = true;
+        let mut ii = ICONINFO::default();
+        if unsafe { GetIconInfo(HICON(ci.hCursor.0), &mut ii) }.is_err() {
+            return;
+        }
+        struct IconBitmaps(ICONINFO);
+        impl Drop for IconBitmaps {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.0.hbmColor.is_invalid() {
+                        let _ = DeleteObject(HGDIOBJ(self.0.hbmColor.0));
+                    }
+                    if !self.0.hbmMask.is_invalid() {
+                        let _ = DeleteObject(HGDIOBJ(self.0.hbmMask.0));
+                    }
+                }
+            }
+        }
+        let guard = IconBitmaps(ii);
+        let hdc = unsafe { GetDC(None) };
+        if hdc.is_invalid() {
+            return;
+        }
+        let bitmap = unsafe { extract_cursor_bitmap_from_icon(hdc, &guard.0) };
+        unsafe {
+            let _ = ReleaseDC(None, hdc);
+        }
+        if let Some(bm) = bitmap.filter(CursorBitmap::valid) {
+            self.pointer.bitmap = Some(Arc::new(bm));
+            let p = ci.ptScreenPos;
+            if !self.pointer.visible
+                && (self.desktop.left..self.desktop.right).contains(&p.x)
+                && (self.desktop.top..self.desktop.bottom).contains(&p.y)
+            {
+                self.pointer.visible = true;
+                self.pointer.pos = (
+                    p.x - self.desktop.left - guard.0.xHotspot as i32,
+                    p.y - self.desktop.top - guard.0.yHotspot as i32,
+                );
+            }
+        }
+    }
+
     fn pointer_shape(&mut self, size: u32) -> Option<CursorShape> {
         self.shape_buf.resize(size as usize, 0);
         let mut required = 0u32;
@@ -906,6 +982,127 @@ impl DxgiCapturer {
         // 画进画面用原样的（反色的部分真的和画面异或），控制端的本地光标用转成 RGBA 的
         self.pointer.bitmap = pointer_bitmap(&self.shape_buf, &si).map(Arc::new);
         convert_pointer(&self.shape_buf, &si)
+    }
+}
+
+unsafe fn read_dib_32bpp(hdc: HDC, hbm: HBITMAP, w: u32, h: u32) -> Option<Vec<u8>> {
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+    let rows = unsafe {
+        GetDIBits(
+            hdc,
+            hbm,
+            0,
+            h,
+            Some(buf.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    (rows > 0).then_some(buf)
+}
+
+unsafe fn extract_cursor_bitmap_from_icon(hdc: HDC, ii: &ICONINFO) -> Option<CursorBitmap> {
+    let mut bm = BITMAP::default();
+    if !ii.hbmColor.is_invalid() {
+        let n = unsafe {
+            GetObjectW(
+                HGDIOBJ(ii.hbmColor.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast()),
+            )
+        };
+        if n == 0 {
+            return None;
+        }
+        let w = u32::try_from(bm.bmWidth).ok()?;
+        let h = bm.bmHeight.unsigned_abs();
+        if w == 0 || h == 0 || w > 256 || h > 256 {
+            return None;
+        }
+        let mut bgra = unsafe { read_dib_32bpp(hdc, ii.hbmColor, w, h)? };
+        if bgra.chunks_exact(4).any(|p| p[3] != 0) {
+            for p in bgra.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+            return Some(CursorBitmap::Rgba {
+                width: w,
+                height: h,
+                rgba: bgra,
+            });
+        }
+        if !ii.hbmMask.is_invalid()
+            && let Some(mask) = unsafe { read_dib_32bpp(hdc, ii.hbmMask, w, h) }
+        {
+            for (px, mp) in bgra.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+                px[3] = if mp[0] > 127 || mp[1] > 127 || mp[2] > 127 {
+                    0xFF
+                } else {
+                    0x00
+                };
+            }
+            return Some(CursorBitmap::MaskedColor {
+                width: w,
+                height: h,
+                bgrm: bgra,
+            });
+        }
+        for p in bgra.as_chunks_mut::<4>().0 {
+            p.swap(0, 2);
+            p[3] = 255;
+        }
+        Some(CursorBitmap::Rgba {
+            width: w,
+            height: h,
+            rgba: bgra,
+        })
+    } else if !ii.hbmMask.is_invalid() {
+        let n = unsafe {
+            GetObjectW(
+                HGDIOBJ(ii.hbmMask.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast()),
+            )
+        };
+        if n == 0 {
+            return None;
+        }
+        let w = u32::try_from(bm.bmWidth).ok()?;
+        let total_h = bm.bmHeight.unsigned_abs();
+        let h = total_h / 2;
+        if w == 0 || h == 0 || w > 256 || h > 256 || total_h < h * 2 {
+            return None;
+        }
+        let mask = unsafe { read_dib_32bpp(hdc, ii.hbmMask, w, h * 2)? };
+        let pitch = w.div_ceil(8) as usize;
+        let mut bits = vec![0u8; pitch * (h as usize) * 2];
+        for row in 0..(h as usize * 2) {
+            for x in 0..(w as usize) {
+                let off = (row * (w as usize) + x) * 4;
+                if mask[off] > 127 || mask[off + 1] > 127 || mask[off + 2] > 127 {
+                    bits[row * pitch + x / 8] |= 1 << (7 - (x % 8));
+                }
+            }
+        }
+        Some(CursorBitmap::Monochrome {
+            width: w,
+            height: h,
+            pitch: pitch as u32,
+            bits,
+        })
+    } else {
+        None
     }
 }
 

@@ -68,6 +68,8 @@ export interface MediaView {
   requestKeyframe(stream?: number): void;
   /** 第 stream 路画面（多屏）画在 canvas 上：要看这一路之前交过去（之后主线程不能再画它） */
   addCanvas(stream: number, canvas: HTMLCanvasElement, firstSeq?: number): void;
+  /** 第 stream 路画面不再需要（关闭多屏或弹出窗口）：释放 Worker 中的解码器与画面引用 */
+  removeCanvas?(stream: number): void;
   /** 第 stream 路画面怎么显示：显示区域（设备像素；null = 1:1 显示）、画面增强的强度（见 enhance.ts） */
   setLayout(stream: number, area: Area | null, enhance: EnhanceLevel): void;
   /** 会话关掉了 */
@@ -459,6 +461,7 @@ export class ConsoleLink {
         const offscreen = canvas.transferControlToOffscreen();
         this.post({ t: "canvas", id, stream, canvas: offscreen, firstSeq }, [offscreen]);
       },
+      removeCanvas: (stream) => this.post({ t: "removeCanvas", id, stream }),
       setLayout: (stream, area, enhance) => this.post({ t: "layout", id, stream, area, enhance }),
       dispose: () => {
         this.views.delete(id);

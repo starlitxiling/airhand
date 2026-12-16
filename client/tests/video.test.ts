@@ -199,3 +199,83 @@ test("AV1 small-resolution superblock padding is cropped to exact logical frame 
     (globalThis as any).EncodedVideoChunk = chunks;
   }
 });
+
+test("VideoPlayer falls back via unsupported('h265') when unconfigured HEVC keyframes lack VPS/SPS/PPS", () => {
+  const prevDecoder = (globalThis as any).VideoDecoder;
+  const prevChunk = (globalThis as any).EncodedVideoChunk;
+  const prevNow = performance.now.bind(performance);
+  let fakeNow = 1000;
+  performance.now = () => fakeNow;
+
+  (globalThis as any).VideoDecoder = class {
+    state = "unconfigured";
+    decodeQueueSize = 0;
+    constructor(_cb: any) {}
+    configure() { this.state = "configured"; }
+    close() { this.state = "closed"; }
+    decode() {}
+  };
+  (globalThis as any).EncodedVideoChunk = class { constructor(_: any) {} };
+
+  const unsupported: string[] = [];
+  let keyRequests = 0;
+  const player = new VideoPlayer({
+    canvas: { width: 0, height: 0 } as any,
+    ctx: { drawImage() {} } as any,
+    sync: { onVideo: (_h: number, now: number) => now } as any,
+    requestKeyframe() { keyRequests++; },
+    unsupported(c) { unsupported.push(c); },
+    recovered() {},
+    resized() {},
+  });
+
+  // HEVC IDR without VPS/SPS/PPS (annexBToHvcc yields description: undefined)
+  const idrOnly = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaf, 0x08]);
+  // Valid HEVC keyframe with VPS + SPS + PPS + IDR (from codec.ts probe bytes + IDR)
+  const validHevc = new Uint8Array([
+    0x00, 0x00, 0x00, 0x01,
+    0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x95, 0x98, 0x09,
+    0x00, 0x00, 0x00, 0x01,
+    0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0xa0, 0x03, 0xc0, 0x80, 0x10, 0xe5, 0x96, 0x56, 0x69, 0x24, 0xca, 0xf0, 0x16, 0x80, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x0f, 0x04,
+    0x00, 0x00, 0x00, 0x01,
+    0x44, 0x01, 0xc1, 0x72, 0xb4, 0x62, 0x40,
+    0x00, 0x00, 0x00, 0x01,
+    0x26, 0x01, 0xaf, 0x08,
+  ]);
+  const hdr = (seq: number) => ({ seq, key: true, codec: "h265" as const, width: 1920, height: 1080, captureUs: seq * 16_000 });
+
+  try {
+    // 1. Three consecutive missing-description keyframes trigger unsupported("h265") fallback.
+    player.push(hdr(1), idrOnly);
+    player.push(hdr(2), idrOnly);
+    assert.deepEqual(unsupported, []);
+    assert.equal(keyRequests, 2);
+    player.push(hdr(3), idrOnly);
+    assert.deepEqual(unsupported, ["h265"]);
+
+    // 2. Two keyframes spanning >= 2000ms without description also trigger unsupported("h265").
+    unsupported.length = 0;
+    fakeNow = 5000;
+    player.push(hdr(4), idrOnly);
+    assert.deepEqual(unsupported, []);
+    fakeNow = 7000;
+    player.push(hdr(5), idrOnly);
+    assert.deepEqual(unsupported, ["h265"]);
+
+    // 3. Valid HEVC keyframe configures decoder and resets missing-config counter; subsequent
+    //    transient missing-config keyframes on an already-configured decoder do NOT mark unsupported.
+    unsupported.length = 0;
+    fakeNow = 10000;
+    player.push(hdr(6), idrOnly);
+    player.push(hdr(7), validHevc);
+    player.push(hdr(8), idrOnly);
+    player.push(hdr(9), idrOnly);
+    player.push(hdr(10), idrOnly);
+    assert.deepEqual(unsupported, []);
+  } finally {
+    performance.now = prevNow;
+    player.dispose();
+    (globalThis as any).VideoDecoder = prevDecoder;
+    (globalThis as any).EncodedVideoChunk = prevChunk;
+  }
+});

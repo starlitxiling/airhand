@@ -165,6 +165,12 @@ struct RunningServer {
 }
 
 impl RunningServer {
+    fn update_target(&self, spec: TargetSpec, launch: TargetLaunch) -> IpadDisplayStatus {
+        *self.target_spec.lock().unwrap() = spec;
+        *self.last_launch.lock().unwrap() = launch;
+        self.to_status()
+    }
+
     fn to_status(&self) -> IpadDisplayStatus {
         let token = self.token.read().unwrap().clone();
         let frag = format!("ipad=1&token={token}");
@@ -630,6 +636,36 @@ fn load_or_create_tls_in(
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }
 
+fn resolve_local_target_launch(
+    host_code: Option<u32>,
+    fallback_local_code: Option<u32>,
+    host_key: Option<String>,
+    host_pairing: Option<String>,
+    already_paired: bool,
+    hostname: String,
+    supports_vd: bool,
+    extend_display: bool,
+) -> Result<TargetLaunch, Problem> {
+    let Some(code_num) = host_code.or(fallback_local_code) else {
+        return Err(Problem::failed(
+            "local host control code is not ready yet (check server connection)",
+        ));
+    };
+    Ok(TargetLaunch {
+        code: format!("{code_num:06}"),
+        name: hostname,
+        is_local_host: true,
+        supports_virtual_display: supports_vd,
+        extend_display: extend_display && supports_vd,
+        // Already-paired local iPad satisfies `host_key.is_some() && pairing.is_none()`
+        // so airhand-link enters 1ms LanHub LAN Direct-First even when Relay is offline.
+        pairing: if already_paired { None } else { host_pairing },
+        host_key,
+        resume: None,
+        use_local_identity: true,
+    })
+}
+
 fn resolve_target(
     app: &AppHandle,
     requested_code: Option<String>,
@@ -638,9 +674,12 @@ fn resolve_target(
 ) -> Result<TargetLaunch, Problem> {
     let state = app.state::<AppState>();
     let host = state.hub.borrow().host.clone();
-    let local_code_num = host
-        .code
-        .or_else(|| config::settings().code().map(|r| r.code));
+    let fallback_code = if host.code.is_none() {
+        config::current_local_code()
+    } else {
+        None
+    };
+    let local_code_num = host.code.or(fallback_code);
     let local_code_str = local_code_num.map(|c| format!("{c:06}"));
 
     let clean_req = requested_code
@@ -654,23 +693,18 @@ fn resolve_target(
     };
 
     if is_local {
-        let Some(code) = local_code_str else {
-            return Err(Problem::failed(
-                "local host control code is not ready yet (check server connection)",
-            ));
-        };
-        let supports_vd = cfg!(any(target_os = "macos", windows));
-        return Ok(TargetLaunch {
-            code,
-            name: crate::app_info().hostname,
-            is_local_host: true,
-            supports_virtual_display: supports_vd,
-            extend_display: extend_display && supports_vd,
-            pairing: host.pairing,
-            host_key: None,
-            resume: None,
-            use_local_identity: true,
-        });
+        let already_paired =
+            config::is_paired_controller(&secure::hex(LOCAL_IPAD_IDENTITY.public()));
+        return resolve_local_target_launch(
+            host.code,
+            fallback_code,
+            host.host_key,
+            host.pairing,
+            already_paired,
+            crate::app_info().hostname,
+            cfg!(any(target_os = "macos", windows)),
+            extend_display,
+        );
     }
 
     let code = clean_req.unwrap();
@@ -714,7 +748,7 @@ pub fn autostart_if_enabled(app: AppHandle) {
             let ready = {
                 let st = app.state::<AppState>();
                 let code_ok = st.hub.borrow().host.code.is_some()
-                    || (!st.service_mode && config::settings().code().is_some());
+                    || config::current_local_code().is_some();
                 let net_ok = detect_lan_ipv4s()
                     .iter()
                     .any(|(_, ip)| !ip.is_loopback());
@@ -797,13 +831,11 @@ pub async fn ipad_display_start(
     };
     let launch = resolve_target(&app, target_code, remote_platform, extend_display)?;
 
-    // 已经在运行时直接热更新目标与扩展模式，保持端口、TLS 证书与持久书签不变
+    // 已经在运行时直接热更新目标与扩展模式，保持端口、TLS 证书、持久令牌与活跃连接不变
     {
         let guard = RUNNING.lock().unwrap();
         if let Some(srv) = guard.as_ref() {
-            *srv.target_spec.lock().unwrap() = spec;
-            *srv.last_launch.lock().unwrap() = launch;
-            return Ok(srv.to_status());
+            return Ok(srv.update_target(spec, launch));
         }
     }
 
@@ -1505,5 +1537,123 @@ mod tests {
         let again = inject_ipad_display_meta(injected);
         let text2 = String::from_utf8(again).unwrap();
         assert_eq!(text2.matches(r#"name="airhand-ipad-display""#).count(), 1);
+    }
+
+    #[test]
+    fn local_target_launch_enables_lan_direct_when_paired_and_falls_back_offline() {
+        let host_key = Some("ab".repeat(32));
+        let pairing = Some("123456".to_string());
+
+        // Paired local iPad while Relay is offline: falls back to plaintext local code,
+        // keeps host_key, and clears pairing so LanHub LAN Direct-First triggers immediately.
+        let paired_offline = resolve_local_target_launch(
+            None,
+            Some(654_321),
+            host_key.clone(),
+            pairing.clone(),
+            true,
+            "WIN-WORKSTATION".into(),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(paired_offline.code, "654321");
+        assert!(paired_offline.is_local_host);
+        assert_eq!(paired_offline.host_key, host_key);
+        assert_eq!(paired_offline.pairing, None);
+        assert!(paired_offline.extend_display);
+        assert!(paired_offline.use_local_identity);
+
+        // Unpaired local iPad keeps pairing code alongside host_key for first-time pairing.
+        let unpaired = resolve_local_target_launch(
+            Some(111_222),
+            Some(654_321),
+            host_key.clone(),
+            pairing.clone(),
+            false,
+            "WIN-WORKSTATION".into(),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(unpaired.code, "111222");
+        assert_eq!(unpaired.host_key, host_key);
+        assert_eq!(unpaired.pairing, pairing);
+        assert!(!unpaired.extend_display);
+
+        // Missing both live and fallback code returns an error.
+        assert!(
+            resolve_local_target_launch(
+                None,
+                None,
+                None,
+                None,
+                false,
+                "WIN-WORKSTATION".into(),
+                true,
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn hot_updating_extend_display_preserves_token_and_generation() {
+        let initial_token = "0123456789abcdef0123456789abcdef".to_string();
+        let (token_gen_tx, token_gen_rx) = watch::channel(0u64);
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let launch_extend = resolve_local_target_launch(
+            Some(123_456),
+            None,
+            Some("cd".repeat(32)),
+            None,
+            true,
+            "TEST-HOST".into(),
+            true,
+            true,
+        )
+        .unwrap();
+        let srv = RunningServer {
+            port: 18443,
+            token: Arc::new(RwLock::new(initial_token.clone())),
+            token_gen_tx,
+            target_spec: Arc::new(Mutex::new(TargetSpec {
+                requested_code: None,
+                remote_platform: None,
+                extend_display: true,
+            })),
+            last_launch: Arc::new(Mutex::new(launch_extend)),
+            stop_tx,
+        };
+
+        let launch_mirror = resolve_local_target_launch(
+            Some(123_456),
+            None,
+            Some("cd".repeat(32)),
+            None,
+            true,
+            "TEST-HOST".into(),
+            true,
+            false,
+        )
+        .unwrap();
+        let st_mirror = srv.update_target(
+            TargetSpec {
+                requested_code: None,
+                remote_platform: None,
+                extend_display: false,
+            },
+            launch_mirror,
+        );
+        assert!(!st_mirror.extend_display);
+        assert!(!srv.target_spec.lock().unwrap().extend_display);
+        assert_eq!(*srv.token.read().unwrap(), initial_token);
+        assert_eq!(*token_gen_rx.borrow(), 0);
+        assert!(
+            st_mirror
+                .endpoints
+                .iter()
+                .all(|ep| ep.https_url.contains(&initial_token))
+        );
     }
 }

@@ -6,10 +6,11 @@
 //! * 维护进程内实时缓存（避免仅靠启动时读取的 `config::settings()` `LazyLock` 过时），并提供全局排布代数
 //!   [`arrangement_generation`] 供 macOS 输入注入器在拖动重排后瞬时刷新显示器坐标缓存。
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::standby::ScreenRect;
 
@@ -110,6 +111,8 @@ static IPAD_PLACEMENT: Mutex<RelativePlacement> = Mutex::new(RelativePlacement {
 });
 
 static DISPLAY_ARRANGEMENT_GEN: AtomicU64 = AtomicU64::new(1);
+static DISPLAY_ARRANGEMENT_WATCH: LazyLock<watch::Sender<u64>> =
+    LazyLock::new(|| watch::channel(1u64).0);
 
 pub fn init_from_config() {
     let cfg = crate::config::settings();
@@ -150,7 +153,12 @@ pub fn set_ipad_placement_cached(p: RelativePlacement) -> RelativePlacement {
 }
 
 pub fn bump_arrangement_generation() {
-    DISPLAY_ARRANGEMENT_GEN.fetch_add(1, Ordering::AcqRel);
+    let next = DISPLAY_ARRANGEMENT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = DISPLAY_ARRANGEMENT_WATCH.send(next);
+}
+
+pub fn subscribe_arrangement_generation() -> watch::Receiver<u64> {
+    DISPLAY_ARRANGEMENT_WATCH.subscribe()
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

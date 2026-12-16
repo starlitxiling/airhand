@@ -556,6 +556,7 @@ export class RemoteSession implements GamepadTarget {
     this.view = api.view(first, {
       size: (stream, w, h, firstSeq) => {
         if (this.application && (firstSeq === undefined || firstSeq !== this.appFirstSeq)) return;
+        if (stream >= this.canvases.length) return;
         this.frames[stream] = { w, h };
         this.layout();
         if (this.application && !this.appReady) {
@@ -1848,7 +1849,11 @@ export class RemoteSession implements GamepadTarget {
         this.dropPopout(name);
       }
     }
-    this.placeCanvases(this.shown);
+    const wantDisplays = this.sid !== null && !this.disposed ? this.wanted() : [];
+    // If the user already selected a newer display whose name still exists in `displays`, keep
+    // canvases aligned to `wantDisplays` so an in-flight stale `HostMsg::Displays` never thrashes
+    // the canvas back and forth (which would strand a static desktop blank when `view == self.view`).
+    this.placeCanvases(wantDisplays.length > 0 ? wantDisplays : this.shown);
   }
 
   /** 一路画面的新 canvas，放进 `home`（null = 主窗口）的画面里，还没交给 Worker */
@@ -1881,12 +1886,14 @@ export class RemoteSession implements GamepadTarget {
     const targetedKeyframes: number[] = [];
     for (let i = 0; i < n; i++) {
       const home = this.homeOf(displays[i]);
+      const prevDisplay = this.canvasDisplay[i];
       const decision = decideStreamCanvasReplacement(
         Boolean(this.canvases[i]),
-        this.canvasDisplay[i],
+        prevDisplay,
         displays[i],
         this.canvasHome[i] !== home,
         replace,
+        this.shown[i] === displays[i],
       );
       if (!decision.replace) {
         this.canvasDisplay[i] = displays[i];
@@ -1901,10 +1908,29 @@ export class RemoteSession implements GamepadTarget {
       this.canvases[i] = c;
       this.canvasHome[i] = home;
       this.canvasDisplay[i] = displays[i];
+      if (prevDisplay !== undefined && prevDisplay !== displays[i]) {
+        const targetDisp = this.displays[displays[i]];
+        if (targetDisp && targetDisp.width > 0 && targetDisp.height > 0) {
+          this.frames[i] = { w: targetDisp.width, h: targetDisp.height };
+        }
+      }
       // Worker has a fresh decoder for this stream: re-send layout on next render pass.
       this.sentLayouts[i] = "";
       this.view.addCanvas(i, c, this.appFirstSeq);
     }
+    const keepCount = Math.max(1, n);
+    if (this.canvases.length > keepCount) {
+      for (let i = keepCount; i < this.canvases.length; i++) {
+        this.canvases[i]?.remove();
+        this.view.removeCanvas?.(i);
+      }
+      this.canvases.splice(keepCount);
+    }
+    if (this.canvasHome.length > keepCount) this.canvasHome.splice(keepCount);
+    if (this.canvasDisplay.length > keepCount) this.canvasDisplay.splice(keepCount);
+    if (this.frames.length > keepCount) this.frames.splice(keepCount);
+    if (this.sentLayouts.length > keepCount) this.sentLayouts.splice(keepCount);
+    if (this.canvasRects && this.canvasRects.length > keepCount) this.canvasRects.splice(keepCount);
     for (const stream of targetedKeyframes) {
       this.view.requestKeyframe(stream);
     }
@@ -2017,6 +2043,9 @@ export class RemoteSession implements GamepadTarget {
       this.placeCanvases(want.map((v) => v.display));
       this.sentView = want;
       this.command({ cmd: "view", sid: this.sid, streams: want });
+      // Immediately position newly created canvases and refresh canvasRects without waiting for
+      // the next HostMsg::Displays or decoded frame size callback.
+      this.layout();
     };
     const t = performance.now();
     const quiet = t - this.viewAt >= VIEW_LIMIT_DELAY_MS;
@@ -2796,11 +2825,11 @@ export class RemoteSession implements GamepadTarget {
   selectDisplay(index: number) {
     const d = this.displays[index];
     if (d && this.isPopped(index)) this.dockDisplay(index);
-    if (!d || (!this.allDisplays && this.wantName === d.name && this.currentDisplay === index)) return;
+    if (!d || (!this.allDisplays && this.wantName === d.name && this.currentDisplay === index && this.shown[0] === index)) return;
     this.releaseAll();
     this.allDisplays = false;
     this.wantName = d.name;
-    if (this.currentDisplay !== index) this.sentView = null;
+    if (this.currentDisplay !== index || this.shown[0] !== index) this.sentView = null;
     this.updateView(true);
     this.emit();
   }
@@ -3335,8 +3364,8 @@ export class RemoteSession implements GamepadTarget {
       cmd: "virtualDisplay",
       sid: this.sid,
       enabled,
-      width: Math.max(640, Math.round(width)),
-      height: Math.max(480, Math.round(height)),
+      width: width > 0 ? Math.max(640, Math.round(width)) : 0,
+      height: height > 0 ? Math.max(480, Math.round(height)) : 0,
       hiDpi,
       refreshHz,
       ...(keepWarm !== undefined ? { keepWarm } : {}),

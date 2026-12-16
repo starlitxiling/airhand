@@ -7,16 +7,20 @@
 //! * **其它平台**：按平台能力回报 [`VirtualDisplayState::Unsupported`]，保持协议一致。
 
 use std::collections::HashSet;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use airhand_proto::tools::{VirtualDisplayReply, VirtualDisplayReq, VirtualDisplayState};
+use tokio::sync::watch;
 
 const WARM_SESSION_ID: u64 = 0x5741_524D;
 const HEADLESS_SESSION_ID: u64 = 0x4845_4144;
 
 static WARM_ENABLED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_VD_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+/// `(mounted, idle)` watch channel for Windows `--agent` -> tray IPC warm-standby mirroring.
+static WARM_STATE_WATCH: LazyLock<watch::Sender<(bool, bool)>> =
+    LazyLock::new(|| watch::channel((false, false)).0);
 static LAST_WARM_MODE: Mutex<(u32, u32, bool)> = Mutex::new((
     if cfg!(target_os = "macos") { 1194 } else { 1920 },
     if cfg!(target_os = "macos") { 834 } else { 1344 },
@@ -276,6 +280,28 @@ pub fn is_warm_standby_idle() -> bool {
         && is_warm_standby_mounted()
 }
 
+fn notify_warm_state() {
+    let mounted = is_warm_standby_mounted();
+    let idle = WARM_ENABLED.load(Ordering::Acquire)
+        && ACTIVE_VD_SESSIONS.load(Ordering::Acquire) == 0
+        && mounted;
+    WARM_STATE_WATCH.send_if_modified(|s| {
+        let next = (mounted, idle);
+        if *s == next {
+            false
+        } else {
+            *s = next;
+            true
+        }
+    });
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn subscribe_warm_state() -> watch::Receiver<(bool, bool)> {
+    notify_warm_state();
+    WARM_STATE_WATCH.subscribe()
+}
+
 pub fn init_from_config() {
     if !crate::config::settings().ipad_warm_standby {
         return;
@@ -294,6 +320,7 @@ pub fn shutdown_warm_standby() {
     {
         let _ = WARM_SCREEN.lock().unwrap().take();
     }
+    notify_warm_state();
     crate::standby::notify_guardrail_changed();
 }
 
@@ -318,6 +345,7 @@ pub fn set_warm_standby(
             {
                 macos::wait_display_gone();
             }
+            notify_warm_state();
             crate::standby::notify_guardrail_changed();
             return Ok(());
         }
@@ -337,6 +365,7 @@ pub fn set_warm_standby(
             *guard = Some(scr);
         }
         drop(guard);
+        notify_warm_state();
         crate::standby::notify_guardrail_changed();
         return Ok(());
     }
@@ -351,6 +380,7 @@ pub fn set_warm_standby(
             {
                 win::wait_display_gone();
             }
+            notify_warm_state();
             crate::standby::notify_guardrail_changed();
             return Ok(());
         }
@@ -370,6 +400,7 @@ pub fn set_warm_standby(
             *guard = Some(scr);
         }
         drop(guard);
+        notify_warm_state();
         crate::standby::notify_guardrail_changed();
         return Ok(());
     }
@@ -456,6 +487,7 @@ impl SessionVirtualDisplay {
         if !self.counted_active {
             ACTIVE_VD_SESSIONS.fetch_add(1, Ordering::AcqRel);
             self.counted_active = true;
+            notify_warm_state();
             crate::standby::notify_guardrail_changed();
         }
     }
@@ -525,6 +557,7 @@ impl SessionVirtualDisplay {
         #[cfg(not(any(target_os = "macos", windows)))]
         let _ = wait_gone;
 
+        notify_warm_state();
         crate::standby::notify_guardrail_changed();
         unmounted
     }
@@ -642,7 +675,9 @@ impl SessionVirtualDisplay {
                             detail: None,
                         };
                         *warm = Some(screen);
+                        drop(warm);
                         self.using_warm = true;
+                        notify_warm_state();
                         return reply;
                     }
                     Err(detail) => {
@@ -758,7 +793,9 @@ impl SessionVirtualDisplay {
                             detail: None,
                         };
                         *warm = Some(screen);
+                        drop(warm);
                         self.using_warm = true;
+                        notify_warm_state();
                         return reply;
                     }
                     Err(detail) => {
@@ -854,12 +891,149 @@ impl SessionVirtualDisplay {
                 macos::is_airhand_virtual_id(display_id),
             )
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            let (gdi, tk) = if self.using_warm {
+                WARM_SCREEN
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|s| (s.gdi_source_name.clone(), s.target_key))
+            } else {
+                self.active
+                    .as_ref()
+                    .map(|s| (s.gdi_source_name.clone(), s.target_key))
+            }?;
+            let displays_owned = displays.to_vec();
+            crate::host::desktop::on_input_desktop(move || {
+                win::match_dxgi_vdd(&displays_owned, gdi.as_deref(), tk, false).map(|(idx, _)| idx)
+            })
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let _ = displays;
             None
         }
     }
+}
+
+#[cfg(any(windows, test))]
+fn compute_windows_target_mode_for(
+    width: u32,
+    height: u32,
+    refresh_hz: u16,
+    dpi_scale_pct: u32,
+) -> (u32, u32, u32) {
+    let mut w = width.max(320) as f64;
+    let mut h = height.max(240) as f64;
+    // 若开启了“自动对齐主屏缩放比例”（例如 4K 主屏在 150%/200%），按主屏 DPI 比例放大 MttVDD 物理分辨率，
+    // 既让 Windows 解锁同档位 150%/200% DPI 缩放（修复跨屏截图截不全），又让 iPad 获得真正 Retina 级清晰度。
+    if dpi_scale_pct > 100 {
+        let factor = (f64::from(dpi_scale_pct) / 100.0).clamp(1.0, 2.5);
+        w *= factor;
+        h *= factor;
+    }
+    // 保持请求长宽比不变（如 iPad 4:3 / 1.43:1），同时确保短边 >= 720、长边 >= 1024，保证桌面窗口排版充裕清晰
+    let min_short = 720.0;
+    let min_long = 1024.0;
+    let cur_short = w.min(h);
+    let cur_long = w.max(h);
+    let up = (min_short / cur_short).max(min_long / cur_long).max(1.0);
+    w *= up;
+    h *= up;
+    let down = (3840.0 / w).min(2400.0 / h).min(1.0);
+    w *= down;
+    h *= down;
+    let (min_w, min_h) = if w >= h { (800, 600) } else { (600, 800) };
+    let tw = ((w.round() as u32).clamp(min_w, 3840)) & !1;
+    let th = ((h.round() as u32).clamp(min_h, 2400)) & !1;
+    let hz = u32::from(if refresh_hz == 0 {
+        60
+    } else {
+        refresh_hz.clamp(30, 120)
+    });
+    (tw, th, hz)
+}
+
+#[cfg(any(windows, test))]
+fn build_windows_vdd_modes(
+    req_w: u32,
+    req_h: u32,
+    refresh_hz: u16,
+    hi_dpi: bool,
+    dpi_scale_pct: u32,
+) -> Vec<(u32, u32, u32)> {
+    let (tw, th, hz) = compute_windows_target_mode_for(req_w, req_h, refresh_hz, dpi_scale_pct);
+    let mut modes = Vec::with_capacity(32);
+    let mut push_unique = |mw: u32, mh: u32, mhz: u32| {
+        if !modes.iter().any(|&(ew, eh, _)| ew == mw && eh == mh) {
+            modes.push((mw, mh, mhz));
+        }
+    };
+    push_unique(tw, th, hz);
+    // Independently compute the rotated portrait/landscape target mode through the exact same
+    // DPI & clamping formula so rotating 13" iPad @ 200% DPI (1366x1024 <-> 1024x1366 -> 1798x2400)
+    // switches in-place via SetDisplayConfig without tearing down MttVDD.
+    if req_w != req_h {
+        let (rw, rh, _) = compute_windows_target_mode_for(req_h, req_w, refresh_hz, dpi_scale_pct);
+        push_unique(rw, rh, hz);
+    }
+    if hi_dpi && tw * 2 <= 3840 && th * 2 <= 2400 {
+        push_unique(tw * 2, th * 2, hz);
+    }
+    // Pre-register common iPad native fullscreen landscape & portrait modes at the active host DPI
+    // so entering/exiting Safari fullscreen (e.g. 1194x712 <-> 1194x834) switches in-place too.
+    for (iw, ih) in [
+        (1376, 1032),
+        (1366, 1024),
+        (1210, 834),
+        (1194, 834),
+        (1180, 820),
+        (1133, 744),
+        (1080, 810),
+        (1024, 768),
+    ] {
+        let (lw, lh, _) = compute_windows_target_mode_for(iw, ih, refresh_hz, dpi_scale_pct);
+        push_unique(lw, lh, hz);
+        let (pw, ph, _) = compute_windows_target_mode_for(ih, iw, refresh_hz, dpi_scale_pct);
+        push_unique(pw, ph, hz);
+    }
+    for (fw, fh, fhz) in [
+        (1920, 1344, 60),
+        (1344, 1920, 60),
+        (2048, 1536, 60),
+        (1536, 2048, 60),
+        (1366, 1024, 60),
+        (1024, 1366, 60),
+        (1194, 834, 60),
+        (834, 1194, 60),
+        (1180, 820, 60),
+        (820, 1180, 60),
+        (1920, 1280, 60),
+        (1280, 1920, 60),
+        (1920, 1080, 60),
+        (1080, 1920, 60),
+        (2560, 1440, 60),
+    ] {
+        push_unique(fw, fh, fhz);
+    }
+    modes
+}
+
+#[cfg(any(windows, test))]
+fn find_windows_virtual_display_index(
+    displays: &[airhand_proto::session::DisplayInfo],
+    gdi_source_name: &str,
+    allow_headless_primary: bool,
+) -> Option<u8> {
+    displays
+        .iter()
+        .enumerate()
+        .find(|(_, d)| {
+            d.name.eq_ignore_ascii_case(gdi_source_name)
+                && (allow_headless_primary || (!d.primary && (d.x != 0 || d.y != 0)))
+        })
+        .and_then(|(idx, _)| u8::try_from(idx).ok())
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1594,71 +1768,39 @@ mod win {
         }
     }
 
-    fn compute_target_mode(req: &VirtualDisplayReq, allow_headless_primary: bool) -> (u32, u32, u32) {
-        let mut w = req.width.max(320) as f64;
-        let mut h = req.height.max(240) as f64;
-        // 若开启了“自动对齐主屏缩放比例”（例如 4K 主屏在 150%/200%），按主屏 DPI 比例放大 MttVDD 物理分辨率，
-        // 既让 Windows 解锁同档位 150%/200% DPI 缩放（修复跨屏截图截不全），又让 iPad 获得真正 Retina 级清晰度。
+    fn effective_dpi_scale_pct(allow_headless_primary: bool) -> u32 {
         if !allow_headless_primary && crate::config::is_match_primary_dpi_enabled() {
-            let primary_pct = crate::display_topo::primary_dpi_scale_pct();
-            if primary_pct > 100 {
-                let factor = (f64::from(primary_pct) / 100.0).clamp(1.0, 2.5);
-                w *= factor;
-                h *= factor;
-            }
-        }
-        // 保持请求长宽比不变（如 iPad 4:3 / 1.43:1），同时确保短边 >= 720、长边 >= 960，保证桌面窗口排版充裕清晰
-        let min_short = 720.0;
-        let min_long = 1024.0;
-        let cur_short = w.min(h);
-        let cur_long = w.max(h);
-        let up = (min_short / cur_short).max(min_long / cur_long).max(1.0);
-        w *= up;
-        h *= up;
-        let down = (3840.0 / w).min(2400.0 / h).min(1.0);
-        w *= down;
-        h *= down;
-        let tw = ((w.round() as u32).clamp(800, 3840)) & !1;
-        let th = ((h.round() as u32).clamp(600, 2400)) & !1;
-        let hz = u32::from(if req.refresh_hz == 0 {
-            60
+            crate::display_topo::primary_dpi_scale_pct()
         } else {
-            req.refresh_hz.clamp(30, 120)
-        });
-        (tw, th, hz)
+            100
+        }
     }
 
-    fn write_vdd_settings_xml(dir: &Path, w: u32, h: u32, hz: u32, hi_dpi: bool) -> Result<(), String> {
+    fn compute_target_mode(req: &VirtualDisplayReq, allow_headless_primary: bool) -> (u32, u32, u32) {
+        super::compute_windows_target_mode_for(
+            req.width,
+            req.height,
+            req.refresh_hz,
+            effective_dpi_scale_pct(allow_headless_primary),
+        )
+    }
+
+    fn write_vdd_settings_xml(
+        dir: &Path,
+        req: &VirtualDisplayReq,
+        allow_headless_primary: bool,
+    ) -> Result<(), String> {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("can't create {}: {e}", dir.display()))?;
-        let mut modes = vec![(w, h, hz)];
-        if w != h && w >= 600 && h >= 600 {
-            modes.push((h, w, hz));
-        }
-        if hi_dpi && w * 2 <= 3840 && h * 2 <= 2400 {
-            modes.push((w * 2, h * 2, hz));
-        }
-        for fallback in [
-            (1920, 1344, 60),
-            (1344, 1920, 60),
-            (2048, 1536, 60),
-            (1536, 2048, 60),
-            (1366, 1024, 60),
-            (1024, 1366, 60),
-            (1194, 834, 60),
-            (834, 1194, 60),
-            (1180, 820, 60),
-            (820, 1180, 60),
-            (1920, 1280, 60),
-            (1280, 1920, 60),
-            (1920, 1080, 60),
-            (1080, 1920, 60),
-            (2560, 1440, 60),
-        ] {
-            if !modes.iter().any(|&(mw, mh, _)| mw == fallback.0 && mh == fallback.1) {
-                modes.push(fallback);
-            }
-        }
+        let dpi_pct = effective_dpi_scale_pct(allow_headless_primary);
+        let modes = super::build_windows_vdd_modes(
+            req.width,
+            req.height,
+            req.refresh_hz,
+            req.hi_dpi,
+            dpi_pct,
+        );
+        let hz = modes.first().map_or(60, |m| m.2);
         let mut res_xml = String::new();
         for (mw, mh, mhz) in modes {
             res_xml.push_str(&format!(
@@ -2149,17 +2291,13 @@ mod win {
             .any(|o| target_key(o) != tk && source_key(o) == sk)
     }
 
-    fn match_dxgi_vdd<'a>(
+    pub(super) fn match_dxgi_vdd<'a>(
         dxgi: &'a [airhand_proto::session::DisplayInfo],
         gdi_source_name: Option<&str>,
         vdd_key_hint: Option<TargetKey>,
         allow_headless_primary: bool,
     ) -> Option<(u8, &'a airhand_proto::session::DisplayInfo)> {
         let active_paths = query_ccd(QDC_ONLY_ACTIVE_PATHS).map(|(p, _)| p);
-        let matches_display = |d: &airhand_proto::session::DisplayInfo, src: &str| {
-            d.name.eq_ignore_ascii_case(src)
-                && (allow_headless_primary || (!d.primary && (d.x != 0 || d.y != 0)))
-        };
         if let Some(paths) = active_paths.as_deref() {
             // M2：遍历所有 MttVDD 路径（优先精确匹配 vdd_key_hint），避免在双 MttVDD（无头主屏 + iPad 扩展屏）场景下停在第一个主屏上
             let candidates = paths
@@ -2173,22 +2311,18 @@ mod win {
                     continue;
                 }
                 if let Some(src) = query_source_gdi_name(p.sourceInfo.adapterId, p.sourceInfo.id)
-                    && let Some((idx, d)) = dxgi
-                        .iter()
-                        .enumerate()
-                        .find(|(_, d)| matches_display(d, &src))
+                    && let Some(idx) =
+                        super::find_windows_virtual_display_index(dxgi, &src, allow_headless_primary)
                 {
-                    return u8::try_from(idx).ok().map(|i| (i, d));
+                    return Some((idx, &dxgi[idx as usize]));
                 }
             }
         }
         if let Some(src) = gdi_source_name
-            && let Some((idx, d)) = dxgi
-                .iter()
-                .enumerate()
-                .find(|(_, d)| matches_display(d, src))
+            && let Some(idx) =
+                super::find_windows_virtual_display_index(dxgi, src, allow_headless_primary)
         {
-            return u8::try_from(idx).ok().map(|i| (i, d));
+            return Some((idx, &dxgi[idx as usize]));
         }
         None
     }
@@ -2264,9 +2398,9 @@ mod win {
             allow_headless_primary: bool,
         ) -> Result<(Self, Option<u8>), String> {
             ensure_driver_staged()?;
-            let (target_w, target_h, hz) = compute_target_mode(req, allow_headless_primary);
+            let (target_w, target_h, _hz) = compute_target_mode(req, allow_headless_primary);
             let rt_dir = runtime_vdd_dir();
-            write_vdd_settings_xml(&rt_dir, target_w, target_h, hz, req.hi_dpi)?;
+            write_vdd_settings_xml(&rt_dir, req, allow_headless_primary)?;
 
             let rt_str = rt_dir.to_string_lossy().into_owned();
             let prev_vdd_path = read_vdd_reg_path().filter(|p| p != &rt_str);
@@ -2591,5 +2725,70 @@ mod tests {
             find_macos_virtual_display_index(&displays[..1], 42, false),
             None
         );
+    }
+
+    #[test]
+    fn windows_vdd_xml_preregisters_clamped_portrait_and_fullscreen_modes() {
+        // 13" iPad @ 200% DPI: landscape 1366x1024 -> 2732x2048; portrait 1024x1366 -> clamped 1798x2400.
+        let modes_13 = build_windows_vdd_modes(1366, 1024, 60, false, 200);
+        let land_13 = compute_windows_target_mode_for(1366, 1024, 60, 200);
+        let port_13 = compute_windows_target_mode_for(1024, 1366, 60, 200);
+        assert_eq!(land_13, (2732, 2048, 60));
+        assert_eq!(port_13, (1798, 2400, 60));
+        assert!(modes_13.contains(&land_13));
+        assert!(
+            modes_13.contains(&port_13),
+            "clamped portrait mode {port_13:?} must be pre-registered to avoid MttVDD teardown on rotation"
+        );
+
+        // 11" iPad starting in Safari non-fullscreen (1194x712) @ 200% DPI:
+        // entering fullscreen (1194x834) and rotating to portrait (834x1194) must both be pre-registered.
+        let modes_safari = build_windows_vdd_modes(1194, 712, 60, false, 200);
+        let fs_land = compute_windows_target_mode_for(1194, 834, 60, 200);
+        let fs_port = compute_windows_target_mode_for(834, 1194, 60, 200);
+        assert!(modes_safari.contains(&compute_windows_target_mode_for(1194, 712, 60, 200)));
+        assert!(modes_safari.contains(&compute_windows_target_mode_for(712, 1194, 60, 200)));
+        assert!(modes_safari.contains(&fs_land));
+        assert!(modes_safari.contains(&fs_port));
+    }
+
+    #[test]
+    fn finds_windows_virtual_display_index_on_three_monitor_left_placement() {
+        // DXGI sorts by (!primary, left, top): left-placed virtual DISPLAY3 lands at index 1,
+        // shifting right-placed physical DISPLAY2 to index 2.
+        let displays = vec![
+            airhand_proto::session::DisplayInfo {
+                index: 0,
+                name: "DISPLAY1".into(),
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                primary: true,
+            },
+            airhand_proto::session::DisplayInfo {
+                index: 1,
+                name: "DISPLAY3".into(),
+                x: -2388,
+                y: 0,
+                width: 2388,
+                height: 1668,
+                primary: false,
+            },
+            airhand_proto::session::DisplayInfo {
+                index: 2,
+                name: "DISPLAY2".into(),
+                x: 3840,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                primary: false,
+            },
+        ];
+        assert_eq!(find_windows_virtual_display_index(&displays, "DISPLAY3", false), Some(1));
+        assert_eq!(find_windows_virtual_display_index(&displays, "display3", false), Some(1));
+        // Primary monitor is rejected when allow_headless_primary is false.
+        assert_eq!(find_windows_virtual_display_index(&displays, "DISPLAY1", false), None);
+        assert_eq!(find_windows_virtual_display_index(&displays, "DISPLAY1", true), Some(0));
     }
 }

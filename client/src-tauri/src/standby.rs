@@ -116,6 +116,8 @@ static SECONDARY_STANDBY: AtomicBool = AtomicBool::new(false);
 static BORROW_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SECONDARY_CURTAINED: AtomicBool = AtomicBool::new(false);
 static CACHED_IPAD_WARM: AtomicBool = AtomicBool::new(false);
+static CACHED_IPAD_WARM_MOUNTED: AtomicBool = AtomicBool::new(false);
+static CACHED_IPAD_WARM_IDLE: AtomicBool = AtomicBool::new(false);
 static SERVICE_MODE_TRAY: AtomicBool = AtomicBool::new(false);
 static IS_AGENT_PROCESS: AtomicBool = AtomicBool::new(false);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
@@ -144,6 +146,15 @@ pub fn set_cached_ipad_warm_standby(enabled: bool) {
     CACHED_IPAD_WARM.store(enabled, Ordering::Release);
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn sync_tray_warm_status(mounted: bool, idle: bool) {
+    let prev_idle = CACHED_IPAD_WARM_IDLE.swap(idle, Ordering::AcqRel);
+    CACHED_IPAD_WARM_MOUNTED.store(mounted, Ordering::Release);
+    if prev_idle != idle {
+        notify_guardrail_changed();
+    }
+}
+
 pub fn status(service_mode: bool) -> StandbyStatus {
     let secondary_standby = SECONDARY_STANDBY.load(Ordering::Acquire);
     let borrow_active = BORROW_ACTIVE.load(Ordering::Acquire);
@@ -154,12 +165,17 @@ pub fn status(service_mode: bool) -> StandbyStatus {
         crate::host::vdisplay::is_warm_standby_enabled()
     };
     let ipad_warm_mounted = if service_mode {
-        ipad_warm_standby
+        CACHED_IPAD_WARM_MOUNTED.load(Ordering::Acquire)
     } else {
         crate::host::vdisplay::is_warm_standby_mounted()
     };
-    let guardrail_active = (secondary_standby && !borrow_active && secondary_curtained)
-        || crate::host::vdisplay::is_warm_standby_idle();
+    let ipad_warm_idle = if service_mode {
+        CACHED_IPAD_WARM_IDLE.load(Ordering::Acquire)
+    } else {
+        crate::host::vdisplay::is_warm_standby_idle()
+    };
+    let guardrail_active =
+        (secondary_standby && !borrow_active && secondary_curtained) || ipad_warm_idle;
     StandbyStatus {
         secondary_standby,
         borrow_active,
@@ -246,6 +262,36 @@ pub fn notify_guardrail_changed() {
     cvar.notify_all();
 }
 
+#[cfg(any(windows, test))]
+fn is_windows_virtual_adapter(adapter: &str) -> bool {
+    let adapter_low = adapter.to_ascii_lowercase();
+    let is_third_party_vdd = adapter_low.contains("gameviewer")
+        || adapter_low.contains("parsec")
+        || adapter_low.contains("sunshine");
+    !is_third_party_vdd
+        && (adapter_low.contains("virtual display")
+            || adapter_low.contains("mttvdd")
+            || adapter_low.contains("iddsample"))
+}
+
+#[cfg(any(windows, test))]
+fn filter_allowed_display_rects(
+    monitors: &[(ScreenRect, bool, bool)],
+    guard_phys: bool,
+    guard_warm: bool,
+) -> Vec<ScreenRect> {
+    let mut allowed = Vec::with_capacity(monitors.len());
+    for &(rect, is_primary, is_virtual) in monitors {
+        if (is_virtual && guard_warm) || (!is_virtual && !is_primary && guard_phys) {
+            continue;
+        }
+        if rect.is_valid() {
+            allowed.push(rect);
+        }
+    }
+    allowed
+}
+
 /// Return the active (non-standby, non-guarded) local display rectangles shared with Airhand Flow 2.0 (Carbon C3).
 pub fn active_allowed_display_rects() -> Vec<ScreenRect> {
     let guard_phys = SECONDARY_STANDBY.load(Ordering::Acquire)
@@ -279,30 +325,21 @@ pub fn active_allowed_display_rects() -> Vec<ScreenRect> {
     }
     #[cfg(windows)]
     {
-        let mut allowed = Vec::new();
+        // Windows DXGI `DisplayInfo.name` is always `"DISPLAY1"`/`"DISPLAY2"`, never the driver name;
+        // inspect GDI `DISPLAY_DEVICEW.DeviceString` via `win_impl::enum_monitors()` so warm-standby
+        // MttVDD monitors are reliably excluded from Flow 2.0 edge rects.
+        let effective_guard_warm = if SERVICE_MODE_TRAY.load(Ordering::Acquire) {
+            CACHED_IPAD_WARM_IDLE.load(Ordering::Acquire)
+        } else {
+            guard_warm
+        };
         crate::host::dpi_aware(|| {
-            let tray_knows_warm = SERVICE_MODE_TRAY.load(Ordering::Acquire)
-                && CACHED_IPAD_WARM.load(Ordering::Acquire);
-            for d in crate::host::capture::displays() {
-                let is_virt = d.name.to_ascii_lowercase().contains("mttvdd")
-                    || d.name.to_ascii_lowercase().contains("virtual");
-                if (is_virt && (guard_warm || tray_knows_warm))
-                    || (!is_virt && !d.primary && guard_phys)
-                {
-                    continue;
-                }
-                let rect = ScreenRect::new(
-                    d.x,
-                    d.y,
-                    d.x.saturating_add(d.width as i32),
-                    d.y.saturating_add(d.height as i32),
-                );
-                if rect.is_valid() {
-                    allowed.push(rect);
-                }
-            }
-        });
-        allowed
+            let mons: Vec<(ScreenRect, bool, bool)> = win_impl::enum_monitors()
+                .into_iter()
+                .map(|m| (m.rect, m.is_primary, m.is_virtual))
+                .collect();
+            filter_allowed_display_rects(&mons, guard_phys, effective_guard_warm)
+        })
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -818,10 +855,10 @@ mod win_impl {
     static CTRL_HWND: Mutex<Option<isize>> = Mutex::new(None);
 
     #[derive(Clone, Debug)]
-    struct MonEntry {
-        rect: ScreenRect,
-        is_primary: bool,
-        is_virtual: bool,
+    pub(super) struct MonEntry {
+        pub(super) rect: ScreenRect,
+        pub(super) is_primary: bool,
+        pub(super) is_virtual: bool,
     }
 
     fn trim_wide(buf: &[u16]) -> String {
@@ -829,7 +866,7 @@ mod win_impl {
         String::from_utf16_lossy(&buf[..end])
     }
 
-    fn enum_monitors() -> Vec<MonEntry> {
+    pub(super) fn enum_monitors() -> Vec<MonEntry> {
         let mut out = Vec::new();
         let mut idx = 0u32;
         loop {
@@ -865,14 +902,7 @@ mod win_impl {
             let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
             let is_primary =
                 (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE).0 != 0 || (pos.x == 0 && pos.y == 0);
-            let adapter_low = adapter.to_ascii_lowercase();
-            let is_third_party_vdd = adapter_low.contains("gameviewer")
-                || adapter_low.contains("parsec")
-                || adapter_low.contains("sunshine");
-            let is_virtual = !is_third_party_vdd
-                && (adapter_low.contains("virtual display")
-                    || adapter_low.contains("mttvdd")
-                    || adapter_low.contains("iddsample"));
+            let is_virtual = super::is_windows_virtual_adapter(&adapter);
             let rect = ScreenRect::new(
                 pos.x,
                 pos.y,
@@ -1205,7 +1235,7 @@ mod win_impl {
                 return;
             }
             let tray_knows_warm = super::SERVICE_MODE_TRAY.load(Ordering::Acquire)
-                && super::CACHED_IPAD_WARM.load(Ordering::Acquire);
+                && super::CACHED_IPAD_WARM_IDLE.load(Ordering::Acquire);
             let agent_knows_phys_standby = super::IS_AGENT_PROCESS.load(Ordering::Acquire)
                 && super::want_physical_curtain();
             let mut allowed = Vec::with_capacity(mons.len());
@@ -1302,5 +1332,51 @@ mod tests {
         let primary = ScreenRect::new(0, 0, 1920, 1080);
         assert_eq!(clamp_point_out_of_guarded(500, 500, &[], &[primary]), None);
         assert_eq!(clamp_point_out_of_guarded(500, 500, &[primary], &[]), None);
+    }
+
+    #[test]
+    fn windows_virtual_adapter_detection_and_allowed_rect_exclusion() {
+        assert!(is_windows_virtual_adapter("Virtual Display Driver"));
+        assert!(is_windows_virtual_adapter("MttVDD Adapter"));
+        assert!(is_windows_virtual_adapter("IddSampleDriver Device"));
+        assert!(!is_windows_virtual_adapter("NVIDIA GeForce RTX 4090"));
+        assert!(!is_windows_virtual_adapter("Parsec Virtual Display Adapter"));
+        assert!(!is_windows_virtual_adapter("Sunshine Virtual Display"));
+
+        let primary = ScreenRect::new(0, 0, 3840, 2160);
+        let phys_sec = ScreenRect::new(3840, 0, 6400, 1440);
+        let vdd = ScreenRect::new(-2388, 0, 0, 1668);
+        let mons = [(primary, true, false), (phys_sec, false, false), (vdd, false, true)];
+
+        // Warm-standby idle excludes MttVDD while keeping physical monitors.
+        assert_eq!(
+            filter_allowed_display_rects(&mons, false, true),
+            vec![primary, phys_sec]
+        );
+        // Active iPad (guard_warm=false) + physical standby excludes physical secondary only.
+        assert_eq!(
+            filter_allowed_display_rects(&mons, true, false),
+            vec![primary, vdd]
+        );
+        // Both guarded leaves only primary.
+        assert_eq!(filter_allowed_display_rects(&mons, true, true), vec![primary]);
+    }
+
+    #[test]
+    fn service_mode_status_mirrors_agent_warm_mounted_and_idle() {
+        sync_tray_warm_status(true, true);
+        let st_idle = status(true);
+        assert!(st_idle.ipad_warm_mounted);
+        assert!(st_idle.guardrail_active);
+
+        sync_tray_warm_status(true, false);
+        let st_active = status(true);
+        assert!(st_active.ipad_warm_mounted);
+        assert!(!st_active.guardrail_active);
+
+        sync_tray_warm_status(false, false);
+        let st_off = status(true);
+        assert!(!st_off.ipad_warm_mounted);
+        assert!(!st_off.guardrail_active);
     }
 }

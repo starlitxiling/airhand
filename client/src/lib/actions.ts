@@ -33,6 +33,7 @@ export async function openSession(code: string, settings: QualitySettings, opts:
     if (st.view === "new") store.closeDraft();
     store.setView(dup.id);
     if (dup.state === "closed") {
+      if (opts.hostKey) dup.hostKey = opts.hostKey;
       if (opts.pairing) dup.pairWith(opts.pairing);
       else dup.reconnect();
     }
@@ -47,10 +48,19 @@ export async function openSession(code: string, settings: QualitySettings, opts:
     error: null,
   });
   // 我的设备里有：带着上次的重连凭证连（对方不在线时等它上线，而不是报错），连上之前就显示它的名字；
-  // 只认记着的对方公钥（带着配对码时认配对码，连上之后记下对方现在的公钥）
-  const saved: SavedDevice | undefined =
-    st.devices.find((d) => d.code === code) ??
-    (opts.hostKey || opts.resume || opts.name
+  // 只认记着的对方公钥（带着配对码时认配对码，连上之后记下对方现在的公钥）；
+  // 若调用方显式传入 opts.hostKey（如本机 iPad `/api/ipad-launch`），覆盖陈旧或为空的 saved.hostKey 以命中 LanHub 局域网直连。
+  const existing = st.devices.find((d) => d.code === code);
+  const saved: SavedDevice | undefined = existing
+    ? opts.hostKey || opts.resume || opts.name
+      ? {
+          ...existing,
+          hostKey: opts.hostKey || existing.hostKey || null,
+          resume: opts.resume ?? existing.resume ?? null,
+          name: existing.name || opts.name || code,
+        }
+      : existing
+    : opts.hostKey || opts.resume || opts.name
       ? devices.remember(
           [],
           {
@@ -64,7 +74,7 @@ export async function openSession(code: string, settings: QualitySettings, opts:
           },
           Date.now(),
         )[0]
-      : undefined);
+      : undefined;
   const s = new RemoteSession(code, settings, saved, opts.pairing, "desktop", Boolean(opts.application));
   pending = s;
   try {

@@ -89,6 +89,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
           : c.cmd === "mic" || c.cmd === "privacy" || c.cmd === "lockOnDisconnect" || c.cmd === "hostMute" ? [c.cmd, c.sid, c.enabled]
           : c.cmd === "power" ? [c.cmd, c.sid, c.action]
           : c.cmd === "view" ? [c.cmd, c.sid, plain(c.streams)]
+          : c.cmd === "virtualDisplay" ? [c.cmd, c.sid, c.enabled, c.width, c.height, c.hiDpi, c.placement ?? null, c.keepWarm ?? null]
           : c.cmd === "application" ? [c.cmd, c.sid, c.window]
           : [c.cmd, c.sid],
         );
@@ -109,7 +110,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
     canvases: [fakeCanvas()], canvasHome: [null], canvasDisplay: [], screen: { style: {}, getBoundingClientRect: () => ({ left: 0, top: 0 }) },
     newCanvas(home: any) { const c: any = fakeCanvas(); c.home = home; return c; },
     popouts: new Map(), opening: new Map(), cursorCss: new WeakMap(),
-    view: { setSync() {}, setAudio() {}, setLayout() {}, dispose() {}, addCanvas() {}, requestKeyframe(stream?: number) { calls.push(stream === undefined ? ["keyframe"] : ["keyframe", stream]); } }, frames: [{ w: 16, h: 9 }],
+    view: { setSync() {}, setAudio() {}, setLayout() {}, dispose() {}, addCanvas() {}, removeCanvas(stream: number) { calls.push(["removeCanvas", stream]); }, requestKeyframe(stream?: number) { calls.push(stream === undefined ? ["keyframe"] : ["keyframe", stream]); } }, frames: [{ w: 16, h: 9 }],
     input: { reset() {} },
     cursorSlots: new Map(), resume: null, hostKey: null, safety: null, pairing: null,
     onlineAt: -1, attemptAt: 0, retries: 0,
@@ -1726,4 +1727,139 @@ test("虚拟副屏重连与左侧排布切屏：start 清空旧 virtualDisplay�
   s.selectDisplay(0);
   assert.ok(views().length > beforeSelectViews);
   assert.deepEqual(views().at(-1), [{ display: 0, maxShort: 0 }]);
+});
+
+test("updateView 切屏后立即 layout 更新新 canvas 与 canvasRects，且在途旧 Displays 不抖动重建画布", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  const displays = [
+    { index: 0, name: "Main", x: 0, y: 0, width: 1920, height: 1080, primary: true },
+    { index: 1, name: "Virtual", x: 1920, y: 0, width: 1194, height: 834, primary: false },
+  ];
+  const added: number[] = [];
+  Object.assign(s, {
+    sid: 7,
+    scaleMode: "fit",
+    interactive: true,
+    viewport: { w: 1194, h: 834 },
+    hostEl: { getBoundingClientRect: () => ({ width: 1194, height: 834 }) },
+    input: { mode: "auto", releaseAll() {}, reset() {}, setRemoteCursorHidden() {} },
+    applyCursor() {},
+    emit() {},
+    releaseAll() {},
+    canvasRects: [],
+  });
+  s.view = {
+    ...s.view,
+    addCanvas: (i: number) => added.push(i),
+  };
+
+  s.onEvent({
+    type: "hello",
+    hostname: "WinPC",
+    os: "Windows 11",
+    version: "0.5.3",
+    displays,
+    current: 0,
+    shown: [0],
+    maxStreams: 4,
+    codecs: ["h264"],
+    platform: "windows",
+    touch: false,
+    actions: [],
+  });
+  assert.equal(added.length, 0, "初始第 0 路复用默认 canvas");
+
+  // 切换到显示器 1：updateView 立即创建新 canvas 并调用 layout() 填充尺寸与 canvasRects
+  s.selectDisplay(1);
+  assert.equal(added.length, 1);
+  const canvasAfterSelect = s.canvases[0];
+  assert.ok(canvasAfterSelect.style.width && canvasAfterSelect.style.height, "新 canvas 必须立即完成 layout");
+  assert.ok(s.canvasRects[0] && s.canvasRects[0].width > 0 && s.canvasRects[0].height > 0);
+
+  // 在途过时的 Tick::Displays { shown: [0] } 到达时，wantName 仍为 Virtual(1)，绝不把 canvases[0] 抖回 0 再抖回 1
+  s.onEvent({ type: "displays", displays, current: 0, shown: [0] });
+  assert.equal(s.canvases[0], canvasAfterSelect, "过时 Displays 不得重建/抖动刚切换的 display 1 canvas");
+  assert.equal(added.length, 1);
+
+  // 若宿主已处于 shown=[1]（例如左侧插入导致索引偏移但宿主未重启编码器），替换画布必须主动请求该路关键帧
+  s.onEvent({ type: "displays", displays, current: 1, shown: [1] });
+  const keysBefore = h.calls.filter((c) => c[0] === "keyframe").length;
+  s.placeCanvases([1], true);
+  const keysAfter = h.calls.filter((c) => c[0] === "keyframe");
+  assert.equal(keysAfter.length, keysBefore + 1);
+  assert.deepEqual(plain(keysAfter.at(-1)), ["keyframe", 0]);
+});
+
+test("多屏或弹出窗口关闭收缩流数时：清理尾随 canvas/home/frames/sentLayouts/canvasRects 并通知 Worker removeCanvas", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  const displays = [
+    { index: 0, name: "A", x: 0, y: 0, width: 1920, height: 1080, primary: true },
+    { index: 1, name: "B", x: 1920, y: 0, width: 1920, height: 1080, primary: false },
+  ];
+  const removedNodes: any[] = [];
+  Object.assign(s, {
+    sid: 7,
+    scaleMode: "fit",
+    interactive: true,
+    viewport: { w: 1920, h: 1080 },
+    hostEl: { getBoundingClientRect: () => ({ width: 1920, height: 1080 }) },
+    input: { mode: "auto", releaseAll() {}, reset() {}, setRemoteCursorHidden() {} },
+    applyCursor() {},
+    emit() {},
+    releaseAll() {},
+    canvasRects: [],
+    newCanvas(home: any) {
+      const c: any = fakeCanvas();
+      c.home = home;
+      c.remove = () => removedNodes.push(c);
+      return c;
+    },
+  });
+  s.onEvent({
+    type: "hello",
+    hostname: "pc",
+    os: "Windows",
+    version: "0.5.3",
+    displays,
+    current: 0,
+    shown: [0],
+    maxStreams: 4,
+    codecs: ["h264"],
+    platform: "windows",
+    touch: false,
+    actions: [],
+  });
+  s.setAllDisplays(true);
+  s.onEvent({ type: "displays", displays, current: 0, shown: [0, 1] });
+  assert.equal(s.canvases.length, 2);
+  const secondCanvas = s.canvases[1];
+
+  // 关闭全部显示器回到单屏：收缩第 1 路
+  s.setAllDisplays(false);
+  assert.equal(s.canvases.length, 1);
+  assert.equal(s.canvasHome.length, 1);
+  assert.equal(s.canvasDisplay.length, 1);
+  assert.equal(s.frames.length, 1);
+  assert.equal(s.sentLayouts.length, 1);
+  assert.equal(s.canvasRects.length, 1);
+  assert.ok(removedNodes.includes(secondCanvas), "被裁剪的 DOM canvas 必须 remove()");
+  assert.deepEqual(
+    plain(h.calls.filter((c) => c[0] === "removeCanvas")),
+    [["removeCanvas", 1]],
+    "必须发送 removeCanvas 释放 Worker VideoPlayer",
+  );
+});
+
+test("configureVirtualDisplay 允许透传 width=0/height=0 以复用宿主记忆逻辑尺寸，防止 Windows 双倍 DPI 放大", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  s.sid = 7;
+  s.configureVirtualDisplay(true, 0, 0, false, 60, undefined, "left:0");
+  s.configureVirtualDisplay(false, 0, 0, false, 60, true, "right:0");
+  assert.deepEqual(plain(h.calls.filter((c) => c[0] === "virtualDisplay")), [
+    ["virtualDisplay", 7, true, 0, 0, false, "left:0", null],
+    ["virtualDisplay", 7, false, 0, 0, false, "right:0", true],
+  ]);
 });

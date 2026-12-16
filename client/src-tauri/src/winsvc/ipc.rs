@@ -72,6 +72,12 @@ fn pipe_name(session: u32) -> String {
 pub struct AgentStatus {
     pub host: HostStatus,
     pub autostart: bool,
+    /// `--agent` 进程中热待命虚拟副屏是否已挂载（供服务模式托盘 `standby::status(true)` 读取）
+    #[serde(default)]
+    pub ipad_warm_mounted: bool,
+    /// `--agent` 进程中热待命虚拟副屏是否处于空闲待命（无活跃虚拟屏会话、鼠标护栏激活）
+    #[serde(default)]
+    pub ipad_warm_idle: bool,
 }
 
 /// 被控端 → 托盘
@@ -406,15 +412,19 @@ async fn serve_tray(
     let mut lines = BufReader::new(r).lines();
     let mut hub_rx = hub.subscribe();
     let mut auto_rx = agent.autostart.subscribe();
+    let mut warm_rx = crate::host::vdisplay::subscribe_warm_state();
     // 跨会话（如 Session 0 OpenSSH）或非同会话管道连接不订阅 lock_bus / align_dpi_bus，
     // 防止无真实托盘时 `request_lock_workstation()` 误判投递成功
     let mut lock_rx = subscribe_events.then(|| lock_bus().subscribe());
     let mut align_dpi_rx = subscribe_events.then(|| align_dpi_bus().subscribe());
     let mut last: Option<AgentStatus> = None;
     loop {
+        let (ipad_warm_mounted, ipad_warm_idle) = *warm_rx.borrow_and_update();
         let status = AgentStatus {
             host: hub_rx.borrow_and_update().host.clone(),
             autostart: *auto_rx.borrow_and_update(),
+            ipad_warm_mounted,
+            ipad_warm_idle,
         };
         if last.as_ref() != Some(&status) {
             send_line(&mut w, &ToTray::Status(status.clone())).await?;
@@ -423,6 +433,7 @@ async fn serve_tray(
         tokio::select! {
             r = hub_rx.changed() => r?,
             r = auto_rx.changed() => r?,
+            r = warm_rx.changed() => r?,
             r = recv_bus_opt(&mut lock_rx) => match r {
                 Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     send_line(&mut w, &ToTray::LockWorkStation).await?;
@@ -636,6 +647,7 @@ async fn run(
                 if let Err(e) = talk(pipe, &hub, &mut rx, &mut seen_running, lang.take()).await {
                     debug!("lost the connection to the host: {e:#}");
                 }
+                crate::standby::sync_tray_warm_status(false, false);
                 hub.send_modify(|s| {
                     s.host = HostStatus::default();
                     if let Some(svc) = &mut s.service {
@@ -818,6 +830,10 @@ async fn talk(
                 match serde_json::from_str::<ToTray>(&line)? {
                     ToTray::Status(st) => {
                         *seen_running = true;
+                        crate::standby::sync_tray_warm_status(
+                            st.ipad_warm_mounted,
+                            st.ipad_warm_idle,
+                        );
                         hub.send_modify(|s| {
                             s.host = st.host;
                             s.service = Some(ServiceStatus {

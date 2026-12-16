@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import test from "node:test";
+import vm from "node:vm";
+import * as devices from "../src/lib/devices.ts";
 import {
   bootstrapIpadMode,
+  doesActiveVirtualDisplayMatchViewport,
   enterIpadMode,
   exitIpadMode,
   getIpadToken,
   IpadDisplaySizeSync,
   IpadMountGuard,
+  IpadVirtualDisplayAutoSelect,
   isIpadMode,
   isIpadModeExited,
   resolveImmersiveOnFullscreenChange,
@@ -259,4 +265,176 @@ test("resolveIpadVirtualDisplayHiDpi ignores v0.5.0 off-state remembered profile
   );
   assert.equal(resolveIpadVirtualDisplayHiDpi(null, 2), true);
   assert.equal(resolveIpadVirtualDisplayHiDpi(null, 1), false);
+});
+
+test("IpadDisplaySizeSync.finishMount keeps logical viewport on Windows DPI > 100% without double-configure", () => {
+  const sync = new IpadDisplaySizeSync();
+  // Windows 200% DPI: client requested logical 1194x834, host replied physical 2388x1668 (hiDpi: false).
+  sync.beginSession("win-1", { w: 1194, h: 834 });
+  assert.equal(
+    sync.finishMount("win-1", { w: 2388, h: 1668, hiDpi: false }, { w: 1194, h: 834 }, "windows"),
+    null,
+  );
+  assert.deepEqual(sync.getLastSent("win-1"), { w: 1194, h: 834 });
+  // Even without hostPlatform, !hiDpi + reported > initial + 2 preserves logical initial.
+  sync.beginSession("win-2", { w: 1194, h: 834 });
+  assert.equal(
+    sync.finishMount("win-2", { w: 1792, h: 1252, hiDpi: false }, { w: 1194, h: 834 }, null),
+    null,
+  );
+  assert.deepEqual(sync.getLastSent("win-2"), { w: 1194, h: 834 });
+  // If user actually entered Safari fullscreen during Windows cold mount (1194x712 -> 1194x834),
+  // finishMount still flushes the real logical delta once!
+  sync.beginSession("win-3", { w: 1194, h: 712 });
+  sync.noteViewport("win-3", { w: 1194, h: 834 }, true);
+  assert.deepEqual(
+    sync.finishMount("win-3", { w: 2388, h: 1424, hiDpi: false }, { w: 1194, h: 834 }, "windows"),
+    { w: 1194, h: 834 },
+  );
+  assert.deepEqual(sync.getLastSent("win-3"), { w: 1194, h: 834 });
+});
+
+test("doesActiveVirtualDisplayMatchViewport avoids Windows DPI reconfigure loop while catching rotation and fullscreen changes", () => {
+  const win200 = { state: "active", width: 2388, height: 1668, hiDpi: false };
+  const win150 = { state: "active", width: 1792, height: 1252, hiDpi: false };
+  const winClampedPortrait = { state: "active", width: 1798, height: 2400, hiDpi: false };
+  // Same logical viewport at 200%, 150%, or clamped portrait matches without redundant reconfigure.
+  assert.equal(doesActiveVirtualDisplayMatchViewport(win200, { w: 1194, h: 834 }, "windows"), true);
+  assert.equal(doesActiveVirtualDisplayMatchViewport(win150, { w: 1194, h: 834 }, "windows"), true);
+  assert.equal(doesActiveVirtualDisplayMatchViewport(winClampedPortrait, { w: 1024, h: 1366 }, "windows"), true);
+  // Cached logical lastSent also matches on Windows.
+  assert.equal(
+    doesActiveVirtualDisplayMatchViewport(win200, { w: 1194, h: 834 }, "windows", { w: 1194, h: 834 }),
+    true,
+  );
+  // Safari fullscreen height change (1194x712 vs active 2388x1668) must NOT match -> reconfigures.
+  assert.equal(doesActiveVirtualDisplayMatchViewport(win200, { w: 1194, h: 712 }, "windows"), false);
+  // Rotation (834x1194 vs landscape active 2388x1668) must NOT match -> reconfigures.
+  assert.equal(doesActiveVirtualDisplayMatchViewport(win200, { w: 834, h: 1194 }, "windows"), false);
+  // macOS Retina reports logical size directly, so mismatched logical size reconfigures.
+  const macVd = { state: "active", width: 1194, height: 712, hiDpi: true };
+  assert.equal(doesActiveVirtualDisplayMatchViewport(macVd, { w: 1194, h: 834 }, "mac"), false);
+  assert.equal(doesActiveVirtualDisplayMatchViewport(macVd, { w: 1194, h: 712 }, "mac"), true);
+});
+
+test("IpadVirtualDisplayAutoSelect re-selects recreated virtual display after rotation/fullscreen without fighting manual switches", () => {
+  const tracker = new IpadVirtualDisplayAutoSelect<{ id: string }>();
+  const sess = { id: "s1" };
+  const vd1 = { state: "active", displayIndex: 1 };
+
+  // 1. Initial Active arrives while still on Main [0] -> selects 1.
+  assert.equal(tracker.observe(sess, true, vd1, (i) => i <= 1, 0, 0), 1);
+  // 2. User manually switches to Main [0] while vd1 hasn't changed -> does NOT fight user.
+  assert.equal(tracker.observe(sess, true, vd1, (i) => i <= 1, 0, 0), null);
+  // 3. Rotation/fullscreen recreates MttVDD: new Active reply arrives BEFORE Displays includes index 1.
+  const vd2 = { state: "active", displayIndex: 1 };
+  assert.equal(tracker.observe(sess, true, vd2, (i) => i === 0, 0, 0), null);
+  // 4. Displays arrives with index 1 while host snapped currentDisplay/shown[0] to 0 -> selects 1!
+  assert.equal(tracker.observe(sess, true, vd2, (i) => i <= 1, 0, 0), 1);
+  // 5. Already on 1 after recreate -> no duplicate select.
+  const vd3 = { state: "active", displayIndex: 1 };
+  assert.equal(tracker.observe(sess, true, vd3, (i) => i <= 1, 1, 1), null);
+  // 6. Switching to Mirror mode (extendDisplay=false) cancels pending auto-select.
+  const vd4 = { state: "active", displayIndex: 1 };
+  assert.equal(tracker.observe(sess, true, vd4, (i) => i === 0, 0, 0), null);
+  assert.equal(tracker.observe(sess, false, vd4, (i) => i <= 1, 0, 0), null);
+});
+
+test("openSession honors explicit opts.hostKey over stale null saved.hostKey for LAN Direct-First", async () => {
+  const source = fs
+    .readFileSync(new URL("../src/lib/actions.ts", import.meta.url), "utf8")
+    .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "")
+    .replace(/^export\s+\{[^}]+\}\s+from\s+"[^"]+";\r?\n/gm, "");
+  const js =
+    stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") +
+    "\nglobalThis.openSession = openSession;";
+
+  const created: any[] = [];
+  const state: any = {
+    view: "new",
+    draft: { digits: [], mode: "desktop", busy: false, error: null },
+    sessions: [],
+    devices: [
+      {
+        code: "123456",
+        alias: null,
+        name: "WinHost",
+        os: "Windows 11",
+        resume: null,
+        lastUsed: 1,
+        quality: null,
+        hostKey: null,
+      },
+    ],
+    devicesSaved: true,
+    immersive: false,
+  };
+  const store = {
+    get: () => state,
+    newTab: () => {},
+    closeDraft: () => {},
+    setView: (v: string) => { state.view = v; },
+    patchDraft: (p: any) => Object.assign(state.draft, p),
+    add: (s: any) => state.sessions.push(s),
+    setDevices: (d: any[]) => { state.devices = d; },
+  };
+  class FakeSession {
+    id = `s${created.length + 1}`;
+    code: string;
+    settings: any;
+    saved: any;
+    pairing: any;
+    application: boolean;
+    hostKey: string | null;
+    hostName: string;
+    hostOs = "";
+    resumeToken = null;
+    mouseMode = "auto";
+    sid: number | null = 1;
+    state = "live";
+    reconnected = 0;
+    constructor(code: string, settings: any, saved: any, pairing: any, _kind: any, app: boolean) {
+      this.code = code;
+      this.settings = settings;
+      this.saved = saved;
+      this.pairing = pairing ?? null;
+      this.application = app;
+      this.hostKey = saved?.hostKey ?? null;
+      this.hostName = saved?.name ?? "";
+      created.push(this);
+    }
+    async open() {}
+    dispose() {}
+    reconnect() { this.reconnected++; }
+    pairWith() {}
+  }
+  const sandbox: any = {
+    console,
+    Date,
+    Promise,
+    setTimeout,
+    api: { saveDevices: async () => {}, frame: null },
+    toProblem: (e: any) => e,
+    devices,
+    OS: "mac",
+    RemoteSession: FakeSession,
+    emptyDraft: () => ({}),
+    store,
+  };
+  vm.runInNewContext(js, sandbox);
+
+  const freshKey = "ab".repeat(32);
+  const q = { fps: 60, bitrateKbps: 12000, maxShort: 0, adaptive: true, codec: "h264" };
+  await sandbox.openSession("123456", q, { hostKey: freshKey, pairing: null, name: "WinHost" });
+  assert.equal(created.length, 1);
+  assert.equal(created[0].hostKey, freshKey, "opts.hostKey must override stale null saved.hostKey");
+  assert.equal(created[0].pairing, null);
+
+  // Reopening a closed dup session also refreshes its hostKey from opts.hostKey before reconnect.
+  created[0].state = "closed";
+  created[0].hostKey = null;
+  const rotatedKey = "cd".repeat(32);
+  await sandbox.openSession("123456", q, { hostKey: rotatedKey, pairing: null });
+  assert.equal(created[0].hostKey, rotatedKey);
+  assert.equal(created[0].reconnected, 1);
 });

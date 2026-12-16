@@ -23,7 +23,10 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PWSTR};
 use yuvutils_rs::{YuvBiPlanarImageMut, YuvConversionMode, YuvRange, YuvStandardMatrix};
 
-use super::{EncodedFrame, LtrControl, LtrReport, VideoEncoder, annexb_nal_types};
+use super::{
+    EncodedFrame, LtrControl, LtrReport, VideoEncoder, annexb_nal_types,
+    ensure_keyframe_param_sets, extract_param_sets, has_complete_param_sets,
+};
 use crate::host::capture::{D3dSource, GpuFrame};
 
 fn subtype(c: Codec) -> GUID {
@@ -758,7 +761,23 @@ impl MfEncoder {
                 Some(g) => enc.encode_gpu(g, key),
                 None => enc.encode(&black, key),
             };
-            test(&mut enc, true).context("test encode failed")?;
+            let smoke = test(&mut enc, true).context("test encode failed")?;
+            // 部分硬件编码器（尤其是 HEVC MFT）在冒烟首帧之后才填充 MF_MT_MPEG_SEQUENCE_HEADER，
+            // 或者只在冒烟 IDR 中内联发出完整 VPS+SPS+PPS，此处刷新并缓存兜底参数集。
+            if !has_complete_param_sets(codec, &enc.seq_header) {
+                let refreshed = Self::sequence_header(&enc.transform);
+                if has_complete_param_sets(codec, &refreshed)
+                    || (enc.seq_header.is_empty() && !refreshed.is_empty())
+                {
+                    enc.seq_header = refreshed;
+                }
+            }
+            if !has_complete_param_sets(codec, &enc.seq_header)
+                && let Some(frame) = smoke
+                && let Some(ps) = extract_param_sets(codec, &frame.data)
+            {
+                enc.seq_header = ps;
+            }
             // 长期参考帧：标一帧、再只参考它编一帧，编码器报告的要和要求的一样才用（有的编码器认了属性却不照做，
             // 例如 Intel 的 AV1 编码器每一帧都说自己标进了 0 号槽位）。之后的第一帧总是关键帧，这几帧不会发出去
             if enc.ltr_slots > 0 {
@@ -992,7 +1011,12 @@ impl MfEncoder {
                     unsafe {
                         let ty = self.transform.GetOutputAvailableType(0, 0)?;
                         self.transform.SetOutputType(0, &ty, 0)?;
-                        self.seq_header = Self::sequence_header(&self.transform);
+                        let refreshed = Self::sequence_header(&self.transform);
+                        if has_complete_param_sets(self.info.codec, &refreshed)
+                            || (self.seq_header.is_empty() && !refreshed.is_empty())
+                        {
+                            self.seq_header = refreshed;
+                        }
                     }
                     if self.events.is_some() {
                         // 异步 MFT 会再发一次 HaveOutput
@@ -1034,20 +1058,11 @@ impl MfEncoder {
                 }
                 Codec::AV1 | Codec::Unknown(_) => clean,
             };
-            // 部分编码器只把参数集放在媒体类型里，关键帧前补上，保证控制端可以从任意关键帧开始解码
-            if key && !self.seq_header.is_empty() {
-                let has_ps = match self.info.codec {
-                    Codec::H264 => annexb_nal_types(&data, false).any(|t| t == 7),
-                    Codec::H265 => annexb_nal_types(&data, true).any(|t| t == 33),
-                    // AV1 编码器会在关键帧中自带 Sequence Header OBU
-                    Codec::AV1 | Codec::Unknown(_) => true,
-                };
-                if !has_ps {
-                    let mut v = Vec::with_capacity(self.seq_header.len() + data.len());
-                    v.extend_from_slice(&self.seq_header);
-                    v.extend_from_slice(&data);
-                    data = v;
-                }
+            // 部分编码器只把参数集放在媒体类型里或仅在首帧发出，关键帧前确保具备完整参数集
+            // （H.265 必须同时包含 VPS(32)+SPS(33)+PPS(34)，H.264 必须包含 SPS(7)+PPS(8)），
+            // 保证 iPad Safari 等控制端可从任意关键帧直接配置解码器
+            if key {
+                ensure_keyframe_param_sets(self.info.codec, &mut self.seq_header, &mut data);
             }
             Ok(EncodedFrame { data, key, ltr })
         }

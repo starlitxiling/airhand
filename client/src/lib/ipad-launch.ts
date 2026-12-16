@@ -404,6 +404,110 @@ export class IpadMountGuard<K extends object = object> {
   }
 }
 
+function isWindowsDpiScaledReport(
+  reported: { w: number; h: number; hiDpi?: boolean },
+  logicalSent: { w: number; h: number },
+  hostPlatform?: string | null,
+): boolean {
+  if (hostPlatform === "windows") return true;
+  return (
+    reported.hiDpi === false &&
+    logicalSent.w > 0 &&
+    logicalSent.h > 0 &&
+    (reported.w > logicalSent.w + 2 || reported.h > logicalSent.h + 2)
+  );
+}
+
+/**
+ * Returns true when an already-active host virtual display matches the current logical iPad
+ * viewport without requiring a redundant `configureVirtualDisplay` call.
+ *
+ * On Windows with primary DPI > 100%, `VirtualDisplayReply.width/height` reports the DPI-scaled
+ * physical resolution (e.g. 1194x834 -> 2388x1668, `hiDpi: false`), so raw pixel comparison
+ * against CSS viewport fails and would cause a redundant reconfigure loop.
+ */
+export function doesActiveVirtualDisplayMatchViewport(
+  vd: { state: string; width: number; height: number; hiDpi: boolean },
+  viewport: { w: number; h: number },
+  hostPlatform: string | null | undefined,
+  lastSentLogical?: { w: number; h: number } | null,
+): boolean {
+  if (vd.state !== "active" || vd.width <= 0 || vd.height <= 0) return false;
+  if (!shouldSyncIpadDisplaySize({ w: vd.width, h: vd.height }, viewport, true)) {
+    return true;
+  }
+  const isWinPhysical =
+    hostPlatform === "windows" ||
+    (!vd.hiDpi && (vd.width > viewport.w + 2 || vd.height > viewport.h + 2));
+  if (!isWinPhysical) return false;
+  const sameOrientation = (vd.width >= vd.height) === (viewport.w >= viewport.h);
+  if (!sameOrientation) return false;
+  if (
+    lastSentLogical &&
+    lastSentLogical.w > 0 &&
+    lastSentLogical.h > 0 &&
+    !shouldSyncIpadDisplaySize(lastSentLogical, viewport, true)
+  ) {
+    return true;
+  }
+  const scaleW = vd.width / viewport.w;
+  const scaleH = vd.height / viewport.h;
+  if (scaleW < 0.99 || scaleH < 0.99 || scaleW > 3.05 || scaleH > 3.05) return false;
+  return Math.abs(scaleW - scaleH) / Math.max(scaleW, scaleH) <= 0.025;
+}
+
+/**
+ * Tracks host `VirtualDisplayReply` transitions so post-mount resize, rotation, or Safari
+ * fullscreen virtual-display recreates always re-select `vd.displayIndex` once `displays`
+ * includes it — without fighting manual user display switches when `vd` has not changed.
+ */
+export class IpadVirtualDisplayAutoSelect<
+  K extends object = object,
+  V extends { state: string; displayIndex: number | null } = { state: string; displayIndex: number | null },
+> {
+  private readonly lastSeen = new WeakMap<K, V | null>();
+  private readonly pending = new WeakMap<K, V | null>();
+
+  clear(key: K): void {
+    this.pending.delete(key);
+  }
+
+  observe(
+    key: K,
+    extendDisplay: boolean,
+    vd: V | null | undefined,
+    hasDisplayAt: (index: number) => boolean,
+    currentDisplay: number,
+    shownZero: number | undefined,
+  ): number | null {
+    const cur = vd ?? null;
+    if (!extendDisplay) {
+      this.lastSeen.set(key, cur);
+      this.pending.delete(key);
+      return null;
+    }
+    if (cur !== (this.lastSeen.get(key) ?? null)) {
+      this.lastSeen.set(key, cur);
+      if (cur && cur.state === "active" && cur.displayIndex !== null) {
+        this.pending.set(key, cur);
+      } else {
+        this.pending.delete(key);
+      }
+    }
+    const queued = this.pending.get(key);
+    if (!queued || queued.state !== "active" || queued.displayIndex === null) {
+      return null;
+    }
+    const idx = queued.displayIndex;
+    if (!hasDisplayAt(idx)) return null;
+    this.pending.delete(key);
+    if (currentDisplay !== idx || shownZero !== idx) {
+      return idx;
+    }
+    return null;
+  }
+}
+
 /**
  * Per-session iPad virtual-display viewport synchronizer (single-sender during cold mount):
  * - Binds pending resize/fullscreen intents to a specific `sessionId` (invalidated on reconnect).
@@ -445,18 +549,34 @@ export class IpadDisplaySizeSync {
     this.pendingForceExact = this.pendingForceExact || forceExact;
   }
 
+  /** Returns the last logical viewport sent for `sessionId`, or `null` if none is tracked. */
+  getLastSent(sessionId: string): { w: number; h: number } | null {
+    if (this.sessionId !== sessionId || this.lastSent.w <= 0 || this.lastSent.h <= 0) return null;
+    return { w: this.lastSent.w, h: this.lastSent.h };
+  }
+
   /**
    * Completes the cold-mount phase once the host reports `Active`, releasing single-sender
    * ownership and emitting at most one follow-up target if the viewport changed during mount.
+   *
+   * On Windows DPI > 100%, the host reports physical DPI-scaled pixels in `reportedActiveSize`
+   * (with `hiDpi: false`); keep `lastSent` as the logical viewport originally requested so we
+   * do not fire a redundant second `configureVirtualDisplay` loop.
    */
   finishMount(
     sessionId: string,
-    reportedActiveSize: { w: number; h: number } | null,
+    reportedActiveSize: { w: number; h: number; hiDpi?: boolean } | null,
     liveViewport: { w: number; h: number },
+    hostPlatform?: string | null,
   ): { w: number; h: number } | null {
     if (this.sessionId !== sessionId || !this.mountInFlight) return null;
     this.mountInFlight = false;
-    if (reportedActiveSize && reportedActiveSize.w > 0 && reportedActiveSize.h > 0) {
+    if (
+      reportedActiveSize &&
+      reportedActiveSize.w > 0 &&
+      reportedActiveSize.h > 0 &&
+      !isWindowsDpiScaledReport(reportedActiveSize, this.lastSent, hostPlatform)
+    ) {
       this.lastSent = { w: reportedActiveSize.w, h: reportedActiveSize.h };
     }
     const force =

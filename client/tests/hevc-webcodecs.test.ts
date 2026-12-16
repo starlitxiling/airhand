@@ -1027,3 +1027,44 @@ test("console-worker closes superseded WebSocket and ignores stale socket callba
   ws2.onclose!();
   assert.deepEqual(JSON.parse(JSON.stringify(posted)), [{ t: "open" }, { t: "text", text: '{"ok":true}' }, { t: "closed" }]);
 });
+
+test("annexBToHvcc strips Windows HW encoder EOS (36), EOB (37), and FD_NUT filler (38) NALUs alongside AUD (35)", () => {
+  const sps = buildHevcSpsNal({
+    profileIdc: 1,
+    compatFlags: 0x60000000,
+    constraintFlags: [0xb0, 0, 0, 0, 0, 0],
+    levelIdc: 153,
+    chromaFormatIdc: 1,
+    width: 1920,
+    height: 1080,
+  });
+  const eos = new Uint8Array([36 << 1, 0x01]);
+  const eob = new Uint8Array([37 << 1, 0x01]);
+  const fdNut = new Uint8Array([38 << 1, 0x01, 0xff, 0xff, 0x80]);
+  const prefixSei = new Uint8Array([39 << 1, 0x01, 0x05, 0x01, 0xaa]);
+  const au = packAnnexB([
+    { startCode: [0, 0, 0, 1], nal: SAMPLE_AUD },
+    { startCode: [0, 0, 0, 1], nal: SAMPLE_VPS },
+    { startCode: [0, 0, 0, 1], nal: sps },
+    { startCode: [0, 0, 0, 1], nal: SAMPLE_PPS },
+    { startCode: [0, 0, 0, 1], nal: prefixSei },
+    { startCode: [0, 0, 0, 1], nal: SAMPLE_IDR },
+    { startCode: [0, 0, 0, 1], nal: fdNut },
+    { startCode: [0, 0, 0, 1], nal: eos },
+    { startCode: [0, 0, 0, 1], nal: eob },
+  ]);
+  const res = annexBToHvcc(au);
+  assert.ok(res.description instanceof Uint8Array);
+  // Parse length-prefixed NALUs in output payload: only prefixSei (39) and IDR (19) remain.
+  const keptTypes: number[] = [];
+  let o = 0;
+  while (o + 4 <= res.data.length) {
+    const len =
+      ((res.data[o] << 24) | (res.data[o + 1] << 16) | (res.data[o + 2] << 8) | res.data[o + 3]) >>> 0;
+    const nal = res.data.subarray(o + 4, o + 4 + len);
+    keptTypes.push((nal[0] >> 1) & 0x3f);
+    o += 4 + len;
+  }
+  assert.equal(o, res.data.length);
+  assert.deepEqual(keptTypes, [39, 19]);
+});

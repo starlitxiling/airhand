@@ -168,6 +168,11 @@ FunctionEnd
     File "${AIRHAND_VDD_DIR}\MttVDD.inf"
     SetOutPath "$INSTDIR"
   !endif
+  DetailPrint "Configuring Windows Firewall inbound rule…"
+  nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Airhand"'
+  Pop $0
+  nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="Airhand" dir=in action=allow program="$INSTDIR\${MAINBINARYNAME}.exe" enable=yes profile=private,domain,public'
+  Pop $0
   DetailPrint "Installing the Airhand service…"
   nsExec::ExecToLog '"$INSTDIR\${MAINBINARYNAME}.exe" --install'
   Pop $0
@@ -213,7 +218,9 @@ FunctionEnd
     DeleteRegValue HKCU "${MANUPRODUCTKEY}" "Installer Language"
     DeleteRegKey /ifempty HKCU "${MANUPRODUCTKEY}"
     DeleteRegKey /ifempty HKCU "${MANUKEY}"
-    ; 用户在 Windows 防火墙的提示里允许 airhand.exe 时系统添加的规则
+    ; 清理安装程序及 Windows 防火墙提示为 airhand.exe 添加的入站规则
+    nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Airhand"'
+    Pop $0
     nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name=all program="$INSTDIR\${MAINBINARYNAME}.exe"'
     Pop $0
   ${EndIf}

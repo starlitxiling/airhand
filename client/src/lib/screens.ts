@@ -160,6 +160,31 @@ export type StreamCanvasDecision = {
 };
 
 /**
+ * Whether single-display pointer edge auto-switching should be enabled.
+ * Always disabled in iPad wireless display mode so Apple Pencil hover or iPad trackpad
+ * motion near a shared monitor edge never hijacks the iPad screen onto the host's Main display.
+ */
+export function shouldEnableEdgeSwitch(opts: {
+  ipadMode: boolean;
+  showingAll: boolean;
+  displayCount: number;
+  edgeSwitchPref: boolean;
+  live: boolean;
+  gameMode: boolean;
+  pointerLocked: boolean;
+}): boolean {
+  return (
+    !opts.ipadMode &&
+    !opts.showingAll &&
+    opts.displayCount > 1 &&
+    opts.edgeSwitchPref &&
+    opts.live &&
+    !opts.gameMode &&
+    !opts.pointerLocked
+  );
+}
+
+/**
  * Decides per stream whether to keep or replace its canvas and whether to request a targeted
  * keyframe on that exact stream.
  */
@@ -169,11 +194,13 @@ export function decideStreamCanvasReplacement(
   nextDisplay: number,
   homeChanged: boolean,
   forceReplace: boolean,
+  hostAlreadyShowingNext = false,
 ): StreamCanvasDecision {
   const displayChanged = prevDisplay !== undefined && prevDisplay !== nextDisplay;
   if (!forceReplace && hasCanvas && !homeChanged && !displayChanged) {
     return { replace: false, requestTargetedKeyframe: false };
   }
-  const requestTargetedKeyframe = hasCanvas && !displayChanged && (forceReplace || homeChanged);
+  const requestTargetedKeyframe =
+    hasCanvas && (forceReplace || homeChanged || hostAlreadyShowingNext);
   return { replace: true, requestTargetedKeyframe };
 }

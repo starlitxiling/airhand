@@ -31,6 +31,8 @@ export type ToWorker =
   | { t: "view"; id: number; canvas: OffscreenCanvas }
   /** 第 stream 路画面的 canvas（多屏）：要看这一路之前交过来 */
   | { t: "canvas"; id: number; stream: number; canvas: OffscreenCanvas; firstSeq?: number }
+  /** 第 stream 路画面不再需要：释放对应的 VideoPlayer 并移出 screens */
+  | { t: "removeCanvas"; id: number; stream: number }
   | { t: "drop"; id: number }
   /** 第 stream 路画面怎么显示：显示区域（设备像素；null = 1:1 显示）、画面增强的强度（见 enhance.ts） */
   | { t: "layout"; id: number; stream: number; area: Area | null; enhance: EnhanceLevel }
@@ -145,6 +147,14 @@ class View {
       resized: (w, h) => post({ t: "size", id, stream, w, h, firstSeq }),
     });
     this.screens.set(stream, { video, keyAt: -Infinity, seen: false, firstSeq });
+  }
+
+  /** 移除不再需要的第 stream 路画面并释放其解码器 */
+  removeCanvas(stream: number) {
+    const screen = this.screens.get(stream);
+    if (!screen) return;
+    screen.video.dispose();
+    this.screens.delete(stream);
   }
 
   /** 新的连接：解码器、缓冲、音画同步的测量都从头开始 */
@@ -367,6 +377,9 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
     case "canvas":
       view.addCanvas(m.stream, m.canvas, m.firstSeq);
       if (m.firstSeq !== undefined) view.requestKeyframe(m.stream);
+      return;
+    case "removeCanvas":
+      view.removeCanvas(m.stream);
       return;
     case "drop":
       if (view.chan) unbind(view.chan.ch);
