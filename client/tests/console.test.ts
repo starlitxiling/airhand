@@ -179,10 +179,12 @@ function workerHarness() {
       constructor(options: any) { this.options = options; players.push(this); }
       layouts: unknown[] = [];
       disposed = 0;
+      inputs: number[] = [];
       push(h: { seq: number }) { this.pushed.push(h.seq); }
       reset() { this.resets++; }
       dispose() { this.disposed++; }
       setLayout(area: unknown, level: unknown) { this.layouts.push([area, level]); }
+      noteInput(now: number) { this.inputs.push(now); }
       flush() {}
     },
   };
@@ -205,6 +207,11 @@ function packet(ch: number, kind: number, seq: number, payload = [7]) {
 }
 
 const acks = (ws: any) => ws.sent.filter((d: unknown) => d instanceof ArrayBuffer).map((d: ArrayBuffer) => [...new Uint8Array(d)]);
+const ackArrivedUs = (bytes: number[]): bigint => {
+  assert.equal(bytes.length, 18, "Worker video ACK must be 18 bytes with arrivedUs");
+  const dv = new DataView(Uint8Array.from(bytes).buffer);
+  return dv.getBigUint64(10, true);
+};
 
 test("Worker：媒体包按 ch 交给画面，画面一到就确认（sid 还不知道时等知道了再补），光标交给主线程", async () => {
   const w = workerHarness();
@@ -225,13 +232,16 @@ test("Worker：媒体包按 ch 交给画面，画面一到就确认（sid 还不
   assert.deepEqual(player.pushed, [9]);
   assert.deepEqual(acks(ws), [], "还不知道 sid");
   w.toWorker({ t: "sid", ch: 3, sid: 5 });
-  assert.deepEqual(acks(ws), [[...new Uint8Array(ackMessage(5, 9))]]);
+  assert.equal(acks(ws).length, 1);
+  assert.deepEqual(acks(ws)[0].slice(0, 10), [...new Uint8Array(ackMessage(5, 9))]);
+  assert.ok(ackArrivedUs(acks(ws)[0]) > 0n);
 
   // 紧跟着到的几帧：合并，确认最新的那一帧
   ws.onmessage({ data: packet(3, media.VIDEO, 10) });
   ws.onmessage({ data: packet(3, media.VIDEO, 11) });
   await new Promise((r) => setTimeout(r, ACK_INTERVAL_MS + 20));
-  assert.deepEqual(acks(ws).at(-1), [...new Uint8Array(ackMessage(5, 11))]);
+  assert.deepEqual(acks(ws).at(-1)!.slice(0, 10), [...new Uint8Array(ackMessage(5, 11))]);
+  assert.ok(ackArrivedUs(acks(ws).at(-1)!) > 0n);
   assert.ok(acks(ws).length <= 3);
 
   // 不认识的编码格式：照样确认，但不解码
@@ -239,7 +249,8 @@ test("Worker：媒体包按 ch 交给画面，画面一到就确认（sid 还不
   new Uint8Array(odd)[6] = 9;
   ws.onmessage({ data: odd });
   await new Promise((r) => setTimeout(r, ACK_INTERVAL_MS + 20));
-  assert.deepEqual(acks(ws).at(-1), [...new Uint8Array(ackMessage(5, 12))]);
+  assert.deepEqual(acks(ws).at(-1)!.slice(0, 10), [...new Uint8Array(ackMessage(5, 12))]);
+  assert.ok(ackArrivedUs(acks(ws).at(-1)!) > 0n);
   assert.deepEqual(player.pushed, [9, 10, 11]);
 
   // 光标：整个缓冲区转给主线程
@@ -354,7 +365,9 @@ test("Worker：多屏时每一路画面一个解码器，按包头里的第几�
   assert.deepEqual(first.pushed, [3]);
   assert.deepEqual(second.pushed, [7]);
   w.toWorker({ t: "sid", ch: 3, sid: 5 });
-  const sorted = acks(ws).map((a: number[]) => a.join(",")).sort();
+  const rawAcks = acks(ws);
+  for (const a of rawAcks) assert.ok(ackArrivedUs(a) > 0n);
+  const sorted = rawAcks.map((a: number[]) => a.slice(0, 10).join(",")).sort();
   assert.deepEqual(sorted, [ackMessage(5, 3, 0), ackMessage(5, 7, 1), ackMessage(5, 5, 2)].map((b) => [...new Uint8Array(b)].join(",")).sort());
   // 各路的大小分别报
   second.options.resized(1280, 1024);
@@ -451,4 +464,55 @@ test("MediaView.removeCanvas 和 Worker removeCanvas 释放收缩掉的多屏流
   ws.onmessage({ data: on(0, 4) });
   assert.deepEqual(second.pushed, []);
   assert.deepEqual(first.pushed, [4]);
+});
+
+test("ConsoleLink noteInputActivity 节流转发 {t:'input'}，Worker 通知所有路 VideoPlayer 且有 rAF 时关闭 desynchronized", async () => {
+  const h = linkHarness();
+  await tick();
+  h.fromWorker({ t: "open" });
+  const view = h.link.view({ transferControlToOffscreen: () => ({}) }, {});
+  view.noteInputActivity?.();
+  view.noteInputActivity?.();
+  view.noteInputActivity?.();
+  const inputPosts = () => h.posted.filter((m) => m.t === "input");
+  assert.equal(inputPosts().length, 1, "80ms 内多次输入应节流为 1 条 input 消息");
+  assert.deepEqual(plain(inputPosts()[0]), { t: "input", id: view.id });
+  await new Promise((r) => setTimeout(r, 90));
+  view.noteInputActivity?.();
+  assert.equal(inputPosts().length, 2, "超过 80ms 后应再次发送");
+
+  // Worker 端有 self.requestAnimationFrame 时 getContext 传 desynchronized: false，并把 input 通知到所有屏
+  const ctxOpts: any[] = [];
+  const posted: any[] = [];
+  const players: any[] = [];
+  const selfObj: any = {
+    requestAnimationFrame: () => 1,
+    postMessage: (m: any) => posted.push(m),
+  };
+  const sandbox: any = {
+    self: selfObj, console, JSON, performance, setTimeout, clearTimeout,
+    setInterval: () => 0,
+    WebSocket: class {},
+    AckCoalescer, ackMessage, AvSync, media,
+    AudioStream: class { push() {} reset() {} setPort() {} setExtraDelay() {} },
+    MicEncoder: class { setPort() {} },
+    VideoPlayer: class {
+      decodeAvg = 0;
+      inputs: number[] = [];
+      constructor(_o: any) { players.push(this); }
+      push() {} reset() {} dispose() {} setLayout() {} flush() {}
+      noteInput(now: number) { this.inputs.push(now); }
+    },
+  };
+  load("console-worker.ts", sandbox, []);
+  const canvas = () => ({ getContext: (_t: string, opts: any) => { ctxOpts.push(opts); return {}; } });
+  selfObj.onmessage({ data: { t: "view", id: 1, canvas: canvas() } });
+  selfObj.onmessage({ data: { t: "canvas", id: 1, stream: 1, canvas: canvas() } });
+  assert.deepEqual(plain(ctxOpts), [
+    { alpha: false, desynchronized: false },
+    { alpha: false, desynchronized: false },
+  ]);
+  selfObj.onmessage({ data: { t: "input", id: 1 } });
+  assert.equal(players[0].inputs.length, 1);
+  assert.equal(players[1].inputs.length, 1);
 });

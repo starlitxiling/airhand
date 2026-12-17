@@ -22,6 +22,7 @@ import {
 import { api } from "./lib/api";
 import {
   bootstrapIpadMode,
+  detectIpadRefreshHz,
   doesActiveVirtualDisplayMatchViewport,
   enterIpadMode,
   exitIpadMode,
@@ -167,6 +168,18 @@ function Console() {
     new WeakMap<RemoteSession, ((s: RemoteSession) => void) | null>(),
   );
   const ipadMountGuardRef = useRef(new IpadMountGuard<RemoteSession>());
+  const ipadRefreshHzRef = useRef<number>(60);
+  const ipadRefreshDetectRef = useRef<Promise<number> | null>(null);
+
+  const getIpadRefreshHz = useCallback((): Promise<number> => {
+    if (!ipadRefreshDetectRef.current) {
+      ipadRefreshDetectRef.current = detectIpadRefreshHz().then((hz) => {
+        ipadRefreshHzRef.current = hz;
+        return hz;
+      });
+    }
+    return ipadRefreshDetectRef.current;
+  }, []);
 
   const readIpadViewport = () => ({
     w: Math.max(640, Math.round(window.innerWidth) & ~1),
@@ -185,6 +198,8 @@ function Console() {
       if (myGen === null) return;
       const isSuperseded = () => !guard.isCurrent(sess, myGen);
       try {
+        const refreshHz = await getIpadRefreshHz();
+        if (isSuperseded()) return;
         const deadline = performance.now() + 15000;
         while (performance.now() < deadline) {
           if (isSuperseded()) return;
@@ -229,7 +244,7 @@ function Console() {
             const hiDpi = resolveIpadVirtualDisplayHiDpi(prevVd, window.devicePixelRatio);
             guard.setSid(sess, myGen, sess.sid);
             ipadSizeSyncRef.current.beginSession(sess.id, initial);
-            sess.configureVirtualDisplay(true, initial.w, initial.h, hiDpi, 60);
+            sess.configureVirtualDisplay(true, initial.w, initial.h, hiDpi, refreshHz);
             const vdDeadline = performance.now() + 7000;
             while (performance.now() < vdDeadline) {
               await new Promise((r) => setTimeout(r, 80));
@@ -262,7 +277,7 @@ function Console() {
                 );
                 if (due) {
                   const followHiDpi = resolveIpadVirtualDisplayHiDpi(curVd, window.devicePixelRatio);
-                  sess.configureVirtualDisplay(true, due.w, due.h, followHiDpi, 60);
+                  sess.configureVirtualDisplay(true, due.w, due.h, followHiDpi, refreshHz);
                 }
                 return;
               }
@@ -280,7 +295,7 @@ function Console() {
         guard.finish(sess, myGen);
       }
     },
-    [],
+    [getIpadRefreshHz],
   );
 
   const connectIpadSession = useCallback(async () => {
@@ -347,7 +362,9 @@ function Console() {
 
       if (!store.get().devicesSaved) await loadDevices();
       const decs = await supportedDecoders();
+      store.setDecoders(decs);
       const codec = bestCodec(decs);
+      void getIpadRefreshHz();
       const savedQuality = store.get().devices.find((d) => d.code === launch.code)?.quality ?? null;
       await openSession(launch.code, resolveIpadQuality(savedQuality, decs, codec), {
         pairing: launch.pairing,
@@ -385,7 +402,7 @@ function Console() {
       ipadConnectingRef.current = false;
       setIpadBusy(false);
     }
-  }, [ipadActive, mountIpadVirtualDisplay]);
+  }, [ipadActive, mountIpadVirtualDisplay, getIpadRefreshHz]);
 
   // Fallback recovery for returning iPad users opening bare `https://<host>:18443/` against
   // an older host build without the `<meta name="airhand-ipad-display">` marker (runs only when
@@ -435,7 +452,7 @@ function Console() {
         const due = ipadSizeSyncRef.current.takeDueSync(sess.id, isActive);
         if (!due) return;
         const hiDpi = resolveIpadVirtualDisplayHiDpi(sess.virtualDisplay, window.devicePixelRatio);
-        sess.configureVirtualDisplay(true, due.w, due.h, hiDpi, 60);
+        sess.configureVirtualDisplay(true, due.w, due.h, hiDpi, ipadRefreshHzRef.current);
       }, forceExact ? 160 : 500);
     };
     const onResize = () => scheduleSync(false);
@@ -481,7 +498,7 @@ function Console() {
           ipadMountGuardRef.current.cancel(sess);
           ipadSizeSyncRef.current.clear(sess.id);
           ipadAutoSelectRef.current.clear(sess);
-          sess.configureVirtualDisplay(false, 0, 0, false, 60);
+          sess.configureVirtualDisplay(false, 0, 0, false, ipadRefreshHzRef.current);
           const primaryIdx = sess.displays.findIndex((d) => d.primary);
           sess.selectDisplay(primaryIdx >= 0 ? primaryIdx : 0);
         }

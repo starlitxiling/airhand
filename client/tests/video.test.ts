@@ -279,3 +279,285 @@ test("VideoPlayer falls back via unsupported('h265') when unconfigured HEVC keyf
     (globalThis as any).EncodedVideoChunk = prevChunk;
   }
 });
+
+// ───────────────────── VSync rAF Presentation Queue & Dual-Mode Pacing Tests ─────────────────────
+
+function createRafTestHarness(opts: { syncEnabled?: boolean } = {}) {
+  const prevDecoder = (globalThis as any).VideoDecoder;
+  const prevChunk = (globalThis as any).EncodedVideoChunk;
+  const prevRaf = (globalThis as any).requestAnimationFrame;
+  const prevCancelRaf = (globalThis as any).cancelAnimationFrame;
+  const prevNow = performance.now.bind(performance);
+
+  let fakeNow = 1000;
+  performance.now = () => fakeNow;
+
+  let nextRafId = 1;
+  const rafQueue = new Map<number, (ts: number) => void>();
+  (globalThis as any).requestAnimationFrame = (cb: (ts: number) => void) => {
+    const id = nextRafId++;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  (globalThis as any).cancelAnimationFrame = (id: number) => {
+    rafQueue.delete(id);
+  };
+
+  const decoders: any[] = [];
+  (globalThis as any).VideoDecoder = class {
+    state = "unconfigured";
+    decodeQueueSize = 0;
+    callbacks: any;
+    constructor(callbacks: any) {
+      this.callbacks = callbacks;
+      decoders.push(this);
+    }
+    configure() { this.state = "configured"; }
+    close() { this.state = "closed"; }
+    decode() {}
+  };
+  (globalThis as any).EncodedVideoChunk = class { constructor(_: any) {} };
+
+  const drawn: { seq: number; at: number }[] = [];
+  let createdFrames = 0;
+  let closedFrames = 0;
+  const makeFrame = (seq: number) => {
+    createdFrames++;
+    const f: any = {
+      seq,
+      timestamp: seq * 1000,
+      displayWidth: 1920,
+      displayHeight: 1080,
+      closed: false,
+      close() {
+        assert.equal(this.closed, false, `VideoFrame seq=${seq} must not be closed twice`);
+        this.closed = true;
+        closedFrames++;
+      },
+    };
+    return f;
+  };
+
+  const sync = {
+    enabled: Boolean(opts.syncEnabled),
+    onVideo: (_h: number, now: number) => now,
+  };
+  const player = new VideoPlayer({
+    canvas: { width: 0, height: 0 } as any,
+    ctx: {
+      drawImage: (frame: any) => {
+        assert.equal(frame.closed, false, `must never draw an already-closed VideoFrame seq=${frame.seq}`);
+        drawn.push({ seq: frame.seq, at: fakeNow });
+      },
+    } as any,
+    sync: sync as any,
+    requestKeyframe() {},
+    unsupported() {},
+    recovered() {},
+    resized() {},
+  });
+
+  const deliver = (seq: number, hostUs: number, arrivalMs: number, key = seq === 1) => {
+    fakeNow = arrivalMs;
+    player.push({ seq, key, codec: "av1", width: 1920, height: 1080, captureUs: hostUs }, new Uint8Array(4));
+    const frame = makeFrame(seq);
+    decoders.at(-1).callbacks.output(frame);
+    return frame;
+  };
+
+  const tickRaf = (atMs: number) => {
+    fakeNow = atMs;
+    const entries = [...rafQueue.entries()];
+    rafQueue.clear();
+    for (const [, cb] of entries) cb(atMs);
+  };
+
+  const cleanup = () => {
+    player.dispose();
+    performance.now = prevNow;
+    (globalThis as any).VideoDecoder = prevDecoder;
+    (globalThis as any).EncodedVideoChunk = prevChunk;
+    (globalThis as any).requestAnimationFrame = prevRaf;
+    (globalThis as any).cancelAnimationFrame = prevCancelRaf;
+  };
+
+  return {
+    player,
+    sync,
+    drawn,
+    deliver,
+    tickRaf,
+    setNow: (ms: number) => { fakeNow = ms; },
+    getNow: () => fakeNow,
+    rafPending: () => rafQueue.size,
+    counts: () => ({ createdFrames, closedFrames }),
+    cleanup,
+  };
+}
+
+test("VideoPlayer rAF passive 25fps pacing: 2-frame Wi-Fi burst in 2ms does not overwrite Frame 1 in same VSync", () => {
+  const h = createRafTestHarness();
+  try {
+    const VSYNC = 1000 / 60;
+    // Warm up 10 frames at clean 25fps (40ms host_dt) to enter passive Mode B.
+    let nextRaf = 1000;
+    for (let i = 1; i <= 10; i++) {
+      const hostMs = i * 40;
+      const arrivalMs = 1000 + hostMs;
+      while (nextRaf <= arrivalMs) {
+        h.tickRaf(nextRaf);
+        nextRaf += VSYNC;
+      }
+      h.deliver(i, hostMs * 1000, arrivalMs, i === 1);
+    }
+    // Drain warmup frames through VSyncs up to 1460ms
+    while (nextRaf <= 1460) {
+      h.tickRaf(nextRaf);
+      nextRaf += VSYNC;
+    }
+    const beforeCount = h.drawn.length;
+
+    // Simulate Wi-Fi burst: Frame 11 (host 440ms) delayed +38ms -> arrives at 1478ms,
+    // followed 2ms later by Frame 12 (host 480ms) on time -> arrives at 1480ms.
+    h.deliver(11, 440_000, 1478, false);
+    h.deliver(12, 480_000, 1480, false);
+
+    // Advance VSyncs through 1560ms
+    while (nextRaf <= 1560) {
+      h.tickRaf(nextRaf);
+      nextRaf += VSYNC;
+    }
+
+    const burstDrawn = h.drawn.slice(beforeCount);
+    assert.deepEqual(
+      burstDrawn.map((d) => d.seq),
+      [11, 12],
+      "both frames in the 2ms burst must be presented without overwriting Frame 11",
+    );
+    assert.ok(
+      burstDrawn[1].at - burstDrawn[0].at >= VSYNC - 0.5,
+      `Frame 11 and Frame 12 must draw on separate VSync ticks, got dt=${burstDrawn[1].at - burstDrawn[0].at}ms`,
+    );
+  } finally {
+    h.cleanup();
+  }
+  assert.equal(h.counts().closedFrames, h.counts().createdFrames, "zero VideoFrame leaks");
+});
+
+test("VideoPlayer rAF passive 25fps over ±12ms Wi-Fi jitter locks onto clean 2:3 60Hz VSync ticks (no 66.7ms stalls)", () => {
+  const h = createRafTestHarness();
+  try {
+    const VSYNC = 1000 / 60;
+    // Deterministic ±12ms Wi-Fi arrival jitter across 45 frames of 25fps (40.0ms host_dt)
+    const jitterPattern = [-12, 11, -8, 12, -10, 9, -12, 12, -6, 10, -11, 8, -9, 12, -12, 7];
+    const events: { seq: number; hostUs: number; arrivalMs: number }[] = [];
+    for (let i = 1; i <= 45; i++) {
+      const hostMs = i * 40;
+      const jitter = jitterPattern[(i - 1) % jitterPattern.length];
+      events.push({ seq: i, hostUs: hostMs * 1000, arrivalMs: 1000 + hostMs + jitter });
+    }
+    events.sort((a, b) => a.arrivalMs - b.arrivalMs);
+
+    let evIdx = 0;
+    for (let tick = 0; tick <= 130; tick++) {
+      const rafMs = 1000 + tick * VSYNC;
+      while (evIdx < events.length && events[evIdx].arrivalMs <= rafMs) {
+        const ev = events[evIdx++];
+        h.deliver(ev.seq, ev.hostUs, ev.arrivalMs, ev.seq === 1);
+      }
+      h.tickRaf(rafMs);
+    }
+
+    // Inspect steady-state frames (seq 15..44): every frame shown, intervals strictly 2 or 3 VSync ticks (33.3 / 50.0ms)
+    const steady = h.drawn.filter((d) => d.seq >= 15 && d.seq <= 44);
+    assert.equal(steady.length, 30, "no frames dropped during ±12ms jittered 25fps playback");
+    const tickGaps: number[] = [];
+    for (let i = 1; i < steady.length; i++) {
+      const ticks = Math.round((steady[i].at - steady[i - 1].at) / VSYNC);
+      tickGaps.push(ticks);
+      assert.ok(
+        ticks === 2 || ticks === 3,
+        `expected clean 2:3 cadence (2 or 3 VSync ticks), got ${ticks} ticks between seq ${steady[i - 1].seq} and ${steady[i].seq}`,
+      );
+    }
+    assert.ok(tickGaps.includes(2) && tickGaps.includes(3), "25fps on 60Hz should exhibit both 2-tick and 3-tick intervals");
+  } finally {
+    h.cleanup();
+  }
+  assert.equal(h.counts().closedFrames, h.counts().createdFrames, "zero VideoFrame leaks");
+});
+
+test("VideoPlayer noteInput immediately switches to 0ms interactive mode and closes superseded queued frames", () => {
+  const h = createRafTestHarness();
+  try {
+    const VSYNC = 1000 / 60;
+    // Warm up into passive Mode B
+    let nextRaf = 1000;
+    for (let i = 1; i <= 10; i++) {
+      const hostMs = i * 40;
+      const arrivalMs = 1000 + hostMs;
+      while (nextRaf <= arrivalMs) {
+        h.tickRaf(nextRaf);
+        nextRaf += VSYNC;
+      }
+      h.deliver(i, hostMs * 1000, arrivalMs, i === 1);
+    }
+    while (nextRaf <= 1450) {
+      h.tickRaf(nextRaf);
+      nextRaf += VSYNC;
+    }
+
+    // Deliver two future-paced frames that would normally wait in passive Mode B
+    const f11 = h.deliver(11, 440_000, 1452, false);
+    const f12 = h.deliver(12, 480_000, 1455, false);
+    assert.equal(f11.closed, false);
+    assert.equal(f12.closed, false);
+
+    // Local user input arrives -> immediate switch to 0ms interactive mode!
+    h.player.noteInput(1456);
+    h.tickRaf(nextRaf); // immediate next VSync (~1466.7ms)
+
+    assert.equal(f11.closed, true, "older queued frame must be closed immediately on interactive fast-forward");
+    assert.equal(h.drawn.at(-1)?.seq, 12, "latest frame must be drawn on the very next VSync with 0ms buffer");
+  } finally {
+    h.cleanup();
+  }
+  assert.equal(h.counts().closedFrames, h.counts().createdFrames, "zero VideoFrame leaks");
+});
+
+test("VideoPlayer closes every evicted/reset/watchdog/disposed VideoFrame and paces AvSync 1-frame-per-rAF", async () => {
+  // 1. Overflow eviction (> MAX_PRESENT_FRAMES=3), reset(), and hidden-tab 100ms watchdog
+  const h = createRafTestHarness({ syncEnabled: true });
+  try {
+    const f1 = h.deliver(1, 0, 1000, true);
+    const f2 = h.deliver(2, 40_000, 1001, false);
+    const f3 = h.deliver(3, 80_000, 1002, false);
+    assert.equal(f1.closed, false);
+    const f4 = h.deliver(4, 120_000, 1003, false);
+    assert.equal(f1.closed, true, "oldest frame evicted when queue exceeds MAX_PRESENT_FRAMES=3");
+    assert.equal(f2.closed, false);
+
+    // Under AvSync enabled, a single rAF drains at most 1 frame (does not burst all queued frames in one VSync)
+    const before = h.drawn.length;
+    h.tickRaf(1010);
+    assert.equal(h.drawn.length - before, 1, "AvSync mode draws at most 1 frame per rAF");
+    assert.equal(h.drawn.at(-1)?.seq, 2);
+
+    // reset() must immediately close all remaining queued frames (f3, f4)
+    h.player.reset();
+    assert.equal(f3.closed, true);
+    assert.equal(f4.closed, true);
+
+    // Hidden-tab watchdog: queue frames and never fire rAF -> watchdog drains within ~120ms
+    const f5 = h.deliver(5, 200_000, 2000, true);
+    const f6 = h.deliver(6, 240_000, 2005, false);
+    assert.equal(f5.closed, false);
+    assert.equal(f6.closed, false);
+    await new Promise((r) => setTimeout(r, 130));
+    assert.equal(f5.closed, true, "watchdog must close older queued frame when rAF is suspended");
+    assert.equal(h.drawn.at(-1)?.seq, 6, "watchdog must drain latest frame to release decoder surfaces");
+  } finally {
+    h.cleanup();
+  }
+  assert.equal(h.counts().closedFrames, h.counts().createdFrames, "100% of created VideoFrames must be closed");
+});

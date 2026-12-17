@@ -33,8 +33,28 @@ interface VideoOptions {
 }
 const MAX_QUEUED = 120;
 const MAX_BYTES = 32 * 1024 * 1024;
+/** Bounded decoded-frame VSync presentation queue depth so WebKit's IOSurface pool never stalls. */
+const MAX_PRESENT_FRAMES = 3;
+/** Watchdog timeout (ms) to drain queued VideoFrames if Safari suspends rAF in a hidden tab. */
+const PRESENT_WATCHDOG_MS = 100;
+/** Local input hold window (ms) keeping VideoPlayer in 0ms interactive mode. */
+const INTERACTIVE_HOLD_MS = 500;
+/** Consecutive video-cadence frames (14ms..55ms host_dt) required to enter passive video pacing. */
+const VIDEO_RUN_THRESHOLD = 8;
+/** Gentle per-frame upward relaxation (ms) on baseOffsetMs so clock drift never accumulates latency. */
+const BASE_OFFSET_RELAX_MS = 0.05;
+const DEFAULT_VSYNC_MS = 16.67;
+const MIN_VSYNC_MS = 8;
+const MAX_VSYNC_MS = 20;
 /** Maximum hardware superblock padding (e.g. AV1 64px superblock) tolerated when cropping padded frames (#198). */
 const MAX_HW_PAD_PX = 64;
+
+interface QueuedFrame {
+  frame: VideoFrame;
+  dueMs: number;
+  expectedW: number;
+  expectedH: number;
+}
 /**
  * WebCodecs `VideoDecoder.configure` 回退顺序：
  * 先尝试 `optimizeForLatency: true`（硬件优先 -> 无偏好），若被 Safari / iPadOS WebKit 拒绝则去掉
@@ -88,12 +108,26 @@ export class VideoPlayer {
   private configuredAt = 0;
   private missingConfigKeys = 0;
   private missingConfigSince = 0;
-  private pending = new Map<number, { at: number; width: number; height: number }>();
+  private pending = new Map<number, { at: number; width: number; height: number; hostUs: number }>();
   private lastExpectedW = 0;
   private lastExpectedH = 0;
+  private lastFrameExpectedW = 0;
+  private lastFrameExpectedH = 0;
   private queue: PendingVideo[] = [];
   private queuedBytes = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private presentQueue: QueuedFrame[] = [];
+  private rafId: number | null = null;
+  private presentGen = 0;
+  private watchdogTimer: ReturnType<typeof setTimeout> | undefined;
+  private interactiveUntil = -Infinity;
+  private lastHostMs: number | null = null;
+  private lastHostDt = Infinity;
+  private videoRun = 0;
+  private baseOffsetMs: number | null = null;
+  private jitterMs = 0;
+  private vsyncMs = DEFAULT_VSYNC_MS;
+  private lastRafMs: number | null = null;
   /** 最后画的一帧（重画用） */
   private last: VideoFrame | null = null;
   private frameW = 0;
@@ -105,6 +139,36 @@ export class VideoPlayer {
   private enhanceBroken = false;
 
   constructor(options: VideoOptions) { this.options = options; }
+
+  /** 本地发生鼠标 / 键盘 / 滚轮 / 触控 / 压感笔交互：切入 0ms 交互低延迟模式 */
+  noteInput(now = performance.now()) {
+    this.interactiveUntil = Math.max(this.interactiveUntil, now + INTERACTIVE_HOLD_MS);
+  }
+
+  private clearPresentQueue() {
+    this.presentGen++;
+    if (this.rafId !== null) {
+      if (typeof globalThis.cancelAnimationFrame === "function") {
+        globalThis.cancelAnimationFrame(this.rafId);
+      }
+      this.rafId = null;
+    }
+    if (this.watchdogTimer !== undefined) {
+      clearTimeout(this.watchdogTimer);
+      this.watchdogTimer = undefined;
+    }
+    for (const q of this.presentQueue) q.frame.close();
+    this.presentQueue.length = 0;
+  }
+
+  private resetPacing() {
+    this.lastHostMs = null;
+    this.lastHostDt = Infinity;
+    this.videoRun = 0;
+    this.baseOffsetMs = null;
+    this.jitterMs = 0;
+    this.lastRafMs = null;
+  }
 
   reset() {
     const decoder = this.decoder;
@@ -120,6 +184,8 @@ export class VideoPlayer {
     this.timer = undefined;
     this.queue = [];
     this.queuedBytes = 0;
+    this.clearPresentQueue();
+    this.resetPacing();
   }
 
   /** 画面不要了：连最后一帧也放掉 */
@@ -137,7 +203,7 @@ export class VideoPlayer {
     if (this.level === level && this.area?.w === area?.w && this.area?.h === area?.h) return;
     this.area = area ? { w: area.w, h: area.h } : null;
     this.level = level;
-    if (this.last) this.render(this.last);
+    if (this.last) this.render(this.last, this.lastFrameExpectedW, this.lastFrameExpectedH);
   }
 
   /** 一个画面包：头 + 码流（见 media.ts） */
@@ -261,7 +327,7 @@ export class VideoPlayer {
     if (data.byteLength === 0) return;
     this.chunks++;
     const timestamp = v.seq * 1000;
-    this.pending.set(timestamp, { at: performance.now(), width: v.width, height: v.height });
+    this.pending.set(timestamp, { at: performance.now(), width: v.width, height: v.height, hostUs: v.hostUs });
     try {
       decoder.decode(new EncodedVideoChunk({ type: v.key ? "key" : "delta", timestamp, data }));
     } catch {
@@ -340,6 +406,8 @@ export class VideoPlayer {
     this.decoder = null;
     if (old && old.state !== "closed") old.close();
     this.pending.clear();
+    this.clearPresentQueue();
+    this.resetPacing();
     this.codec = kind;
     this.framing = framing;
     this.chunks = this.decoded = 0;
@@ -352,7 +420,7 @@ export class VideoPlayer {
         output: (frame) => {
           if (this.decoder !== decoder) { frame.close(); return; }
           if (this.decoded++ === 0) this.options.recovered();
-          this.draw(frame);
+          this.onDecoded(frame);
         },
         error: (e) => {
           console.warn("video decoder error", e);
@@ -396,17 +464,171 @@ export class VideoPlayer {
     }
   }
 
-  private draw(frame: VideoFrame) {
+  private isInteractive(now: number): boolean {
+    return now < this.interactiveUntil || this.lastHostDt > 120 || this.videoRun < VIDEO_RUN_THRESHOLD;
+  }
+
+  private computeDueMs(hostUs: number | undefined, arrivalMs: number): number {
+    if (hostUs === undefined || !Number.isFinite(hostUs) || hostUs < 0) {
+      this.videoRun = 0;
+      this.lastHostDt = Infinity;
+      return arrivalMs;
+    }
+    const hostMs = hostUs / 1000;
+    const sample = arrivalMs - hostMs;
+    if (this.lastHostMs === null) {
+      this.lastHostMs = hostMs;
+      this.lastHostDt = Infinity;
+      this.videoRun = 0;
+      this.baseOffsetMs = sample;
+      this.jitterMs = 0;
+      return arrivalMs;
+    }
+    const hostDt = hostMs - this.lastHostMs;
+    this.lastHostMs = hostMs;
+    this.lastHostDt = hostDt;
+    if (hostDt >= 14 && hostDt <= 55) {
+      this.videoRun = Math.min(this.videoRun + 1, 1000);
+    } else {
+      this.videoRun = 0;
+    }
+    if (
+      this.baseOffsetMs === null ||
+      hostDt > 200 ||
+      hostDt < -50 ||
+      Math.abs(sample - this.baseOffsetMs) > 500
+    ) {
+      this.baseOffsetMs = sample;
+      this.jitterMs = 0;
+    } else if (sample < this.baseOffsetMs) {
+      const drop = this.baseOffsetMs - sample;
+      this.baseOffsetMs = sample;
+      this.jitterMs =
+        this.jitterMs === 0
+          ? drop
+          : drop > this.jitterMs
+            ? this.jitterMs * 0.65 + drop * 0.35
+            : this.jitterMs * 0.95 + drop * 0.05;
+    } else {
+      const lateness = sample - this.baseOffsetMs;
+      this.jitterMs =
+        this.jitterMs === 0
+          ? lateness
+          : lateness > this.jitterMs
+            ? this.jitterMs * 0.65 + lateness * 0.35
+            : this.jitterMs * 0.95 + lateness * 0.05;
+      this.baseOffsetMs = Math.min(sample, this.baseOffsetMs + BASE_OFFSET_RELAX_MS);
+    }
+    if (!this.options.sync.enabled && !this.isInteractive(arrivalMs)) {
+      const margin = Math.min(28, Math.max(16, 1.5 * this.jitterMs));
+      return hostMs + this.baseOffsetMs + margin;
+    }
+    return arrivalMs;
+  }
+
+  private onDecoded(frame: VideoFrame) {
+    const arrivalMs = performance.now();
     const meta = this.pending.get(frame.timestamp);
     if (meta !== undefined) {
       this.pending.delete(frame.timestamp);
-      const ms = performance.now() - meta.at;
+      const ms = arrivalMs - meta.at;
       this.decodeAvg = this.decodeAvg === 0 ? ms : this.decodeAvg * 0.9 + ms * 0.1;
       this.lastExpectedW = meta.width;
       this.lastExpectedH = meta.height;
     }
     if (this.pending.size > 32) this.pending.clear();
-    const vis = computeVisibleCrop(frame.displayWidth, frame.displayHeight, this.lastExpectedW, this.lastExpectedH);
+    const expectedW = meta?.width ?? this.lastExpectedW;
+    const expectedH = meta?.height ?? this.lastExpectedH;
+    if (typeof globalThis.requestAnimationFrame !== "function") {
+      this.presentNow(frame, expectedW, expectedH);
+      return;
+    }
+    const dueMs = this.computeDueMs(meta?.hostUs, arrivalMs);
+    if (!this.options.sync.enabled && this.isInteractive(arrivalMs)) {
+      // Interactive / UI mode: 0ms extra buffer, keep only the freshest frame for next VSync.
+      while (this.presentQueue.length > 0) {
+        this.presentQueue.shift()!.frame.close();
+      }
+    } else {
+      while (this.presentQueue.length >= MAX_PRESENT_FRAMES) {
+        this.presentQueue.shift()!.frame.close();
+      }
+    }
+    this.presentQueue.push({ frame, dueMs, expectedW, expectedH });
+    this.schedulePresent();
+  }
+
+  private schedulePresent() {
+    if (this.presentQueue.length === 0) return;
+    if (this.rafId === null) {
+      const gen = this.presentGen;
+      this.rafId = globalThis.requestAnimationFrame((ts) => this.onRaf(ts, gen));
+    }
+    if (this.watchdogTimer === undefined) {
+      this.watchdogTimer = setTimeout(this.onWatchdog, PRESENT_WATCHDOG_MS);
+    }
+  }
+
+  private onRaf(rafTs: number, gen: number) {
+    if (gen !== this.presentGen) return;
+    this.rafId = null;
+    if (this.watchdogTimer !== undefined) {
+      clearTimeout(this.watchdogTimer);
+      this.watchdogTimer = undefined;
+    }
+    const now = typeof rafTs === "number" && Number.isFinite(rafTs) ? rafTs : performance.now();
+    if (this.lastRafMs !== null) {
+      const dt = now - this.lastRafMs;
+      if (dt >= 6 && dt <= 25) {
+        this.vsyncMs = Math.min(MAX_VSYNC_MS, Math.max(MIN_VSYNC_MS, this.vsyncMs * 0.8 + dt * 0.2));
+      }
+    }
+    this.lastRafMs = now;
+    if (this.presentQueue.length === 0) return;
+    if (!this.options.sync.enabled && this.isInteractive(now)) {
+      while (this.presentQueue.length > 1) {
+        this.presentQueue.shift()!.frame.close();
+      }
+      const latest = this.presentQueue.shift()!;
+      this.presentNow(latest.frame, latest.expectedW, latest.expectedH);
+      return;
+    }
+    // Passive continuous video mode (or AvSync active): drain at most 1 frame per VSync.
+    while (
+      this.presentQueue.length >= 2 &&
+      this.presentQueue[1].dueMs <= now - 0.55 * this.vsyncMs
+    ) {
+      this.presentQueue.shift()!.frame.close();
+    }
+    const head = this.presentQueue[0];
+    if (head.dueMs <= now + 0.45 * this.vsyncMs) {
+      this.presentQueue.shift();
+      this.presentNow(head.frame, head.expectedW, head.expectedH);
+    }
+    if (this.presentQueue.length > 0) {
+      this.schedulePresent();
+    }
+  }
+
+  private onWatchdog = () => {
+    this.watchdogTimer = undefined;
+    if (this.rafId !== null) {
+      if (typeof globalThis.cancelAnimationFrame === "function") {
+        globalThis.cancelAnimationFrame(this.rafId);
+      }
+      this.rafId = null;
+      this.presentGen++;
+    }
+    if (this.presentQueue.length === 0) return;
+    while (this.presentQueue.length > 1) {
+      this.presentQueue.shift()!.frame.close();
+    }
+    const latest = this.presentQueue.shift()!;
+    this.presentNow(latest.frame, latest.expectedW, latest.expectedH);
+  };
+
+  private presentNow(frame: VideoFrame, expectedW: number, expectedH: number) {
+    const vis = computeVisibleCrop(frame.displayWidth, frame.displayHeight, expectedW, expectedH);
     const w = vis.w;
     const h = vis.h;
     if (w !== this.frameW || h !== this.frameH) {
@@ -416,12 +638,14 @@ export class VideoPlayer {
     }
     this.last?.close();
     this.last = frame;
-    this.render(frame);
+    this.lastFrameExpectedW = expectedW;
+    this.lastFrameExpectedH = expectedH;
+    this.render(frame, expectedW, expectedH);
   }
 
-  private render(frame: VideoFrame) {
+  private render(frame: VideoFrame, expectedW: number, expectedH: number) {
     const { canvas, ctx } = this.options;
-    const vis = computeVisibleCrop(frame.displayWidth, frame.displayHeight, this.lastExpectedW, this.lastExpectedH);
+    const vis = computeVisibleCrop(frame.displayWidth, frame.displayHeight, expectedW, expectedH);
     const fw = vis.w;
     const fh = vis.h;
     const plan = renderPlan(fw, fh, this.area, this.level);

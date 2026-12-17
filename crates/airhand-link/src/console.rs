@@ -79,6 +79,9 @@ pub const MAX_MESSAGE: usize = 4 << 20;
 /// 排满了说明控制台那边已经停止接收（例如电脑睡眠了），直接断开
 const OUTBOX: usize = 1024;
 const OUTBOX_BYTES: usize = 32 << 20;
+/// 单次 WebSocket flush 最多合并的消息条数与总字节数（减少 120Hz 光标/视频交错时的 TLS+TCP flush 次数）
+const FLUSH_BATCH_MSGS: usize = 8;
+const FLUSH_BATCH_BYTES: usize = 256 * 1024;
 /// WebSocket 心跳：浏览器会自动回应（后台标签页也一样）
 const PING_EVERY: Duration = Duration::from_secs(15);
 /// 这么久没收到控制台的任何消息（包括心跳回应）就断开
@@ -142,12 +145,18 @@ pub struct Setup {
     pub on_service: Option<Arc<dyn Fn(Option<Arc<ControllerService>>) + Send + Sync>>,
 }
 
-/// 控制台发来的二进制画面确认 `1u8 | sid u32 LE | seq u32 LE | 第几路 u8` → `(sid, 第几路, seq)`。
-/// 第 0 路可以不写最后一个字节
-pub fn parse_ack(b: &[u8]) -> Option<(u32, u8, u32)> {
-    let (head, stream) = match b.len() {
-        10 => (&b[..9], b[9]),
-        _ => (b, 0),
+/// 控制台发来的二进制画面确认：
+/// * 旧版 9/10 字节：`1u8 | sid u32 LE | seq u32 LE [| stream u8]` → `(sid, stream, seq, None)`
+/// * 扩展 18+ 字节：`1u8 | sid u32 LE | seq u32 LE | stream u8 | arrived_us u64 LE` → `(sid, stream, seq, (ts > 0).then_some(ts))`
+pub fn parse_ack(b: &[u8]) -> Option<(u32, u8, u32, Option<u64>)> {
+    let (head, stream, arrived_us) = match b.len() {
+        9 => (&b[..9], 0, None),
+        10 => (&b[..9], b[9], None),
+        len if len >= 18 => {
+            let ts = u64::from_le_bytes(b[10..18].try_into().ok()?);
+            (&b[..9], b[9], (ts > 0).then_some(ts))
+        }
+        _ => return None,
     };
     let [BINARY_ACK, s0, s1, s2, s3, q0, q1, q2, q3] = *head else {
         return None;
@@ -156,6 +165,7 @@ pub fn parse_ack(b: &[u8]) -> Option<(u32, u8, u32)> {
         u32::from_le_bytes([s0, s1, s2, s3]),
         stream,
         u32::from_le_bytes([q0, q1, q2, q3]),
+        arrived_us,
     ))
 }
 
@@ -407,18 +417,44 @@ where
     let writer = async move {
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.tick().await;
+        let mut permits: Vec<OwnedSemaphorePermit> = Vec::with_capacity(FLUSH_BATCH_MSGS);
         loop {
-            let (msg, _permit) = tokio::select! {
+            permits.clear();
+            let (first_msg, first_permit) = tokio::select! {
                 m = rx.recv() => match m {
                     Some(m) => (m.message, Some(m.permit)),
                     None => return,
                 },
                 _ = ping.tick() => (WsMessage::Ping, None),
             };
-            if let Err(e) = sink.send(msg).await {
+            let mut batched = 1usize;
+            let mut batched_bytes = ws_message_len(&first_msg);
+            if let Some(p) = first_permit {
+                permits.push(p);
+            }
+            if let Err(e) = sink.feed(first_msg).await {
                 debug!("sending to the console failed: {e}");
                 return;
             }
+            while batched < FLUSH_BATCH_MSGS && batched_bytes < FLUSH_BATCH_BYTES {
+                match rx.try_recv() {
+                    Ok(m) => {
+                        batched += 1;
+                        batched_bytes = batched_bytes.saturating_add(ws_message_len(&m.message));
+                        permits.push(m.permit);
+                        if let Err(e) = sink.feed(m.message).await {
+                            debug!("sending to the console failed: {e}");
+                            return;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Err(e) = sink.flush().await {
+                debug!("flushing to the console failed: {e}");
+                return;
+            }
+            permits.clear();
         }
     };
 
@@ -535,8 +571,8 @@ where
                 }
                 WsMessage::Binary(b) => {
                     sessionless_since = None;
-                    if let Some((sid, stream, seq)) = parse_ack(&b) {
-                        let _ = console.svc.ack(sid, stream, seq);
+                    if let Some((sid, stream, seq, arrived_us)) = parse_ack(&b) {
+                        let _ = console.svc.ack_at(sid, stream, seq, arrived_us);
                     } else if let Some((sid, packet)) = parse_mic(&b) {
                         let _ = console.svc.mic(sid, packet);
                     } else if let Some((req, data)) = parse_file(&b) {
@@ -570,13 +606,17 @@ struct Outbox {
     budget: Arc<Semaphore>,
 }
 
+fn ws_message_len(message: &WsMessage) -> usize {
+    match message {
+        WsMessage::Text(t) => t.len(),
+        WsMessage::Binary(b) => b.len(),
+        WsMessage::Ping | WsMessage::Close => 0,
+    }
+}
+
 impl Outbox {
     fn push(&self, message: WsMessage) -> Result<(), UiClosed> {
-        let len = match &message {
-            WsMessage::Text(t) => t.len(),
-            WsMessage::Binary(b) => b.len(),
-            WsMessage::Ping | WsMessage::Close => 0,
-        };
+        let len = ws_message_len(&message);
         let permit = self
             .budget
             .clone()
@@ -1177,21 +1217,38 @@ mod tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
-    /// 前端（client/src/lib/ack.ts 的 ackMessage）发的二进制确认
+    /// 前端（client/src/lib/ack.ts 的 ackMessage）发的二进制确认（旧版 9/10B 与扩展 18B 带客户端到达时间戳）
     #[test]
     fn binary_acks() {
         assert_eq!(
             parse_ack(&[1, 3, 0, 0, 0, 0x2a, 1, 0, 0, 2]),
-            Some((3, 2, 298))
+            Some((3, 2, 298, None))
         );
         // 第 0 路可以不写
         assert_eq!(
             parse_ack(&[1, 3, 0, 0, 0, 0x2a, 1, 0, 0]),
-            Some((3, 0, 298))
+            Some((3, 0, 298, None))
         );
+        // 扩展 18 字节：带客户端到达时间戳（u64 LE 微秒）
+        let ts: u64 = 0x0102_0304_0506_0708;
+        let mut ext = vec![1, 3, 0, 0, 0, 0x2a, 1, 0, 0, 2];
+        ext.extend_from_slice(&ts.to_le_bytes());
+        assert_eq!(parse_ack(&ext), Some((3, 2, 298, Some(ts))));
+        // 扩展 18 字节但 arrived_us == 0 视为无时间戳（None）
+        let mut ext_zero = vec![1, 3, 0, 0, 0, 0x2a, 1, 0, 0, 0];
+        ext_zero.extend_from_slice(&0u64.to_le_bytes());
+        assert_eq!(parse_ack(&ext_zero), Some((3, 0, 298, None)));
+        // 超过 18 字节的前向兼容负载也正常解析前 18 字节
+        ext.extend_from_slice(&[0xaa, 0xbb]);
+        assert_eq!(parse_ack(&ext), Some((3, 2, 298, Some(ts))));
+        // 非法标签或截断长度
         assert_eq!(parse_ack(&[2, 3, 0, 0, 0, 0x2a, 1, 0, 0]), None);
         assert_eq!(parse_ack(&[2, 3, 0, 0, 0, 0x2a, 1, 0, 0, 0]), None);
+        let mut bad_tag = vec![2, 3, 0, 0, 0, 0x2a, 1, 0, 0, 0];
+        bad_tag.extend_from_slice(&ts.to_le_bytes());
+        assert_eq!(parse_ack(&bad_tag), None);
         assert_eq!(parse_ack(&[1, 3, 0, 0, 0, 0x2a, 1, 0, 0, 0, 0]), None);
+        assert_eq!(parse_ack(&[1; 17]), None);
         assert_eq!(parse_ack(&[1, 3, 0, 0, 0]), None);
         assert_eq!(parse_ack(&[]), None);
     }
@@ -1683,5 +1740,91 @@ mod tests {
         tokio::time::advance(Duration::from_secs(16)).await;
         let res = (&mut served).await.unwrap();
         assert!(res.is_err(), "sessionless console must reap after grace period");
+    }
+
+    /// 连续突发的多条发送消息应通过 `feed` + 单次 `flush` 合并写出，减少 TLS+TCP 刷新次数
+    #[tokio::test]
+    async fn writer_batches_consecutive_messages_into_fewer_flushes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingPipe {
+            rx: mpsc::UnboundedReceiver<WsMessage>,
+            tx: mpsc::UnboundedSender<WsMessage>,
+            flushes: Arc<AtomicUsize>,
+        }
+
+        impl Stream for CountingPipe {
+            type Item = Result<WsMessage, Infallible>;
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                self.rx.poll_recv(cx).map(|m| m.map(Ok))
+            }
+        }
+
+        impl Sink<WsMessage> for CountingPipe {
+            type Error = Infallible;
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+            fn start_send(self: Pin<&mut Self>, m: WsMessage) -> Result<(), Infallible> {
+                let _ = self.tx.send(m);
+                Ok(())
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), Infallible>> {
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (to_console, mut from_service) = mpsc::unbounded_channel();
+        let (to_service, from_console) = mpsc::unbounded_channel();
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let pipe = CountingPipe {
+            rx: from_console,
+            tx: to_console,
+            flushes: flushes.clone(),
+        };
+        let served = tokio::spawn(serve(pipe, test_setup()));
+        // 消费初始 ServerState::Connecting
+        let _ = from_service.recv().await.unwrap();
+        let flushes_before = flushes.load(Ordering::Relaxed);
+
+        // 连续入队 6 条 ping 请求：reader 在单个调度轮次内将 6 条回复全部推入 outbox，
+        // writer 应将它们合并在远少于 6 次的 flush 内写出
+        for id in 1..=6u32 {
+            to_service
+                .send(WsMessage::Text(format!(r#"{{"id":{id},"cmd":"ping"}}"#)))
+                .unwrap();
+        }
+        let mut got_replies = 0usize;
+        while got_replies < 6 {
+            if let WsMessage::Text(t) = from_service.recv().await.unwrap() {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "reply" {
+                    got_replies += 1;
+                }
+            }
+        }
+        let flushes_used = flushes.load(Ordering::Relaxed) - flushes_before;
+        assert!(
+            flushes_used >= 1 && flushes_used < 6,
+            "expected batched flushes (< 6 for 6 burst replies), got {flushes_used}"
+        );
+        to_service.send(WsMessage::Close).unwrap();
+        served.await.unwrap().unwrap();
     }
 }

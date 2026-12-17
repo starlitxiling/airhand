@@ -85,8 +85,13 @@ pub const STANDING: usize = 3;
 const DEFAULT_RTT_MS: f64 = 100.0;
 /// 在途字节至少允许这么多
 const MIN_WINDOW_BYTES: usize = 16 * 1024;
-/// 直连路径在途字节下限（256 KiB）：配合 4×平均帧大小，确保 60fps Retina 始终具备多帧在途流水线
-const MIN_DIRECT_WINDOW_BYTES: usize = 256 * 1024;
+/// 直连路径在途字节下限（512 KiB）：配合 6×实测 EWMA 帧大小（上限 2 MiB），确保 25–60fps Retina 视频在 Wi-Fi 重传抖动下仍有 ~6 帧流水线不卡顿编码器
+const MIN_DIRECT_WINDOW_BYTES: usize = 512 * 1024;
+/// 直连路径动态帧大小窗口下限的上界（2 MiB），防止偶发超大关键帧把窗口下限长期顶得过高
+const MAX_DIRECT_FLOOR_BYTES: usize = 2 * 1024 * 1024;
+/// 对端时钟域切换判定的异常队列跳变门槛（毫秒）：在 RTT 明显更小时出现超过此值的单次 OWD 跳变说明对端切换了时钟起点
+const CLOCK_RESET_JUMP_MS: f64 = 10_000.0;
+const CLOCK_RESET_MAX_RTT_MS: f64 = 5_000.0;
 /// 编码器用了多少码率看最近这么久（控制端的时钟，微秒）；中间空了这么久（画面静止）就从头算
 const RATE_SPAN_US: u64 = 1_000_000;
 /// 至少这么长（微秒）才算得出编码器用了多少码率
@@ -175,6 +180,8 @@ pub struct FlowState {
     media_direct: bool,
     /// 最近一次编码管线请求的帧率（用于计算直连路径 4 帧在途窗口下限）
     fps: u8,
+    /// 实测已发出非零帧大小的指数滑动平均（字节），用于估算直连路径 6 帧动态在途窗口下限
+    ewma_frame_bytes: f64,
     /// 上次调码率以来，在途字节挡住过要发的帧（[`FlowState::note_blocked`]）
     blocked: bool,
     /// 连续多少个确认周期出现过在途窗口受阻（用于过滤直连路径偶发单帧突发的误降）
@@ -205,6 +212,7 @@ impl Default for FlowState {
             adaptive: true,
             media_direct: false,
             fps: 60,
+            ewma_frame_bytes: 0.0,
             blocked: false,
             blocked_streak: 0,
             old_path: None,
@@ -224,6 +232,14 @@ impl FlowState {
         // 约 1200 字节有效载荷一个 QUIC 包，使用平滑值以减小关键帧的影响。
         self.packets_per_frame =
             0.9 * self.packets_per_frame + 0.1 * bytes.div_ceil(1200).max(1) as f64;
+        if bytes > 0 {
+            let b = bytes as f64;
+            self.ewma_frame_bytes = if self.ewma_frame_bytes <= 0.0 {
+                b
+            } else {
+                0.85 * self.ewma_frame_bytes + 0.15 * b
+            };
+        }
         // Android shares a sequence across subscribers, so skipped numbers are
         // not in-flight frames. Never use sent - acked as the queue length.
         if self.pending.is_empty() {
@@ -285,6 +301,18 @@ impl FlowState {
     fn on_arrival(&mut self, f: Sent, arrived: u64, now: Instant) {
         let sent = f.at.saturating_duration_since(self.epoch).as_secs_f64() * 1000.0;
         let owd = arrived as f64 / 1000.0 - sent;
+        let rtt = now.saturating_duration_since(f.at).as_secs_f64() * 1000.0;
+        // 若到达时刻倒退或出现物理上不可能的跨时钟域大跳变（例如由控制端本地时钟切换到浏览器 performance.now()），
+        // 立即重置单向时延基准与样本窗口，避免误把时钟偏移当成拥塞排队。
+        let clock_reset = self.samples.back().is_some_and(|s| arrived < s.arrived)
+            || self
+                .min_owd
+                .get()
+                .is_some_and(|min| owd - min > CLOCK_RESET_JUMP_MS && rtt < CLOCK_RESET_MAX_RTT_MS);
+        if clock_reset {
+            self.min_owd = WindowMin::default();
+            self.samples.clear();
+        }
         self.min_owd.push(owd, now);
         let queue = owd - self.min_owd.get().unwrap_or(owd);
         // 中间空了很久（画面静止）：之前的样本和现在接不上
@@ -433,6 +461,17 @@ impl FlowState {
             .is_some_and(|f| f.at.elapsed() > ACK_TIMEOUT)
     }
 
+    /// 直连路径动态在途窗口下限：取 `max(6 × 实测 EWMA 帧大小, 4 × 码率估算帧大小)` 并钳位在 `512 KiB ..= 2 MiB`。
+    fn direct_window_floor(&self) -> usize {
+        let est_4x = self.frame_bytes(self.fps) as f64 * 4.0;
+        let ewma_6x = self.ewma_frame_bytes * 6.0;
+        (ewma_6x.max(est_4x).clamp(
+            MIN_DIRECT_WINDOW_BYTES as f64,
+            MAX_DIRECT_FLOOR_BYTES as f64,
+        ) as usize)
+            .min(MAX_DIRECT_INFLIGHT_BYTES)
+    }
+
     /// 在途字节的上限：码率 × (基础 RTT + [`QUEUE_ALLOWANCE_MS`])，按直连/中转路径动态选择上下限。
     pub fn window_bytes(&self) -> usize {
         let rtt = self.min_rtt.get().unwrap_or(DEFAULT_RTT_MS);
@@ -442,10 +481,7 @@ impl FlowState {
             MAX_INFLIGHT_BYTES
         };
         let min_inflight = if self.media_direct {
-            self.frame_bytes(self.fps)
-                .saturating_mul(4)
-                .max(MIN_DIRECT_WINDOW_BYTES)
-                .min(max_inflight)
+            self.direct_window_floor().min(max_inflight)
         } else {
             MIN_WINDOW_BYTES
         };
@@ -1568,11 +1604,12 @@ mod tests {
                         win <= MAX_DIRECT_INFLIGHT_BYTES,
                         "seed={seed} step={step}: direct window exceeded 16 MiB ({win} > {MAX_DIRECT_INFLIGHT_BYTES})"
                     );
-                    let expected_floor = flow
-                        .frame_bytes(flow.fps)
-                        .saturating_mul(4)
-                        .max(MIN_DIRECT_WINDOW_BYTES)
-                        .min(MAX_DIRECT_INFLIGHT_BYTES);
+                    let expected_floor = flow.direct_window_floor();
+                    assert!(
+                        expected_floor >= MIN_DIRECT_WINDOW_BYTES
+                            && expected_floor <= MAX_DIRECT_FLOOR_BYTES,
+                        "seed={seed} step={step}: direct floor out of [512KiB, 2MiB] ({expected_floor})"
+                    );
                     assert!(
                         win >= expected_floor,
                         "seed={seed} step={step}: direct window below floor ({win} < {expected_floor})"
@@ -1582,29 +1619,46 @@ mod tests {
         }
     }
 
-    /// 直连路径在低 RTT 或低初始码率下，在途窗口不低于 max(4 * frame_bytes, 256 KiB) 且不超过上限
+    /// 直连路径在低 RTT 或低初始码率下，在途窗口不低于 clamp(max(6*ewma, 4*frame_bytes), 512 KiB, 2 MiB) 且不超过上限
     #[test]
-    fn direct_window_enforces_multi_frame_and_256k_floor() {
+    fn direct_window_enforces_ewma_multi_frame_and_512k_to_2m_floor() {
         use crate::lanes::Via;
 
         let mut f = FlowState::default();
         f.set_target(4_000, true);
         f.path_changed_via(Via::Direct, false);
         f.min_rtt.push(5.0, Instant::now());
-        // 4 Mbps @ 60fps: 4 * 8333 B = 33 KB < 256 KiB -> floor 256 KiB (不再缩成 ~27.5 KB 单帧停等)
+        // 4 Mbps @ 60fps: 4 * 8333 B = 33 KB < 512 KiB -> floor 512 KiB
         assert_eq!(f.window_bytes(), MIN_DIRECT_WINDOW_BYTES);
 
-        // 25 Mbps @ 30fps: frame_bytes = 104,166 B -> 4 * frame_bytes = 416,664 B (> 256 KiB)
+        // 25 Mbps @ 60fps 下实际编码帧为 100 KB（25fps Retina 剧集场景）：6 * 100 KB = 600 KB（> 512 KiB，不再被 256 KiB 饿死）
         f.set_target(25_000, true);
-        f.fps = 30;
-        let expected_4x = f.frame_bytes(30) * 4;
-        assert!(expected_4x > MIN_DIRECT_WINDOW_BYTES);
-        assert_eq!(f.window_bytes(), expected_4x);
+        f.fps = 60;
+        let t0 = f.epoch;
+        for seq in 1..=20u32 {
+            let at = t0 + Duration::from_millis(u64::from(seq) * 40);
+            f.on_sent_at(seq, 100_000, at);
+            f.on_ack_at(seq, Some(u64::from(seq) * 40_000 + 8_000), at + Duration::from_millis(8));
+        }
+        assert!(
+            (590_000..=610_000).contains(&f.window_bytes()),
+            "expected ~600 KB EWMA 6-frame direct window, got {}",
+            f.window_bytes()
+        );
 
-        // 500 Mbps @ 60fps with 5ms RTT: clamped to MAX_DIRECT_INFLIGHT_BYTES
+        // 极大帧（500 KB）：动态下限钳位到 2 MiB，避免把窗口下限无限拉高
+        for seq in 21..=60u32 {
+            let at = t0 + Duration::from_millis(u64::from(seq) * 40);
+            f.on_sent_at(seq, 500_000, at);
+            f.on_ack_at(seq, Some(u64::from(seq) * 40_000 + 8_000), at + Duration::from_millis(8));
+        }
+        assert_eq!(f.direct_window_floor(), MAX_DIRECT_FLOOR_BYTES);
+        assert_eq!(f.window_bytes(), MAX_DIRECT_FLOOR_BYTES);
+
+        // 500 Mbps @ 60fps with 5ms RTT: BDP (3.44 MB) > 2 MiB floor and <= 16 MiB cap
         f.set_target(500_000, false);
         f.fps = 60;
-        assert!(f.window_bytes() >= f.frame_bytes(60) * 4);
+        assert!(f.window_bytes() >= MAX_DIRECT_FLOOR_BYTES);
         assert!(f.window_bytes() <= MAX_DIRECT_INFLIGHT_BYTES);
 
         // 回退中转路径后立即恢复原有中转窗口下限与上限
@@ -1612,6 +1666,94 @@ mod tests {
         f.set_target(4_000, true);
         f.min_rtt.push(5.0, Instant::now() + MIN_RTT_WINDOW * 2);
         assert_eq!(f.window_bytes(), 27_500);
+    }
+
+    /// 回归测试：25fps Retina 视频（100 KB/帧，60fps 预设 / 25 Mbps）遭遇 50 ms Wi-Fi 抖动突发时，
+    /// 6×EWMA 直连窗口（~600 KB）应允许所有帧持续发送而不阻塞编码器。
+    #[test]
+    fn direct_ewma_window_rides_50ms_wifi_jitter_on_100kb_25fps_video() {
+        use crate::lanes::Via;
+
+        let mut f = FlowState::default();
+        f.set_target(25_000, true);
+        f.path_changed_via(Via::Direct, false);
+        f.fps = 60;
+        let t0 = f.epoch;
+        let mut pending_acks: VecDeque<(Instant, u32, u64)> = VecDeque::new();
+        let mut blocked = 0u32;
+
+        // 100 帧 @ 25fps（每 40ms 一帧，每帧 100 KB；每 15 帧注入一次 50ms Wi-Fi 重传突发）
+        for seq in 1..=100u32 {
+            let now = t0 + Duration::from_millis(u64::from(seq) * 40);
+            while pending_acks.front().is_some_and(|&(due, _, _)| due <= now) {
+                let (_, ack_seq, arr) = pending_acks.pop_front().unwrap();
+                f.on_ack_at(ack_seq, Some(arr), now);
+            }
+            if !f.can_send(100_000) {
+                blocked += 1;
+                f.note_blocked();
+                continue;
+            }
+            f.on_sent_at(seq, 100_000, now);
+            // 基准 8ms RTT；每 15 帧连续 3 帧遭遇 50ms Wi-Fi 队头阻塞重传
+            let wifi_burst_ms = if (seq % 15) >= 1 && (seq % 15) <= 3 {
+                50
+            } else {
+                0
+            };
+            let delay_ms = 8 + wifi_burst_ms;
+            let arrived_us = u64::from(seq) * 40_000 + delay_ms * 1_000;
+            pending_acks.push_back((now + Duration::from_millis(delay_ms), seq, arrived_us));
+        }
+        assert_eq!(
+            blocked, 0,
+            "100 KB 25fps frames over 50ms Wi-Fi jitter bursts must never stall direct window (window={})",
+            f.window_bytes()
+        );
+        assert!(f.window_bytes() >= 590_000);
+    }
+
+    /// 客户端 performance.now() 小于本端 sent_us（负 OWD）以及从控制端时钟域切换到客户端时钟域时，
+    /// 不得出现 u64 下溢或误把时钟差当成排队拥塞。
+    #[test]
+    fn client_timestamp_smaller_than_sent_and_clock_domain_switch_are_safe() {
+        let mut f = FlowState::default();
+        f.set_target(25_000, true);
+        let t0 = f.epoch;
+
+        // sent 在 epoch 后 100_000 ms，而客户端 performance.now() 仅 50 ms（远小于 sent_us）
+        let s1 = t0 + Duration::from_millis(100_000);
+        f.on_sent_at(1, 80_000, s1);
+        f.on_ack_at(1, Some(50_000), s1 + Duration::from_millis(8));
+        assert_eq!(f.queue_delay(), Some(0.0));
+
+        // 40ms 后发第 2 帧，遭遇 25ms Wi-Fi 排队 -> 客户端到达时刻 = 50 + 40 + 25 = 115 ms
+        let s2 = s1 + Duration::from_millis(40);
+        f.on_sent_at(2, 80_000, s2);
+        f.on_ack_at(2, Some(115_000), s2 + Duration::from_millis(33));
+        assert!((f.queue_delay().unwrap() - 25.0).abs() < 1e-6);
+
+        // 模拟会话中途时钟域跳变（例如首帧为控制端 1 小时 uptime，随后切到客户端 10ms performance.now()）
+        let mut f2 = FlowState::default();
+        f2.set_target(25_000, true);
+        let b0 = f2.epoch;
+        f2.on_sent_at(1, 50_000, b0);
+        f2.on_ack_at(1, Some(3_600_000_000), b0 + Duration::from_millis(4));
+        f2.on_sent_at(2, 50_000, b0 + Duration::from_millis(40));
+        f2.on_ack_at(2, Some(10_000), b0 + Duration::from_millis(48));
+        assert_eq!(f2.queue_delay(), Some(0.0));
+        assert_eq!(f2.bitrate_kbps(), 25_000);
+
+        // 反向跳变（控制端刚启动 10ms -> 客户端已打开 1 小时）：同样平滑重置基准
+        let mut f3 = FlowState::default();
+        f3.set_target(25_000, true);
+        let c0 = f3.epoch;
+        f3.on_sent_at(1, 50_000, c0);
+        f3.on_ack_at(1, Some(10_000), c0 + Duration::from_millis(4));
+        f3.on_sent_at(2, 50_000, c0 + Duration::from_millis(40));
+        f3.on_ack_at(2, Some(3_600_000_000), c0 + Duration::from_millis(48));
+        assert_eq!(f3.queue_delay(), Some(0.0));
+        assert_eq!(f3.bitrate_kbps(), 25_000);
     }
 
     /// 直连路径偶发单帧受阻（例如主机瞬时调度抖动导致 15ms OWD 且 busy=None）：不得触发 0.8x 误降

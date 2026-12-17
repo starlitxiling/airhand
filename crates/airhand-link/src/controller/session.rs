@@ -60,7 +60,11 @@ impl Feedback {
             out,
             acks: std::sync::Mutex::new(
                 (0..MAX_STREAMS)
-                    .map(|stream| AckState { stream, last: None })
+                    .map(|stream| AckState {
+                        stream,
+                        last: None,
+                        client_offset_us: None,
+                    })
                     .collect(),
             ),
             acked: tokio::sync::Notify::new(),
@@ -70,12 +74,24 @@ impl Feedback {
     /// 第 `stream` 路的第 `seq` 帧到了（界面收到了，或者界面反正解不了、这里替它确认），它的到达时刻是 `arrived`
     /// （见 `crate::merge` 的"到达时刻"）
     pub fn ack(&self, stream: u8, seq: u32, arrived: u64) {
+        self.ack_at(stream, seq, arrived, None);
+    }
+
+    /// 第 `stream` 路的第 `seq` 帧到了；若提供了客户端侧真实收包时刻 `client_arrived`（非零微秒），
+    /// 优先透传该时刻给被控端，并记录与本地 `controller_arrived` 的时钟基线差，供后续无客户端时间戳的跳过帧对齐同一时钟域。
+    pub fn ack_at(
+        &self,
+        stream: u8,
+        seq: u32,
+        controller_arrived: u64,
+        client_arrived: Option<u64>,
+    ) {
         let m = self
             .acks
             .lock()
             .unwrap()
             .get_mut(stream as usize)
-            .and_then(|a| a.ack(seq, arrived, Instant::now()));
+            .and_then(|a| a.ack_at(seq, controller_arrived, client_arrived, Instant::now()));
         if let Some(m) = m {
             self.out.send(&m);
             self.acked.notify_one();
@@ -149,6 +165,9 @@ struct AckState {
     /// 第几路
     stream: u8,
     last: Option<LastAck>,
+    /// 客户端时钟与控制端本地时钟的基线偏移（`client_us - controller_us`，微秒），
+    /// 确保开启客户端时间戳后，`Video::Skipped` 或偶发无时间戳确认仍落在同一时钟域。
+    client_offset_us: Option<i128>,
 }
 
 #[derive(Clone, Copy)]
@@ -174,13 +193,36 @@ impl LastAck {
 
 impl AckState {
     /// 第 `seq` 帧到了：要发的确认（不比发过的新就不发）
+    #[cfg(test)]
     fn ack(&mut self, seq: u32, arrived: u64, now: Instant) -> Option<ControllerDatagram> {
+        self.ack_at(seq, arrived, None, now)
+    }
+
+    fn ack_at(
+        &mut self,
+        seq: u32,
+        controller_arrived: u64,
+        client_arrived: Option<u64>,
+        now: Instant,
+    ) -> Option<ControllerDatagram> {
         if self
             .last
             .is_some_and(|l| seq.wrapping_sub(l.seq) as i32 <= 0)
         {
             return None;
         }
+        let arrived = match client_arrived {
+            Some(client_us) if client_us > 0 => {
+                self.client_offset_us =
+                    Some(i128::from(client_us) - i128::from(controller_arrived));
+                client_us
+            }
+            _ => match self.client_offset_us {
+                Some(offset) => (i128::from(controller_arrived) + offset)
+                    .clamp(1, i128::from(u64::MAX)) as u64,
+                None => controller_arrived,
+            },
+        };
         let l = LastAck {
             stream: self.stream,
             seq,
@@ -1237,6 +1279,48 @@ mod tests {
         let mut a = AckState::default();
         assert_eq!(a.ack(u32::MAX, 0, t0), ack(u32::MAX));
         assert_eq!(a.ack(0, 0, t0), ack(0));
+    }
+
+    /// 携带客户端时间戳的确认直接上报客户端到达时刻，并让后续无时间戳的跳过帧留在同一时钟域
+    #[test]
+    fn ack_at_prefers_client_timestamp_and_aligns_skipped_frames() {
+        let mut a = AckState::default();
+        let t0 = Instant::now();
+        // 控制端已运行 1 小时（3_600_000_000 us），客户端刚打开（50_000 us）
+        let ctrl_1 = 3_600_000_000u64;
+        let client_1 = 50_000u64;
+        assert_eq!(
+            a.ack_at(1, ctrl_1, Some(client_1), t0),
+            Some(ControllerDatagram::Ack {
+                seq: 1,
+                arrived: client_1,
+                stream: 0,
+            })
+        );
+        // 40ms 后一帧由控制端 Video::Skipped 替界面确认（client_arrived = None）：
+        // 应按已记录的偏移映射到 90_000 us，而不是跳回 3_600_040_000 us 污染 flow::min_owd
+        assert_eq!(
+            a.ack_at(2, ctrl_1 + 40_000, None, t0 + Duration::from_millis(40)),
+            Some(ControllerDatagram::Ack {
+                seq: 2,
+                arrived: client_1 + 40_000,
+                stream: 0,
+            })
+        );
+        // 下一帧客户端实测多排了 25ms Wi-Fi 队（50 + 80 + 25 = 155ms）
+        assert_eq!(
+            a.ack_at(
+                3,
+                ctrl_1 + 80_000,
+                Some(client_1 + 105_000),
+                t0 + Duration::from_millis(80),
+            ),
+            Some(ControllerDatagram::Ack {
+                seq: 3,
+                arrived: client_1 + 105_000,
+                stream: 0,
+            })
+        );
     }
 
     /// 补完了就闲下来（不再定时醒）；闲下来之后再来确认，照样补发 ACK_REPEATS 次

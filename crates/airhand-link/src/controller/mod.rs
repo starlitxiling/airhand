@@ -1323,15 +1323,27 @@ impl ControllerService {
     /// 界面收到了第 `stream` 路的这一帧（[`Command::Ack`]；Android 每帧走一次 JNI，不经过 JSON）。确认是累积的，
     /// 带着这一帧开始从网络上到达的时刻，发成控制数据报（见 `ControllerDatagram::Ack`）
     pub fn ack(&self, sid: u32, stream: u8, seq: u32) -> Result<(), Problem> {
+        self.ack_at(sid, stream, seq, None)
+    }
+
+    /// 界面收到了第 `stream` 路的这一帧；若控制台携带了真实的接收时间戳 `arrived_us`（微秒），
+    /// 透传给被控端 [`crate::flow`] 以观测控制台最后一跳（例如 Router -> iPad Wi-Fi TCP）的真实排队时延。
+    pub fn ack_at(
+        &self,
+        sid: u32,
+        stream: u8,
+        seq: u32,
+        arrived_us: Option<u64>,
+    ) -> Result<(), Problem> {
         let sessions = self.inner.sessions.lock().unwrap();
         let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
-        let arrived = s
+        let controller_arrived = s
             .arrivals
             .lock()
             .unwrap()
             .get_mut(stream as usize)
             .and_then(|a| a.take(seq));
-        let Some(arrived) = arrived else {
+        let Some(controller_arrived) = controller_arrived else {
             // 不是这个会话交出去的帧（界面的毛病），或者已经确认过了：确认是累积的，不用再发
             debug!(
                 sid,
@@ -1339,7 +1351,8 @@ impl ControllerService {
             );
             return Ok(());
         };
-        s.feedback.ack(stream, seq, arrived);
+        s.feedback
+            .ack_at(stream, seq, controller_arrived, arrived_us);
         Ok(())
     }
 

@@ -457,6 +457,12 @@ pub(crate) trait Capturer {
 
     /// 订阅者期望的最高帧率变化。由系统按帧率推送画面的采集器（macOS）据此调整，其余忽略。
     fn set_fps(&mut self, _fps: u8) {}
+
+    /// 采集器是否已由操作系统按目标帧率自节流（例如 macOS ScreenCaptureKit 的 `minimumFrameInterval`）。
+    /// 为真时跳过冗余 `Pacer` 睡眠，避免采集与编码双节流器叠加睡眠抖动。
+    fn self_paced(&self) -> bool {
+        false
+    }
 }
 
 /// 采集源：物理/虚拟显示器，或单窗口（Windows WGC / macOS ScreenCaptureKit）
@@ -526,6 +532,7 @@ impl Source {
             key,
             slot: FrameSlot::new(),
             stop: AtomicBool::new(false),
+            self_paced: AtomicBool::new(false),
             subs: Mutex::new(HashMap::from([(id, want)])),
         });
         hub.insert(key, Arc::downgrade(&shared));
@@ -554,6 +561,7 @@ struct CaptureShared {
     key: Key,
     slot: FrameSlot,
     stop: AtomicBool,
+    self_paced: AtomicBool,
     subs: Mutex<HashMap<u64, Want>>,
 }
 
@@ -567,6 +575,10 @@ impl CaptureShared {
             .max()
             .unwrap_or(30)
             .max(1)
+    }
+
+    fn is_self_paced(&self) -> bool {
+        self.self_paced.load(Ordering::Acquire)
     }
 
     /// 有订阅者要带光标的画面
@@ -590,6 +602,16 @@ impl Subscription {
         if let Some(w) = self.shared.subs.lock().unwrap().get_mut(&self.id) {
             w.fps = fps;
         }
+    }
+
+    /// 底层采集器是否已由操作系统自节流（如 macOS ScreenCaptureKit）
+    pub fn is_self_paced(&self) -> bool {
+        self.shared.is_self_paced()
+    }
+
+    /// 当前所有共享订阅者中最高的请求帧率
+    pub fn max_fps(&self) -> u8 {
+        self.shared.max_fps()
     }
 }
 
@@ -655,6 +677,7 @@ fn capture_loop(shared: Arc<CaptureShared>, source: Source) {
                     failures = 0;
                     fps = shared.max_fps();
                     pacer.set_fps(fps);
+                    shared.self_paced.store(c.self_paced(), Ordering::Release);
                     cap.insert(c)
                 }
                 Err(e) => {
@@ -688,9 +711,12 @@ fn capture_loop(shared: Arc<CaptureShared>, source: Source) {
             c.set_fps(fps);
             pacer.set_fps(fps);
         }
-        let wait = pacer.wait(Instant::now());
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
+        let self_paced = c.self_paced();
+        if !self_paced {
+            let wait = pacer.wait(Instant::now());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
         }
         let draw = shared.wants_drawn();
         if !draw {
@@ -699,7 +725,9 @@ fn capture_loop(shared: Arc<CaptureShared>, source: Source) {
         match c.next(Duration::from_millis(100), &mut pool, draw) {
             Ok(u) => {
                 // 只有光标动了（带光标的画面）也算一帧：鼠标一动就是每秒几百次更新，也要按帧率来
-                if let Some(f) = u.frame.as_ref().or(u.drawn.as_ref()) {
+                if !self_paced
+                    && let Some(f) = u.frame.as_ref().or(u.drawn.as_ref())
+                {
                     pacer.done(f.captured);
                 }
                 if u.frame.is_some()
@@ -721,6 +749,7 @@ fn capture_loop(shared: Arc<CaptureShared>, source: Source) {
                 }
                 // 常见于：分辨率变化、UAC/锁屏导致的桌面切换、显卡驱动重置
                 info!(screen = index, "capture interrupted, reopening: {e:#}");
+                shared.self_paced.store(false, Ordering::Release);
                 cap = None;
                 // 池里的纹理属于旧的设备，重新打开之后用不上了（会话还拿着的帧不受影响）
                 pool = FramePool::default();
@@ -871,6 +900,7 @@ mod tests {
             key,
             slot: FrameSlot::new(),
             stop: AtomicBool::new(false),
+            self_paced: AtomicBool::new(false),
             subs: Mutex::default(),
         });
         HUB.lock().unwrap().insert(key, Arc::downgrade(&shared));
@@ -1028,5 +1058,39 @@ mod tests {
             let e = Err::<(), _>(w).context("AcquireNextFrame").unwrap_err();
             assert_eq!(super::wire_detail(&e), "AcquireNextFrame: 0x887A0026");
         }
+    }
+
+    #[test]
+    fn capturer_default_is_not_self_paced_and_shared_propagates_flag() {
+        use super::*;
+
+        struct DummyCapturer;
+        impl Capturer for DummyCapturer {
+            fn next(
+                &mut self,
+                _: Duration,
+                _: &mut FramePool,
+                _: bool,
+            ) -> anyhow::Result<CaptureUpdate> {
+                Ok(CaptureUpdate::default())
+            }
+        }
+
+        assert!(!DummyCapturer.self_paced());
+
+        let key = (u8::MAX - 1, 0, false, false, 0);
+        let shared = Arc::new(CaptureShared {
+            key,
+            slot: FrameSlot::new(),
+            stop: AtomicBool::new(false),
+            self_paced: AtomicBool::new(false),
+            subs: Mutex::new(HashMap::from([(1, Want { fps: 60, draw: false })])),
+        });
+        assert!(!shared.is_self_paced());
+        assert_eq!(shared.max_fps(), 60);
+        shared.self_paced.store(true, Ordering::Release);
+        assert!(shared.is_self_paced());
+        shared.subs.lock().unwrap().insert(2, Want { fps: 120, draw: false });
+        assert_eq!(shared.max_fps(), 120);
     }
 }

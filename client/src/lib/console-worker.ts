@@ -51,7 +51,9 @@ export type ToWorker =
   /** 声音时钟：被控端 hostUs 采集的声音在 at（performance.timeOrigin 时基的绝对时间，毫秒）被听到 */
   | { t: "clock"; id: number; hostUs: number; at: number; appliedMs: number }
   /** 主线程要关键帧（例如刚切回这个会话）：每一路 */
-  | { t: "keyframe"; id: number; stream?: number };
+  | { t: "keyframe"; id: number; stream?: number }
+  /** 主线程发生本地键鼠 / 触控 / 压感笔交互：通知画面切换到 0ms 交互低延迟模式 */
+  | { t: "input"; id: number };
 
 /** Worker → 主线程 */
 export type FromWorker =
@@ -87,8 +89,8 @@ interface Chan {
   view: View;
   /** connect 回复之后才知道 */
   sid: number | null;
-  /** sid 还不知道时每一路收到的最新一帧，知道之后补发确认（确认是累积的） */
-  unacked: Map<number, number>;
+  /** sid 还不知道时每一路收到的最新一帧（含客户端到达微秒时间戳），知道之后补发确认（确认是累积的） */
+  unacked: Map<number, { seq: number; arrivedUs: number }>;
   /** 每一路的画面确认（合并连着到的几帧） */
   acks: Map<number, AckCoalescer>;
 }
@@ -97,7 +99,7 @@ interface Chan {
 function acksOf(chan: Chan, stream: number): AckCoalescer {
   let a = chan.acks.get(stream);
   if (!a) {
-    a = new AckCoalescer((seq) => ack(chan, stream, seq));
+    a = new AckCoalescer((seq, arrivedUs) => ack(chan, stream, seq, arrivedUs));
     chan.acks.set(stream, a);
   }
   return a;
@@ -137,9 +139,10 @@ class View {
   addCanvas(stream: number, canvas: OffscreenCanvas, firstSeq?: number) {
     this.screens.get(stream)?.video.dispose();
     const id = this.id;
+    const desynchronized = typeof self.requestAnimationFrame !== "function";
     const video = new VideoPlayer({
       canvas,
-      ctx: canvas.getContext("2d", { alpha: false, desynchronized: true })!,
+      ctx: canvas.getContext("2d", { alpha: false, desynchronized })!,
       sync: this.sync,
       requestKeyframe: () => this.requestKeyframe(stream),
       unsupported: (codec) => post({ t: "undecodable", id, codec }),
@@ -285,8 +288,9 @@ function onBinary(buf: ArrayBuffer) {
     case media.VIDEO: {
       // 收到就确认（编码格式不认识的也确认，然后丢掉），被控端的在途帧控制因此把这一段也算进去。
       // 还没有 canvas 的路（不应该发生：主线程要看一路之前先交过来）也确认，画面丢掉
+      const arrivedUs = Math.max(1, Math.round(performance.now() * 1000));
       const stream = media.videoStream(dv);
-      acksOf(chan, stream).push(dv.getUint32(4, true));
+      acksOf(chan, stream).push(dv.getUint32(4, true), arrivedUs);
       const h = media.videoHeader(dv);
       const screen = view.screens.get(stream);
       if (h && screen) {
@@ -308,9 +312,9 @@ function onBinary(buf: ArrayBuffer) {
   }
 }
 
-function ack(chan: Chan, stream: number, seq: number) {
-  if (chan.sid === null) chan.unacked.set(stream, seq);
-  else send(ackMessage(chan.sid, seq, stream));
+function ack(chan: Chan, stream: number, seq: number, arrivedUs: number) {
+  if (chan.sid === null) chan.unacked.set(stream, { seq, arrivedUs });
+  else send(ackMessage(chan.sid, seq, stream, arrivedUs));
 }
 
 function bind(ch: number, id: number) {
@@ -363,7 +367,7 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
       const chan = chans.get(m.ch);
       if (!chan) return;
       chan.sid = m.sid;
-      for (const [stream, seq] of chan.unacked) ack(chan, stream, seq);
+      for (const [stream, entry] of chan.unacked) ack(chan, stream, entry.seq, entry.arrivedUs);
       chan.unacked.clear();
       return;
     }
@@ -414,6 +418,11 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
     case "layout":
       view.screens.get(m.stream)?.video.setLayout(m.area, m.enhance);
       return;
+    case "input": {
+      const now = performance.now();
+      for (const s of view.screens.values()) s.video.noteInput(now);
+      return;
+    }
   }
 };
 

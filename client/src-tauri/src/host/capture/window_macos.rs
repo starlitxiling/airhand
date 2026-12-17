@@ -1242,6 +1242,10 @@ impl Capturer for WindowCapture {
             }
         }
     }
+
+    fn self_paced(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

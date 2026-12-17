@@ -3,9 +3,11 @@ import fs from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
+import { bestCodec, CODEC_PRIORITY } from "../src/lib/codec.ts";
 import * as devices from "../src/lib/devices.ts";
 import {
   bootstrapIpadMode,
+  detectIpadRefreshHz,
   doesActiveVirtualDisplayMatchViewport,
   enterIpadMode,
   exitIpadMode,
@@ -371,11 +373,11 @@ test("openSession honors explicit opts.hostKey over stale null saved.hostKey for
   };
   const store = {
     get: () => state,
-    newTab: () => {},
-    closeDraft: () => {},
+    newTab: () => { state.draft = { digits: [], mode: "desktop", busy: false, error: null }; },
+    closeDraft: () => { state.draft = null; },
     setView: (v: string) => { state.view = v; },
     patchDraft: (p: any) => Object.assign(state.draft, p),
-    add: (s: any) => state.sessions.push(s),
+    add: (s: any) => { state.sessions.push(s); state.draft = null; },
     setDevices: (d: any[]) => { state.devices = d; },
   };
   class FakeSession {
@@ -437,4 +439,117 @@ test("openSession honors explicit opts.hostKey over stale null saved.hostKey for
   await sandbox.openSession("123456", q, { hostKey: rotatedKey, pairing: null });
   assert.equal(created[0].hostKey, rotatedKey);
   assert.equal(created[0].reconnected, 1);
+});
+
+test("openSession upgrades unpinned legacy h264 to h265 when decoder supports it, while respecting codecPinned", async () => {
+  const source = fs
+    .readFileSync(new URL("../src/lib/actions.ts", import.meta.url), "utf8")
+    .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "")
+    .replace(/^export\s+\{[^}]+\}\s+from\s+"[^"]+";\r?\n/gm, "");
+  const js =
+    stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") +
+    "\nglobalThis.openSession = openSession;";
+
+  const created: any[] = [];
+  const state: any = {
+    view: "new",
+    draft: { digits: [], mode: "desktop", busy: false, error: null },
+    sessions: [],
+    devices: [],
+    devicesSaved: true,
+    immersive: false,
+    decoders: ["h264", "h265"],
+  };
+  const store = {
+    get: () => state,
+    newTab: () => { state.draft = { digits: [], mode: "desktop", busy: false, error: null }; },
+    closeDraft: () => { state.draft = null; },
+    setView: (v: string) => { state.view = v; },
+    patchDraft: (p: any) => Object.assign(state.draft, p),
+    add: (s: any) => { state.sessions.push(s); state.draft = null; },
+    setDevices: (d: any[]) => { state.devices = d; },
+  };
+  class FakeSession {
+    id = `s${created.length + 1}`;
+    code: string;
+    settings: any;
+    application = false;
+    hostKey = null;
+    hostName = "Mac";
+    hostOs = "macOS";
+    resumeToken = null;
+    mouseMode = "auto";
+    sid: number | null = 1;
+    state = "live";
+    constructor(code: string, settings: any) {
+      this.code = code;
+      this.settings = settings;
+      created.push(this);
+    }
+    async open() {}
+    dispose() {}
+  }
+  const savedSnapshots: any[] = [];
+  const sandbox: any = {
+    console,
+    Date,
+    Promise,
+    setTimeout,
+    api: { saveDevices: async (d: any) => { savedSnapshots.push(d); }, frame: null },
+    toProblem: (e: any) => e,
+    bestCodec,
+    CODEC_PRIORITY,
+    devices,
+    OS: "mac",
+    RemoteSession: FakeSession,
+    emptyDraft: () => ({}),
+    store,
+  };
+  vm.runInNewContext(js, sandbox);
+
+  // Unpinned legacy h264 from localStorage -> upgraded to h265 and persisted
+  await sandbox.openSession("111111", { fps: 60, bitrateKbps: 25000, maxShort: 0, adaptive: true, codec: "h264" });
+  assert.equal(created[0].settings.codec, "h265");
+  assert.equal(state.devices.find((d: any) => d.code === "111111")?.quality?.codec, "h265");
+
+  // Explicitly pinned h264 -> preserved as h264
+  await sandbox.openSession("222222", {
+    fps: 60,
+    bitrateKbps: 25000,
+    maxShort: 0,
+    adaptive: true,
+    codec: "h264",
+    codecPinned: true,
+  });
+  assert.equal(created[1].settings.codec, "h264");
+  assert.equal(created[1].settings.codecPinned, true);
+});
+
+test("detectIpadRefreshHz returns 60 for 16.67ms rAF and 120 for 8.33ms ProMotion rAF", async () => {
+  const prevRaf = (globalThis as any).requestAnimationFrame;
+  const prevCancelRaf = (globalThis as any).cancelAnimationFrame;
+  const runWithDelta = async (deltaMs: number) => {
+    let ts = 100;
+    let id = 1;
+    (globalThis as any).requestAnimationFrame = (cb: (t: number) => void) => {
+      const cur = id++;
+      setTimeout(() => {
+        ts += deltaMs;
+        cb(ts);
+      }, 0);
+      return cur;
+    };
+    (globalThis as any).cancelAnimationFrame = () => {};
+    return detectIpadRefreshHz();
+  };
+  try {
+    assert.equal(await runWithDelta(16.67), 60, "60Hz base iPad must detect 60 Hz");
+    assert.equal(await runWithDelta(8.33), 120, "120Hz ProMotion iPad must detect 120 Hz");
+    // Missing rAF safely returns 60 Hz
+    (globalThis as any).requestAnimationFrame = undefined;
+    assert.equal(await detectIpadRefreshHz(), 60);
+  } finally {
+    (globalThis as any).requestAnimationFrame = prevRaf;
+    (globalThis as any).cancelAnimationFrame = prevCancelRaf;
+  }
 });

@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { Codec, QualitySettings } from "../lib/api";
 import { useT } from "../lib/i18n";
-import { CODEC_PRIORITY, codecUsable } from "../lib/codec";
+import { bestCodec, CODEC_PRIORITY, codecUsable } from "../lib/codec";
 import { ENHANCE_LEVELS } from "../lib/enhance";
 import { CODEC_LABEL, PRESETS, codecHint, matchPreset, presetDesc, presetName, presetSettings } from "../lib/presets";
 import type { RemoteSession } from "../lib/session";
@@ -98,7 +98,10 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
               key={p.id}
               className={preset === p.id ? "active" : ""}
               title={presetDesc(p.id)}
-              onClick={() => s.updateSettings(presetSettings(p.id, cur.codec, cur.chroma444))}
+              onClick={() => {
+                const best = bestCodec(decoders, s.hostCodecs);
+                s.updateSettings(presetSettings(p.id, best, best === "h265" ? cur.chroma444 : false));
+              }}
             >
               {presetName(p.id)}
             </button>
@@ -170,7 +173,13 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
                   key={c}
                   className={activeCodec === c ? "active" : ""}
                   disabled={!ok}
-                  onClick={() => apply(c === "h265" ? { codec: c } : { codec: c, chroma444: false })}
+                  onClick={() =>
+                    apply(
+                      c === "h265"
+                        ? { codec: c, codecPinned: true }
+                        : { codec: c, chroma444: false, codecPinned: true },
+                    )
+                  }
                   title={ok ? codecHint(c) : why}
                 >
                   {CODEC_LABEL[c]}

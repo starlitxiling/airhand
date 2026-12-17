@@ -259,6 +259,65 @@ export async function pairIpadPin(
   }
 }
 
+/**
+ * Samples ~8 `requestAnimationFrame` intervals (capped at ~160 ms) to distinguish a 60 Hz display
+ * (~16.67 ms/frame) from a 120 Hz ProMotion display (~8.33 ms/frame).
+ * Returns `120` only when the median frame delta is `< 11 ms`; otherwise returns `60`.
+ */
+export function detectIpadRefreshHz(): Promise<number> {
+  if (typeof globalThis.requestAnimationFrame !== "function") {
+    return Promise.resolve(60);
+  }
+  const TARGET_DELTAS = 8;
+  const CAP_MS = 160;
+  return new Promise<number>((resolve) => {
+    const deltas: number[] = [];
+    let prevTs: number | null = null;
+    let rafId: number | null = null;
+    let done = false;
+
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (rafId !== null && typeof globalThis.cancelAnimationFrame === "function") {
+        globalThis.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (deltas.length < 3) {
+        resolve(60);
+        return;
+      }
+      const sorted = [...deltas].sort((a, b) => a - b);
+      const mid = Math.floor(sorted.length / 2);
+      const median = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+      resolve(median < 11 ? 120 : 60);
+    };
+
+    const timer = setTimeout(finish, CAP_MS);
+
+    const step = (ts: number) => {
+      rafId = null;
+      if (done) return;
+      const now = typeof ts === "number" && Number.isFinite(ts) ? ts : performance.now();
+      if (prevTs !== null) {
+        const dt = now - prevTs;
+        if (dt > 0 && dt < 100) {
+          deltas.push(dt);
+        }
+      }
+      prevTs = now;
+      if (deltas.length >= TARGET_DELTAS) {
+        finish();
+        return;
+      }
+      rafId = globalThis.requestAnimationFrame(step);
+    };
+
+    rafId = globalThis.requestAnimationFrame(step);
+  });
+}
+
 /** Returns true when launched as an iPadOS/PWA standalone/fullscreen Home Screen Web App. */
 export function isStandaloneDisplayMode(): boolean {
   if (typeof window === "undefined") return false;

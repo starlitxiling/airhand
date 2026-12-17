@@ -1210,6 +1210,7 @@ mod macos {
         pub width: u32,
         pub height: u32,
         pub hi_dpi: bool,
+        pub refresh_hz: u16,
         max_w: u32,
         max_h: u32,
     }
@@ -1219,6 +1220,78 @@ mod macos {
 
     fn cls(name: &CStr) -> Option<&'static AnyClass> {
         AnyClass::get(name)
+    }
+
+    pub(super) fn normalize_refresh_hz(refresh_hz: u16) -> u16 {
+        if refresh_hz == 0 {
+            60
+        } else {
+            refresh_hz.clamp(30, 120)
+        }
+    }
+
+    /// 先按目标刷新率尝试设置虚拟显示器模式；若高于 60 Hz 且系统拒绝（`applySettings:` 返回 false 等），
+    /// 自动回退至 60 Hz 重试，确保无论 60 Hz 还是 120 Hz iPad 均不会因高刷模式失败而挂载失败。
+    pub(super) fn apply_with_60hz_fallback<T, E>(
+        requested_hz: u16,
+        mut attempt: impl FnMut(u16) -> Result<T, E>,
+    ) -> Result<(T, u16), E> {
+        let primary = normalize_refresh_hz(requested_hz);
+        match attempt(primary) {
+            Ok(val) => Ok((val, primary)),
+            Err(_) if primary > 60 => {
+                tracing::warn!(
+                    requested_hz = primary,
+                    "CGVirtualDisplay mode at {primary} Hz failed, retrying with 60 Hz fallback"
+                );
+                attempt(60).map(|val| (val, 60))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn apply_mode_settings(
+        disp: &AnyObject,
+        logical_w: u32,
+        logical_h: u32,
+        use_hidpi: bool,
+        hz: u16,
+    ) -> Result<(), String> {
+        let mode_cls = cls(c"CGVirtualDisplayMode")
+            .ok_or_else(|| "CGVirtualDisplayMode unavailable".to_string())?;
+        let settings_cls = cls(c"CGVirtualDisplaySettings")
+            .ok_or_else(|| "CGVirtualDisplaySettings unavailable".to_string())?;
+        unsafe {
+            let m1_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
+            let m1_raw: *mut AnyObject = msg_send![
+                m1_alloc,
+                initWithWidth: logical_w,
+                height: logical_h,
+                refreshRate: f64::from(hz)
+            ];
+            let m1 = Retained::from_raw(m1_raw)
+                .ok_or_else(|| "failed to create logical display mode".to_string())?;
+
+            // With hiDPI=1, CGVirtualDisplayMode specifies logical points (macOS renders
+            // at 2x backing pixels). Passing a second doubled mode causes macOS 26 to
+            // promote the doubled size to 2x logical (e.g. 4776x3336) and stall encoding.
+            let modes_vec: Vec<Retained<AnyObject>> = vec![m1];
+            let refs: Vec<&AnyObject> = modes_vec.iter().map(|r| &**r).collect();
+            let modes_arr = NSArray::from_slice(&refs);
+
+            let settings: Option<Retained<AnyObject>> = msg_send![settings_cls, new];
+            let settings =
+                settings.ok_or_else(|| "failed to allocate display settings".to_string())?;
+            let hidpi_flag: u32 = if use_hidpi { 1 } else { 0 };
+            let _: () = msg_send![&settings, setHiDPI: hidpi_flag];
+            let _: () = msg_send![&settings, setModes: &*modes_arr];
+
+            let applied: bool = msg_send![disp, applySettings: &*settings];
+            if !applied {
+                return Err("CGVirtualDisplay applySettings returned false".into());
+            }
+            Ok(())
+        }
     }
 
     pub fn is_supported() -> bool {
@@ -1246,87 +1319,63 @@ mod macos {
             // 预留至 5K 级描述符容量，支持热待命模式下不同尺寸 iPad 扫码时原位切换分辨率而不拔插虚拟屏
             let max_w = mode_max_w.max(5464);
             let max_h = mode_max_h.max(4096);
-            let hz = f64::from(if req.refresh_hz == 0 {
-                60
-            } else {
-                req.refresh_hz.clamp(24, 120)
-            });
 
-            let (display, display_id) = autoreleasepool(|_| -> Result<(Retained<AnyObject>, u32), String> {
-                let desc_cls = cls(c"CGVirtualDisplayDescriptor")
-                    .ok_or_else(|| "CGVirtualDisplayDescriptor unavailable".to_string())?;
-                let mode_cls = cls(c"CGVirtualDisplayMode")
-                    .ok_or_else(|| "CGVirtualDisplayMode unavailable".to_string())?;
-                let settings_cls = cls(c"CGVirtualDisplaySettings")
-                    .ok_or_else(|| "CGVirtualDisplaySettings unavailable".to_string())?;
-                let disp_cls = cls(c"CGVirtualDisplay")
-                    .ok_or_else(|| "CGVirtualDisplay unavailable".to_string())?;
+            let (display, display_id, effective_hz) =
+                autoreleasepool(|_| -> Result<(Retained<AnyObject>, u32, u16), String> {
+                    let desc_cls = cls(c"CGVirtualDisplayDescriptor")
+                        .ok_or_else(|| "CGVirtualDisplayDescriptor unavailable".to_string())?;
+                    let disp_cls = cls(c"CGVirtualDisplay")
+                        .ok_or_else(|| "CGVirtualDisplay unavailable".to_string())?;
 
-                unsafe {
-                    let desc: Option<Retained<AnyObject>> = msg_send![desc_cls, new];
-                    let desc = desc.ok_or_else(|| "failed to allocate descriptor".to_string())?;
-                    let name = NSString::from_str("Airhand Secondary Display");
-                    let _: () = msg_send![&desc, setName: &*name];
-                    let _: () = msg_send![&desc, setMaxPixelsWide: max_w];
-                    let _: () = msg_send![&desc, setMaxPixelsHigh: max_h];
-                    let mm = CGSize {
-                        width: (f64::from(logical_w) * 0.18).max(200.0),
-                        height: (f64::from(logical_h) * 0.18).max(130.0),
-                    };
-                    let _: () = msg_send![&desc, setSizeInMillimeters: mm];
-                    let _: () = msg_send![&desc, setVendorID: 0x4148u32];
-                    let _: () = msg_send![&desc, setProductID: 0x0400u32];
-                    let _: () = msg_send![&desc, setSerialNum: (session_id as u32).max(1)];
-                    // 标准 sRGB / Display P3 兼容色度坐标
-                    let _: () = msg_send![&desc, setRedPrimary: CGPoint { x: 0.6400, y: 0.3300 }];
-                    let _: () = msg_send![&desc, setGreenPrimary: CGPoint { x: 0.3000, y: 0.6000 }];
-                    let _: () = msg_send![&desc, setBluePrimary: CGPoint { x: 0.1500, y: 0.0600 }];
-                    let _: () = msg_send![&desc, setWhitePoint: CGPoint { x: 0.3127, y: 0.3290 }];
-                    let main_q = DispatchQueue::main();
-                    let q_ptr: *const DispatchQueue = main_q;
-                    let q_obj: *const AnyObject = q_ptr.cast();
-                    let _: () = msg_send![&desc, setDispatchQueue: q_obj];
+                    unsafe {
+                        let desc: Option<Retained<AnyObject>> = msg_send![desc_cls, new];
+                        let desc =
+                            desc.ok_or_else(|| "failed to allocate descriptor".to_string())?;
+                        let name = NSString::from_str("Airhand Secondary Display");
+                        let _: () = msg_send![&desc, setName: &*name];
+                        let _: () = msg_send![&desc, setMaxPixelsWide: max_w];
+                        let _: () = msg_send![&desc, setMaxPixelsHigh: max_h];
+                        let mm = CGSize {
+                            width: (f64::from(logical_w) * 0.18).max(200.0),
+                            height: (f64::from(logical_h) * 0.18).max(130.0),
+                        };
+                        let _: () = msg_send![&desc, setSizeInMillimeters: mm];
+                        let _: () = msg_send![&desc, setVendorID: 0x4148u32];
+                        let _: () = msg_send![&desc, setProductID: 0x0400u32];
+                        let _: () = msg_send![&desc, setSerialNum: (session_id as u32).max(1)];
+                        // 标准 sRGB / Display P3 兼容色度坐标
+                        let _: () =
+                            msg_send![&desc, setRedPrimary: CGPoint { x: 0.6400, y: 0.3300 }];
+                        let _: () =
+                            msg_send![&desc, setGreenPrimary: CGPoint { x: 0.3000, y: 0.6000 }];
+                        let _: () =
+                            msg_send![&desc, setBluePrimary: CGPoint { x: 0.1500, y: 0.0600 }];
+                        let _: () =
+                            msg_send![&desc, setWhitePoint: CGPoint { x: 0.3127, y: 0.3290 }];
+                        let main_q = DispatchQueue::main();
+                        let q_ptr: *const DispatchQueue = main_q;
+                        let q_obj: *const AnyObject = q_ptr.cast();
+                        let _: () = msg_send![&desc, setDispatchQueue: q_obj];
 
-                    let m1_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
-                    let m1_raw: *mut AnyObject = msg_send![
-                        m1_alloc,
-                        initWithWidth: logical_w,
-                        height: logical_h,
-                        refreshRate: hz
-                    ];
-                    let m1 = Retained::from_raw(m1_raw)
-                        .ok_or_else(|| "failed to create logical display mode".to_string())?;
+                        let disp_alloc: *mut AnyObject = msg_send![disp_cls, alloc];
+                        let disp_raw: *mut AnyObject =
+                            msg_send![disp_alloc, initWithDescriptor: &*desc];
+                        let disp = Retained::from_raw(disp_raw).ok_or_else(|| {
+                            "CGVirtualDisplay initWithDescriptor returned nil".to_string()
+                        })?;
 
-                    // With hiDPI=1, CGVirtualDisplayMode specifies logical points (macOS renders
-                    // at 2x backing pixels). Passing a second doubled mode causes macOS 26 to
-                    // promote the doubled size to 2x logical (e.g. 4776x3336) and stall encoding.
-                    let modes_vec: Vec<Retained<AnyObject>> = vec![m1];
-                    let refs: Vec<&AnyObject> = modes_vec.iter().map(|r| &**r).collect();
-                    let modes_arr = NSArray::from_slice(&refs);
-
-                    let settings: Option<Retained<AnyObject>> = msg_send![settings_cls, new];
-                    let settings =
-                        settings.ok_or_else(|| "failed to allocate display settings".to_string())?;
-                    let hidpi_flag: u32 = if use_hidpi { 1 } else { 0 };
-                    let _: () = msg_send![&settings, setHiDPI: hidpi_flag];
-                    let _: () = msg_send![&settings, setModes: &*modes_arr];
-
-                    let disp_alloc: *mut AnyObject = msg_send![disp_cls, alloc];
-                    let disp_raw: *mut AnyObject =
-                        msg_send![disp_alloc, initWithDescriptor: &*desc];
-                    let disp = Retained::from_raw(disp_raw)
-                        .ok_or_else(|| "CGVirtualDisplay initWithDescriptor returned nil".to_string())?;
-                    let applied: bool = msg_send![&disp, applySettings: &*settings];
-                    if !applied {
-                        return Err("CGVirtualDisplay applySettings returned false".into());
+                        let (display_id, effective_hz) =
+                            apply_with_60hz_fallback(req.refresh_hz, |hz| -> Result<u32, String> {
+                                apply_mode_settings(&disp, logical_w, logical_h, use_hidpi, hz)?;
+                                let display_id: u32 = msg_send![&disp, displayID];
+                                if display_id == 0 {
+                                    return Err("CGVirtualDisplay returned displayID 0".to_string());
+                                }
+                                Ok(display_id)
+                            })?;
+                        Ok((disp, display_id, effective_hz))
                     }
-                    let display_id: u32 = msg_send![&disp, displayID];
-                    if display_id == 0 {
-                        return Err("CGVirtualDisplay returned displayID 0".into());
-                    }
-                    Ok((disp, display_id))
-                }
-            })?;
+                })?;
 
             // 合盖锁屏 DarkWake 下挂载 CGVirtualDisplay 后立即推送一次用户活动声明，促使 WindowServer 将虚拟屏激活并渲染锁屏界面
             crate::host::macos::pulse_user_activity_once();
@@ -1381,6 +1430,7 @@ mod macos {
                     width: logical_w,
                     height: logical_h,
                     hi_dpi: use_hidpi,
+                    refresh_hz: effective_hz,
                     max_w,
                     max_h,
                 },
@@ -1395,14 +1445,19 @@ mod macos {
                 .and_then(|pos| u8::try_from(pos).ok())
         }
 
-        /// 热待命复用：分辨率相同时应用最新摆位并 0ms 返回序号；分辨率变化但在描述符上限内时原位 `applySettings:`（零拔插）
+        /// 热待命复用：分辨率与刷新率相同时应用最新摆位并 0ms 返回序号；变化但在描述符上限内时原位 `applySettings:`（零拔插）
         pub fn reuse_or_apply_mode(&mut self, req: &VirtualDisplayReq) -> Option<u8> {
             let logical_w = req.width.clamp(640, 5120) & !1;
             let logical_h = req.height.clamp(480, 3200) & !1;
             let use_hidpi = req.hi_dpi && logical_w <= 3840 && logical_h <= 2400;
+            let requested_hz = normalize_refresh_hz(req.refresh_hz);
             let placement = crate::placement::ipad_placement();
             let _ = ensure_unmirrored(self._display_id);
-            if self.width == logical_w && self.height == logical_h && self.hi_dpi == use_hidpi {
+            if self.width == logical_w
+                && self.height == logical_h
+                && self.hi_dpi == use_hidpi
+                && self.refresh_hz == requested_hz
+            {
                 if position_virtual_display(self._display_id, placement) {
                     crate::placement::bump_arrangement_generation();
                     crate::standby::refresh_after_topology_change();
@@ -1415,48 +1470,13 @@ mod macos {
             if mode_max_w > self.max_w || mode_max_h > self.max_h {
                 return None;
             }
-            let hz = f64::from(if req.refresh_hz == 0 {
-                60
-            } else {
-                req.refresh_hz.clamp(24, 120)
-            });
-            let ok = autoreleasepool(|_| -> bool {
-                let Some(mode_cls) = cls(c"CGVirtualDisplayMode") else {
-                    return false;
-                };
-                let Some(settings_cls) = cls(c"CGVirtualDisplaySettings") else {
-                    return false;
-                };
-                unsafe {
-                    let m1_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
-                    let m1_raw: *mut AnyObject = msg_send![
-                        m1_alloc,
-                        initWithWidth: logical_w,
-                        height: logical_h,
-                        refreshRate: hz
-                    ];
-                    let Some(m1) = Retained::from_raw(m1_raw) else {
-                        return false;
-                    };
-                    // With hiDPI=1, CGVirtualDisplayMode specifies logical points (macOS renders
-                    // at 2x backing pixels). Passing a second doubled mode causes macOS 26 to
-                    // promote the doubled size to 2x logical (e.g. 4776x3336) and stall encoding.
-                    let modes_vec: Vec<Retained<AnyObject>> = vec![m1];
-                    let refs: Vec<&AnyObject> = modes_vec.iter().map(|r| &**r).collect();
-                    let modes_arr = NSArray::from_slice(&refs);
-                    let settings: Option<Retained<AnyObject>> = msg_send![settings_cls, new];
-                    let Some(settings) = settings else {
-                        return false;
-                    };
-                    let hidpi_flag: u32 = if use_hidpi { 1 } else { 0 };
-                    let _: () = msg_send![&settings, setHiDPI: hidpi_flag];
-                    let _: () = msg_send![&settings, setModes: &*modes_arr];
-                    msg_send![&self._display, applySettings: &*settings]
-                }
-            });
-            if !ok {
-                return None;
-            }
+            let effective_hz = autoreleasepool(|_| {
+                apply_with_60hz_fallback(requested_hz, |hz| {
+                    apply_mode_settings(&self._display, logical_w, logical_h, use_hidpi, hz)
+                })
+                .ok()
+                .map(|((), hz)| hz)
+            })?;
             let deadline = Instant::now() + Duration::from_millis(320);
             while Instant::now() < deadline {
                 let _ = ensure_unmirrored(self._display_id);
@@ -1469,6 +1489,7 @@ mod macos {
                     self.width = logical_w;
                     self.height = logical_h;
                     self.hi_dpi = use_hidpi;
+                    self.refresh_hz = effective_hz;
                     if position_virtual_display(self._display_id, placement) {
                         crate::placement::bump_arrangement_generation();
                         crate::standby::refresh_after_topology_change();
@@ -2790,5 +2811,47 @@ mod tests {
         // Primary monitor is rejected when allow_headless_primary is false.
         assert_eq!(find_windows_virtual_display_index(&displays, "DISPLAY1", false), None);
         assert_eq!(find_windows_virtual_display_index(&displays, "DISPLAY1", true), Some(0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_refresh_hz_clamps_and_falls_back_to_60hz() {
+        assert_eq!(macos::normalize_refresh_hz(0), 60);
+        assert_eq!(macos::normalize_refresh_hz(24), 30);
+        assert_eq!(macos::normalize_refresh_hz(30), 30);
+        assert_eq!(macos::normalize_refresh_hz(60), 60);
+        assert_eq!(macos::normalize_refresh_hz(120), 120);
+        assert_eq!(macos::normalize_refresh_hz(144), 120);
+
+        // 120 Hz succeeds directly without invoking 60 Hz fallback
+        let mut tried = Vec::new();
+        let res = macos::apply_with_60hz_fallback(120, |hz| -> Result<u16, &'static str> {
+            tried.push(hz);
+            Ok(hz)
+        });
+        assert_eq!(res, Ok((120, 120)));
+        assert_eq!(tried, vec![120]);
+
+        // 120 Hz rejected -> automatically falls back to 60 Hz
+        let mut tried = Vec::new();
+        let res = macos::apply_with_60hz_fallback(120, |hz| -> Result<u16, &'static str> {
+            tried.push(hz);
+            if hz > 60 {
+                Err("high refresh unsupported")
+            } else {
+                Ok(hz)
+            }
+        });
+        assert_eq!(res, Ok((60, 60)));
+        assert_eq!(tried, vec![120, 60]);
+
+        // 60 Hz or 30 Hz failure does not trigger an extra redundant retry
+        let mut tried = Vec::new();
+        let res = macos::apply_with_60hz_fallback(60, |hz| -> Result<u16, &'static str> {
+            tried.push(hz);
+            Err("failed")
+        });
+        assert_eq!(res, Err("failed"));
+        assert_eq!(tried, vec![60]);
     }
 }

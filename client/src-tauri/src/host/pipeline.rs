@@ -344,10 +344,16 @@ fn run(
             }
         }
 
-        // 帧率节流：按画面的时间戳排时间线（见 pace），不按上一帧编完的时刻
-        let wait = pacer.wait(Instant::now());
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
+        // 帧率节流：按画面的时间戳排时间线（见 pace），不按上一帧编完的时刻；
+        // 底层采集器已由系统自节流（如 macOS ScreenCaptureKit）且本次是新采集帧、本路请求帧率不低于共享最高帧率时，
+        // 跳过冗余 Pacer 睡眠以消除双节流器叠加抖动（静止补画质与低帧率订阅者仍按 Pacer 节流）。
+        let self_paced_pass =
+            fs > frame_seq && sub.is_self_paced() && settings.fps >= sub.max_fps();
+        if !self_paced_pass {
+            let wait = pacer.wait(Instant::now());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
         }
         // 在途控制：网络跟不上时在这里等待（期间新的画面会覆盖旧画面，不会排队）
         while !ctrl

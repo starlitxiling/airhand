@@ -1,5 +1,6 @@
 // 跨组件的操作：连接、我的设备、重新打开关闭的会话、关闭控制台 / 切换为被控端（先确认）、全屏。
 import { api, toProblem, type QualitySettings, type ResumeToken, type SavedDevice, type WolRelayPeer } from "./api";
+import { bestCodec, CODEC_PRIORITY } from "./codec";
 import * as devices from "./devices";
 import { OS } from "./platform";
 import { RemoteSession } from "./session";
@@ -47,6 +48,15 @@ export async function openSession(code: string, settings: QualitySettings, opts:
     busy: true,
     error: null,
   });
+  const decoders = st.decoders ?? [];
+  let initialSettings = settings;
+  if (!settings.codecPinned && decoders.length > 0) {
+    const preferred = bestCodec(decoders);
+    if (CODEC_PRIORITY.indexOf(preferred) < CODEC_PRIORITY.indexOf(settings.codec)) {
+      initialSettings = { ...settings, codec: preferred };
+      if (preferred !== "h265") delete initialSettings.chroma444;
+    }
+  }
   // 我的设备里有：带着上次的重连凭证连（对方不在线时等它上线，而不是报错），连上之前就显示它的名字；
   // 只认记着的对方公钥（带着配对码时认配对码，连上之后记下对方现在的公钥）；
   // 若调用方显式传入 opts.hostKey（如本机 iPad `/api/ipad-launch`），覆盖陈旧或为空的 saved.hostKey 以命中 LanHub 局域网直连。
@@ -68,14 +78,14 @@ export async function openSession(code: string, settings: QualitySettings, opts:
             name: opts.name || code,
             os: "",
             resume: opts.resume ?? null,
-            quality: settings,
+            quality: initialSettings,
             hostKey: opts.hostKey ?? null,
             mouse: "auto",
           },
           Date.now(),
         )[0]
       : undefined;
-  const s = new RemoteSession(code, settings, saved, opts.pairing, "desktop", Boolean(opts.application));
+  const s = new RemoteSession(code, initialSettings, saved, opts.pairing, "desktop", Boolean(opts.application));
   pending = s;
   try {
     await s.open();

@@ -72,6 +72,8 @@ export interface MediaView {
   removeCanvas?(stream: number): void;
   /** 第 stream 路画面怎么显示：显示区域（设备像素；null = 1:1 显示）、画面增强的强度（见 enhance.ts） */
   setLayout(stream: number, area: Area | null, enhance: EnhanceLevel): void;
+  /** 本地发生鼠标 / 键盘 / 滚轮 / 触控 / 压感笔交互：通知 Worker 切入 0ms 交互低延迟模式（自动节流） */
+  noteInputActivity?(): void;
   /** 会话关掉了 */
   dispose(): void;
 }
@@ -448,6 +450,7 @@ export class ConsoleLink {
     const offscreen = canvas.transferControlToOffscreen();
     this.views.set(id, out);
     this.post({ t: "view", id, canvas: offscreen }, [offscreen]);
+    let lastInputPost = -Infinity;
     return {
       id,
       setSync: (on) => this.post({ t: "sync", id, on }),
@@ -463,6 +466,12 @@ export class ConsoleLink {
       },
       removeCanvas: (stream) => this.post({ t: "removeCanvas", id, stream }),
       setLayout: (stream, area, enhance) => this.post({ t: "layout", id, stream, area, enhance }),
+      noteInputActivity: () => {
+        const now = performance.now();
+        if (now - lastInputPost < 80) return;
+        lastInputPost = now;
+        this.post({ t: "input", id });
+      },
       dispose: () => {
         this.views.delete(id);
         this.post({ t: "drop", id });

@@ -617,7 +617,10 @@ export class RemoteSession implements GamepadTarget {
           events = [{ type: "releaseAll" }];
         }
         this.noteLocalPointerActivity(events);
-        if (this.sid !== null && !this.viewOnly) this.command({ cmd: "input", sid: this.sid, events });
+        if (this.sid !== null && !this.viewOnly) {
+          if (events.some((e) => e.type !== "releaseAll")) this.view.noteInputActivity?.();
+          this.command({ cmd: "input", sid: this.sid, events });
+        }
       },
       locate,
     );
@@ -1289,7 +1292,10 @@ export class RemoteSession implements GamepadTarget {
       const to = bestCodec(decoders, this.hostCodecs);
       console.warn(`can't decode ${codec} here, switching to ${to}`);
       this.notice = { kind: "codecFallback", codec: CODEC_LABEL[codec], to: CODEC_LABEL[to] };
-      this.updateSettings({ ...this.settings, codec: to });
+      const next: QualitySettings = { ...this.settings, codec: to };
+      delete next.codecPinned;
+      if (to !== "h265") delete next.chroma444;
+      this.updateSettings(next);
     } else {
       console.warn(`can't decode ${codec} here`);
     }
@@ -2740,13 +2746,25 @@ export class RemoteSession implements GamepadTarget {
   }
 
   /**
-   * 知道对方支持哪些格式之后：当前选的格式双方不是都支持时，按优先级（AV1 > HEVC > H.264）换成能用的里最好的。
-   * 例如 Mac 被控端没有 AV1 编码器：请求 AV1 时对方自己只会回退到 H.264，这里改为请求 HEVC。
+   * 知道对方支持哪些格式之后：
+   * - 未手动固定编码格式（`!codecPinned`）时，自动升级/切换到双方均支持的最高优先级格式（AV1 > HEVC > H.264）；
+   * - 已手动固定编码格式（`codecPinned: true`）且双方都支持时保留用户的选择，不支持则回退并解除固定。
    */
   private fitCodec() {
     const decoders = store.get().decoders;
-    if (codecUsable(this.settings.codec, decoders, this.hostCodecs)) return;
-    this.updateSettings({ ...this.settings, codec: bestCodec(decoders, this.hostCodecs) });
+    const best = bestCodec(decoders, this.hostCodecs);
+    if (this.settings.codecPinned) {
+      if (codecUsable(this.settings.codec, decoders, this.hostCodecs)) return;
+      const next: QualitySettings = { ...this.settings, codec: best };
+      delete next.codecPinned;
+      if (best !== "h265") delete next.chroma444;
+      this.updateSettings(next);
+      return;
+    }
+    if (this.settings.codec === best) return;
+    const next: QualitySettings = { ...this.settings, codec: best };
+    if (best !== "h265") delete next.chroma444;
+    this.updateSettings(next);
   }
 
   /** 双方是否都支持 HEVC 4:4:4 全色度真彩模式 */
@@ -2761,6 +2779,8 @@ export class RemoteSession implements GamepadTarget {
    */
   private effectiveSettings(): QualitySettings {
     const s = { ...this.settings };
+    // 仅控制端本地持久化标志，不发送给被控端
+    delete s.codecPinned;
     // 游戏模式，或 iPad 无线副屏模式下尚未确认宿主支持独立光标位置数据报（兼容旧宿主/Windows）时，由被控端画入视频帧；
     // 一旦确认宿主支持 `cursorPos`，关闭 `drawCursor`（SCK showsCursor=false），彻底消除双光标与静止画面重编码。
     delete s.drawCursor;

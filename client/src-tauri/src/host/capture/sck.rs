@@ -329,6 +329,10 @@ impl Capturer for SckCapturer {
             self.stream.update(&self.config);
         }
     }
+
+    fn self_paced(&self) -> bool {
+        true
+    }
 }
 
 // ───────────────────────────── 光标 ─────────────────────────────

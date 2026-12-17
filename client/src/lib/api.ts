@@ -40,6 +40,8 @@ export interface QualitySettings {
   chroma444?: boolean;
   /** 仅本次视频订阅；旧被控端忽略，按同一条设置里的低帧率和低码率发送。 */
   videoPaused?: boolean;
+  /** 仅控制端本地持久化：用户是否在画质面板里显式固定了编码格式；未固定时自动升级到双方均支持的最高优先级格式 */
+  codecPinned?: boolean;
 }
 
 /**

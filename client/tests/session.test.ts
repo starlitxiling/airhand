@@ -3,6 +3,7 @@ import { test } from "node:test";
 import fs from "node:fs";
 import vm from "node:vm";
 import { stripTypeScriptTypes } from "node:module";
+import { bestCodec, codecUsable } from "../src/lib/codec.ts";
 import { ConnectionAttempt } from "../src/lib/connection-attempt.ts";
 import { isUnicastMac, normalizeMac } from "../src/lib/devices.ts";
 import { renderPlan } from "../src/lib/enhance.ts";
@@ -64,7 +65,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
   const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, AbortController, ConnectionAttempt,
     isUnicastMac, normalizeMac,
     downloadFiles, fitSize, stricter, viewMaxShort, renderPlan, media, applyMicCaptureCompleted, decideStreamCanvasReplacement, hitTest, layoutTiles, placeDisplays, RemoteInput, OS: localOs, devicePixelRatio: 1,
-    codecUsable: () => true, bestCodec: () => "h264",
+    codecUsable, bestCodec,
     store: {
       get: () => storeState,
       setDecoders: (d: any) => { storeState.decoders = d; },
@@ -1862,4 +1863,59 @@ test("configureVirtualDisplay 允许透传 width=0/height=0 以复用宿主记�
     ["virtualDisplay", 7, true, 0, 0, false, "left:0", null],
     ["virtualDisplay", 7, false, 0, 0, false, "right:0", true],
   ]);
+});
+
+test("fitCodec 自动升级未固定的旧版 h264 为 h265，保留显式固定的 codecPinned 并从线协议剥离", () => {
+  // 1. Legacy unpinned h264 upgrades to h265 when both sides support h265
+  const h1 = sessionHarness();
+  h1.store.decoders = ["h264", "h265"];
+  const s1 = h1.session;
+  s1.sid = 7;
+  s1.settings = { fps: 60, bitrateKbps: 25000, maxShort: 0, adaptive: true, codec: "h264" };
+  let settingsChanged = 0;
+  s1.onSettingsChange = () => { settingsChanged++; };
+  s1.onEvent({
+    type: "hello",
+    hostname: "mac",
+    os: "macOS",
+    version: "0.5.5",
+    displays: [{ index: 0, name: "Main", x: 0, y: 0, width: 2160, height: 1620, primary: true }],
+    current: 0,
+    shown: [0],
+    maxStreams: 2,
+    codecs: ["h264", "h265"],
+    platform: "mac",
+    touch: false,
+    actions: [],
+  });
+  assert.equal(s1.settings.codec, "h265");
+  assert.equal(s1.settings.codecPinned, undefined);
+  assert.equal(settingsChanged, 1, "upgraded codec must trigger onSettingsChange to persist");
+  const wireSettings1 = h1.calls.filter((c) => c[0] === "settings").at(-1)?.[2];
+  assert.equal(wireSettings1?.codec, "h265");
+  assert.equal("codecPinned" in (wireSettings1 ?? {}), false, "codecPinned must never be sent on wire");
+
+  // 2. Explicitly pinned h264 stays h264 when both sides support h264
+  const h2 = sessionHarness();
+  h2.store.decoders = ["h264", "h265"];
+  const s2 = h2.session;
+  s2.sid = 8;
+  s2.settings = { fps: 60, bitrateKbps: 25000, maxShort: 0, adaptive: true, codec: "h264", codecPinned: true };
+  s2.onEvent({
+    type: "hello",
+    hostname: "mac",
+    os: "macOS",
+    version: "0.5.5",
+    displays: [{ index: 0, name: "Main", x: 0, y: 0, width: 2160, height: 1620, primary: true }],
+    current: 0,
+    shown: [0],
+    maxStreams: 2,
+    codecs: ["h264", "h265"],
+    platform: "mac",
+    touch: false,
+    actions: [],
+  });
+  assert.equal(s2.settings.codec, "h264");
+  assert.equal(s2.settings.codecPinned, true);
+  assert.equal("codecPinned" in s2.effectiveSettings(), false, "effectiveSettings strips codecPinned");
 });

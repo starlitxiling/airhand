@@ -1,4 +1,5 @@
 import type { Codec, QualitySettings } from "./api";
+import { bestCodec, codecUsable } from "./codec.ts";
 import { t } from "./i18n.ts";
 
 export type PresetId = "saver" | "balanced" | "smooth" | "hd" | "native";
@@ -41,7 +42,8 @@ export function ipadPresetSettings(codec: Codec, chroma444?: boolean): QualitySe
 }
 
 /**
- * 解析 iPad 连接初始画质：若已有该设备的保存画质则沿用（校验编码格式仍被本机解码器支持），
+ * 解析 iPad 连接初始画质：若已有该设备的保存画质则沿用，但未显式固定编码格式（`!codecPinned`）时
+ * 自动升级到本机解码器支持的最高优先级编码（如旧版保存的 `h264` 自动升级为硬件 `h265`），
  * 否则使用 60fps Retina 默认预设。
  */
 export function resolveIpadQuality(
@@ -50,13 +52,30 @@ export function resolveIpadQuality(
   fallbackCodec: Codec,
 ): QualitySettings {
   if (!savedQuality) return ipadPresetSettings(fallbackCodec);
+  if (!savedQuality.codecPinned) {
+    const preferred = decoders.length > 0 ? bestCodec(decoders) : fallbackCodec;
+    const nextCodec = codecUsable(preferred, decoders) ? preferred : fallbackCodec;
+    const next: QualitySettings = {
+      ...savedQuality,
+      codec: nextCodec,
+    };
+    delete next.codecPinned;
+    if (nextCodec !== "h265") delete next.chroma444;
+    return next;
+  }
   const validCodec =
     savedQuality.codec === "h264" ||
     ((savedQuality.codec === "h265" || savedQuality.codec === "av1") && decoders.includes(savedQuality.codec));
-  return {
+  if (validCodec) {
+    return { ...savedQuality };
+  }
+  const next: QualitySettings = {
     ...savedQuality,
-    codec: validCodec ? savedQuality.codec : fallbackCodec,
+    codec: fallbackCodec,
   };
+  delete next.codecPinned;
+  if (fallbackCodec !== "h265") delete next.chroma444;
+  return next;
 }
 
 /** 判断当前设置是否与某个预设一致 */

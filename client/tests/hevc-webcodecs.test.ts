@@ -918,26 +918,40 @@ test("ipadPresetSettings defaults to 60fps 25Mbps native Retina and resolveIpadQ
     codec: "h265",
   });
 
-  // Saved quality with supported codec -> respected verbatim
-  const saved: QualitySettings = {
+  // Legacy unpinned saved quality with h264 -> auto-upgrades to best supported codec (h265)
+  const savedLegacy: QualitySettings = {
     fps: 30,
     bitrateKbps: 12000,
     maxShort: 1440,
     adaptive: false,
     codec: "h264",
   };
-  assert.deepEqual(resolveIpadQuality(saved, ["h264", "h265"], "h265"), saved);
+  assert.deepEqual(resolveIpadQuality(savedLegacy, ["h264", "h265"], "h265"), {
+    ...savedLegacy,
+    codec: "h265",
+  });
 
-  // Saved quality whose codec is unavailable on current browser -> keeps user parameters with valid fallback codec
+  // Explicitly pinned saved quality with supported codec -> respected verbatim
+  const savedPinned: QualitySettings = {
+    ...savedLegacy,
+    codecPinned: true,
+  };
+  assert.deepEqual(resolveIpadQuality(savedPinned, ["h264", "h265"], "h265"), savedPinned);
+
+  // Saved quality whose pinned codec is unavailable on current browser -> keeps user parameters with valid fallback codec & unpins
   const savedAv1: QualitySettings = {
     fps: 60,
     bitrateKbps: 40000,
     maxShort: 0,
     adaptive: true,
     codec: "av1",
+    codecPinned: true,
   };
   assert.deepEqual(resolveIpadQuality(savedAv1, ["h264", "h265"], "h265"), {
-    ...savedAv1,
+    fps: 60,
+    bitrateKbps: 40000,
+    maxShort: 0,
+    adaptive: true,
     codec: "h265",
   });
 });
