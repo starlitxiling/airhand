@@ -976,6 +976,38 @@ pub fn save_privacy_wallpaper_state(active: Option<&str>, history: &[String]) ->
     })
 }
 
+/// 从配置中移除单条隐私屏历史壁纸；若该路径为当前生效壁纸，则同时切回纯黑息屏。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn remove_privacy_wallpaper_item(path: &str) -> Result<()> {
+    edit(|doc| {
+        apply_remove_privacy_wallpaper_item(doc, path);
+        Ok(())
+    })
+}
+
+fn apply_remove_privacy_wallpaper_item(doc: &mut DocumentMut, path: &str) {
+    let target = path.trim();
+    if target.is_empty() {
+        return;
+    }
+    let prev_active = doc
+        .get("privacy_wallpaper")
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let prev_history = normalize_privacy_wallpaper_history(
+        prev_active.as_deref(),
+        read_privacy_wallpaper_history(doc),
+    );
+    let next_active = prev_active.filter(|a| a != target);
+    let next_history: Vec<String> = prev_history
+        .into_iter()
+        .filter(|entry| entry != target)
+        .collect();
+    apply_privacy_wallpaper_state(doc, next_active.as_deref(), &next_history);
+}
+
 fn apply_privacy_wallpaper(doc: &mut DocumentMut, path: Option<&str>) {
     let prev_active = doc
         .get("privacy_wallpaper")
@@ -2495,6 +2527,57 @@ mod tests {
             saved_parsed.privacy_wallpaper_history,
             vec!["/Users/alice/legacy.png"]
         );
+    }
+
+    #[test]
+    fn remove_privacy_wallpaper_item_handles_inactive_and_active_fallback_to_pure_black() {
+        let mut doc: DocumentMut = template().parse().unwrap();
+        apply_privacy_wallpaper(&mut doc, Some("/tmp/wp-a.png"));
+        apply_privacy_wallpaper(&mut doc, Some("/tmp/wp-b.png"));
+        apply_privacy_wallpaper(&mut doc, Some("/tmp/wp-c.png"));
+
+        // 1. Removing an inactive item keeps current active intact
+        apply_remove_privacy_wallpaper_item(&mut doc, "/tmp/wp-b.png");
+        let s1 = parse(&doc.to_string()).unwrap();
+        assert_eq!(s1.privacy_wallpaper.as_deref(), Some("/tmp/wp-c.png"));
+        assert_eq!(
+            s1.privacy_wallpaper_history,
+            vec!["/tmp/wp-c.png", "/tmp/wp-a.png"]
+        );
+
+        // 2. Removing the currently active item switches active back to Pure Black (None) while preserving other history
+        apply_remove_privacy_wallpaper_item(&mut doc, "  /tmp/wp-c.png  ");
+        let after_active_removed = doc.to_string();
+        let s2 = parse(&after_active_removed).unwrap();
+        assert_eq!(s2.privacy_wallpaper, None);
+        assert_eq!(s2.privacy_wallpaper_history, vec!["/tmp/wp-a.png"]);
+        assert!(!after_active_removed.contains("privacy_wallpaper ="));
+
+        // 3. Removing a non-existent or blank item is a safe no-op
+        apply_remove_privacy_wallpaper_item(&mut doc, "/tmp/not-present.png");
+        apply_remove_privacy_wallpaper_item(&mut doc, "   ");
+        let s3 = parse(&doc.to_string()).unwrap();
+        assert_eq!(s3.privacy_wallpaper, None);
+        assert_eq!(s3.privacy_wallpaper_history, vec!["/tmp/wp-a.png"]);
+
+        // 4. Removing the last remaining item via remove_privacy_wallpaper_item clears both keys cleanly
+        let root = std::env::temp_dir().join(format!(
+            "airhand-wp-rm-{:016x}",
+            rand::random::<u64>()
+        ));
+        let cfg_file = root.join(FILE_NAME);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&cfg_file, doc.to_string()).unwrap();
+        set_test_path(Some(cfg_file.clone()));
+        remove_privacy_wallpaper_item("/tmp/wp-a.png").unwrap();
+        let final_text = read_text().unwrap();
+        set_test_path(None);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let s4 = parse(&final_text).unwrap();
+        assert_eq!(s4.privacy_wallpaper, None);
+        assert!(s4.privacy_wallpaper_history.is_empty());
+        assert!(!final_text.contains("privacy_wallpaper_history"));
     }
 
     #[test]

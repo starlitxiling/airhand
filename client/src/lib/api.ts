@@ -372,6 +372,21 @@ export interface FsChunkReply {
   error: string | null;
 }
 
+export interface PrivacyWallpaperItem {
+  path: string;
+  name: string;
+  thumbnailDataUrl: string;
+  width: number;
+  height: number;
+}
+
+export interface PrivacyWallpaperGallery {
+  supported: boolean;
+  privacyActive: boolean;
+  activePath: string | null;
+  items: PrivacyWallpaperItem[];
+}
+
 /** 桌面版副屏拓扑准备结果（src-tauri/src/display_topo.rs） */
 export interface SecondaryDisplayPrep {
   wokeSecondary: boolean;
@@ -839,6 +854,14 @@ export interface Backend {
   installMacMicDriver?(restartCoreAudio: boolean): Promise<MacMicDriverStatus>;
   reloadMacMicDriver?(): Promise<MacMicDriverStatus>;
   uninstallMacMicDriver?(restartCoreAudio: boolean): Promise<MacMicDriverStatus>;
+  /** 防窥隐私屏背景画廊（桌面版支持；网页版返回 supported: false） */
+  getPrivacyWallpapers(): Promise<PrivacyWallpaperGallery>;
+  selectPrivacyWallpaper(path: string | null): Promise<PrivacyWallpaperGallery>;
+  pickPrivacyWallpaper(): Promise<PrivacyWallpaperGallery | null>;
+  uploadPrivacyWallpaper(name: string, bytes: number[] | Uint8Array): Promise<PrivacyWallpaperGallery>;
+  removePrivacyWallpaper(path: string): Promise<PrivacyWallpaperGallery>;
+  clearPrivacyWallpaperHistory(): Promise<PrivacyWallpaperGallery>;
+  onOpenPrivacyWallpaperModal(cb: () => void): () => void;
   /** 立即取消断线退避并重建底层 WebSocket 控制通道（用于 iPad 6 位 PIN 配对成功或手动点“立即重连”） */
   reconnectConsole?(forceReopen?: boolean): void;
   /** 桌面版的无边框窗口（标题栏和窗口按钮由界面自己画）；网页版在浏览器里，为 null */

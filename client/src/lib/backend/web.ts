@@ -8,6 +8,7 @@ import type {
   Backend,
   Command,
   ConnectOptions,
+  PrivacyWallpaperGallery,
   Problem,
   QualitySettings,
   SavedDevice,
@@ -32,6 +33,10 @@ interface Clip {
 const MAX_CLIPBOARD = 1 << 20;
 const CLIPBOARD_POLL_MS = 1000;
 const WEB_DEVICES_KEY = "airhand_web_devices_v1";
+
+function unsupportedPrivacyGallery(): PrivacyWallpaperGallery {
+  return { supported: false, privacyActive: false, activePath: null, items: [] };
+}
 
 function isValidQuality(q: unknown): q is QualitySettings {
   if (typeof q !== "object" || q === null) return false;
@@ -281,6 +286,28 @@ class WebConsole extends ConsoleLink implements Backend {
     } catch {
       // Safari 隐私模式或配额溢出：忽略写入失败，保持内存态可用
     }
+  }
+  // 网页版不支持本机防窥隐私屏背景画廊
+  async getPrivacyWallpapers(): Promise<PrivacyWallpaperGallery> {
+    return unsupportedPrivacyGallery();
+  }
+  async selectPrivacyWallpaper(): Promise<PrivacyWallpaperGallery> {
+    return unsupportedPrivacyGallery();
+  }
+  async pickPrivacyWallpaper(): Promise<PrivacyWallpaperGallery | null> {
+    return null;
+  }
+  async uploadPrivacyWallpaper(): Promise<PrivacyWallpaperGallery> {
+    return unsupportedPrivacyGallery();
+  }
+  async removePrivacyWallpaper(): Promise<PrivacyWallpaperGallery> {
+    return unsupportedPrivacyGallery();
+  }
+  async clearPrivacyWallpaperHistory(): Promise<PrivacyWallpaperGallery> {
+    return unsupportedPrivacyGallery();
+  }
+  onOpenPrivacyWallpaperModal() {
+    return () => {};
   }
 }
 

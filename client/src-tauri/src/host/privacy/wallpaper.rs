@@ -6,11 +6,14 @@
 //! * [`render_bgra_cover`] 使用 SIMD（`fast_image_resize`）裁剪并缩放为目标分辨率的紧密自顶向下 BGRA 缓冲，
 //!   半透明像素自动叠在纯黑底色上，直接供 Windows GDI `StretchDIBits` / macOS `CGBitmapContext` 渲染。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use fast_image_resize as fir;
 use image::{ImageReader, Limits};
 use sha2::{Digest, Sha256};
@@ -23,6 +26,14 @@ pub const MAX_WALLPAPER_DIM: u32 = 16_384;
 pub const ARCHIVE_DIR_NAME: &str = "privacy_wallpapers";
 /// 归档文件名中清洗后的最大字符数（保留扩展名）
 const MAX_SANITIZED_NAME_CHARS: usize = 80;
+/// 预览画廊 16:10 卡片缩略图宽度（2x Retina）
+pub const THUMB_WIDTH: u32 = 480;
+/// 预览画廊 16:10 卡片缩略图高度（2x Retina）
+pub const THUMB_HEIGHT: u32 = 300;
+/// 预览缩略图 JPEG 编码质量
+const THUMB_JPEG_QUALITY: u8 = 85;
+/// 内存中保留的缩略图缓存上限（LRU 淘汰）
+const MAX_THUMB_CACHE_ENTRIES: usize = 16;
 
 /// 已解码为紧密 RGBA8 的壁纸原图（一次解码后可按各显示器分辨率分别裁剪缩放）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,13 +156,15 @@ pub fn display_name(path: &str) -> String {
     strip_archive_prefix(base).to_string()
 }
 
-/// 清洗文件名用于归档落盘：剥离已有归档前缀、剔除路径与非法字符、限制长度并保留扩展名。
-fn sanitize_filename(path: &Path) -> String {
-    let raw = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let stripped = strip_archive_prefix(raw.trim());
+/// 清洗文件名用于归档或临时上传落盘：剥离路径与已有归档前缀、剔除非法字符、限制长度并保留扩展名。
+fn sanitize_filename_str(raw: &str) -> String {
+    let base = raw
+        .trim()
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    let stripped = strip_archive_prefix(base.trim());
     let cleaned: String = stripped
         .chars()
         .map(|c| {
@@ -179,6 +192,76 @@ fn sanitize_filename(path: &Path) -> String {
         }
         _ => cleaned.chars().take(MAX_SANITIZED_NAME_CHARS).collect(),
     }
+}
+
+/// 清洗文件路径中的文件名部分用于归档落盘。
+fn sanitize_filename(path: &Path) -> String {
+    let raw = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    sanitize_filename_str(&raw)
+}
+
+/// 拖拽上传的临时文件守卫：离开作用域或显式清理时自动删除临时文件及独占临时目录。
+pub struct TempUploadFile {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl TempUploadFile {
+    pub fn path_string(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+
+    pub fn cleanup(self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Drop for TempUploadFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// 校验拖拽上传的壁纸字节（大小与可解码性，macOS 支持 AppKit 兜底），写入带清洗后文件名的独占临时目录。
+pub fn prepare_upload_temp_file(name: &str, bytes: &[u8]) -> Result<TempUploadFile> {
+    if bytes.is_empty() {
+        bail!("wallpaper file is empty");
+    }
+    if bytes.len() as u64 > MAX_WALLPAPER_FILE_BYTES {
+        bail!(
+            "wallpaper file is too large ({} bytes, max {} bytes)",
+            bytes.len(),
+            MAX_WALLPAPER_FILE_BYTES
+        );
+    }
+    let dir = std::env::temp_dir().join(format!("airhand-wp-upload-{:016x}", rand::random::<u64>()));
+    create_archive_dir(&dir)?;
+    let sanitized = sanitize_filename_str(name);
+    let path = dir.join(sanitized);
+    let guard = TempUploadFile { dir, path };
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&guard.path)
+            .with_context(|| format!("can't create temporary wallpaper {}", guard.path.display()))?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(bytes)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&guard.path, bytes)
+            .with_context(|| format!("can't write temporary wallpaper {}", guard.path.display()))?;
+    }
+    validate_bytes(&guard.path, bytes)?;
+    Ok(guard)
 }
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -373,6 +456,43 @@ fn decode_bytes(bytes: &[u8]) -> Result<WallpaperImage> {
     })
 }
 
+/// 将 `img` 按居中填满（cover）裁剪并缩放到 `dst_w × dst_h` 的紧密 RGBA8 缓冲。
+fn resize_rgba_cover(img: &WallpaperImage, dst_w: u32, dst_h: u32) -> Option<Vec<u8>> {
+    if dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let out_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)?
+        .checked_mul(4)?;
+    let expected_src_len = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|n| n.checked_mul(4));
+    let (cx, cy, cw, ch) = cover_crop_rect(img.width, img.height, dst_w, dst_h);
+    if cw == 0 || ch == 0 || expected_src_len != Some(img.rgba.len()) {
+        return None;
+    }
+
+    if cx == 0 && cy == 0 && img.width == dst_w && img.height == dst_h {
+        return Some(img.rgba.clone());
+    }
+
+    let mut buf = vec![0u8; out_len];
+    let resized = (|| -> Result<()> {
+        let src =
+            fir::images::ImageRef::new(img.width, img.height, &img.rgba, fir::PixelType::U8x4)?;
+        let mut dst =
+            fir::images::Image::from_slice_u8(dst_w, dst_h, &mut buf, fir::PixelType::U8x4)?;
+        let opts = fir::ResizeOptions::new()
+            .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Lanczos3))
+            .use_alpha(true)
+            .crop(f64::from(cx), f64::from(cy), f64::from(cw), f64::from(ch));
+        let mut resizer = fir::Resizer::new();
+        resizer.resize(&src, &mut dst, &opts)?;
+        Ok(())
+    })();
+    resized.ok().map(|()| buf)
+}
+
 /// 将 `img` 按居中填满（cover）裁剪并缩放到 `dst_w × dst_h` 的紧密自顶向下 BGRA 缓冲（每像素 4 字节，全不透明）。
 ///
 /// 若原图含透明通道，透明像素按纯黑底色预乘合成，保证隐私屏绝不透底。
@@ -387,37 +507,9 @@ pub fn render_bgra_cover(img: &WallpaperImage, dst_w: u32, dst_h: u32) -> Vec<u8
         Some(len) => len,
         None => return Vec::new(),
     };
-    let expected_src_len = (img.width as usize)
-        .checked_mul(img.height as usize)
-        .and_then(|n| n.checked_mul(4));
-    let (cx, cy, cw, ch) = cover_crop_rect(img.width, img.height, dst_w, dst_h);
-    if cw == 0 || ch == 0 || expected_src_len != Some(img.rgba.len()) {
+    let Some(mut out) = resize_rgba_cover(img, dst_w, dst_h) else {
         return solid_black_bgra(out_len);
-    }
-
-    let mut out = if cx == 0 && cy == 0 && img.width == dst_w && img.height == dst_h {
-        img.rgba.clone()
-    } else {
-        let mut buf = vec![0u8; out_len];
-        let resized = (|| -> Result<()> {
-            let src =
-                fir::images::ImageRef::new(img.width, img.height, &img.rgba, fir::PixelType::U8x4)?;
-            let mut dst =
-                fir::images::Image::from_slice_u8(dst_w, dst_h, &mut buf, fir::PixelType::U8x4)?;
-            let opts = fir::ResizeOptions::new()
-                .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Lanczos3))
-                .use_alpha(true)
-                .crop(f64::from(cx), f64::from(cy), f64::from(cw), f64::from(ch));
-            let mut resizer = fir::Resizer::new();
-            resizer.resize(&src, &mut dst, &opts)?;
-            Ok(())
-        })();
-        if resized.is_err() {
-            return solid_black_bgra(out_len);
-        }
-        buf
     };
-
     rgba_to_opaque_bgra_in_place(&mut out);
     out
 }
@@ -443,6 +535,148 @@ fn rgba_to_opaque_bgra_in_place(pixels: &mut [u8]) {
             *px = [b, g, r, 255];
         }
     }
+}
+
+fn rgba_to_opaque_rgb(pixels: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((pixels.len() / 4) * 3);
+    for px in pixels.as_chunks::<4>().0 {
+        let [r, g, b, a] = *px;
+        if a == 255 {
+            rgb.extend_from_slice(&[r, g, b]);
+        } else {
+            let a = u32::from(a);
+            rgb.push(((u32::from(r) * a + 127) / 255) as u8);
+            rgb.push(((u32::from(g) * a + 127) / 255) as u8);
+            rgb.push(((u32::from(b) * a + 127) / 255) as u8);
+        }
+    }
+    rgb
+}
+
+#[derive(Clone)]
+struct CachedThumb {
+    modified: Option<SystemTime>,
+    len: u64,
+    last_used: u64,
+    width: u32,
+    height: u32,
+    data_url: String,
+}
+
+#[derive(Default)]
+struct ThumbCache {
+    tick: u64,
+    entries: HashMap<PathBuf, CachedThumb>,
+}
+
+static THUMB_CACHE: LazyLock<Mutex<ThumbCache>> = LazyLock::new(Default::default);
+
+fn load_for_thumbnail(path: &Path) -> Option<WallpaperImage> {
+    match load(path) {
+        Ok(img) => Some(img),
+        Err(e) => {
+            #[cfg(target_os = "macos")]
+            if let Some(img) = super::macos::decode_via_appkit(path) {
+                return Some(img);
+            }
+            tracing::debug!(
+                path = %path.display(),
+                "failed to decode privacy wallpaper thumbnail: {e:#}"
+            );
+            None
+        }
+    }
+}
+
+fn encode_thumbnail_data_url(img: &WallpaperImage) -> Option<String> {
+    let rgba = resize_rgba_cover(img, THUMB_WIDTH, THUMB_HEIGHT)?;
+    let rgb = rgba_to_opaque_rgb(&rgba);
+    let mut jpeg = Vec::with_capacity(32 * 1024);
+    let mut encoder =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, THUMB_JPEG_QUALITY);
+    encoder
+        .encode(
+            &rgb,
+            THUMB_WIDTH,
+            THUMB_HEIGHT,
+            image::ExtendedColorType::Rgb8,
+        )
+        .ok()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+    Some(format!("data:image/jpeg;base64,{b64}"))
+}
+
+/// 生成或从内存 LRU 缓存返回壁纸的 `(orig_width, orig_height, "data:image/jpeg;base64,...")`（`480 × 300` cover 裁剪）。
+///
+/// 按 `(path, modified, file_len)` 自动失效，最多缓存 [`MAX_THUMB_CACHE_ENTRIES`] 项；
+/// macOS 上对 `image` crate 不支持的格式（如 HEIC）自动回退 AppKit 解码。
+pub fn thumbnail_entry(path: &Path) -> Option<(u32, u32, String)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_WALLPAPER_FILE_BYTES {
+        return None;
+    }
+    let modified = meta.modified().ok();
+    let len = meta.len();
+
+    {
+        let mut cache = THUMB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let next_tick = cache.tick.wrapping_add(1);
+        if let Some(entry) = cache.entries.get_mut(path)
+            && entry.modified == modified
+            && entry.len == len
+        {
+            entry.last_used = next_tick;
+            let hit = (entry.width, entry.height, entry.data_url.clone());
+            cache.tick = next_tick;
+            return Some(hit);
+        }
+    }
+
+    let img = load_for_thumbnail(path)?;
+    let data_url = encode_thumbnail_data_url(&img)?;
+    let result = (img.width, img.height, data_url.clone());
+
+    {
+        let mut cache = THUMB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.entries.contains_key(path)
+            && cache.entries.len() >= MAX_THUMB_CACHE_ENTRIES
+            && let Some(oldest) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            cache.entries.remove(&oldest);
+        }
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        cache.entries.insert(
+            path.to_path_buf(),
+            CachedThumb {
+                modified,
+                len,
+                last_used: tick,
+                width: img.width,
+                height: img.height,
+                data_url,
+            },
+        );
+    }
+
+    Some(result)
+}
+
+/// 从内存缩略图缓存中移除指定路径。
+pub fn evict_thumbnail(path: &Path) {
+    let mut cache = THUMB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.entries.remove(path);
+}
+
+/// 仅保留 `keep_paths` 对应的缩略图缓存条目。
+pub fn retain_thumbnails(keep_paths: &[String]) {
+    let keep: HashSet<&Path> = keep_paths.iter().map(|s| Path::new(s.as_str())).collect();
+    let mut cache = THUMB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.entries.retain(|k, _| keep.contains(k.as_path()));
 }
 
 #[cfg(test)]
@@ -645,5 +879,104 @@ mod tests {
         assert!(!archived_a.exists());
         assert!(src_a.is_file());
         assert!(src_b.is_file());
+    }
+
+    fn write_png_sized(path: &Path, w: u32, h: u32, rgba: [u8; 4]) {
+        let mut img = image::RgbaImage::new(w, h);
+        for px in img.pixels_mut() {
+            *px = image::Rgba(rgba);
+        }
+        img.save(path).unwrap();
+    }
+
+    #[test]
+    fn thumbnail_entry_generates_cover_cropped_jpeg_and_hits_cache() {
+        let dir = TempDirGuard::new("thumb");
+        let path = dir.0.join("landscape.png");
+        write_png_sized(&path, 640, 360, [30, 120, 210, 255]);
+
+        let (w1, h1, url1) = thumbnail_entry(&path).expect("thumbnail should generate");
+        assert_eq!((w1, h1), (640, 360));
+        assert!(
+            url1.starts_with("data:image/jpeg;base64,"),
+            "unexpected data url prefix: {}",
+            &url1[..url1.len().min(40)]
+        );
+        // Decode returned base64 JPEG and confirm exact 480x300 Retina thumbnail dimensions
+        let b64 = url1.strip_prefix("data:image/jpeg;base64,").unwrap();
+        let raw_jpeg = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64");
+        let decoded = image::load_from_memory(&raw_jpeg).expect("valid jpeg");
+        assert_eq!((decoded.width(), decoded.height()), (THUMB_WIDTH, THUMB_HEIGHT));
+
+        // Second call hits cache and bumps last_used tick without changing output
+        let tick_before = {
+            let cache = THUMB_CACHE.lock().unwrap();
+            cache.entries.get(&path).expect("entry cached").last_used
+        };
+        let (w2, h2, url2) = thumbnail_entry(&path).expect("cached thumbnail");
+        let tick_after = {
+            let cache = THUMB_CACHE.lock().unwrap();
+            cache.entries.get(&path).expect("entry cached").last_used
+        };
+        assert_eq!((w2, h2), (640, 360));
+        assert_eq!(url2, url1);
+        assert!(tick_after > tick_before, "cache hit must refresh LRU tick");
+
+        // Updating the file to a new size invalidates the cache entry
+        write_png_sized(&path, 800, 600, [220, 50, 40, 255]);
+        let (w3, h3, url3) = thumbnail_entry(&path).expect("regenerated thumbnail");
+        assert_eq!((w3, h3), (800, 600));
+        assert_ne!(url3, url1);
+
+        // Cache stays strictly bounded to MAX_THUMB_CACHE_ENTRIES
+        for i in 0..(MAX_THUMB_CACHE_ENTRIES + 4) {
+            let p = dir.0.join(format!("extra-{i}.png"));
+            write_png_sized(&p, 32, 20, [i as u8 * 10, 40, 80, 255]);
+            assert!(thumbnail_entry(&p).is_some());
+        }
+        assert!(THUMB_CACHE.lock().unwrap().entries.len() <= MAX_THUMB_CACHE_ENTRIES);
+
+        // Missing/corrupt file returns None safely
+        assert!(thumbnail_entry(&dir.0.join("missing.png")).is_none());
+        let bad = dir.0.join("bad.png");
+        std::fs::write(&bad, b"not an image").unwrap();
+        assert!(thumbnail_entry(&bad).is_none());
+    }
+
+    #[test]
+    fn prepare_upload_temp_file_validates_and_cleans_up() {
+        // Empty payload rejected
+        assert!(prepare_upload_temp_file("empty.png", &[]).is_err());
+
+        // Corrupt bytes rejected
+        assert!(prepare_upload_temp_file("bad.png", b"not an image").is_err());
+
+        // Oversized payload (> MAX_WALLPAPER_FILE_BYTES) rejected immediately
+        let oversized = vec![0u8; (MAX_WALLPAPER_FILE_BYTES as usize) + 1];
+        let err = prepare_upload_temp_file("huge.png", &oversized)
+            .err()
+            .expect("oversized upload must fail");
+        assert!(
+            format!("{err:#}").contains("too large"),
+            "unexpected error: {err:#}"
+        );
+
+        // Valid PNG bytes with unsafe traversal name succeeds, sanitizes filename, and cleans up on drop
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(16, 10, image::Rgba([20, 40, 60, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let tmp = prepare_upload_temp_file("../../evil:photo?.png", &png_bytes).unwrap();
+        let tmp_path = PathBuf::from(tmp.path_string());
+        assert!(tmp_path.is_file());
+        assert_eq!(
+            tmp_path.file_name().and_then(|s| s.to_str()),
+            Some("evil_photo_.png")
+        );
+        drop(tmp);
+        assert!(!tmp_path.exists());
     }
 }

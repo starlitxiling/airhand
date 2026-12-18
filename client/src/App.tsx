@@ -5,6 +5,7 @@ import { GridView } from "./components/GridView";
 import { IconExpand } from "./components/Icons";
 import { IpadReconnectOverlay, type IpadOverlayMode } from "./components/IpadReconnectOverlay";
 import { Popouts } from "./components/PopoutView";
+import { PrivacyWallpaperModal } from "./components/PrivacyWallpaperModal";
 import { FlowCoordinator } from "./components/ScreenModeModal";
 import { SessionView } from "./components/SessionView";
 import { TitleBar } from "./components/TitleBar";
@@ -89,6 +90,8 @@ function Console() {
   const view = useStore((s) => s.view);
   const sessions = useStore((s) => s.sessions);
   const immersive = useStore((s) => s.immersive);
+  const privacyGallery = useStore((s) => s.privacyGallery);
+  const privacyModalOpen = useStore((s) => s.privacyModalOpen);
 
   useEffect(() => {
     const unVisibility = watchVisibility(document, store.setConsoleHidden, api.frame?.visibilityWindow());
@@ -103,6 +106,13 @@ function Console() {
     void supportedChroma444().then(store.setChroma444Decoder);
     const unStatus = api.onServerStatus(store.setServer);
     const unOnline = api.onHostOnline(store.hostOnline);
+    const unPrivacyModal = api.onOpenPrivacyWallpaperModal(() => store.setPrivacyModalOpen(true));
+    if (api.kind === "desktop") {
+      void api
+        .getPrivacyWallpapers()
+        .then(store.setPrivacyGallery)
+        .catch((err) => console.warn("[privacy-wallpaper] preload failed:", err));
+    }
     // 关闭窗口（标题栏的关闭按钮、任务栏、Alt+F4、macOS 的红灯）：有会话时先确认
     const unClose = api.frame?.onCloseRequested(allowClose);
     const onKey = (e: KeyboardEvent) => {
@@ -141,6 +151,7 @@ function Console() {
       unVisibility();
       unStatus();
       unOnline();
+      unPrivacyModal();
       unLang();
       unClose?.();
       unWinFs();
@@ -643,6 +654,13 @@ function Console() {
             setIpadActive(false);
             store.setImmersive(false);
           }}
+        />
+      )}
+      {privacyModalOpen && (
+        <PrivacyWallpaperModal
+          initialGallery={privacyGallery}
+          onGalleryChange={store.setPrivacyGallery}
+          onClose={() => store.setPrivacyModalOpen(false)}
         />
       )}
       <ConfirmDialog />

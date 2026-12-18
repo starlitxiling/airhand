@@ -18,8 +18,8 @@ use crate::transport::write_lane;
 use airhand_proto::media::{self, VideoHeader};
 use airhand_proto::session::{
     AppWindow, ApplicationState, ByeReason, Codec, ControllerDatagram, ControllerMsg, DirectOffer,
-    DisplayInfo, GamepadSupport, HostMsg, HostMuteState, MAX_GAMEPADS, MicState, Notice, Platform,
-    PrivacyState, REPORT_EVERY, SystemAction, SystemStatusReply, VideoReport,
+    DisplayInfo, GamepadSupport, HostHello, HostMsg, HostMuteState, MAX_GAMEPADS, MicState, Notice,
+    Platform, PrivacyState, REPORT_EVERY, SystemAction, SystemStatusReply, VideoReport,
 };
 use airhand_proto::tools::{FsHostMsg, TermHostMsg, VirtualDisplayState};
 use airhand_proto::{MAX_STREAMS, datagram};
@@ -791,12 +791,7 @@ pub(super) async fn run(
                 HostMsg::Hello(h) => {
                     let max_streams = h.max_streams();
                     let platform = h.platform.or_linux();
-                    if application
-                        && (platform != Platform::Windows
-                            || !h.displays.is_empty()
-                            || !h.shown.is_empty()
-                            || max_streams != 1)
-                    {
+                    if application && !application_hello_supported(platform, &h, max_streams) {
                         return Err(Problem::ApplicationUnavailable.into());
                     }
                     let shown = if application {
@@ -1219,6 +1214,15 @@ fn ui_closed() -> anyhow::Error {
     anyhow::anyhow!("the console was closed")
 }
 
+/// 校验单窗口远程应用会话收到的 `HostMsg::Hello`：仅允许 Windows / macOS 被控端，
+/// 且不暴露整屏显示器列表（`displays` / `shown` 为空）并严格单路流（`max_streams == 1`）。
+fn application_hello_supported(platform: Platform, hello: &HostHello, max_streams: u8) -> bool {
+    matches!(platform, Platform::Windows | Platform::Mac)
+        && hello.displays.is_empty()
+        && hello.shown.is_empty()
+        && max_streams == 1
+}
+
 /// 每一路画面是哪个显示器；被控端没说（版本旧）时只有第 0 路，就是 `current`
 fn shown_or_current(shown: Vec<u8>, current: u8) -> Vec<u8> {
     if shown.is_empty() {
@@ -1527,5 +1531,85 @@ mod tests {
             serde_json::to_value(&c).unwrap(),
             json!({ "type": "closed", "reason": { "kind": "codeChanged" }, "retry": false })
         );
+    }
+
+    #[test]
+    fn application_hello_accepts_windows_and_mac_and_rejects_invalid() {
+        let base_hello = |platform: Platform| HostHello {
+            hostname: "Host".into(),
+            os: "OS".into(),
+            version: "0.5.7".into(),
+            displays: vec![],
+            current_display: 0,
+            codecs: vec![Codec::H264],
+            platform,
+            touch: false,
+            actions: vec![],
+            shown: vec![],
+            streams: 1,
+            mac: None,
+            chroma_444: false,
+            stylus: false,
+            cursor_pos: false,
+        };
+
+        // Windows & macOS application hosts pass with empty displays/shown and max_streams == 1
+        let win = base_hello(Platform::Windows);
+        assert!(application_hello_supported(
+            win.platform.or_linux(),
+            &win,
+            win.max_streams()
+        ));
+        let mac = base_hello(Platform::Mac);
+        assert!(application_hello_supported(
+            mac.platform.or_linux(),
+            &mac,
+            mac.max_streams()
+        ));
+
+        // Unsupported platforms (Linux, Android, Unknown) are rejected
+        for unsupported in [Platform::Linux, Platform::Android, Platform::Unknown(99)] {
+            let h = base_hello(unsupported);
+            assert!(
+                !application_hello_supported(h.platform.or_linux(), &h, h.max_streams()),
+                "platform {unsupported:?} must be rejected"
+            );
+        }
+
+        // Non-empty displays rejected
+        let mut with_display = base_hello(Platform::Mac);
+        with_display.displays.push(DisplayInfo {
+            index: 0,
+            name: "Built-in".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        });
+        assert!(!application_hello_supported(
+            Platform::Mac,
+            &with_display,
+            with_display.max_streams()
+        ));
+
+        // Non-empty shown rejected
+        let mut with_shown = base_hello(Platform::Windows);
+        with_shown.shown.push(0);
+        assert!(!application_hello_supported(
+            Platform::Windows,
+            &with_shown,
+            with_shown.max_streams()
+        ));
+
+        // Multi-stream / zero-stream (max_streams != 1) rejected
+        let mut multi = base_hello(Platform::Mac);
+        multi.streams = 2;
+        assert!(!application_hello_supported(
+            Platform::Mac,
+            &multi,
+            multi.max_streams()
+        ));
+        assert!(!application_hello_supported(Platform::Mac, &mac, 0));
     }
 }

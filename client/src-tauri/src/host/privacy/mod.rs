@@ -338,6 +338,26 @@ impl WallpaperState {
         }
     }
 
+    /// 计算移除单条历史壁纸后的目标状态：从历史中剔除 `path`；若 `path` 正是当前生效壁纸，则切回纯黑息屏（`None`）。
+    fn plan_remove(&self, path: &str) -> Self {
+        let target = path.trim();
+        if target.is_empty() {
+            return self.clone();
+        }
+        let next_active = self
+            .active
+            .as_deref()
+            .filter(|&a| a != target)
+            .map(str::to_string);
+        let next_history: Vec<String> = self
+            .history
+            .iter()
+            .filter(|entry| entry.as_str() != target)
+            .cloned()
+            .collect();
+        Self::from_parts(next_active, next_history)
+    }
+
     /// 计算清空历史壁纸后的目标状态：若当前处于壁纸模式则仅保留当前生效壁纸；若当前为纯黑息屏则清空全部历史。
     fn plan_clear_history(&self) -> Self {
         match &self.active {
@@ -387,6 +407,12 @@ pub fn current_wallpaper() -> Option<std::path::PathBuf> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
+}
+
+/// 当前进程内隐私屏壁纸状态快照 `(active, history)`
+pub fn wallpaper_snapshot() -> (Option<String>, Vec<String>) {
+    let ws = WALLPAPER_STATE.lock().unwrap();
+    (ws.active.clone(), ws.history.clone())
 }
 
 fn platform_supported() -> bool {
@@ -560,6 +586,33 @@ pub fn select_privacy_wallpaper(path: Option<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 移除单条隐私屏历史壁纸：若该路径为当前生效壁纸，则自动切回纯黑息屏并热重载活动隐私屏，
+/// 同时清理托管归档目录内不再被引用的文件与缩略图缓存（绝不触碰归档目录外文件）。
+pub fn remove_privacy_wallpaper_item(path: &str) -> anyhow::Result<()> {
+    let _op = OP_LOCK.lock().unwrap();
+    let archive_dir = wallpaper::archive_dir();
+    let current = WALLPAPER_STATE.lock().unwrap().clone();
+    let next = current.plan_remove(path);
+    let active_was_removed = current.active.is_some() && next.active.is_none();
+    crate::config::save_privacy_wallpaper_state(next.active.as_deref(), &next.history)?;
+    if let Some(dir) = archive_dir.as_deref() {
+        wallpaper::prune_unreferenced_in(dir, &next.history);
+    }
+    wallpaper::evict_thumbnail(Path::new(path.trim()));
+    *WALLPAPER_STATE.lock().unwrap() = next.clone();
+    if let Some(hub) = HUB.lock().unwrap().as_ref() {
+        hub.send_modify(|st| {
+            st.host.privacy_wallpaper = next.active.clone();
+            st.host.privacy_wallpaper_history = next.history.clone();
+        });
+    }
+    if active_was_removed {
+        // 即使隐私屏未激活也通知后端释放旧解码缓存；激活态下实时热重载为纯黑息屏
+        platform_reload_wallpaper();
+    }
+    Ok(())
+}
+
 /// 清空历史壁纸：当前处于壁纸模式时仅保留当前生效壁纸，当前为纯黑息屏时清空全部历史，
 /// 并清理托管归档目录内不再被引用的文件（绝不触碰归档目录外文件）。
 pub fn clear_privacy_wallpaper_history() -> anyhow::Result<()> {
@@ -571,6 +624,7 @@ pub fn clear_privacy_wallpaper_history() -> anyhow::Result<()> {
     if let Some(dir) = archive_dir.as_deref() {
         wallpaper::prune_unreferenced_in(dir, &next.history);
     }
+    wallpaper::retain_thumbnails(&next.history);
     *WALLPAPER_STATE.lock().unwrap() = next.clone();
     if let Some(hub) = HUB.lock().unwrap().as_ref() {
         hub.send_modify(|st| {
@@ -930,5 +984,54 @@ mod tests {
         for ext in &external_files {
             assert!(ext.is_file(), "external file must not be deleted: {ext:?}");
         }
+    }
+
+    #[test]
+    fn wallpaper_state_plan_remove_handles_inactive_and_active_item() {
+        let tmp = TempDirGuard::new("wp-remove");
+        let ext_dir = tmp.0.join("src");
+        let archive_dir = tmp.0.join(wallpaper::ARCHIVE_DIR_NAME);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        let src_a = ext_dir.join("a.png");
+        let src_b = ext_dir.join("b.png");
+        let src_c = ext_dir.join("c.png");
+        write_test_png(&src_a, [10, 20, 30, 255]);
+        write_test_png(&src_b, [40, 50, 60, 255]);
+        write_test_png(&src_c, [70, 80, 90, 255]);
+
+        let ws = WallpaperState::from_parts(None, Vec::new())
+            .plan_select(Some(src_a.to_string_lossy().into_owned()), Some(&archive_dir))
+            .unwrap()
+            .plan_select(Some(src_b.to_string_lossy().into_owned()), Some(&archive_dir))
+            .unwrap()
+            .plan_select(Some(src_c.to_string_lossy().into_owned()), Some(&archive_dir))
+            .unwrap();
+        let archived_c = ws.history[0].clone();
+        let archived_b = ws.history[1].clone();
+        let archived_a = ws.history[2].clone();
+        assert_eq!(ws.active.as_deref(), Some(archived_c.as_str()));
+
+        // 1. Remove inactive middle entry (b) -> active stays c, archived b pruned, a & c remain
+        let after_inactive = ws.plan_remove(&archived_b);
+        wallpaper::prune_unreferenced_in(&archive_dir, &after_inactive.history);
+        assert_eq!(after_inactive.active.as_deref(), Some(archived_c.as_str()));
+        assert_eq!(
+            after_inactive.history,
+            vec![archived_c.clone(), archived_a.clone()]
+        );
+        assert!(!Path::new(&archived_b).exists());
+        assert!(Path::new(&archived_c).is_file());
+        assert!(Path::new(&archived_a).is_file());
+        assert!(src_b.is_file());
+
+        // 2. Remove active entry (c) -> falls back to Pure Black (None), archived c pruned, a remains
+        let after_active = after_inactive.plan_remove(&archived_c);
+        wallpaper::prune_unreferenced_in(&archive_dir, &after_active.history);
+        assert_eq!(after_active.active, None);
+        assert_eq!(after_active.history, vec![archived_a.clone()]);
+        assert!(!Path::new(&archived_c).exists());
+        assert!(Path::new(&archived_a).is_file());
+        assert!(src_c.is_file());
     }
 }

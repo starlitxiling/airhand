@@ -2,7 +2,7 @@
 // "我的设备"保存在 config.toml 里（见 actions.ts 的 saveDevices）；画面增强、本地光标是这台电脑自己显示的偏好，
 // 和对方无关，存在 WebView / 浏览器的 localStorage 里；其余只在控制台打开期间有效。
 import { useCallback, useSyncExternalStore } from "react";
-import type { AppInfo, Codec, Problem, QualitySettings, SavedDevice, ServerState } from "./api";
+import type { AppInfo, Codec, PrivacyWallpaperGallery, Problem, QualitySettings, SavedDevice, ServerState } from "./api";
 import { fmtCode } from "./devices";
 import { ENHANCE_LEVELS, type EnhanceLevel } from "./enhance";
 import { DEFAULT_PRESET, type PresetId } from "./presets";
@@ -77,6 +77,10 @@ interface State {
   hudVisible: boolean;
   /** 全屏工具栏交互模式（本地偏好） */
   fullscreenToolbarMode: FullscreenToolbarMode;
+  /** 本机防窥隐私屏背景画廊（桌面版异步加载，供新建连接页缩略图入口与弹窗共用） */
+  privacyGallery: PrivacyWallpaperGallery | null;
+  /** 防窥隐私屏壁纸预览弹窗开关（可由新建连接页入口或系统托盘菜单打开） */
+  privacyModalOpen: boolean;
 }
 
 const MAX_RECENT = 8;
@@ -169,6 +173,8 @@ let state: State = {
   scrollStyle: loadScrollStyle(),
   hudVisible: loadHudVisible(),
   fullscreenToolbarMode: loadFullscreenToolbarMode(),
+  privacyGallery: null,
+  privacyModalOpen: false,
 };
 
 const listeners = new Set<() => void>();
@@ -328,6 +334,8 @@ export const store = {
   setDevices: (devices: SavedDevice[], saved = state.devicesSaved) => set({ devices, devicesSaved: saved }),
 
   setConfirm: (confirm: Confirm) => set({ confirm }),
+  setPrivacyGallery: (privacyGallery: PrivacyWallpaperGallery | null) => set({ privacyGallery }),
+  setPrivacyModalOpen: (privacyModalOpen: boolean) => set({ privacyModalOpen }),
 };
 
 export function useStore<T>(select: (s: State) => T): T {

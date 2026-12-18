@@ -83,6 +83,8 @@ pub struct AppState {
     console: tokio::sync::OnceCell<String>,
     /// 桌面端本机加密解锁熔断器与单会话互斥协调器
     unlock: Arc<unlock::UnlockCoordinator>,
+    /// 从托盘点击“打开壁纸预览面板…”冷启动控制台时，待前端就绪后补发打开弹窗事件
+    pending_open_privacy_wallpaper_modal: AtomicBool,
 }
 
 #[derive(Default)]
@@ -358,6 +360,9 @@ fn save_language(state: &AppState, lang: Lang) {
 }
 
 fn on_console_destroyed(app: &AppHandle) {
+    app.state::<AppState>()
+        .pending_open_privacy_wallpaper_modal
+        .store(false, Ordering::Release);
     // 关闭控制台 = 回到默认的被控端模式。退出、卸载时关掉的不算：不要再启动被控端
     //（卸载时它连上服务器会把控制码写回配置文件）
     if !EXITING.load(Ordering::Acquire) {
@@ -412,6 +417,35 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
         "disable_privacy" => {
             if let Some(h) = &app.state::<AppState>().services.lock().unwrap().host {
                 h.disable_privacy();
+            }
+        }
+        "open_privacy_wallpaper_gallery" => {
+            let was_open = app.get_webview_window(CONSOLE).is_some();
+            set_mode(app, Mode::Controller);
+            if was_open {
+                let _ = app.emit("airhand://open-privacy-wallpaper-modal", ());
+            } else {
+                app.state::<AppState>()
+                    .pending_open_privacy_wallpaper_modal
+                    .store(true, Ordering::Release);
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    // 等待新创建的控制台窗口出现，兜底补发打开事件（正常冷启动由 privacy_wallpaper_state 消费后 180ms 触发）
+                    for _ in 0..40 {
+                        if handle.get_webview_window(CONSOLE).is_some() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    if handle
+                        .state::<AppState>()
+                        .pending_open_privacy_wallpaper_modal
+                        .swap(false, Ordering::AcqRel)
+                    {
+                        let _ = handle.emit("airhand://open-privacy-wallpaper-modal", ());
+                    }
+                });
             }
         }
         #[cfg(target_os = "macos")]
@@ -1162,6 +1196,330 @@ async fn ipad_display_set_autostart(
     ipad_display::ipad_display_status().await
 }
 
+/// 隐私屏壁纸预览画廊单条记录（与前端 `PrivacyWallpaperItem` 契约严格一致）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyWallpaperItem {
+    pub path: String,
+    pub name: String,
+    pub thumbnail_data_url: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 隐私屏壁纸预览画廊状态（与前端 `PrivacyWallpaperGallery` 契约严格一致）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyWallpaperGallery {
+    pub supported: bool,
+    pub privacy_active: bool,
+    pub active_path: Option<String>,
+    pub items: Vec<PrivacyWallpaperItem>,
+}
+
+fn build_privacy_wallpaper_gallery_sync(
+    supported: bool,
+    privacy_active: bool,
+    active_path: Option<String>,
+    history: Vec<String>,
+) -> PrivacyWallpaperGallery {
+    let paths = config::normalize_privacy_wallpaper_history(active_path.as_deref(), history);
+    let mut items = Vec::with_capacity(paths.len());
+    for path in paths {
+        let name = host::privacy::wallpaper::display_name(&path);
+        let (width, height, thumbnail_data_url) =
+            host::privacy::wallpaper::thumbnail_entry(std::path::Path::new(&path))
+                .unwrap_or((0, 0, String::new()));
+        items.push(PrivacyWallpaperItem {
+            path,
+            name,
+            thumbnail_data_url,
+            width,
+            height,
+        });
+    }
+    PrivacyWallpaperGallery {
+        supported,
+        privacy_active,
+        active_path,
+        items,
+    }
+}
+
+async fn build_privacy_wallpaper_gallery(
+    app: &AppHandle,
+) -> Result<PrivacyWallpaperGallery, String> {
+    let supported = host::privacy::supported();
+    if !supported {
+        return Ok(PrivacyWallpaperGallery {
+            supported: false,
+            privacy_active: false,
+            active_path: None,
+            items: Vec::new(),
+        });
+    }
+    let state = app.state::<AppState>();
+    let (privacy_active, active_path, history) = if state.service_mode {
+        let host = state.hub.borrow().host.clone();
+        (
+            host.privacy_screen,
+            host.privacy_wallpaper,
+            host.privacy_wallpaper_history,
+        )
+    } else {
+        let (active, history) = host::privacy::wallpaper_snapshot();
+        let privacy_active =
+            host::privacy::snapshot().state == airhand_proto::session::PrivacyState::On;
+        (privacy_active, active, history)
+    };
+    tokio::task::spawn_blocking(move || {
+        build_privacy_wallpaper_gallery_sync(supported, privacy_active, active_path, history)
+    })
+    .await
+    .map_err(|e| format!("failed to build privacy wallpaper gallery: {e}"))
+}
+
+#[cfg(windows)]
+async fn send_privacy_wallpaper_to_service_and_wait<F>(
+    state: &AppState,
+    msg: winsvc::ipc::ToAgent,
+    is_done: F,
+) -> Result<(), String>
+where
+    F: Fn(&status::HostStatus) -> bool,
+{
+    let mut rx = state.hub.subscribe();
+    let before_host = rx.borrow_and_update().host.clone();
+    let connected = state.hub.borrow().service.is_some_and(|s| s.connected);
+    {
+        let sv = state.services.lock().unwrap();
+        match &sv.host {
+            Some(Hosting::Service(link)) if connected => link.send(msg),
+            _ => {
+                return Err("the Airhand service isn't reachable from this session".into());
+            }
+        }
+    }
+    if is_done(&before_host) {
+        return Ok(());
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, rx.changed()).await {
+            Ok(Ok(())) => {
+                let cur = rx.borrow_and_update().host.clone();
+                if is_done(&cur)
+                    || cur.privacy_wallpaper != before_host.privacy_wallpaper
+                    || cur.privacy_wallpaper_history != before_host.privacy_wallpaper_history
+                {
+                    break;
+                }
+            }
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn apply_privacy_wallpaper_select(
+    app: &AppHandle,
+    path: Option<String>,
+    already_validated: bool,
+) -> Result<PrivacyWallpaperGallery, String> {
+    if !host::privacy::supported() {
+        return Err("privacy screen isn't supported on this platform".into());
+    }
+    let clean = path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    #[cfg(windows)]
+    if app.state::<AppState>().service_mode {
+        if let Some(ref p) = clean
+            && !already_validated
+        {
+            let check_path = std::path::PathBuf::from(p);
+            tokio::task::spawn_blocking(move || host::privacy::wallpaper::validate_file(&check_path))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("{e:#}"))?;
+        }
+        let expected = clean.clone();
+        send_privacy_wallpaper_to_service_and_wait(
+            &app.state::<AppState>(),
+            winsvc::ipc::ToAgent::SetPrivacyWallpaper { path: clean },
+            move |h| h.privacy_wallpaper == expected,
+        )
+        .await?;
+        return build_privacy_wallpaper_gallery(app).await;
+    }
+    tokio::task::spawn_blocking(move || host::privacy::select_privacy_wallpaper(clean))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))?;
+    build_privacy_wallpaper_gallery(app).await
+}
+
+/// 获取隐私屏壁纸预览画廊状态与缩略图列表
+#[tauri::command]
+async fn privacy_wallpaper_state(app: AppHandle) -> Result<PrivacyWallpaperGallery, String> {
+    let gallery = build_privacy_wallpaper_gallery(&app).await?;
+    if app
+        .state::<AppState>()
+        .pending_open_privacy_wallpaper_modal
+        .swap(false, Ordering::AcqRel)
+    {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let _ = handle.emit("airhand://open-privacy-wallpaper-modal", ());
+        });
+    }
+    Ok(gallery)
+}
+
+/// 选择隐私屏背景：`None` 切回纯黑息屏（保留历史）；`Some(path)` 归档并置顶激活
+#[tauri::command]
+async fn privacy_wallpaper_select(
+    app: AppHandle,
+    path: Option<String>,
+) -> Result<PrivacyWallpaperGallery, String> {
+    apply_privacy_wallpaper_select(&app, path, false).await
+}
+
+/// 打开原生图片选择对话框，归档并激活用户选择的壁纸；取消时返回 `Ok(None)`
+#[tauri::command]
+async fn privacy_wallpaper_pick(app: AppHandle) -> Result<Option<PrivacyWallpaperGallery>, String> {
+    if !host::privacy::supported() {
+        return Err("privacy screen isn't supported on this platform".into());
+    }
+    #[cfg(target_os = "macos")]
+    let picked = {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        host::privacy::macos::pick_wallpaper_file(&app, move |picked| {
+            let _ = tx.send(picked);
+        });
+        rx.await.ok().flatten()
+    };
+    #[cfg(windows)]
+    let picked = tokio::task::spawn_blocking(host::privacy::windows::pick_wallpaper_file)
+        .await
+        .map_err(|e| e.to_string())?;
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let picked: Option<String> = {
+        let _ = &app;
+        None
+    };
+
+    match picked {
+        Some(path) => apply_privacy_wallpaper_select(&app, Some(path), false)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+/// 接收前端拖拽上传的壁纸字节，校验体积与格式后经临时文件归档激活并清理临时文件
+#[tauri::command]
+async fn privacy_wallpaper_upload(
+    app: AppHandle,
+    name: String,
+    bytes: Vec<u8>,
+) -> Result<PrivacyWallpaperGallery, String> {
+    if !host::privacy::supported() {
+        return Err("privacy screen isn't supported on this platform".into());
+    }
+    let tmp = tokio::task::spawn_blocking(move || {
+        host::privacy::wallpaper::prepare_upload_temp_file(&name, &bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))?;
+    let path_str = tmp.path_string();
+    let res = apply_privacy_wallpaper_select(&app, Some(path_str), true).await;
+    let _ = tokio::task::spawn_blocking(move || tmp.cleanup()).await;
+    res
+}
+
+/// 从历史列表移除单条隐私屏壁纸；若为当前生效壁纸则切回纯黑息屏并热重载
+#[tauri::command]
+async fn privacy_wallpaper_remove(
+    app: AppHandle,
+    path: String,
+) -> Result<PrivacyWallpaperGallery, String> {
+    if !host::privacy::supported() {
+        return Err("privacy screen isn't supported on this platform".into());
+    }
+    #[cfg(windows)]
+    if app.state::<AppState>().service_mode {
+        let target = path.trim().to_string();
+        let target_check = target.clone();
+        send_privacy_wallpaper_to_service_and_wait(
+            &app.state::<AppState>(),
+            winsvc::ipc::ToAgent::RemovePrivacyWallpaper {
+                path: target.clone(),
+            },
+            move |h| {
+                h.privacy_wallpaper.as_deref() != Some(target_check.as_str())
+                    && !h.privacy_wallpaper_history.iter().any(|x| x == &target_check)
+            },
+        )
+        .await?;
+        host::privacy::wallpaper::evict_thumbnail(std::path::Path::new(&target));
+        return build_privacy_wallpaper_gallery(&app).await;
+    }
+    tokio::task::spawn_blocking(move || host::privacy::remove_privacy_wallpaper_item(&path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))?;
+    build_privacy_wallpaper_gallery(&app).await
+}
+
+/// 清空隐私屏历史壁纸（保留当前生效壁纸；纯黑息屏时全部清空）
+#[tauri::command]
+async fn privacy_wallpaper_clear_history(
+    app: AppHandle,
+) -> Result<PrivacyWallpaperGallery, String> {
+    if !host::privacy::supported() {
+        return Err("privacy screen isn't supported on this platform".into());
+    }
+    #[cfg(windows)]
+    if app.state::<AppState>().service_mode {
+        send_privacy_wallpaper_to_service_and_wait(
+            &app.state::<AppState>(),
+            winsvc::ipc::ToAgent::ClearPrivacyWallpaperHistory,
+            |h| {
+                if h.privacy_wallpaper.is_some() {
+                    h.privacy_wallpaper_history.len() <= 1
+                } else {
+                    h.privacy_wallpaper_history.is_empty()
+                }
+            },
+        )
+        .await?;
+        let keep = app
+            .state::<AppState>()
+            .hub
+            .borrow()
+            .host
+            .privacy_wallpaper_history
+            .clone();
+        host::privacy::wallpaper::retain_thumbnails(&keep);
+        return build_privacy_wallpaper_gallery(&app).await;
+    }
+    tokio::task::spawn_blocking(host::privacy::clear_privacy_wallpaper_history)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))?;
+    build_privacy_wallpaper_gallery(&app).await
+}
+
 /// 控制端系统快捷键拦截：远程画面激活时在 macOS（`CGEventTap`）拦截 Ctrl+方向键 / Cmd+W/Q/H/M，
 /// 在 Windows（`WH_KEYBOARD_LL`）拦截 Win+方向键并转发给远端
 #[tauri::command]
@@ -1259,6 +1617,7 @@ pub fn run() {
             service_mode,
             console: Default::default(),
             unlock: unlock::UnlockCoordinator::new(),
+            pending_open_privacy_wallpaper_modal: AtomicBool::new(false),
         })
         // 控制台的麦克风（把本机的麦克风发给对方，见 client/src/lib/mic.ts）：用户在连接里打开了才会用到，
         // 直接允许，不再弹 WebView 自己的询问（控制台的数据目录是临时的，不然每次打开控制台都要问一遍）
@@ -1312,6 +1671,12 @@ pub fn run() {
             set_secondary_placement,
             set_ipad_placement,
             set_match_primary_dpi,
+            privacy_wallpaper_state,
+            privacy_wallpaper_select,
+            privacy_wallpaper_pick,
+            privacy_wallpaper_upload,
+            privacy_wallpaper_remove,
+            privacy_wallpaper_clear_history,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

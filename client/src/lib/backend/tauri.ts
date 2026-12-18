@@ -17,6 +17,7 @@ import type {
   NativeKeyEvent,
   Platform,
   PopoutFrames,
+  PrivacyWallpaperGallery,
   RelativePlacement,
   SavedDevice,
   SecondaryDisplayPrep,
@@ -264,6 +265,42 @@ class DesktopConsole extends ConsoleLink implements Backend {
 
   unlockSecretDelete(code: string) {
     return invoke<boolean>("unlock_secret_delete", { code });
+  }
+
+  getPrivacyWallpapers() {
+    return invoke<PrivacyWallpaperGallery>("privacy_wallpaper_state");
+  }
+
+  selectPrivacyWallpaper(path: string | null) {
+    return invoke<PrivacyWallpaperGallery>("privacy_wallpaper_select", { path });
+  }
+
+  pickPrivacyWallpaper() {
+    return invoke<PrivacyWallpaperGallery | null>("privacy_wallpaper_pick");
+  }
+
+  uploadPrivacyWallpaper(name: string, bytes: number[] | Uint8Array) {
+    return invoke<PrivacyWallpaperGallery>("privacy_wallpaper_upload", {
+      name,
+      bytes: Array.isArray(bytes) ? bytes : Array.from(bytes),
+    });
+  }
+
+  removePrivacyWallpaper(path: string) {
+    return invoke<PrivacyWallpaperGallery>("privacy_wallpaper_remove", { path });
+  }
+
+  clearPrivacyWallpaperHistory() {
+    return invoke<PrivacyWallpaperGallery>("privacy_wallpaper_clear_history");
+  }
+
+  onOpenPrivacyWallpaperModal(cb: () => void) {
+    return unlistenLater(
+      listen("airhand://open-privacy-wallpaper-modal", () => cb()).catch((err) => {
+        console.warn("[privacy-wallpaper] failed to register open-modal event listener:", err);
+        return () => {};
+      }),
+    );
   }
 }
 

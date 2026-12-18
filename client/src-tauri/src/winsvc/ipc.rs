@@ -143,6 +143,10 @@ pub enum ToAgent {
     SetPrivacyWallpaper {
         path: Option<String>,
     },
+    /// 本地用户在壁纸预览面板里移除单条隐私屏历史壁纸（若为当前生效壁纸则切回纯黑息屏并热重载）
+    RemovePrivacyWallpaper {
+        path: String,
+    },
     /// 本地用户在托盘菜单里清空隐私屏历史壁纸（保留当前生效壁纸；纯黑息屏时全部清空）
     ClearPrivacyWallpaperHistory,
     /// 控制台更新多屏待命与屏幕排布设置（写进 config.toml、同步防互弹状态，并在被控端热挂载/重排虚拟副屏）
@@ -533,6 +537,17 @@ async fn handle(msg: ToAgent, agent: &Agent) {
                 Ok(Ok(())) => info!(has_wallpaper, "privacy wallpaper updated"),
                 Ok(Err(e)) => warn!("can't update the privacy wallpaper: {e:#}"),
                 Err(e) => warn!("can't update the privacy wallpaper: {e}"),
+            }
+        }
+        ToAgent::RemovePrivacyWallpaper { path } => {
+            let r = tokio::task::spawn_blocking(move || {
+                crate::host::privacy::remove_privacy_wallpaper_item(&path)
+            })
+            .await;
+            match r {
+                Ok(Ok(())) => info!("privacy wallpaper history item removed"),
+                Ok(Err(e)) => warn!("can't remove privacy wallpaper history item: {e:#}"),
+                Err(e) => warn!("can't remove privacy wallpaper history item: {e}"),
             }
         }
         ToAgent::ClearPrivacyWallpaperHistory => {

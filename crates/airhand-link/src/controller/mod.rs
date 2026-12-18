@@ -421,7 +421,7 @@ pub struct ConnectOptions {
     /// 开始时看哪几个显示器（同上，见 [`Command::View`]）；空的是只看主显示器
     #[serde(default)]
     pub view: Vec<StreamView>,
-    /// 单窗口应用会话（仅 Windows 被控端支持）：不传桌面，只列举并采集选定的单个窗口
+    /// 单窗口应用会话（Windows / macOS 被控端支持）：不传桌面，只列举并采集选定的单个窗口
     #[serde(default)]
     pub application: bool,
 }

@@ -445,6 +445,12 @@ fn privacy_wallpaper_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Subm
     };
     let title = tr!("隐私屏背景：{cur}", "Privacy Background: {cur}");
     let sub = Submenu::new(app, title, true)?;
+    sub.append(&item(
+        app,
+        "open_privacy_wallpaper_gallery",
+        tr!("打开壁纸预览面板…", "Open Wallpaper Gallery…"),
+    )?)?;
+    sub.append(&PredefinedMenuItem::separator(app)?)?;
     sub.append(&CheckMenuItem::with_id(
         app,
         "privacy_wp_black",

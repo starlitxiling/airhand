@@ -15,6 +15,7 @@ import {
   wakeDeviceWithRelay,
 } from "../lib/actions";
 import { deviceTitle, matchDevice, relativeTime, supportsRemoteAppOs } from "../lib/devices";
+import { findActivePrivacyWallpaper } from "../lib/privacy-wallpaper";
 import { getLang, useT } from "../lib/i18n";
 import { errorText, problemText, sessionStateText } from "../lib/messages";
 import { bestCodec } from "../lib/codec";
@@ -26,6 +27,7 @@ import { store, useSession, useStore, type Draft } from "../lib/store";
 const PAIRING_PROBLEMS = new Set(["pairingRequired", "pairingFailed", "pairingUnavailable", "hostKeyChanged"]);
 import {
   IconAppWindow,
+  IconArrowRight,
   IconBolt,
   IconClose,
   IconDualScreen,
@@ -47,7 +49,25 @@ export function ConnectView() {
   const serverProblem = useStore((s) => s.serverProblem);
   const decoders = useStore((s) => s.decoders);
   const devices = useStore((s) => s.devices);
+  const privacyGallery = useStore((s) => s.privacyGallery);
   const inputs = useRef<(HTMLInputElement | null)[]>([]);
+
+  // 每次回到新建连接页刷新本机防窥隐私屏背景状态（同步系统托盘切换）
+  useEffect(() => {
+    if (api.kind !== "desktop") return;
+    let alive = true;
+    void api
+      .getPrivacyWallpapers()
+      .then((res) => {
+        if (alive) store.setPrivacyGallery(res);
+      })
+      .catch((err) => {
+        console.warn("[privacy-wallpaper] failed to load gallery:", err);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // 新建连接标签总是有的时候才显示这一页；万一没有（例如状态不一致），补一个
   useEffect(() => {
@@ -304,6 +324,46 @@ export function ConnectView() {
               </div>
             </button>
           )}
+
+          {privacyGallery?.supported && (() => {
+            const activeWallpaper = findActivePrivacyWallpaper(privacyGallery);
+            const subtitle = activeWallpaper
+              ? t("privacyGallery.entryActiveWallpaper", { name: activeWallpaper.name })
+              : privacyGallery.items.length > 0
+                ? t("privacyGallery.entryPureBlackCount", { n: privacyGallery.items.length })
+                : t("privacyGallery.entryPureBlack");
+            return (
+              <button
+                type="button"
+                className="nt-privacy-btn"
+                onClick={() => store.setPrivacyModalOpen(true)}
+              >
+                <span
+                  className={`nt-privacy-swatch ${activeWallpaper ? "" : "is-black"}`}
+                  aria-hidden
+                >
+                  {activeWallpaper &&
+                    (activeWallpaper.thumbnailDataUrl ? (
+                      <img
+                        className="nt-privacy-swatch-img"
+                        src={activeWallpaper.thumbnailDataUrl}
+                        alt=""
+                        draggable={false}
+                      />
+                    ) : (
+                      <span className="nt-privacy-swatch-fallback">
+                        <IconMonitor size={14} />
+                      </span>
+                    ))}
+                </span>
+                <div className="nt-privacy-text">
+                  <span>{t("privacyGallery.entryTitle")}</span>
+                  <span className="muted small ellipsis">{subtitle}</span>
+                </div>
+                <IconArrowRight size={15} className="nt-privacy-arrow" />
+              </button>
+            );
+          })()}
         </section>
 
         <MyDevices onOpen={openDevice} onOpenApp={openDeviceApp} application={application} busy={busy} online={online} />
