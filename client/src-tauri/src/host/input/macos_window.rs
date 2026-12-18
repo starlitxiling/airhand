@@ -147,6 +147,42 @@ fn allows_wheel_in_state(state: State) -> bool {
     matches!(state, State::Active | State::Inactive)
 }
 
+/// 通用激活生效等待轮询：先触发 `activate()`，再最多轮询 `attempts` 次直到 `is_settled()` 为真。
+fn settle_after_activate(
+    attempts: usize,
+    step: Duration,
+    mut activate: impl FnMut(),
+    mut is_settled: impl FnMut() -> bool,
+) -> bool {
+    activate();
+    for i in 0..attempts {
+        if is_settled() {
+            return true;
+        }
+        if i + 1 < attempts && !step.is_zero() {
+            std::thread::sleep(step);
+        }
+    }
+    is_settled()
+}
+
+/// 键盘/文本事件到达时的窗口激活策略：
+/// * 已处于 `Active` 直接放行（不重复触发 `activate`）；
+/// * 处于 `Inactive` 且允许激活（有效键按下或非空文本）时尝试激活并等待目标变为 `Active`；
+/// * 若激活后仍未成为 `Active`（如目标被阻塞或用户切往其他应用），返回 `false` 拒绝投递，绝不泄漏按键到其他前台程序；
+/// * 按键抬起（`allow_activate == false`）在 `Inactive` 下不触发激活。
+fn ensure_active_for_keyboard(
+    state: State,
+    allow_activate: bool,
+    mut activate_and_settle: impl FnMut() -> bool,
+) -> bool {
+    match state {
+        State::Active => true,
+        State::Inactive if allow_activate => activate_and_settle(),
+        _ => false,
+    }
+}
+
 pub(crate) struct WindowInput {
     target: Arc<Target>,
     source: Option<Source>,
@@ -436,18 +472,28 @@ impl WindowInput {
     }
 
     fn activate_and_settle(&self) {
-        self.target.activate();
         let Some((x, y)) = self.position else {
+            self.target.activate();
             return;
         };
         // macOS 的 AXFrontmost + AXRaise + activate 经 WindowServer 异步生效，
-        // 轮询等待目标浮出到顶层（最多 12 × 20ms = 240ms，首次命中立即返回）。
-        for _ in 0..ACTIVATE_SETTLE_ATTEMPTS {
-            if self.target.state() == State::Active && self.target.point(x, y).is_some() {
-                break;
-            }
-            std::thread::sleep(ACTIVATE_SETTLE_STEP);
-        }
+        // 轮询等待目标浮出到顶层且目标点可见（最多 12 × 20ms = 240ms，首次命中立即返回）。
+        let _ = settle_after_activate(
+            ACTIVATE_SETTLE_ATTEMPTS,
+            ACTIVATE_SETTLE_STEP,
+            || self.target.activate(),
+            || self.target.state() == State::Active && self.target.point(x, y).is_some(),
+        );
+    }
+
+    fn activate_and_settle_for_keyboard(&self) -> bool {
+        // 键盘输入不依赖鼠标坐标，只要目标窗口成为前台 Active 即可安全投递按键，绝不泄漏到其他应用。
+        settle_after_activate(
+            ACTIVATE_SETTLE_ATTEMPTS,
+            ACTIVATE_SETTLE_STEP,
+            || self.target.activate(),
+            || self.target.state() == State::Active,
+        )
     }
 
     fn event(&mut self, event: &InputEvent) {
@@ -495,11 +541,16 @@ impl WindowInput {
                     self.post_wheel(*dx as f64, *dy as f64);
                 }
             }
-            InputEvent::Key { code, down } if state == State::Active => {
+            InputEvent::Key { code, down } => {
                 let Some(kc) = mackeys::lookup(code) else {
                     return;
                 };
                 if *down && is_blocked_shortcut(code, &self.held_key_set()) {
+                    return;
+                }
+                if !ensure_active_for_keyboard(state, *down, || {
+                    self.activate_and_settle_for_keyboard()
+                }) {
                     return;
                 }
                 if kc == VK_CAPS_LOCK {
@@ -523,7 +574,15 @@ impl WindowInput {
                 };
                 self.post_key(kc, *down, repeat);
             }
-            InputEvent::Text { text } if state == State::Active => {
+            InputEvent::Text { text } => {
+                if text.is_empty() {
+                    return;
+                }
+                if !ensure_active_for_keyboard(state, true, || {
+                    self.activate_and_settle_for_keyboard()
+                }) {
+                    return;
+                }
                 self.type_text(text);
             }
             // 不转发相对鼠标、压感笔、手柄、系统操作等桌面级输入。
@@ -677,5 +736,66 @@ mod tests {
         assert!(!allows_wheel_in_state(State::Minimized));
         assert!(!allows_wheel_in_state(State::Locked));
         assert!(!allows_wheel_in_state(State::Closed));
+    }
+
+    #[test]
+    fn keyboard_activation_settles_inactive_target_without_leaking_when_unsettled() {
+        // 1. Already Active -> allowed immediately without calling activate()
+        let mut activate_calls = 0usize;
+        assert!(ensure_active_for_keyboard(State::Active, true, || {
+            activate_calls += 1;
+            true
+        }));
+        assert_eq!(activate_calls, 0);
+
+        // 2. Inactive + key-down/Text -> activates and settles to Active on 3rd poll -> allowed!
+        let mut polls = 0usize;
+        let settled = ensure_active_for_keyboard(State::Inactive, true, || {
+            settle_after_activate(
+                ACTIVATE_SETTLE_ATTEMPTS,
+                Duration::ZERO,
+                || activate_calls += 1,
+                || {
+                    polls += 1;
+                    polls >= 3
+                },
+            )
+        });
+        assert!(settled);
+        assert_eq!(activate_calls, 1);
+        assert_eq!(polls, 3);
+
+        // 3. Inactive + key-down/Text where target NEVER becomes Active -> refused (never leaks keys to foreign app!)
+        let mut fail_polls = 0usize;
+        let not_settled = ensure_active_for_keyboard(State::Inactive, true, || {
+            settle_after_activate(
+                4,
+                Duration::ZERO,
+                || activate_calls += 1,
+                || {
+                    fail_polls += 1;
+                    false
+                },
+            )
+        });
+        assert!(!not_settled);
+        assert_eq!(activate_calls, 2);
+        assert_eq!(fail_polls, 5); // 4 loop checks + final check
+
+        // 4. Inactive + key-up (allow_activate == false) -> does NOT activate and returns false
+        assert!(!ensure_active_for_keyboard(State::Inactive, false, || {
+            activate_calls += 1;
+            true
+        }));
+        assert_eq!(activate_calls, 2);
+
+        // 5. Minimized / Locked / Closed -> never activates
+        for st in [State::Minimized, State::Locked, State::Closed] {
+            assert!(!ensure_active_for_keyboard(st, true, || {
+                activate_calls += 1;
+                true
+            }));
+        }
+        assert_eq!(activate_calls, 2);
     }
 }

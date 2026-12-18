@@ -36,12 +36,17 @@ function fakeCanvas() {
 
 /** 假的弹出窗口（见 popout.ts）：显示区域固定，关掉时和真的一样调用 onClosed */
 function fakePopout(w: number, h: number) {
+  let screenFocused = 0;
   const p: any = {
     root: { classList: { add() {} } },
-    screen: { style: {}, addEventListener() {}, focus() {}, getBoundingClientRect: () => ({ left: 0, top: 0 }) },
+    screen: { style: {}, addEventListener() {}, focus() { screenFocused++; }, getBoundingClientRect: () => ({ left: 0, top: 0 }) },
+    doc: { hasFocus: () => true },
+    ready: true,
     viewport: { w, h }, dpr: 1, closed: false, hidden: false, onClosed: null, onResize: null, onVisibilityChange: null, onChange: null,
+    get screenFocused() { return screenFocused; },
     hide(hidden: boolean) { this.hidden = hidden; this.onVisibilityChange?.(); },
     focus() {},
+    focusScreen() { screenFocused++; },
     close() {
       if (p.closed) return;
       p.closed = true;
@@ -1539,7 +1544,15 @@ test("应用会话：不选屏，弹窗被拦截时在标签内接收，弹窗�
   assert.equal(s.appWindow.title, "Saved");
   assert.equal(canvases.length, 1, "更改标题不重建解码器");
   const p = fakePopout(1600, 1200);
+  s.listeners = new Set();
+  s.version = 0;
+  s.appReady = false;
   s.attachPopout(s.displays[0].name, p);
+  Object.getPrototypeOf(s).emit.call(s);
+  assert.equal(p.screenFocused, 0, "首帧未就绪前不提前抢占弹出画布交互态");
+  s.appReady = true;
+  Object.getPrototypeOf(s).emit.call(s);
+  assert.equal(p.screenFocused, 1, "独立应用窗口首帧就绪且已聚焦时立即聚焦画面以捕获键盘");
   assert.deepEqual(canvases.at(-1), [p, 4], "唯一的一路可以放在独立窗口");
   p.hide(true);
   assert.equal(s.effectiveSettings().videoPaused, true, "应用弹出后主窗口不再显示画面");

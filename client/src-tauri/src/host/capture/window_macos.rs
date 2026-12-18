@@ -2,7 +2,7 @@
 //!
 //! * 窗口 ID 与 PID 只留在本机；每次选择都有独立的采集源、关闭/失败标记与首帧就绪状态；
 //! * 使用 `initWithDesktopIndependentWindow` 遮挡安全地采集单窗口，输出 GPU 零拷贝 `CVPixelBuffer`（`420f` 或 `32BGRA`）；
-//! * 坐标命中测试按 `CGWindowListCopyWindowInfo` 前到后 Z 序实时判断遮挡，防止点穿到上层其他程序。
+//! * 坐标命中测试优先通过公开 AppKit `NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber` 执行真实 WindowServer 命中测试（天然穿透全屏/应用内 `ignoresMouseEvents` 透明水印层），必要时回退 `CGWindowListCopyWindowInfo` 前到后 Z 序判断，防止点穿到上层其他程序。
 
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -13,12 +13,15 @@ use std::time::{Duration, Instant};
 
 use airhand_proto::session::{AppWindow, ApplicationState};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use objc2::MainThreadMarker;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWindow, NSWorkspace};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CGPoint, CGSize,
 };
-use objc2_core_graphics::{kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2};
+use objc2_core_graphics::{
+    CGDisplayBounds, CGMainDisplayID, kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2,
+};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
     CVPixelBufferGetPixelFormatType, kCVPixelFormatType_32BGRA,
@@ -98,6 +101,10 @@ const PASSIVE_OVERLAY_OWNERS: &[&str] = &[
 /// 同进程辅助/浮层/工具条窗口的最小独立窗口尺寸阈值（逻辑点）。
 const MIN_SIBLING_WINDOW_WIDTH: f64 = 160.0;
 const MIN_SIBLING_WINDOW_HEIGHT: f64 = 100.0;
+/// `belowWindowWithWindowNumber` 穿透 Airhand 自有非交互覆盖层的最大步进次数。
+const MAX_HIT_TEST_STEPS: usize = 8;
+/// 在后台注入/枚举线程向主线程派发 AppKit 命中测试的超时上限（超时则平滑回退 Z 序判定，绝不死锁）。
+const HIT_TEST_MAIN_THREAD_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -407,7 +414,262 @@ fn map_normalized_point(bounds: LogicalRect, norm_x: f32, norm_y: f32) -> Option
     Some(CGPoint::new(x, y))
 }
 
-/// 前到后 Z 序遮挡命中测试：
+/// 将 CoreGraphics 全局逻辑点（主显示器左上角为原点，+Y 向下）转换为 Cocoa 屏幕坐标
+/// （主显示器左下角为原点，+Y 向上）。该换算对主屏及上下左右任意排布的副屏（含负坐标）均严格成立。
+fn cg_to_cocoa_point(pt: CGPoint, primary_display_height: f64) -> Option<CGPoint> {
+    if !pt.x.is_finite()
+        || !pt.y.is_finite()
+        || !primary_display_height.is_finite()
+        || primary_display_height <= 0.0
+    {
+        return None;
+    }
+    Some(CGPoint::new(pt.x, primary_display_height - pt.y))
+}
+
+fn primary_display_height() -> f64 {
+    CGDisplayBounds(CGMainDisplayID()).size.height
+}
+
+/// 属于本进程且不是正常交互主窗/独立窗的覆盖层（如标注浮层、隐私遮罩、无标题辅助层等）。
+/// 若 AppKit 命中到 Airhand 的正常交互窗口（`layer == 0` 且有标题、正常尺寸），则不应穿透点击。
+fn is_airhand_overlay_window(w: &CgWindowInfo, self_pid: u32) -> bool {
+    w.pid == self_pid && (w.layer != 0 || w.name.trim().is_empty() || is_tiny_window(w))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppKitHit {
+    /// 首次查询返回 `<= 0`（如无头/测试进程未初始化 `NSApplication` 或点在所有屏幕之外），需回退 Z 序判断。
+    Unavailable,
+    /// 已穿透至少一个覆盖层但下方无任何可交互窗口，或步进耗尽。
+    None,
+    /// 命中的真实可交互窗口号。
+    Window(u32),
+}
+
+fn step_appkit_hit_test(
+    self_overlay_ids: &[u32],
+    mut query_hit: impl FnMut(isize) -> isize,
+) -> AppKitHit {
+    let mut below: isize = 0;
+    for step in 0..MAX_HIT_TEST_STEPS {
+        let hit = query_hit(below);
+        if hit <= 0 {
+            return if step == 0 {
+                AppKitHit::Unavailable
+            } else {
+                AppKitHit::None
+            };
+        }
+        let hit_wid = hit as u32;
+        if self_overlay_ids.contains(&hit_wid) {
+            if hit == below {
+                return AppKitHit::None;
+            }
+            below = hit;
+            continue;
+        }
+        return AppKitHit::Window(hit_wid);
+    }
+    AppKitHit::None
+}
+
+fn resolve_appkit_hit_result(
+    hit: AppKitHit,
+    windows_front_to_back: &[CgWindowInfo],
+    target_wid: u32,
+    target_pid: u32,
+    target_bounds: LogicalRect,
+    self_pid: u32,
+    pt: CGPoint,
+) -> bool {
+    if !target_bounds.contains(pt) {
+        return false;
+    }
+    match hit {
+        AppKitHit::Unavailable => {
+            z_order_hit_test(windows_front_to_back, target_wid, target_pid, self_pid, pt)
+        }
+        AppKitHit::None => false,
+        AppKitHit::Window(hit_wid) => {
+            if hit_wid == target_wid {
+                return true;
+            }
+            let Some(hit_win) = windows_front_to_back
+                .iter()
+                .find(|w| w.window_id == hit_wid)
+            else {
+                return false;
+            };
+            if hit_win.pid == target_pid {
+                // 目标应用的弹出菜单、Sheet、Popover 或无独立标题附属表面（而非独立命名兄弟文档窗）
+                let is_child_overlay = hit_win.layer > 0 || is_auxiliary_same_pid_window(hit_win);
+                return is_child_overlay && target_bounds.contains(pt);
+            }
+            false
+        }
+    }
+}
+
+/// 使用公开 AppKit `NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber` 的语义解析坐标命中：
+/// * 首次命中 `<= 0` 时回退到 `z_order_hit_test`；
+/// * 命中 `target_wid` 本人直接放行；
+/// * 命中本进程非交互覆盖层（如标注/隐私遮罩）时 via `belowWindowWithWindowNumber` 向下步进（最多 8 次）；
+/// * 命中目标同进程的菜单/Sheet/Popover/附属表面（非独立命名兄弟窗）且 `target_bounds.contains(pt)` 时放行；
+/// * 其余（其他进程交互窗、Menubar/Dock/Spotlight、本进程正常交互窗、同进程独立命名兄弟窗）一律拒绝。
+fn resolve_hit_test(
+    windows_front_to_back: &[CgWindowInfo],
+    target_wid: u32,
+    target_pid: u32,
+    target_bounds: LogicalRect,
+    self_pid: u32,
+    pt: CGPoint,
+    query_hit: impl FnMut(isize) -> isize,
+) -> bool {
+    if !target_bounds.contains(pt) {
+        return false;
+    }
+    let self_overlay_ids: Vec<u32> = windows_front_to_back
+        .iter()
+        .filter(|w| is_airhand_overlay_window(w, self_pid))
+        .map(|w| w.window_id)
+        .collect();
+    let hit = step_appkit_hit_test(&self_overlay_ids, query_hit);
+    resolve_appkit_hit_result(
+        hit,
+        windows_front_to_back,
+        target_wid,
+        target_pid,
+        target_bounds,
+        self_pid,
+        pt,
+    )
+}
+
+fn run_on_main_for_hit_test<T: Send + 'static>(
+    f: impl FnOnce(MainThreadMarker) -> T + Send + 'static,
+) -> Option<T> {
+    if let Some(mtm) = MainThreadMarker::new() {
+        return Some(autoreleasepool(|_| f(mtm)));
+    }
+    let app = crate::host::privacy::macos::app_handle_clone()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<T>>(1);
+    if app
+        .run_on_main_thread(move || {
+            let res = MainThreadMarker::new().map(|mtm| autoreleasepool(|_| f(mtm)));
+            let _ = tx.send(res);
+        })
+        .is_err()
+    {
+        return None;
+    }
+    rx.recv_timeout(HIT_TEST_MAIN_THREAD_TIMEOUT).ok().flatten()
+}
+
+fn appkit_hit_test(
+    windows_front_to_back: &[CgWindowInfo],
+    target_wid: u32,
+    target_pid: u32,
+    target_bounds: LogicalRect,
+    self_pid: u32,
+    pt: CGPoint,
+) -> bool {
+    if !target_bounds.contains(pt) {
+        return false;
+    }
+    let Some(cocoa_pt) = cg_to_cocoa_point(pt, primary_display_height()) else {
+        return z_order_hit_test(windows_front_to_back, target_wid, target_pid, self_pid, pt);
+    };
+    if let Some(mtm) = MainThreadMarker::new() {
+        return autoreleasepool(|_| {
+            resolve_hit_test(
+                windows_front_to_back,
+                target_wid,
+                target_pid,
+                target_bounds,
+                self_pid,
+                pt,
+                |below| {
+                    NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(cocoa_pt, below, mtm)
+                },
+            )
+        });
+    }
+    let self_overlay_ids: Vec<u32> = windows_front_to_back
+        .iter()
+        .filter(|w| is_airhand_overlay_window(w, self_pid))
+        .map(|w| w.window_id)
+        .collect();
+    if let Some(hit) = run_on_main_for_hit_test(move |mtm| {
+        step_appkit_hit_test(&self_overlay_ids, |below| {
+            NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(cocoa_pt, below, mtm)
+        })
+    }) {
+        return resolve_appkit_hit_result(
+            hit,
+            windows_front_to_back,
+            target_wid,
+            target_pid,
+            target_bounds,
+            self_pid,
+            pt,
+        );
+    }
+    z_order_hit_test(windows_front_to_back, target_wid, target_pid, self_pid, pt)
+}
+
+/// 判定列表中的无标题 `layer == 0` 候选窗口是否为非交互点击穿透覆盖层（如飞书 `WatermarkWidget`）：
+/// * 若 AppKit 在其内部采样点（中点或左上四分点）命中了该窗口本身，则确认其可交互并保留；
+/// * 若 AppKit 在两个采样点均穿透到 Z 序位于其**后方**的其他窗口，则确认为点击穿透浮层并过滤；
+/// * 若 AppKit 不可用/返回 0，则检查其 Z 序后方是否存在同进程、有标题且矩形几乎重合的标准窗口，
+///   且辅助功能未将该无标题窗口标记为 `AXStandardWindow` 时过滤，同时保留合法的单窗无标题应用。
+fn is_non_interactive_untitled_overlay(
+    on_screen: &[CgWindowInfo],
+    resolved_titles: &[&str],
+    idx: usize,
+    self_pid: u32,
+    sample_hits: Option<(isize, isize)>,
+    mut is_ax_standard_window: impl FnMut(&CgWindowInfo) -> Option<bool>,
+) -> bool {
+    let w = &on_screen[idx];
+    if !resolved_titles[idx].trim().is_empty() {
+        return false;
+    }
+    if let Some((hit_center, hit_quarter)) = sample_hits {
+        let wid = w.window_id as isize;
+        if hit_center == wid || hit_quarter == wid {
+            return false;
+        }
+        let hit_is_behind = |hit: isize| -> bool {
+            hit > 0
+                && on_screen
+                    .iter()
+                    .position(|other| other.window_id == hit as u32)
+                    .is_some_and(|pos| pos > idx)
+        };
+        if hit_is_behind(hit_center) && hit_is_behind(hit_quarter) {
+            return true;
+        }
+    }
+    let w_area = w.bounds.w * w.bounds.h;
+    if w_area <= 0.0 {
+        return false;
+    }
+    let covers_titled_same_pid_sibling = on_screen.iter().enumerate().skip(idx + 1).any(|(j, other)| {
+        other.pid == w.pid
+            && other.window_id != w.window_id
+            && is_listable_window(other, self_pid)
+            && !resolved_titles[j].trim().is_empty()
+            && w.bounds.intersection_area(other.bounds) >= 0.9 * w_area
+    });
+    if !covers_titled_same_pid_sibling {
+        return false;
+    }
+    // 仅当存在同进程重合有标题主窗时才询问 AXSubrole，确认不是标准文档窗则过滤。
+    is_ax_standard_window(w) != Some(true)
+}
+
+/// 前到后 Z 序遮挡命中测试（AppKit 不可用时的兜底回退）：
 /// * 忽略本进程（Airhand 标注/隐私遮罩）窗口、`layer < 0` 桌面底层、`alpha <= 0` 透明占位及非交互高层系统覆盖；
 /// * 若覆盖 `pt` 的最顶层交互窗口是 `target_wid`，返回 `true`；
 /// * 若最顶层覆盖 `pt` 的是紧邻 `target_wid` 上方的同进程子面板/Sheet/Popover（`layer > 0`，或紧挨着目标且无独立标题的附属层）
@@ -639,24 +901,86 @@ pub(crate) fn list() -> Vec<(Window, AppWindow)> {
         Vec::new()
     };
 
+    let resolved_titles: Vec<&str> = on_screen
+        .iter()
+        .map(|w| {
+            if !w.name.trim().is_empty() {
+                w.name.as_str()
+            } else if let Some(sw) = sck_windows.iter().find(|sw| sw.window_id == w.window_id) {
+                sw.title.as_str()
+            } else {
+                ""
+            }
+        })
+        .collect();
+
+    // 批量在主线程上对无标题候选窗口做一次 AppKit 穿透探测（仅 1 次主线程往返），剔除点击穿透浮层（如飞书 WatermarkWidget）。
+    let primary_h = primary_display_height();
+    let untitled_probes: Vec<(usize, isize, CGPoint, CGPoint)> = on_screen
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, w)| {
+            if !is_listable_window(w, self_pid) || !resolved_titles[idx].trim().is_empty() {
+                return None;
+            }
+            let prev_wid = if idx > 0 {
+                on_screen[idx - 1].window_id as isize
+            } else {
+                0
+            };
+            let p_center = cg_to_cocoa_point(map_normalized_point(w.bounds, 0.5, 0.5)?, primary_h)?;
+            let p_quarter =
+                cg_to_cocoa_point(map_normalized_point(w.bounds, 0.25, 0.25)?, primary_h)?;
+            Some((idx, prev_wid, p_center, p_quarter))
+        })
+        .collect();
+    let probe_results: std::collections::HashMap<usize, (isize, isize)> = if untitled_probes
+        .is_empty()
+    {
+        std::collections::HashMap::new()
+    } else {
+        run_on_main_for_hit_test(move |mtm| {
+            untitled_probes
+                .into_iter()
+                .map(|(idx, prev_wid, p_center, p_quarter)| {
+                    let h1 = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
+                        p_center, prev_wid, mtm,
+                    );
+                    let h2 = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
+                        p_quarter, prev_wid, mtm,
+                    );
+                    (idx, (h1, h2))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    };
+
     let mut seen = HashSet::new();
     let mut out = Vec::new();
 
-    for w in &on_screen {
+    for (idx, w) in on_screen.iter().enumerate() {
         if out.len() >= MAX_WINDOWS {
             break;
         }
-        if !is_listable_window(w, self_pid) || !seen.insert(w.window_id) {
+        if !is_listable_window(w, self_pid) {
+            continue;
+        }
+        if is_non_interactive_untitled_overlay(
+            &on_screen,
+            &resolved_titles,
+            idx,
+            self_pid,
+            probe_results.get(&idx).copied(),
+            ax_is_standard_window,
+        ) {
+            continue;
+        }
+        if !seen.insert(w.window_id) {
             continue;
         }
         let sck_match = sck_windows.iter().find(|sw| sw.window_id == w.window_id);
-        let raw_title = if !w.name.trim().is_empty() {
-            w.name.as_str()
-        } else if let Some(sw) = sck_match {
-            sw.title.as_str()
-        } else {
-            ""
-        };
+        let raw_title = resolved_titles[idx];
         let owner = if !w.owner.trim().is_empty() {
             w.owner.as_str()
         } else if let Some(sw) = sck_match {
@@ -898,6 +1222,30 @@ fn ax_is_target_active_window(window: Window, cg_info: &CgWindowInfo) -> bool {
     ax_attr_bool(win_ax, "AXFocused") == Some(true) || ax_attr_bool(win_ax, "AXMain") == Some(true)
 }
 
+/// 经 Accessibility 检查指定窗口的 `AXSubrole` 是否为 `AXStandardWindow`。
+/// 未授予辅助功能或无法定位窗口时返回 `None`。
+fn ax_is_standard_window(cg_info: &CgWindowInfo) -> Option<bool> {
+    if unsafe { AXIsProcessTrusted() } == 0 {
+        return None;
+    }
+    let app_ax = CfOwned(unsafe { AXUIElementCreateApplication(cg_info.pid as i32) });
+    if app_ax.0.is_null() {
+        return None;
+    }
+    unsafe { AXUIElementSetMessagingTimeout(app_ax.0, 0.1) };
+    let arr = ax_copy_attr(app_ax.0, "AXWindows")?;
+    if unsafe { CFGetTypeID(arr.0) != CFArrayGetTypeID() } {
+        return None;
+    }
+    let window = Window {
+        window_id: cg_info.window_id,
+        pid: cg_info.pid,
+    };
+    let win_ax = ax_find_window_in_array(&arr, window, Some(cg_info))?;
+    let subrole = ax_attr_string(win_ax, "AXSubrole")?;
+    Some(subrole == "AXStandardWindow")
+}
+
 /// 经 Accessibility 定位具体窗口：取消最小化、设置应用 `AXFrontmost = true`、将目标置为 `AXMain`/`AXFocused` 并执行 `AXRaise`。
 /// 返回是否精确定位并操作到了目标窗口。
 fn ax_raise_and_unminimize(window: Window, cg_hint: Option<&CgWindowInfo>) -> bool {
@@ -1056,8 +1404,8 @@ impl Target {
         });
     }
 
-    /// 在注入线程上实时换算目标窗口逻辑坐标并执行前到后 Z 序遮挡校验。
-    /// 若该点被其他程序遮挡或目标不在屏幕上，返回 `None`，杜绝点穿。
+    /// 在注入线程上实时换算目标窗口逻辑坐标并执行真实 WindowServer / AppKit 命中校验。
+    /// 透明 click-through 覆盖层（如企业水印/应用内水印）自动穿透，真实交互遮挡仍返回 `None`，杜绝点穿。
     pub(crate) fn point(&self, norm_x: f32, norm_y: f32) -> Option<CGPoint> {
         if !norm_x.is_finite() || !norm_y.is_finite() {
             return None;
@@ -1067,10 +1415,11 @@ impl Target {
             .iter()
             .find(|w| w.window_id == self.window.window_id && w.pid == self.window.pid)?;
         let pt = map_normalized_point(target_win.bounds, norm_x, norm_y)?;
-        z_order_hit_test(
+        appkit_hit_test(
             &windows,
             self.window.window_id,
             self.window.pid,
+            target_win.bounds,
             std::process::id(),
             pt,
         )
@@ -1950,6 +2299,344 @@ mod tests {
         assert!(!is_listable_window(
             &win(6, 200, 0, "Safari", "Tiny", (0.0, 0.0, 40.0, 40.0)),
             self_pid
+        ));
+    }
+
+    #[test]
+    fn cg_to_cocoa_point_converts_primary_and_multidisplay_coordinates() {
+        let h_main = 956.0;
+        // Primary display top-left (0, 0) -> Cocoa (0, 956)
+        assert_eq!(
+            cg_to_cocoa_point(CGPoint::new(0.0, 0.0), h_main),
+            Some(CGPoint::new(0.0, 956.0))
+        );
+        // Primary display interior (735, 500) -> Cocoa (735, 456)
+        assert_eq!(
+            cg_to_cocoa_point(CGPoint::new(735.0, 500.0), h_main),
+            Some(CGPoint::new(735.0, 456.0))
+        );
+        // Primary display bottom-right (1470, 956) -> Cocoa (1470, 0)
+        assert_eq!(
+            cg_to_cocoa_point(CGPoint::new(1470.0, 956.0), h_main),
+            Some(CGPoint::new(1470.0, 0.0))
+        );
+        // Secondary display ABOVE primary (CG y = -400) -> Cocoa y = 1356 (> h_main)
+        assert_eq!(
+            cg_to_cocoa_point(CGPoint::new(300.0, -400.0), h_main),
+            Some(CGPoint::new(300.0, 1356.0))
+        );
+        // Secondary display BELOW primary (CG y = 1200) -> Cocoa y = -244 (< 0)
+        assert_eq!(
+            cg_to_cocoa_point(CGPoint::new(300.0, 1200.0), h_main),
+            Some(CGPoint::new(300.0, -244.0))
+        );
+        // Secondary display LEFT of primary (negative X, negative/positive Y)
+        assert_eq!(
+            cg_to_cocoa_point(CGPoint::new(-1200.0, 100.0), h_main),
+            Some(CGPoint::new(-1200.0, 856.0))
+        );
+        // Invalid inputs rejected cleanly
+        assert_eq!(cg_to_cocoa_point(CGPoint::new(f64::NAN, 10.0), h_main), None);
+        assert_eq!(cg_to_cocoa_point(CGPoint::new(10.0, 10.0), 0.0), None);
+        assert_eq!(cg_to_cocoa_point(CGPoint::new(10.0, 10.0), -100.0), None);
+    }
+
+    #[test]
+    fn appkit_hit_test_sees_through_fullscreen_overlays_and_blocks_foreign_interactive_windows() {
+        let self_pid = 49840;
+        let feishu_pid = 5369;
+        let feishu_wid = 47655;
+
+        let ibar = win(88953, 18413, 101, "iBar", "", (0.0, -1.0, 1470.0, 34.0));
+        let corplink_watermark = win(
+            88961,
+            19318,
+            25,
+            "飞连助手",
+            "",
+            (0.0, 0.0, 1470.0, 956.0),
+        );
+        let menubar = win(
+            88877,
+            168,
+            24,
+            "Window Server",
+            "Menubar",
+            (0.0, 0.0, 1470.0, 33.0),
+        );
+        let feishu_watermark = win(
+            47660,
+            feishu_pid,
+            0,
+            "飞书",
+            "",
+            (0.0, 33.0, 1470.0, 923.0),
+        );
+        let feishu_main = win(
+            feishu_wid,
+            feishu_pid,
+            0,
+            "飞书",
+            "无界动力",
+            (0.0, 33.0, 1470.0, 923.0),
+        );
+        let terminal = win(
+            90001,
+            7777,
+            0,
+            "Terminal",
+            "zsh",
+            (500.0, 200.0, 600.0, 400.0),
+        );
+        let feishu_popover = win(
+            47690,
+            feishu_pid,
+            8,
+            "飞书",
+            "Menu",
+            (100.0, 100.0, 220.0, 180.0),
+        );
+        let feishu_sibling = win(
+            47699,
+            feishu_pid,
+            0,
+            "飞书",
+            "飞书文档",
+            (200.0, 100.0, 900.0, 700.0),
+        );
+        let airhand_overlay = win(
+            91001,
+            self_pid,
+            25,
+            "Airhand",
+            "",
+            (0.0, 0.0, 1470.0, 956.0),
+        );
+        let airhand_console = win(
+            91002,
+            self_pid,
+            0,
+            "Airhand",
+            "Airhand",
+            (100.0, 100.0, 800.0, 600.0),
+        );
+
+        let stack = vec![
+            ibar,
+            corplink_watermark,
+            menubar,
+            airhand_overlay,
+            airhand_console,
+            terminal,
+            feishu_popover,
+            feishu_sibling,
+            feishu_watermark,
+            feishu_main.clone(),
+        ];
+        let pt = CGPoint::new(735.0, 500.0);
+
+        // 1. Bounds-only z_order_hit_test would fail due to 飞连助手 layer=25 fullscreen watermark,
+        //    but AppKit hit-test resolves directly to feishu_wid -> ALLOWED!
+        assert!(!z_order_hit_test(
+            &stack,
+            feishu_wid,
+            feishu_pid,
+            self_pid,
+            pt
+        ));
+        assert!(resolve_hit_test(
+            &stack,
+            feishu_wid,
+            feishu_pid,
+            feishu_main.bounds,
+            self_pid,
+            pt,
+            |_| feishu_wid as isize,
+        ));
+
+        // 2. Foreign interactive window (Terminal / Menubar / Spotlight) receives click -> BLOCKED!
+        assert!(!resolve_hit_test(
+            &stack,
+            feishu_wid,
+            feishu_pid,
+            feishu_main.bounds,
+            self_pid,
+            pt,
+            |_| 90001,
+        ));
+        assert!(!resolve_hit_test(
+            &stack,
+            feishu_wid,
+            feishu_pid,
+            feishu_main.bounds,
+            self_pid,
+            pt,
+            |_| 88877,
+        ));
+
+        // 3. Same-PID child popover (layer > 0) within target_bounds -> ALLOWED!
+        assert!(resolve_hit_test(
+            &stack,
+            feishu_wid,
+            feishu_pid,
+            feishu_main.bounds,
+            self_pid,
+            CGPoint::new(150.0, 150.0),
+            |_| 47690,
+        ));
+
+        // 4. Same-PID independent titled sibling document window covering target -> BLOCKED!
+        assert!(!resolve_hit_test(
+            &stack,
+            feishu_wid,
+            feishu_pid,
+            feishu_main.bounds,
+            self_pid,
+            pt,
+            |_| 47699,
+        ));
+
+        // 5. Airhand non-interactive overlay stepped past via belowWindowWithWindowNumber -> ALLOWED!
+        let mut seen_below = Vec::new();
+        assert!(resolve_hit_test(
+            &stack,
+            feishu_wid,
+            feishu_pid,
+            feishu_main.bounds,
+            self_pid,
+            pt,
+            |below| {
+                seen_below.push(below);
+                if below == 0 { 91001 } else { feishu_wid as isize }
+            },
+        ));
+        assert_eq!(seen_below, vec![0, 91001]);
+
+        // 6. Airhand normal interactive console window covering target -> NOT stepped past, BLOCKED!
+        assert!(!resolve_hit_test(
+            &stack,
+            feishu_wid,
+            feishu_pid,
+            feishu_main.bounds,
+            self_pid,
+            pt,
+            |_| 91002,
+        ));
+
+        // 7. First AppKit query <= 0 falls back cleanly to z_order_hit_test
+        let clean_stack = vec![feishu_main.clone()];
+        assert!(resolve_hit_test(
+            &clean_stack,
+            feishu_wid,
+            feishu_pid,
+            feishu_main.bounds,
+            self_pid,
+            pt,
+            |_| 0,
+        ));
+    }
+
+    #[test]
+    fn untitled_overlay_filter_removes_click_through_watermarks_and_keeps_legitimate_windows() {
+        let self_pid = 49840;
+        let feishu_pid = 5369;
+        let feishu_watermark = win(47660, feishu_pid, 0, "飞书", "", (0.0, 33.0, 1470.0, 923.0));
+        let feishu_main = win(
+            47655,
+            feishu_pid,
+            0,
+            "飞书",
+            "无界动力",
+            (0.0, 33.0, 1470.0, 923.0),
+        );
+        let electron_untitled = win(
+            60001,
+            8888,
+            0,
+            "UtilityApp",
+            "",
+            (100.0, 100.0, 640.0, 480.0),
+        );
+        let on_screen = vec![
+            feishu_watermark,
+            feishu_main,
+            electron_untitled,
+        ];
+        let titles = ["", "无界动力", ""];
+
+        // 1. Live AppKit sees through 47660 to 47655 (behind it) -> filtered out!
+        assert!(is_non_interactive_untitled_overlay(
+            &on_screen,
+            &titles,
+            0,
+            self_pid,
+            Some((47655, 47655)),
+            |_| None,
+        ));
+        // Even if Screen Recording wasn't granted (so 47655 also has empty title), AppKit hit-through STILL filters 47660!
+        let empty_titles = ["", "", ""];
+        assert!(is_non_interactive_untitled_overlay(
+            &on_screen,
+            &empty_titles,
+            0,
+            self_pid,
+            Some((47655, 47655)),
+            |_| None,
+        ));
+        // And 47655 itself wins hit-test -> KEPT!
+        assert!(!is_non_interactive_untitled_overlay(
+            &on_screen,
+            &empty_titles,
+            1,
+            self_pid,
+            Some((47655, 47655)),
+            |_| None,
+        ));
+
+        // 2. Structural fallback when AppKit returns 0: untitled overlay above titled same-PID sibling with matching bounds -> filtered out (unless AXStandardWindow)!
+        assert!(is_non_interactive_untitled_overlay(
+            &on_screen,
+            &titles,
+            0,
+            self_pid,
+            Some((0, 0)),
+            |_| Some(false),
+        ));
+        assert!(!is_non_interactive_untitled_overlay(
+            &on_screen,
+            &titles,
+            0,
+            self_pid,
+            Some((0, 0)),
+            |_| Some(true),
+        ));
+
+        // 3. Legitimate single-window untitled utility app: wins hit-test OR no matching titled sibling -> KEPT!
+        assert!(!is_non_interactive_untitled_overlay(
+            &on_screen,
+            &titles,
+            2,
+            self_pid,
+            Some((60001, 60001)),
+            |_| None,
+        ));
+        assert!(!is_non_interactive_untitled_overlay(
+            &on_screen,
+            &titles,
+            2,
+            self_pid,
+            None,
+            |_| None,
+        ));
+
+        // 4. Untitled window occluded from ABOVE by another window (index 0 hits above index 2) is NOT falsely filtered!
+        assert!(!is_non_interactive_untitled_overlay(
+            &on_screen,
+            &titles,
+            2,
+            self_pid,
+            Some((47655, 47655)),
+            |_| None,
         ));
     }
 

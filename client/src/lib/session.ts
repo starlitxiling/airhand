@@ -682,7 +682,15 @@ export class RemoteSession implements GamepadTarget {
   private emit() {
     // 弹出窗口里的画面：连着且未开观看模式的时候就能操作（主窗口的由 CanvasHost 管，见 setInteractive）
     const live = this.state === "live" && !this.disposed && !this.viewOnly && (!this.application || this.appInteractive);
-    for (const d of this.popouts.values()) if (d.input.interactive !== live) d.input.interactive = live;
+    for (const d of this.popouts.values()) {
+      if (d.input.interactive !== live) {
+        d.input.interactive = live;
+        // 独立应用窗口首帧就绪（appReady: false -> true）且窗口已聚焦时，立即将键盘焦点交还给画面
+        if (live && d.popout.ready && !d.popout.closed && d.popout.doc?.hasFocus?.()) {
+          d.popout.focusScreen();
+        }
+      }
+    }
     syncShortcutCapture();
     this.version++;
     for (const l of this.listeners) l();

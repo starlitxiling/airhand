@@ -226,6 +226,8 @@ export class Popout {
     // 拖进来的文件不让浏览器打开（会把这一页换掉）
     win.addEventListener("dragover", (e) => e.preventDefault(), { signal });
     win.addEventListener("drop", (e) => e.preventDefault(), { signal });
+    // 窗口重新获得焦点（Cmd+Tab / 点标题栏 / Tauri set_focus 异步生效）时，若焦点停在 body 上则立刻交给画面接收键盘
+    win.addEventListener("focus", () => this.focusScreen(), { signal });
     win.addEventListener("pagehide", () => this.checkClosed(true), { signal });
 
     this.ready = true;
@@ -276,11 +278,28 @@ export class Popout {
     if (this.ready && !this.closed && this.doc.title !== title) this.doc.title = title;
   }
 
+  /** 把键盘焦点交还给画面（仅在焦点未停留在工具栏按钮/输入框等交互控件上时生效） */
+  focusScreen() {
+    if (!this.ready || this.closed) return;
+    const active = this.doc.activeElement;
+    if (!active || active === this.doc.body || active === this.doc.documentElement || active === this.screen) {
+      this.screen.focus({ preventScroll: true });
+    }
+  }
+
   /** 切到这个窗口（桌面版由 Rust 把窗口拿到前面：网页里的 window.focus() 不一定管用） */
   focus() {
     if (this.closed) return;
-    if (api.popouts) void api.popouts.focus(this.label).catch(() => this.win.focus());
-    else this.win.focus();
+    if (api.popouts) {
+      void api.popouts
+        .focus(this.label)
+        .catch(() => this.win.focus())
+        .finally(() => {
+          if (this.ready && !this.closed) this.screen.focus({ preventScroll: true });
+        });
+    } else {
+      this.win.focus();
+    }
     if (this.ready) this.screen.focus({ preventScroll: true });
   }
 
@@ -292,6 +311,7 @@ export class Popout {
       if (this.closed) return;
       this.alwaysOnTop = on;
       this.onChange?.();
+      this.screen.focus({ preventScroll: true });
     } catch {
       /* ignore */
     }

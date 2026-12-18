@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use airhand_link::host::{Acks, Admitted, Flows, Platform, Request, Senders, Start};
 use airhand_proto::session::{
-    AppWindow, ApplicationState as State, HostHello, HostMsg, InputEvent, QualitySettings,
+    AppWindow, ApplicationState as State, HostHello, HostMsg, InputEvent, Notice, QualitySettings,
     stricter_short,
 };
 use anyhow::Result;
@@ -25,6 +25,8 @@ use super::{desktop, session};
 /// 重新激活目标窗口时的异步生效轮询上限（8 × 25ms = 200ms，首次命中 Active 立即返回）。
 const ACTIVATE_SETTLE_POLLS: usize = 8;
 const ACTIVATE_SETTLE_INTERVAL: Duration = Duration::from_millis(25);
+/// 检查系统权限（macOS 屏幕录制 / 辅助功能）变化的间隔，与桌面会话保持一致。
+const PERMISSION_CHECK: Duration = Duration::from_secs(2);
 
 async fn wait_for_active(mut check: impl FnMut() -> State) -> State {
     let mut state = check();
@@ -97,6 +99,9 @@ pub(super) struct Application {
     lock_input: Option<InjectorThread>,
     initial_list: bool,
     locked: bool,
+    /// 缺少的系统权限（macOS：屏幕录制、辅助功能），见 [`super::missing_permissions`]
+    missing: (bool, bool),
+    permission_checked: Option<Instant>,
 }
 
 impl Application {
@@ -125,7 +130,47 @@ impl Application {
             lock_input: None,
             initial_list: true,
             locked: false,
+            missing: (false, false),
+            permission_checked: None,
         }
+    }
+
+    fn sync_permissions(&mut self, force: bool) -> Result<()> {
+        if !force
+            && self
+                .permission_checked
+                .is_some_and(|t| t.elapsed() < PERMISSION_CHECK)
+        {
+            return Ok(());
+        }
+        self.permission_checked = Some(Instant::now());
+        let now = super::missing_permissions();
+        if force {
+            self.missing = now;
+            if now != (false, false) {
+                self.senders
+                    .out
+                    .send(&HostMsg::Notice(Some(Notice::MissingPermissions {
+                        screen: now.0,
+                        input: now.1,
+                    })))?;
+            }
+        } else if now != self.missing {
+            tracing::info!(
+                session_id = self.session_id,
+                screen = !now.0,
+                input = !now.1,
+                "application session permissions changed"
+            );
+            self.missing = now;
+            self.senders
+                .out
+                .send(&HostMsg::Notice(Some(Notice::MissingPermissions {
+                    screen: now.0,
+                    input: now.1,
+                })))?;
+        }
+        Ok(())
     }
 
     fn clear_lock_input(&mut self) {
@@ -246,6 +291,7 @@ impl Application {
     }
 
     async fn refresh(&mut self) -> Result<()> {
+        self.sync_permissions(false)?;
         let Some(s) = &mut self.selected else {
             let locked = !desktop::user_desktop();
             if !locked {
@@ -319,6 +365,7 @@ impl Platform for Application {
             stylus: false,
             cursor_pos: false,
         }))?;
+        self.sync_permissions(true)?;
         Ok(())
     }
 
