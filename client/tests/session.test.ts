@@ -1919,3 +1919,88 @@ test("fitCodec 自动升级未固定的旧版 h264 为 h265，保留显式固定
   assert.equal(s2.settings.codecPinned, true);
   assert.equal("codecPinned" in s2.effectiveSettings(), false, "effectiveSettings strips codecPinned");
 });
+
+test("远程应用模式：setAppSeparate 切换打开方式，锁屏态支持检测已存凭据并一键解锁后立即刷新窗口列表", async () => {
+  const h = sessionHarness(async () => ({ sid: 15, resume: [], hostName: "MacBook", hostOs: "macOS 15.4" }));
+  let unlockSecretChecks = 0;
+  let unlockCalls: any[] = [];
+  h.api.unlockSecretHas = async (code: string) => {
+    unlockSecretChecks++;
+    return code === "123456";
+  };
+  h.api.unlockSession = async (sid: number, code: string, platform: string) => {
+    unlockCalls.push([sid, code, platform]);
+    return {
+      ok: true,
+      systemStatus: { reqId: 1, locked: false, uacPrompt: false, sasRequired: false, capsLock: false },
+    };
+  };
+
+  const s = h.session;
+  let emits = 0;
+  Object.assign(s, {
+    code: "123456",
+    application: true,
+    appSeparate: true,
+    audioEnabled: false,
+    clipboardSync: false,
+    foreground: true,
+    input: { mode: "desktop", reset() {}, releaseAll() {} },
+    applyCursor() {},
+    emit() {
+      emits++;
+    },
+  });
+
+  s.setAppSeparate(true);
+  assert.equal(emits, 0, "值未变化时不重复 emit");
+  s.setAppSeparate(false);
+  assert.equal(s.appSeparate, false);
+  assert.equal(emits, 1);
+
+  await s.start();
+  h.event({
+    type: "hello",
+    hostname: "MacBook",
+    os: "macOS 15.4",
+    version: "0.5.8",
+    platform: "mac",
+    displays: [],
+    current: 0,
+    shown: [],
+    maxStreams: 1,
+    codecs: ["h264", "h265"],
+    actions: [],
+  });
+  // 等待跨 VM realm 的 refreshUnlockSecretState 异步微任务链完成
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(unlockSecretChecks, 1);
+  assert.equal(s.hasUnlockSecret, true);
+  assert.equal(
+    h.calls.some((c) => c[0] === "querySystemStatus"),
+    false,
+    "应用模式不应启动桌面端 2.5s 状态轮询",
+  );
+
+  h.event({ type: "applications", windows: [], firstSeq: 0, state: "locked" });
+  assert.equal(s.appState, "locked");
+
+  const res = await s.triggerUnlock();
+  assert.equal(res?.ok, true);
+  assert.deepEqual(unlockCalls, [[15, "123456", "mac"]]);
+  assert.deepEqual(
+    h.calls.at(-1),
+    ["application", 15, null],
+    "解锁成功后立即请求刷新远程应用窗口列表",
+  );
+
+  s.unlockError = "stale error";
+  h.event({
+    type: "applications",
+    windows: [{ id: 1, title: "微信", width: 1200, height: 800 }],
+    firstSeq: 0,
+    state: "choose",
+  });
+  assert.equal(s.appState, "choose");
+  assert.equal(s.unlockError, null, "离开锁屏态后自动清除旧解锁错误");
+});

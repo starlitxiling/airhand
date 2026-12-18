@@ -1074,10 +1074,10 @@ export class RemoteSession implements GamepadTarget {
         this.statusSupported = null;
         this.systemStatus = null;
         this.unlockError = null;
+        void this.refreshUnlockSecretState().finally(() => {
+          if (!this.disposed && this.state === "live" && !this.application) this.startStatusPolling();
+        });
         if (!this.application) {
-          void this.refreshUnlockSecretState().finally(() => {
-            if (!this.disposed && this.state === "live") this.startStatusPolling();
-          });
           this.armRevealFallback();
         }
         break;
@@ -2359,6 +2359,9 @@ export class RemoteSession implements GamepadTarget {
       this.entryLockChecked = true;
       this.justLockedLocally = false;
       this.unlockError = null;
+      if (this.application && this.appState === "locked" && this.sid !== null) {
+        this.command({ cmd: "application", sid: this.sid, window: null });
+      }
       return;
     }
     const allowAuto = !this.entryLockChecked || this.justLockedLocally;
@@ -2391,6 +2394,9 @@ export class RemoteSession implements GamepadTarget {
       if (this.disposed) return res;
       if (res.systemStatus) {
         this.systemStatus = res.systemStatus;
+        if (this.application && !res.systemStatus.locked && this.appState === "locked" && this.sid !== null) {
+          this.command({ cmd: "application", sid: this.sid, window: null });
+        }
       } else if (this.sid !== null && (this.hostPlatform === "windows" || this.hostPlatform === "mac")) {
         this.command({ cmd: "querySystemStatus", sid: this.sid, reqId: this.statusReqSeq++ });
       }
@@ -2967,6 +2973,15 @@ export class RemoteSession implements GamepadTarget {
     this.clearApplication();
     this.appWindows = ev.windows;
     this.appState = ev.state;
+    if (ev.state !== "locked") {
+      this.unlockError = null;
+    }
+  }
+
+  setAppSeparate(separate: boolean) {
+    if (this.appSeparate === separate) return;
+    this.appSeparate = separate;
+    this.emit();
   }
 
   /** 由用户点击触发，先开本地窗口以保留浏览器的用户激活；被拦截时继续在标签页里操作。 */

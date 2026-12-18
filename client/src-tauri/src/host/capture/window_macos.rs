@@ -57,6 +57,7 @@ const K_AX_VALUE_CGSIZE: u32 = 2;
 const EXCLUDED_OWNERS: &[&str] = &[
     "Dock",
     "WindowServer",
+    "Window Server",
     "SystemUIServer",
     "ControlCenter",
     "Control Center",
@@ -64,7 +65,39 @@ const EXCLUDED_OWNERS: &[&str] = &[
     "Notification Center",
     "Spotlight",
     "loginwindow",
+    "TextInputMenuAgent",
+    "TextInputSwitcher",
+    "SCIM",
+    "TCIM",
+    "TrackpadIM",
+    "PressAndHold",
+    "CursorUIViewService",
+    "Wallpaper",
+    "WindowManager",
+    "UniversalControl",
+    "ScreenCaptureKit",
 ];
+
+/// 系统级被动/输入法/合成器透明覆盖层：无论处于哪个 layer 都不应遮挡目标窗口的活跃判定或点击命中。
+const PASSIVE_OVERLAY_OWNERS: &[&str] = &[
+    "WindowServer",
+    "Window Server",
+    "TextInputMenuAgent",
+    "TextInputSwitcher",
+    "SCIM",
+    "TCIM",
+    "TrackpadIM",
+    "PressAndHold",
+    "CursorUIViewService",
+    "Wallpaper",
+    "WindowManager",
+    "UniversalControl",
+    "ScreenCaptureKit",
+];
+
+/// 同进程辅助/浮层/工具条窗口的最小独立窗口尺寸阈值（逻辑点）。
+const MIN_SIBLING_WINDOW_WIDTH: f64 = 160.0;
+const MIN_SIBLING_WINDOW_HEIGHT: f64 = 100.0;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -322,21 +355,37 @@ fn format_window_title(owner: &str, raw_title: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+fn is_tiny_window(w: &CgWindowInfo) -> bool {
+    w.bounds.w < MIN_WINDOW_WIDTH || w.bounds.h < MIN_WINDOW_HEIGHT
+}
+
+fn is_auxiliary_same_pid_window(w: &CgWindowInfo) -> bool {
+    w.bounds.w < MIN_SIBLING_WINDOW_WIDTH
+        || w.bounds.h < MIN_SIBLING_WINDOW_HEIGHT
+        || w.name.trim().is_empty()
+}
+
 fn is_listable_window(w: &CgWindowInfo, self_pid: u32) -> bool {
     w.window_id != 0
         && w.pid != 0
         && w.pid != self_pid
         && w.layer == 0
         && w.alpha > 0.0
-        && w.bounds.w >= MIN_WINDOW_WIDTH
-        && w.bounds.h >= MIN_WINDOW_HEIGHT
+        && !is_tiny_window(w)
         && !is_excluded_owner(&w.owner)
 }
 
 fn is_non_interactive_system_overlay(w: &CgWindowInfo) -> bool {
-    // 仅跳过 WindowServer 极高层（如光标、系统录屏指示条等非交互图层）；
-    // 常规浮动面板（layer=3）、菜单/弹窗（layer=101）、Spotlight/通知中心仍视为可拦截点击的遮挡层。
-    w.layer > 0 && w.owner.eq_ignore_ascii_case("WindowServer") && w.layer >= 1000
+    let trimmed = w.owner.trim();
+    if PASSIVE_OVERLAY_OWNERS
+        .iter()
+        .any(|&ex| trimmed.eq_ignore_ascii_case(ex))
+    {
+        return true;
+    }
+    // Dock / Control Center / Notification Center / SystemUIServer / Spotlight 在 layer == 0 的占位窗不视为遮挡；
+    // 其高层交互弹层（如 Spotlight、菜单栏下拉、通知横幅等）仍视为遮挡层防止误点穿。
+    w.layer == 0 && is_excluded_owner(&w.owner)
 }
 
 /// 将目标窗口内归一化坐标 `[0.0, 1.0]` 映射为全局逻辑点坐标（兼容负坐标副屏）。
@@ -378,16 +427,16 @@ fn z_order_hit_test(
         if !w.bounds.contains(pt) {
             continue;
         }
-        if is_non_interactive_system_overlay(w) {
-            continue;
-        }
         if w.window_id == target_wid && w.pid == target_pid {
             return true;
         }
+        if is_tiny_window(w) || is_non_interactive_system_overlay(w) {
+            continue;
+        }
         if w.pid == target_pid {
-            // 同进程的浮动菜单/弹出框/Sheet（layer > 0）或紧邻目标上方的无独立标题附属 sheet：
+            // 同进程的浮动菜单/弹出框/Sheet（layer > 0）或紧邻目标上方的无标题/小尺寸附属层：
             // 允许继续向下确认目标窗口是否紧随其后且覆盖该点。
-            let is_child_overlay = w.layer > 0 || w.name.trim().is_empty();
+            let is_child_overlay = w.layer > 0 || is_auxiliary_same_pid_window(w);
             if is_child_overlay {
                 continue;
             }
@@ -400,29 +449,41 @@ fn z_order_hit_test(
     false
 }
 
-/// 基于前到后可见窗口列表与前台应用 PID 判定目标是 `Active` 还是 `Inactive`。
+/// 基于前到后可见窗口列表、目标矩形、前台应用 PID 与 Accessibility 焦点确认判定 `Active` / `Inactive`。
 fn classify_active_state(
     on_screen_front_to_back: &[CgWindowInfo],
     target_wid: u32,
     target_pid: u32,
+    target_bounds: LogicalRect,
     self_pid: u32,
     frontmost_pid: Option<u32>,
+    ax_confirmed_active: bool,
 ) -> ApplicationState {
+    let target_is_frontmost_app = frontmost_pid == Some(target_pid);
     for w in on_screen_front_to_back {
-        if w.pid == self_pid || w.alpha <= 0.0 || w.layer != 0 || is_excluded_owner(&w.owner) {
-            continue;
-        }
         if w.window_id == target_wid && w.pid == target_pid {
             return ApplicationState::Active;
         }
-        // 若最顶层标准窗口属于其他进程，则目标一定不是前台活跃窗口。
+        if w.pid == self_pid
+            || w.alpha <= 0.0
+            || w.layer != 0
+            || is_excluded_owner(&w.owner)
+            || is_tiny_window(w)
+        {
+            continue;
+        }
+        // 目标应用正是前台应用时，位于其他显示器（与目标窗口无交集）的窗口绝不应将目标误判为 Inactive。
+        if target_is_frontmost_app && w.bounds.intersection_area(target_bounds) == 0.0 {
+            continue;
+        }
+        // 其他进程的标准窗口位于目标之上（目标非前台或确实与目标重叠）→ Inactive。
         if w.pid != target_pid {
             return ApplicationState::Inactive;
         }
-        // 属于同一进程但不是目标窗口：
-        // 若是无标题的附属 sheet/popover 且该进程正是前台应用，继续向下看紧邻的目标窗；
-        // 若是带独立标题的同进程兄弟窗口，则兄弟窗口在前台，目标为 Inactive。
-        if frontmost_pid == Some(target_pid) && w.name.trim().is_empty() {
+        // 同进程但不是目标窗口：
+        // * 若辅助功能已明确确认目标窗口正是该前台应用的 AXMain/AXFocused 窗口，跳过同进程上层辅助/浮层窗；
+        // * 纯 CGWindowList 回退路径下，跳过同进程的无标题或小尺寸辅助条窗（如微信浮层/工具条）。
+        if target_is_frontmost_app && (ax_confirmed_active || is_auxiliary_same_pid_window(w)) {
             continue;
         }
         return ApplicationState::Inactive;
@@ -732,7 +793,112 @@ fn ax_attr_rect(elem: *const c_void) -> Option<LogicalRect> {
     })
 }
 
-/// 经 Accessibility 定位具体窗口：先取消最小化，再置为主窗口并执行 `AXRaise`。
+fn ax_set_bool(elem: *const c_void, attr: &'static str, value: bool) -> bool {
+    let key = CFString::from_static_str(attr);
+    let val = CFBoolean::new(value);
+    let err = unsafe {
+        AXUIElementSetAttributeValue(
+            elem,
+            CFRetained::as_ptr(&key).as_ptr().cast(),
+            (val as *const CFBoolean).cast(),
+        )
+    };
+    err == K_AX_ERROR_SUCCESS
+}
+
+fn ax_rect_matches(a: LogicalRect, b: LogicalRect) -> bool {
+    (a.x - b.x).abs() <= 2.0
+        && (a.y - b.y).abs() <= 2.0
+        && (a.w - b.w).abs() <= 2.0
+        && (a.h - b.h).abs() <= 2.0
+}
+
+fn ax_element_matches_window(
+    win_ax: *const c_void,
+    window: Window,
+    cg_hint: Option<&CgWindowInfo>,
+) -> bool {
+    let mut got_wid = 0u32;
+    if unsafe { _AXUIElementGetWindow(win_ax, &mut got_wid) } == K_AX_ERROR_SUCCESS && got_wid != 0 {
+        return got_wid == window.window_id;
+    }
+    let Some(hint) = cg_hint else {
+        return false;
+    };
+    if let Some(r) = ax_attr_rect(win_ax) {
+        return ax_rect_matches(r, hint.bounds);
+    }
+    !hint.name.trim().is_empty()
+        && ax_attr_string(win_ax, "AXTitle").is_some_and(|t| t.trim() == hint.name.trim())
+}
+
+fn ax_find_window_in_array(
+    arr: &CfOwned,
+    window: Window,
+    cg_hint: Option<&CgWindowInfo>,
+) -> Option<*const c_void> {
+    let count = unsafe { CFArrayGetCount(arr.0) };
+    let mut fallback: Option<*const c_void> = None;
+
+    for i in 0..count {
+        let item = unsafe { CFArrayGetValueAtIndex(arr.0, i) };
+        if item.is_null() {
+            continue;
+        }
+        let mut got_wid = 0u32;
+        if unsafe { _AXUIElementGetWindow(item, &mut got_wid) } == K_AX_ERROR_SUCCESS
+            && got_wid != 0
+        {
+            if got_wid == window.window_id {
+                return Some(item);
+            }
+            continue;
+        }
+        if fallback.is_none() && ax_element_matches_window(item, window, cg_hint) {
+            fallback = Some(item);
+        }
+    }
+    fallback
+}
+
+/// 经 Accessibility 核验 `window` 是否正是当前前台应用的 `AXFocusedWindow` / `AXMainWindow`
+///（或目标 AX 窗口自身标记为 `AXFocused` / `AXMain`）。
+fn ax_is_target_active_window(window: Window, cg_info: &CgWindowInfo) -> bool {
+    if unsafe { AXIsProcessTrusted() } == 0 {
+        return false;
+    }
+    let app_ax = CfOwned(unsafe { AXUIElementCreateApplication(window.pid as i32) });
+    if app_ax.0.is_null() {
+        return false;
+    }
+    unsafe { AXUIElementSetMessagingTimeout(app_ax.0, 0.15) };
+
+    let mut saw_focus_attr = false;
+    for attr in ["AXFocusedWindow", "AXMainWindow"] {
+        if let Some(win_ax) = ax_copy_attr(app_ax.0, attr) {
+            saw_focus_attr = true;
+            if ax_element_matches_window(win_ax.0, window, Some(cg_info)) {
+                return true;
+            }
+        }
+    }
+    if saw_focus_attr {
+        return false;
+    }
+
+    let Some(arr) = ax_copy_attr(app_ax.0, "AXWindows") else {
+        return false;
+    };
+    if unsafe { CFGetTypeID(arr.0) != CFArrayGetTypeID() } {
+        return false;
+    }
+    let Some(win_ax) = ax_find_window_in_array(&arr, window, Some(cg_info)) else {
+        return false;
+    };
+    ax_attr_bool(win_ax, "AXFocused") == Some(true) || ax_attr_bool(win_ax, "AXMain") == Some(true)
+}
+
+/// 经 Accessibility 定位具体窗口：取消最小化、设置应用 `AXFrontmost = true`、将目标置为 `AXMain`/`AXFocused` 并执行 `AXRaise`。
 /// 返回是否精确定位并操作到了目标窗口。
 fn ax_raise_and_unminimize(window: Window, cg_hint: Option<&CgWindowInfo>) -> bool {
     if unsafe { AXIsProcessTrusted() } == 0 {
@@ -743,72 +909,29 @@ fn ax_raise_and_unminimize(window: Window, cg_hint: Option<&CgWindowInfo>) -> bo
         return false;
     }
     unsafe { AXUIElementSetMessagingTimeout(app_ax.0, 0.35) };
+
     let Some(arr) = ax_copy_attr(app_ax.0, "AXWindows") else {
+        let _ = ax_set_bool(app_ax.0, "AXFrontmost", true);
         return false;
     };
     if unsafe { CFGetTypeID(arr.0) != CFArrayGetTypeID() } {
+        let _ = ax_set_bool(app_ax.0, "AXFrontmost", true);
         return false;
     }
 
-    let count = unsafe { CFArrayGetCount(arr.0) };
-    let mut matched: Option<*const c_void> = None;
-    let mut fallback: Option<*const c_void> = None;
-
-    for i in 0..count {
-        let item = unsafe { CFArrayGetValueAtIndex(arr.0, i) };
-        if item.is_null() {
-            continue;
-        }
-        let mut got_wid = 0u32;
-        if unsafe { _AXUIElementGetWindow(item, &mut got_wid) } == K_AX_ERROR_SUCCESS
-            && got_wid == window.window_id
-        {
-            matched = Some(item);
-            break;
-        }
-        if fallback.is_none()
-            && let Some(hint) = cg_hint
-        {
-            let rect_ok = ax_attr_rect(item).is_some_and(|r| {
-                (r.x - hint.bounds.x).abs() <= 2.0
-                    && (r.y - hint.bounds.y).abs() <= 2.0
-                    && (r.w - hint.bounds.w).abs() <= 2.0
-                    && (r.h - hint.bounds.h).abs() <= 2.0
-            });
-            let title_ok = !hint.name.trim().is_empty()
-                && ax_attr_string(item, "AXTitle")
-                    .is_some_and(|t| t.trim() == hint.name.trim());
-            if rect_ok || title_ok {
-                fallback = Some(item);
-            }
-        }
-    }
-
-    let Some(win_ax) = matched.or(fallback) else {
+    let Some(win_ax) = ax_find_window_in_array(&arr, window, cg_hint) else {
+        let _ = ax_set_bool(app_ax.0, "AXFrontmost", true);
         return false;
     };
 
     if ax_attr_bool(win_ax, "AXMinimized") == Some(true) {
-        let key = CFString::from_static_str("AXMinimized");
-        let val = CFBoolean::new(false);
-        let _ = unsafe {
-            AXUIElementSetAttributeValue(
-                win_ax,
-                CFRetained::as_ptr(&key).as_ptr().cast(),
-                (val as *const CFBoolean).cast(),
-            )
-        };
+        let _ = ax_set_bool(win_ax, "AXMinimized", false);
     }
 
-    let main_key = CFString::from_static_str("AXMain");
-    let main_val = CFBoolean::new(true);
-    let _ = unsafe {
-        AXUIElementSetAttributeValue(
-            win_ax,
-            CFRetained::as_ptr(&main_key).as_ptr().cast(),
-            (main_val as *const CFBoolean).cast(),
-        )
-    };
+    // macOS 14–27 下后台托盘宿主需要通过 Accessibility 设置 AXFrontmost 才能稳定前置目标应用。
+    let _ = ax_set_bool(app_ax.0, "AXFrontmost", true);
+    let _ = ax_set_bool(win_ax, "AXMain", true);
+    let _ = ax_set_bool(win_ax, "AXFocused", true);
 
     let raise_action = CFString::from_static_str("AXRaise");
     let _ = unsafe {
@@ -875,12 +998,16 @@ impl Target {
         }
         let on_screen = cg_on_screen_windows();
         let front_pid = frontmost_app_pid();
+        let ax_active = front_pid == Some(self.window.pid)
+            && ax_is_target_active_window(self.window, &info);
         classify_active_state(
             &on_screen,
             self.window.window_id,
             self.window.pid,
+            info.bounds,
             std::process::id(),
             front_pid,
+            ax_active,
         )
     }
 
@@ -895,16 +1022,27 @@ impl Target {
         if cg.pid != self.window.pid || cg.layer != 0 {
             return;
         }
-        let raised = ax_raise_and_unminimize(self.window, Some(&cg));
         let pid = self.window.pid as libc::pid_t;
         let minimized = !cg.on_screen;
         autoreleasepool(|_| {
-            let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-            else {
+            let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+            if let Some(app) = app.as_deref()
+                && app.isHidden()
+            {
+                let _ = app.unhide();
+            }
+            let raised = ax_raise_and_unminimize(self.window, Some(&cg));
+            let Some(app) = app else {
                 return;
             };
-            if app.isHidden() {
-                let _ = app.unhide();
+            if objc2::available!(macos = 14.0) {
+                let modern_opts = if !raised && minimized {
+                    NSApplicationActivationOptions::ActivateAllWindows
+                } else {
+                    NSApplicationActivationOptions::empty()
+                };
+                let current = NSRunningApplication::currentApplication();
+                let _ = app.activateFromApplication_options(&current, modern_opts);
             }
             #[allow(deprecated)]
             let opts = if !raised && minimized {
@@ -1451,6 +1589,40 @@ mod tests {
             sheet_pt
         ));
 
+        // Tiny helper window and IME / system overlays covering target must NOT block hit test
+        let tiny_helper = win(
+            106,
+            400,
+            0,
+            "HelperApp",
+            "1x1",
+            (-1450.0, 150.0, 20.0, 20.0),
+        );
+        let ime_overlay = win(
+            107,
+            401,
+            20,
+            "SCIM",
+            "Candidate",
+            (-1500.0, 50.0, 400.0, 300.0),
+        );
+        let cursor_ui = win(
+            108,
+            402,
+            0,
+            "CursorUIViewService",
+            "",
+            (-1512.0, 0.0, 1512.0, 982.0),
+        );
+        let stack_with_overlays = vec![tiny_helper, ime_overlay, cursor_ui, target.clone()];
+        assert!(z_order_hit_test(
+            &stack_with_overlays,
+            target_wid,
+            target_pid,
+            self_pid,
+            sheet_pt
+        ));
+
         // Same-PID independent named sibling window covering target -> blocked!
         let sibling = win(
             105,
@@ -1482,22 +1654,272 @@ mod tests {
 
         // Target is topmost standard window (ignoring own & Dock) -> Active
         assert_eq!(
-            classify_active_state(&[own.clone(), dock.clone(), target.clone(), foreign.clone()], 10, 200, self_pid, Some(200)),
+            classify_active_state(
+                &[own.clone(), dock.clone(), target.clone(), foreign.clone()],
+                10,
+                200,
+                target.bounds,
+                self_pid,
+                Some(200),
+                false,
+            ),
             ApplicationState::Active
         );
         // Foreign window on top -> Inactive
         assert_eq!(
-            classify_active_state(&[foreign.clone(), target.clone()], 10, 200, self_pid, Some(300)),
+            classify_active_state(
+                &[foreign.clone(), target.clone()],
+                10,
+                200,
+                target.bounds,
+                self_pid,
+                Some(300),
+                false,
+            ),
             ApplicationState::Inactive
         );
         // Same-PID unnamed sheet above target while app is frontmost -> Active
         assert_eq!(
-            classify_active_state(&[sheet, target.clone()], 10, 200, self_pid, Some(200)),
+            classify_active_state(
+                &[sheet, target.clone()],
+                10,
+                200,
+                target.bounds,
+                self_pid,
+                Some(200),
+                false,
+            ),
             ApplicationState::Active
         );
-        // Same-PID named sibling window above target -> Inactive
+        // Same-PID named overlapping sibling window above target (AX did not confirm target active) -> Inactive
         assert_eq!(
-            classify_active_state(&[sibling, target], 10, 200, self_pid, Some(200)),
+            classify_active_state(
+                &[sibling, target],
+                10,
+                200,
+                LogicalRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 800.0,
+                    h: 600.0,
+                },
+                self_pid,
+                Some(200),
+                false,
+            ),
+            ApplicationState::Inactive
+        );
+    }
+
+    #[test]
+    fn active_state_ignores_helpers_ime_multidisplay_and_wechat_subwindows() {
+        let self_pid = 9999;
+        let wechat_main = win(
+            500,
+            2000,
+            0,
+            "WeChat",
+            "朋友圈",
+            (100.0, 60.0, 1396.0, 837.0),
+        );
+
+        // 1. Tiny 1x1 helper + IME/system overlays + non-normal layer above WeChat -> Active
+        let tiny_helper = win(501, 3001, 0, "SomeDaemon", "Helper", (200.0, 200.0, 1.0, 1.0));
+        let scim_ime = win(502, 3002, 0, "SCIM", "Candidate", (300.0, 300.0, 240.0, 80.0));
+        let text_input = win(
+            503,
+            3003,
+            0,
+            "TextInputMenuAgent",
+            "",
+            (0.0, 0.0, 1512.0, 982.0),
+        );
+        let cursor_ui = win(
+            504,
+            3004,
+            0,
+            "CursorUIViewService",
+            "Cursor",
+            (100.0, 60.0, 400.0, 400.0),
+        );
+        let wallpaper = win(
+            505,
+            3005,
+            0,
+            "Wallpaper",
+            "Wallpaper",
+            (0.0, 0.0, 1512.0, 982.0),
+        );
+        let window_mgr = win(
+            506,
+            3006,
+            0,
+            "WindowManager",
+            "Stage",
+            (0.0, 0.0, 1512.0, 982.0),
+        );
+        let sck_overlay = win(
+            507,
+            3007,
+            0,
+            "ScreenCaptureKit",
+            "Badge",
+            (0.0, 0.0, 300.0, 80.0),
+        );
+        let win_server_space = win(
+            508,
+            3008,
+            0,
+            "Window Server",
+            "Overlay",
+            (0.0, 0.0, 1512.0, 982.0),
+        );
+        let floating_layer = win(509, 3009, 3, "PictureInPicture", "PiP", (150.0, 100.0, 320.0, 180.0));
+
+        assert_eq!(
+            classify_active_state(
+                &[
+                    tiny_helper,
+                    scim_ime,
+                    text_input,
+                    cursor_ui,
+                    wallpaper,
+                    window_mgr,
+                    sck_overlay,
+                    win_server_space,
+                    floating_layer,
+                    wechat_main.clone(),
+                ],
+                500,
+                2000,
+                wechat_main.bounds,
+                self_pid,
+                Some(2000),
+                false,
+            ),
+            ApplicationState::Active
+        );
+
+        // 2. Another app's window on a second display (no overlap) while WeChat is frontmost -> Active
+        let other_display_foreign = win(
+            510,
+            4000,
+            0,
+            "Terminal",
+            "zsh",
+            (-1920.0, 0.0, 1200.0, 800.0),
+        );
+        assert_eq!(
+            classify_active_state(
+                &[other_display_foreign.clone(), wechat_main.clone()],
+                500,
+                2000,
+                wechat_main.bounds,
+                self_pid,
+                Some(2000),
+                false,
+            ),
+            ApplicationState::Active
+        );
+        // Same second-display foreign window when Terminal (4000) IS frontmost -> Inactive!
+        assert_eq!(
+            classify_active_state(
+                &[other_display_foreign, wechat_main.clone()],
+                500,
+                2000,
+                wechat_main.bounds,
+                self_pid,
+                Some(4000),
+                false,
+            ),
+            ApplicationState::Inactive
+        );
+
+        // 3. Same-PID WeChat auxiliary strip / non-overlapping companion window above main (pure CG fallback) -> Active
+        let wechat_strip = win(
+            511,
+            2000,
+            0,
+            "WeChat",
+            "MiniToolbar",
+            (200.0, 100.0, 120.0, 60.0),
+        );
+        let wechat_other_screen = win(
+            512,
+            2000,
+            0,
+            "WeChat",
+            "Chat",
+            (1600.0, 100.0, 800.0, 600.0),
+        );
+        assert_eq!(
+            classify_active_state(
+                &[wechat_strip, wechat_other_screen, wechat_main.clone()],
+                500,
+                2000,
+                wechat_main.bounds,
+                self_pid,
+                Some(2000),
+                false,
+            ),
+            ApplicationState::Active
+        );
+
+        // 4. Same-PID named overlapping auxiliary subwindow above WeChat main:
+        //    - when AX confirms target IS AXMain/AXFocused -> Active
+        //    - when AX does NOT confirm -> Inactive (real overlapping dialog/sibling)
+        let wechat_named_sub = win(
+            513,
+            2000,
+            0,
+            "WeChat",
+            "Settings",
+            (300.0, 200.0, 480.0, 360.0),
+        );
+        assert_eq!(
+            classify_active_state(
+                &[wechat_named_sub.clone(), wechat_main.clone()],
+                500,
+                2000,
+                wechat_main.bounds,
+                self_pid,
+                Some(2000),
+                true,
+            ),
+            ApplicationState::Active
+        );
+        assert_eq!(
+            classify_active_state(
+                &[wechat_named_sub, wechat_main.clone()],
+                500,
+                2000,
+                wechat_main.bounds,
+                self_pid,
+                Some(2000),
+                false,
+            ),
+            ApplicationState::Inactive
+        );
+
+        // 5. Even if AX confirms target active, an overlapping OTHER-PID normal window still marks Inactive!
+        let overlapping_foreign = win(
+            514,
+            4001,
+            0,
+            "Finder",
+            "Copy Progress",
+            (300.0, 200.0, 420.0, 240.0),
+        );
+        assert_eq!(
+            classify_active_state(
+                &[overlapping_foreign, wechat_main.clone()],
+                500,
+                2000,
+                wechat_main.bounds,
+                self_pid,
+                Some(2000),
+                true,
+            ),
             ApplicationState::Inactive
         );
     }

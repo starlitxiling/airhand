@@ -669,71 +669,128 @@ export function SessionView({ s }: { s: RemoteSession }) {
         }}
       >
         {/* 像浏览器的地址栏：连的是哪台、现在怎么样 */}
-        <div className="addr">
-          {immersive && multi ? (
-            // 全屏时看不到标签栏：在这里切换到其它连接
-            <div className="menu-anchor addr-switch">
-              <button
-                className={`addr-title switcher ${menu === "sessions" ? "on" : ""}`}
-                title={t("session.switchSession")}
-                onClick={() => toggleMenu("sessions")}
-              >
-                <span className={`dot ${s.state}`} />
-                <span className="host">{title}</span>
-                <IconChevron size={14} />
-              </button>
-              {menu === "sessions" && <SessionSwitcher current={s} onClose={closeMenu} />}
-            </div>
-          ) : (
-            <div className="addr-title">
-              <span className={`dot ${s.state}`} />
-              <span className="host">
-                {s.application ? `${s.appWindow?.title ?? t("connect.application")} · ${title}` : title}
-              </span>
-            </div>
-          )}
-          <span
-            className="addr-code"
-            title={s.safety ? `${t("session.safety", { code: s.safety })} · ${t("session.safetyHint")}` : undefined}
-          >
-            {fmtCode(s.code)}
-          </span>
+        {(() => {
+          const activeSingleApp = live && s.application && Boolean(s.appWindow);
+          const appTelemetryTip = activeSingleApp
+            ? [
+                s.encoder
+                  ? `${CODEC_LABEL[s.encoder.codec]} · ${s.encoder.hardware ? t("session.hwEncoding") : t("session.swEncoding")}`
+                  : null,
+                st.width > 0 ? `${st.width}×${st.height}` : null,
+                `${Math.round(st.fps)} fps`,
+                fmtKbps(st.kbps),
+                fmtCode(s.code),
+                s.safety ? t("session.safety", { code: s.safety }) : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : undefined;
+          return (
+            <div className={`addr ${activeSingleApp ? "single-app" : ""}`}>
+              {immersive && multi ? (
+                // 全屏时看不到标签栏：在这里切换到其它连接
+                <div className="menu-anchor addr-switch">
+                  <button
+                    className={`addr-title switcher ${menu === "sessions" ? "on" : ""}`}
+                    title={t("session.switchSession")}
+                    onClick={() => toggleMenu("sessions")}
+                  >
+                    <span className={`dot ${s.state}`} />
+                    <span className="host">
+                      {activeSingleApp ? (
+                        <>
+                          {s.appWindow?.title}
+                          <span className="host-sub"> · {title}</span>
+                        </>
+                      ) : (
+                        title
+                      )}
+                    </span>
+                    <IconChevron size={14} />
+                  </button>
+                  {menu === "sessions" && <SessionSwitcher current={s} onClose={closeMenu} />}
+                </div>
+              ) : (
+                <div className="addr-title">
+                  <span className={`dot ${s.state}`} />
+                  <span className="host">
+                    {activeSingleApp ? (
+                      <>
+                        {s.appWindow?.title}
+                        <span className="host-sub"> · {title}</span>
+                      </>
+                    ) : s.application ? (
+                      `${t("connect.application")} · ${title}`
+                    ) : (
+                      title
+                    )}
+                  </span>
+                </div>
+              )}
+              {activeSingleApp ? (
+                <div className="app-status-pill" title={appTelemetryTip}>
+                  <span className={`hud-dot ${st.direct ? "direct" : "relay"}`} />
+                  <span className={`rtt ${rttClass}`}>{rtt != null ? `${rtt} ms` : "— ms"}</span>
+                  {st.width > 0 && (
+                    <>
+                      <span className="app-pill-sep" aria-hidden>
+                        ·
+                      </span>
+                      <span>{st.direct ? t("session.direct") : t("session.relayed")}</span>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <span
+                    className="addr-code"
+                    title={
+                      s.safety ? `${t("session.safety", { code: s.safety })} · ${t("session.safetyHint")}` : undefined
+                    }
+                  >
+                    {fmtCode(s.code)}
+                  </span>
 
-          <div className="addr-stats">
-            {live && s.application && !s.appWindow ? null : live ? (
-              <>
-                <span>{Math.round(st.fps)} fps</span>
-                <span>{fmtKbps(st.kbps)}</span>
-                <span className={`rtt ${rttClass}`}>{rtt != null ? `${rtt} ms` : "— ms"}</span>
-                {st.width > 0 && (
-                  <span className="muted" title={t("session.pathTitle")}>
-                    {st.direct ? t("session.direct") : t("session.relayed")}
-                  </span>
-                )}
-                {s.syncActive && s.syncStats.videoDelayMs >= 5 && (
-                  <span className="muted" title={t("session.syncTitle")}>
-                    {t("session.sync", { ms: Math.round(s.syncStats.videoDelayMs) })}
-                  </span>
-                )}
-                {st.width > 0 && (
-                  <span className="muted stat-res">
-                    {st.width}×{st.height}
-                  </span>
-                )}
-              </>
-            ) : (
-              <span className="muted">{sessionStateText(s)}</span>
-            )}
-          </div>
-          {s.encoder && live && (
-            <span className={`tag ${s.encoder.hardware ? "hw" : ""}`} title={s.encoder.name}>
-              <IconCpu size={13} />
-              <span className="tag-text">
-                {CODEC_LABEL[s.encoder.codec]} · {s.encoder.hardware ? t("session.hwEncoding") : t("session.swEncoding")}
-              </span>
-            </span>
-          )}
-        </div>
+                  <div className="addr-stats">
+                    {live && s.application && !s.appWindow ? null : live ? (
+                      <>
+                        <span>{Math.round(st.fps)} fps</span>
+                        <span>{fmtKbps(st.kbps)}</span>
+                        <span className={`rtt ${rttClass}`}>{rtt != null ? `${rtt} ms` : "— ms"}</span>
+                        {st.width > 0 && (
+                          <span className="muted" title={t("session.pathTitle")}>
+                            {st.direct ? t("session.direct") : t("session.relayed")}
+                          </span>
+                        )}
+                        {s.syncActive && s.syncStats.videoDelayMs >= 5 && (
+                          <span className="muted" title={t("session.syncTitle")}>
+                            {t("session.sync", { ms: Math.round(s.syncStats.videoDelayMs) })}
+                          </span>
+                        )}
+                        {st.width > 0 && (
+                          <span className="muted stat-res">
+                            {st.width}×{st.height}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="muted">{sessionStateText(s)}</span>
+                    )}
+                  </div>
+                  {s.encoder && live && (
+                    <span className={`tag ${s.encoder.hardware ? "hw" : ""}`} title={s.encoder.name}>
+                      <IconCpu size={13} />
+                      <span className="tag-text">
+                        {CODEC_LABEL[s.encoder.codec]} ·{" "}
+                        {s.encoder.hardware ? t("session.hwEncoding") : t("session.swEncoding")}
+                      </span>
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })()}
 
         <div className="tb-right">
           {live && !s.application && (s.hostPlatform === "windows" || s.hostPlatform === "mac") && (
@@ -756,6 +813,15 @@ export function SessionView({ s }: { s: RemoteSession }) {
               >
                 <IconArrowLeft size={16} />
                 <span>{t("apps.switch")}</span>
+              </button>
+              <button
+                className="tb-btn"
+                title={t("apps.openDesktop")}
+                aria-label={t("apps.openDesktop")}
+                onClick={() => void openSession(s.code, s.settings, { application: false })}
+              >
+                <IconMonitor size={16} />
+                <span>{t("connect.desktop")}</span>
               </button>
               {!detachedApp && (
                 <button

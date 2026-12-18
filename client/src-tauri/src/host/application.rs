@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use airhand_link::host::{Acks, Admitted, Flows, Platform, Request, Senders, Start};
 use airhand_proto::session::{
-    AppWindow, ApplicationState as State, HostHello, HostMsg, QualitySettings, stricter_short,
+    AppWindow, ApplicationState as State, HostHello, HostMsg, InputEvent, QualitySettings,
+    stricter_short,
 };
 use anyhow::Result;
 use tokio::time::{Interval, MissedTickBehavior};
@@ -20,6 +21,54 @@ use super::gate::DesktopGate;
 use super::input::InjectorThread;
 use super::pipeline::{self, Pipeline};
 use super::{desktop, session};
+
+/// 重新激活目标窗口时的异步生效轮询上限（8 × 25ms = 200ms，首次命中 Active 立即返回）。
+const ACTIVATE_SETTLE_POLLS: usize = 8;
+const ACTIVATE_SETTLE_INTERVAL: Duration = Duration::from_millis(25);
+
+async fn wait_for_active(mut check: impl FnMut() -> State) -> State {
+    let mut state = check();
+    for _ in 0..ACTIVATE_SETTLE_POLLS {
+        if !matches!(state, State::Inactive | State::Minimized) {
+            break;
+        }
+        tokio::time::sleep(ACTIVATE_SETTLE_INTERVAL).await;
+        state = check();
+    }
+    state
+}
+
+/// 锁屏原位解锁期间仅放行键盘、文本与释放事件，拦截鼠标、滚轮、触控及桌面级控制事件。
+fn filter_lock_screen_unlock_events(events: Vec<InputEvent>) -> Vec<InputEvent> {
+    events
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e,
+                InputEvent::Key { .. } | InputEvent::Text { .. } | InputEvent::ReleaseAll
+            )
+        })
+        .collect()
+}
+
+/// 实时核验宿主机当前是否处于可输入密码的操作系统锁屏（Windows 上明确排除 UAC 提权确认框）。
+#[cfg(windows)]
+async fn is_unlockable_lock_screen() -> bool {
+    if desktop::user_desktop() {
+        return false;
+    }
+    tokio::task::spawn_blocking(|| {
+        let st = super::automation::desktop_state::query(0, 0, u64::MAX);
+        st.locked && !st.uac_prompt
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+async fn is_unlockable_lock_screen() -> bool {
+    !desktop::user_desktop()
+}
 
 struct Selected {
     target: Arc<Target>,
@@ -44,6 +93,8 @@ pub(super) struct Application {
     next_id: u32,
     choices: Vec<(Window, AppWindow)>,
     selected: Option<Selected>,
+    /// 锁屏态原位解锁专用的临时键盘注入线程；桌面一旦解锁或会话结束立即取消并释放全部按键。
+    lock_input: Option<InjectorThread>,
     initial_list: bool,
     locked: bool,
 }
@@ -71,8 +122,16 @@ impl Application {
             next_id: 0,
             choices: Vec::new(),
             selected: None,
+            lock_input: None,
             initial_list: true,
             locked: false,
+        }
+    }
+
+    fn clear_lock_input(&mut self) {
+        if let Some(mut inp) = self.lock_input.take() {
+            inp.abort_and_release_all();
+            inp.cancel();
         }
     }
 
@@ -85,6 +144,7 @@ impl Application {
     }
 
     async fn clear(&mut self) {
+        self.clear_lock_input();
         if let Some(mut s) = self.selected.take() {
             s.input.cancel();
             Pipeline::suspend(&mut s.pipeline).await;
@@ -132,7 +192,10 @@ impl Application {
         if let Some(s) = &self.selected
             && s.target.id == id
         {
-            s.target.activate();
+            let target = s.target.clone();
+            let activate_target = target.clone();
+            tokio::task::spawn_blocking(move || activate_target.activate()).await?;
+            let _ = wait_for_active(|| target.state()).await;
             return self.refresh().await;
         }
         let Some((window, info)) = self.choices.iter().find(|(_, info)| info.id == id).cloned()
@@ -141,8 +204,9 @@ impl Application {
         };
         self.clear().await;
         let target = Target::new(window, id);
-        target.activate();
-        let state = target.state();
+        let activate_target = target.clone();
+        tokio::task::spawn_blocking(move || activate_target.activate()).await?;
+        let state = wait_for_active(|| target.state()).await;
         if !matches!(state, State::Active | State::Inactive | State::Minimized) {
             return self.list(state).await;
         }
@@ -184,6 +248,9 @@ impl Application {
     async fn refresh(&mut self) -> Result<()> {
         let Some(s) = &mut self.selected else {
             let locked = !desktop::user_desktop();
+            if !locked {
+                self.clear_lock_input();
+            }
             if self.initial_list || self.locked != locked {
                 self.list(State::Choose).await?;
             }
@@ -274,15 +341,45 @@ impl Platform for Application {
                     if events.iter().any(|e| {
                         !matches!(
                             e,
-                            airhand_proto::session::InputEvent::ReleaseAll
-                                | airhand_proto::session::InputEvent::GamepadRemoved { .. }
+                            InputEvent::ReleaseAll | InputEvent::GamepadRemoved { .. }
                         )
                     }) {
                         self.gate.record_remote_input(self.session_id);
                     }
                     // 队列按显示器区分路；应用的注入器不使用这里的坐标，而在注入时取实时窗口位置。
                     s.input.handle(events, &[session::fallback_display()]);
+                } else if self.identity.is_none() && self.locked {
+                    let unlock_events = filter_lock_screen_unlock_events(events);
+                    if !unlock_events.is_empty() {
+                        if is_unlockable_lock_screen().await {
+                            if unlock_events
+                                .iter()
+                                .any(|e| !matches!(e, InputEvent::ReleaseAll))
+                            {
+                                self.gate.record_remote_input(self.session_id);
+                            }
+                            let inp = self.lock_input.get_or_insert_with(InjectorThread::new);
+                            inp.handle(unlock_events, &[session::fallback_display()]);
+                        } else {
+                            self.clear_lock_input();
+                        }
+                    }
                 }
+            }
+            Request::QuerySystemStatus(req_id) => {
+                let (human_controllers, remote_human_idle_ms) =
+                    self.gate.co_control_snapshot(self.session_id);
+                let out = self.senders.out.clone();
+                tokio::task::spawn_blocking(move || {
+                    let status = super::automation::desktop_state::query(
+                        req_id,
+                        human_controllers,
+                        remote_human_idle_ms,
+                    );
+                    let stop = std::sync::atomic::AtomicBool::new(false);
+                    let _ =
+                        super::automation::send_reply(&out, &stop, &HostMsg::SystemStatus(status));
+                });
             }
             Request::Settings(settings) => {
                 self.settings = settings;
@@ -329,5 +426,98 @@ impl Platform for Application {
 
     async fn stop(mut self) {
         self.clear().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use airhand_proto::session::MouseButton;
+
+    use super::*;
+
+    #[test]
+    fn wait_for_active_exits_early_on_active_and_terminal_states() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Transitions from Inactive -> Active on the 3rd poll (stops immediately without waiting full 200ms)
+            let polls = AtomicUsize::new(0);
+            let st = wait_for_active(|| {
+                let n = polls.fetch_add(1, Ordering::Relaxed);
+                if n < 2 {
+                    State::Inactive
+                } else {
+                    State::Active
+                }
+            })
+            .await;
+            assert_eq!(st, State::Active);
+            assert_eq!(polls.load(Ordering::Relaxed), 3);
+
+            // Terminal state (Closed) exits on the first poll without sleeping
+            let closed_polls = AtomicUsize::new(0);
+            let st2 = wait_for_active(|| {
+                closed_polls.fetch_add(1, Ordering::Relaxed);
+                State::Closed
+            })
+            .await;
+            assert_eq!(st2, State::Closed);
+            assert_eq!(closed_polls.load(Ordering::Relaxed), 1);
+
+            // Stays Inactive -> bounds polling to initial check + ACTIVATE_SETTLE_POLLS
+            let stuck_polls = AtomicUsize::new(0);
+            let st3 = wait_for_active(|| {
+                stuck_polls.fetch_add(1, Ordering::Relaxed);
+                State::Inactive
+            })
+            .await;
+            assert_eq!(st3, State::Inactive);
+            assert_eq!(
+                stuck_polls.load(Ordering::Relaxed),
+                1 + ACTIVATE_SETTLE_POLLS
+            );
+        });
+    }
+
+    #[test]
+    fn lock_screen_unlock_filter_keeps_only_keyboard_text_and_release() {
+        let input = vec![
+            InputEvent::MouseMove {
+                stream: 0,
+                x: 0.5,
+                y: 0.5,
+            },
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                down: true,
+            },
+            InputEvent::Wheel { dx: 0, dy: 120 },
+            InputEvent::Key {
+                code: "ShiftLeft".into(),
+                down: true,
+            },
+            InputEvent::Text {
+                text: "pw".into(),
+            },
+            InputEvent::ReleaseAll,
+        ];
+        let filtered = filter_lock_screen_unlock_events(input);
+        assert_eq!(
+            filtered,
+            vec![
+                InputEvent::Key {
+                    code: "ShiftLeft".into(),
+                    down: true,
+                },
+                InputEvent::Text {
+                    text: "pw".into(),
+                },
+                InputEvent::ReleaseAll,
+            ]
+        );
     }
 }

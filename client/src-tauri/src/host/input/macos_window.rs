@@ -29,8 +29,8 @@ const MULTI_CLICK_TIME: Duration = Duration::from_millis(500);
 const MULTI_CLICK_DISTANCE: f64 = 4.0;
 const TEXT_CHUNK: usize = 20;
 const PERMISSION_CHECK: Duration = Duration::from_secs(10);
-const ACTIVATE_SETTLE_STEP: Duration = Duration::from_millis(10);
-const ACTIVATE_SETTLE_ATTEMPTS: usize = 4;
+const ACTIVATE_SETTLE_STEP: Duration = Duration::from_millis(20);
+const ACTIVATE_SETTLE_ATTEMPTS: usize = 12;
 
 const VK_COMMAND_LEFT: u16 = 0x37;
 const VK_COMMAND_RIGHT: u16 = 0x36;
@@ -139,6 +139,12 @@ fn is_blocked_shortcut(code: &str, held_keys: &HashSet<u16>) -> bool {
         || (cmd && opt && code == "Escape")
         || (cmd && ctrl && code == "KeyQ")
         || (ctrl && matches!(code, "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight"))
+}
+
+/// macOS 支持光标悬停在非前台可见窗口上直接滚轮滚动；仅对 `Active` 与 `Inactive` 放行，
+/// 实际发送前仍由 `move_to_target()` 执行实时 Z 序遮挡校验。
+fn allows_wheel_in_state(state: State) -> bool {
+    matches!(state, State::Active | State::Inactive)
 }
 
 pub(crate) struct WindowInput {
@@ -434,7 +440,8 @@ impl WindowInput {
         let Some((x, y)) = self.position else {
             return;
         };
-        // macOS 的 AXRaise + activateWithOptions 经 WindowServer 异步生效，短暂等待目标浮出到顶层。
+        // macOS 的 AXFrontmost + AXRaise + activate 经 WindowServer 异步生效，
+        // 轮询等待目标浮出到顶层（最多 12 × 20ms = 240ms，首次命中立即返回）。
         for _ in 0..ACTIVATE_SETTLE_ATTEMPTS {
             if self.target.state() == State::Active && self.target.point(x, y).is_some() {
                 break;
@@ -483,7 +490,7 @@ impl WindowInput {
                     self.post_mouse_button(*button, false, pt);
                 }
             }
-            InputEvent::Wheel { dx, dy } if state == State::Active => {
+            InputEvent::Wheel { dx, dy } if allows_wheel_in_state(state) => {
                 if self.move_to_target().is_some() {
                     self.post_wheel(*dx as f64, *dy as f64);
                 }
@@ -659,5 +666,16 @@ mod tests {
         assert!(input.position.is_none());
         assert_eq!(input.wheel, (0.0, 0.0));
         assert!(input.held.is_empty());
+    }
+
+    #[test]
+    fn activate_settle_budget_and_unfocused_wheel_policy() {
+        assert_eq!(ACTIVATE_SETTLE_ATTEMPTS, 12);
+        assert_eq!(ACTIVATE_SETTLE_STEP, Duration::from_millis(20));
+        assert!(allows_wheel_in_state(State::Active));
+        assert!(allows_wheel_in_state(State::Inactive));
+        assert!(!allows_wheel_in_state(State::Minimized));
+        assert!(!allows_wheel_in_state(State::Locked));
+        assert!(!allows_wheel_in_state(State::Closed));
     }
 }
