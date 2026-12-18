@@ -6,17 +6,23 @@
 //! * [`render_bgra_cover`] 使用 SIMD（`fast_image_resize`）裁剪并缩放为目标分辨率的紧密自顶向下 BGRA 缓冲，
 //!   半透明像素自动叠在纯黑底色上，直接供 Windows GDI `StretchDIBits` / macOS `CGBitmapContext` 渲染。
 
+use std::collections::HashSet;
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use fast_image_resize as fir;
 use image::{ImageReader, Limits};
+use sha2::{Digest, Sha256};
 
 /// 单个壁纸文件的最大允许体积（32 MiB）
 pub const MAX_WALLPAPER_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// 壁纸单边最大允许像素数（16384 px）
 pub const MAX_WALLPAPER_DIM: u32 = 16_384;
+/// 托管壁纸归档子目录名（位于配置目录下）
+pub const ARCHIVE_DIR_NAME: &str = "privacy_wallpapers";
+/// 归档文件名中清洗后的最大字符数（保留扩展名）
+const MAX_SANITIZED_NAME_CHARS: usize = 80;
 
 /// 已解码为紧密 RGBA8 的壁纸原图（一次解码后可按各显示器分辨率分别裁剪缩放）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +60,7 @@ pub fn cover_crop_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, 
     }
 }
 
-/// 从本地文件加载并解码壁纸为 RGBA8（带文件大小与分辨率上限校验）。
-pub fn load(path: &Path) -> Result<WallpaperImage> {
+fn read_wallpaper_bytes(path: &Path) -> Result<Vec<u8>> {
     let meta = std::fs::metadata(path)
         .with_context(|| format!("can't access wallpaper {}", path.display()))?;
     if !meta.is_file() {
@@ -81,8 +86,267 @@ pub fn load(path: &Path) -> Result<WallpaperImage> {
             MAX_WALLPAPER_FILE_BYTES
         );
     }
+    Ok(bytes)
+}
 
+/// 从本地文件加载并解码壁纸为 RGBA8（带文件大小与分辨率上限校验）。
+pub fn load(path: &Path) -> Result<WallpaperImage> {
+    let bytes = read_wallpaper_bytes(path)?;
     decode_bytes(&bytes).with_context(|| format!("can't decode wallpaper {}", path.display()))
+}
+
+fn validate_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    match decode_bytes(bytes) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            #[cfg(target_os = "macos")]
+            if super::macos::decode_via_appkit(path).is_some() {
+                return Ok(());
+            }
+            Err(e).with_context(|| format!("can't decode wallpaper {}", path.display()))
+        }
+    }
+}
+
+/// 校验本地壁纸文件是否合法且可解码（macOS 支持 AppKit 兜底，如 HEIC）。
+pub fn validate_file(path: &Path) -> Result<()> {
+    let bytes = read_wallpaper_bytes(path)?;
+    validate_bytes(path, &bytes)
+}
+
+/// 默认的托管壁纸归档目录（`<config_dir>/privacy_wallpapers`）。
+pub fn archive_dir() -> Option<PathBuf> {
+    crate::config::dir().map(|d| d.join(ARCHIVE_DIR_NAME))
+}
+
+/// 剥离 `<16位小写十六进制>_` 归档前缀；若不匹配或前缀后为空则原样返回。
+fn strip_archive_prefix(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    if bytes.len() > 17
+        && bytes[16] == b'_'
+        && bytes[..16]
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        &name[17..]
+    } else {
+        name
+    }
+}
+
+/// 从壁纸路径提取供托盘菜单展示的友好文件名（跨平台兼容 `/` 与 `\`，自动剥离 `<16hex>_` 归档前缀）。
+pub fn display_name(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    strip_archive_prefix(base).to_string()
+}
+
+/// 清洗文件名用于归档落盘：剥离已有归档前缀、剔除路径与非法字符、限制长度并保留扩展名。
+fn sanitize_filename(path: &Path) -> String {
+    let raw = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stripped = strip_archive_prefix(raw.trim());
+    let cleaned: String = stripped
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    if cleaned.is_empty() {
+        return "wallpaper.img".to_string();
+    }
+    if cleaned.chars().count() <= MAX_SANITIZED_NAME_CHARS {
+        return cleaned.to_string();
+    }
+    match cleaned.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.chars().count() <= 12 => {
+            let max_stem = MAX_SANITIZED_NAME_CHARS.saturating_sub(ext.chars().count() + 1);
+            let short_stem: String = stem.chars().take(max_stem.max(1)).collect();
+            format!("{short_stem}.{ext}")
+        }
+        _ => cleaned.chars().take(MAX_SANITIZED_NAME_CHARS).collect(),
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().into()
+}
+
+fn hex_prefix_16(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// 判断 `path` 是否已位于 `archive_dir` 目录内。
+pub fn is_in_archive_dir(path: &Path, archive_dir: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if let (Ok(cp), Ok(ca)) = (
+        std::fs::canonicalize(parent),
+        std::fs::canonicalize(archive_dir),
+    ) {
+        return cp == ca;
+    }
+    parent == archive_dir
+}
+
+fn create_archive_dir(archive_dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(archive_dir)
+            .with_context(|| format!("can't create wallpaper archive {}", archive_dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(archive_dir)
+            .with_context(|| format!("can't create wallpaper archive {}", archive_dir.display()))?;
+    }
+    Ok(())
+}
+
+fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = dest
+        .parent()
+        .context("archive destination has no parent directory")?;
+    let tmp = parent.join(format!(".wallpaper-{:016x}.tmp", rand::random::<u64>()));
+    let write_res = (|| -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, bytes)?;
+        }
+        std::fs::rename(&tmp, dest)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res.with_context(|| format!("can't write archived wallpaper {}", dest.display()))
+}
+
+/// 校验壁纸图片并将其归档到 `archive_dir/<16hex>_<sanitized_filename>`。
+///
+/// * 若 `src` 已位于 `archive_dir` 内且合法，直接复用原路径；
+/// * 若 `archive_dir` 中已存在内容 SHA-256 完全一致的归档文件，直接复用不重复拷贝；
+/// * 绝不修改或删除 `src` 原文件。
+pub fn archive_wallpaper_into(src: &Path, archive_dir: &Path) -> Result<PathBuf> {
+    let bytes = read_wallpaper_bytes(src)?;
+    validate_bytes(src, &bytes)?;
+    create_archive_dir(archive_dir)?;
+
+    if is_in_archive_dir(src, archive_dir) {
+        return Ok(src.to_path_buf());
+    }
+
+    let digest = sha256_bytes(&bytes);
+    let prefix = hex_prefix_16(&digest);
+    let prefix_with_sep = format!("{prefix}_");
+    let sanitized = sanitize_filename(src);
+    let dest = archive_dir.join(format!("{prefix_with_sep}{sanitized}"));
+
+    // 优先检查精确目标名；再按同哈希前缀查找同内容文件实现内容去重
+    if dest.is_file()
+        && let Ok(existing) = read_wallpaper_bytes(&dest)
+        && sha256_bytes(&existing) == digest
+    {
+        return Ok(dest);
+    }
+    if let Ok(entries) = std::fs::read_dir(archive_dir) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(&prefix_with_sep) {
+                let candidate = entry.path();
+                if let Ok(existing) = read_wallpaper_bytes(&candidate)
+                    && sha256_bytes(&existing) == digest
+                {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    write_file_atomic(&dest, &bytes)?;
+    Ok(dest)
+}
+
+/// 清理 `archive_dir` 中不再被 `keep_paths` 引用的归档文件（仅删除 `archive_dir` 内的普通文件，绝不触碰目录外文件）。
+pub fn prune_unreferenced_in(archive_dir: &Path, keep_paths: &[String]) {
+    let Ok(canon_dir) = std::fs::canonicalize(archive_dir) else {
+        return;
+    };
+    let keep_canon: HashSet<PathBuf> = keep_paths
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect();
+    let Ok(entries) = std::fs::read_dir(&canon_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(canon_entry) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        // 双重防护：确认文件父目录就是归档目录本身
+        if canon_entry.parent() != Some(canon_dir.as_path()) {
+            continue;
+        }
+        if !keep_canon.contains(&canon_entry)
+            && let Err(e) = std::fs::remove_file(&path)
+        {
+            tracing::warn!(
+                path = %path.display(),
+                "failed to remove unreferenced archived privacy wallpaper: {e}"
+            );
+        }
+    }
 }
 
 /// 从内存字节解码壁纸为 RGBA8（带分辨率与分配上限校验）。
@@ -294,5 +558,92 @@ mod tests {
             format!("{err:#}").contains("too large"),
             "unexpected error: {err:#}"
         );
+    }
+
+    fn write_solid_png(path: &Path, rgba: [u8; 4]) {
+        let mut img = image::RgbaImage::new(2, 2);
+        for px in img.pixels_mut() {
+            *px = image::Rgba(rgba);
+        }
+        img.save(path).unwrap();
+    }
+
+    #[test]
+    fn display_name_strips_archive_prefix_and_handles_cross_platform_paths() {
+        assert_eq!(
+            display_name(
+                "/Users/wujie/Library/Application Support/app.airhand.client/privacy_wallpapers/8f3a1c90e4b12d07_wallpaper.png"
+            ),
+            "wallpaper.png"
+        );
+        assert_eq!(
+            display_name(r"C:\Program Files\Airhand\privacy_wallpapers\0123456789abcdef_我的壁纸.jpg"),
+            "我的壁纸.jpg"
+        );
+        // Non-archived path keeps original basename
+        assert_eq!(
+            display_name("/Users/wujie/Library/Application Support/app.airhand.client/privacy-wallpaper.png"),
+            "privacy-wallpaper.png"
+        );
+        // Uppercase or wrong-length prefix is not stripped
+        assert_eq!(display_name("/tmp/8F3A1C90E4B12D07_photo.png"), "8F3A1C90E4B12D07_photo.png");
+        assert_eq!(display_name("/tmp/8f3a1c90_photo.png"), "8f3a1c90_photo.png");
+        // Prefix with nothing after underscore is preserved as-is
+        assert_eq!(display_name("/tmp/8f3a1c90e4b12d07_"), "8f3a1c90e4b12d07_");
+    }
+
+    #[test]
+    fn archive_deduplicates_by_content_and_prune_only_touches_archive_dir() {
+        let dir = TempDirGuard::new("archive");
+        let external = dir.0.join("external");
+        let archive = dir.0.join(ARCHIVE_DIR_NAME);
+        std::fs::create_dir_all(&external).unwrap();
+
+        let src_a = external.join("壁纸 A.png");
+        let src_a_copy = external.join("renamed_copy.png");
+        let src_b = external.join("other.png");
+        write_solid_png(&src_a, [10, 20, 30, 255]);
+        std::fs::copy(&src_a, &src_a_copy).unwrap();
+        write_solid_png(&src_b, [200, 100, 50, 255]);
+
+        // First archive copies and prefixes with <16hex>_
+        let archived_a = archive_wallpaper_into(&src_a, &archive).unwrap();
+        assert!(archived_a.is_file());
+        assert!(is_in_archive_dir(&archived_a, &archive));
+        assert_eq!(display_name(&archived_a.to_string_lossy()), "壁纸 A.png");
+        // Original external file stays untouched
+        assert!(src_a.is_file());
+
+        // Same content under a different filename reuses the exact same archived file
+        let archived_a_again = archive_wallpaper_into(&src_a_copy, &archive).unwrap();
+        assert_eq!(archived_a_again, archived_a);
+
+        // Archiving an already-archived file is a no-op without double-prefixing
+        let archived_a_self = archive_wallpaper_into(&archived_a, &archive).unwrap();
+        assert_eq!(archived_a_self, archived_a);
+        assert_eq!(display_name(&archived_a_self.to_string_lossy()), "壁纸 A.png");
+
+        // Different content produces a distinct archived file
+        let archived_b = archive_wallpaper_into(&src_b, &archive).unwrap();
+        assert_ne!(archived_a, archived_b);
+        assert_eq!(display_name(&archived_b.to_string_lossy()), "other.png");
+
+        // Corrupt image is rejected before writing anything to archive
+        let corrupt = external.join("bad.png");
+        std::fs::write(&corrupt, b"corrupt").unwrap();
+        assert!(archive_wallpaper_into(&corrupt, &archive).is_err());
+
+        // Prune keeping only archived_a deletes archived_b, preserves archived_a AND external files
+        prune_unreferenced_in(&archive, &[archived_a.to_string_lossy().into_owned()]);
+        assert!(archived_a.is_file());
+        assert!(!archived_b.exists());
+        assert!(src_a.is_file());
+        assert!(src_b.is_file());
+
+        // Prune with empty keep list removes remaining archived files, still preserving external files
+        prune_unreferenced_in(&archive, &[]);
+        assert!(!archived_a.exists());
+        assert!(src_a.is_file());
+        assert!(src_b.is_file());
     }
 }

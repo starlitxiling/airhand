@@ -139,10 +139,12 @@ pub enum ToAgent {
     },
     /// 本地用户在托盘菜单里关闭隐私屏
     DisablePrivacyScreen,
-    /// 本地用户在托盘菜单里设置或清除隐私屏壁纸（写进 config.toml 并通知活动隐私屏热重载）
+    /// 本地用户在托盘菜单里设置或切回纯黑息屏壁纸（归档壁纸、写进 config.toml 并通知活动隐私屏热重载）
     SetPrivacyWallpaper {
         path: Option<String>,
     },
+    /// 本地用户在托盘菜单里清空隐私屏历史壁纸（保留当前生效壁纸；纯黑息屏时全部清空）
+    ClearPrivacyWallpaperHistory,
     /// 控制台更新多屏待命与屏幕排布设置（写进 config.toml、同步防互弹状态，并在被控端热挂载/重排虚拟副屏）
     SetDisplayStandby {
         secondary_standby: Option<bool>,
@@ -522,22 +524,26 @@ async fn handle(msg: ToAgent, agent: &Agent) {
             let _ = tokio::task::spawn_blocking(crate::host::privacy::disable_all_local).await;
         }
         ToAgent::SetPrivacyWallpaper { path } => {
-            let saved = path.clone();
+            let has_wallpaper = path.as_deref().is_some_and(|p| !p.trim().is_empty());
             let r = tokio::task::spawn_blocking(move || {
-                crate::config::save_privacy_wallpaper(saved.as_deref())
+                crate::host::privacy::select_privacy_wallpaper(path)
             })
             .await;
             match r {
-                Ok(Ok(())) => {
-                    let has_wallpaper = path.is_some();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        crate::host::privacy::reload_wallpaper(path);
-                    })
-                    .await;
-                    info!(has_wallpaper, "privacy wallpaper updated");
-                }
-                Ok(Err(e)) => warn!("can't save the privacy wallpaper: {e:#}"),
-                Err(e) => warn!("can't save the privacy wallpaper: {e}"),
+                Ok(Ok(())) => info!(has_wallpaper, "privacy wallpaper updated"),
+                Ok(Err(e)) => warn!("can't update the privacy wallpaper: {e:#}"),
+                Err(e) => warn!("can't update the privacy wallpaper: {e}"),
+            }
+        }
+        ToAgent::ClearPrivacyWallpaperHistory => {
+            let r = tokio::task::spawn_blocking(
+                crate::host::privacy::clear_privacy_wallpaper_history,
+            )
+            .await;
+            match r {
+                Ok(Ok(())) => info!("privacy wallpaper history cleared"),
+                Ok(Err(e)) => warn!("can't clear privacy wallpaper history: {e:#}"),
+                Err(e) => warn!("can't clear privacy wallpaper history: {e}"),
             }
         }
         ToAgent::SetDisplayStandby {

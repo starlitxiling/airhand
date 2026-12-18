@@ -535,7 +535,7 @@ fn physical_pixel_size(frame_w: f64, frame_h: f64, scale: f64) -> (u32, u32) {
 }
 
 /// macOS 兜底解码（支持 HEIC 等 AppKit 原生格式，同时遵守文件大小与尺寸上限）。
-fn decode_via_appkit(path: &Path) -> Option<WallpaperImage> {
+pub(super) fn decode_via_appkit(path: &Path) -> Option<WallpaperImage> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_WALLPAPER_FILE_BYTES {
         return None;

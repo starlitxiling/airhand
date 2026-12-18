@@ -76,6 +76,9 @@ const fn fingerprint_is_valid(s: &str) -> bool {
 /// 产品版本
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 隐私屏历史壁纸最多保存条数（最近使用在前）
+pub const MAX_PRIVACY_WALLPAPER_HISTORY: usize = 10;
+
 /// 配置文件名
 #[cfg_attr(test, allow(dead_code))]
 pub const FILE_NAME: &str = "config.toml";
@@ -107,6 +110,8 @@ pub struct Settings {
     pub language: Option<Lang>,
     /// 隐私屏自定义壁纸路径（`privacy_wallpaper`）：`None` 表示纯黑屏
     pub privacy_wallpaper: Option<String>,
+    /// 隐私屏历史壁纸路径列表（`privacy_wallpaper_history`，最近使用在前，最多 10 张）
+    pub privacy_wallpaper_history: Vec<String>,
     /// macOS 被控端自动接收文件的目标目录（`auto_receive_dir`）：`None` 表示手动点击托盘接收
     pub auto_receive_dir: Option<String>,
     /// 物理副屏息屏待命模式（`secondary_standby`）：保持扩展拓扑不拆，闲时黑幕降背光并锁大屏鼠标边缘，借屏时零黑屏秒切
@@ -133,6 +138,7 @@ impl Default for Settings {
             autostart: true,
             language: None,
             privacy_wallpaper: None,
+            privacy_wallpaper_history: Vec::new(),
             auto_receive_dir: None,
             secondary_standby: false,
             ipad_warm_standby: false,
@@ -204,6 +210,47 @@ pub(crate) fn set_test_path(p: Option<PathBuf>) {
 #[cfg(test)]
 static STOP_KEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 配置文件所在目录（找不到或测试未配置路径时返回 `None`）
+pub(crate) fn dir() -> Option<PathBuf> {
+    path()?.parent().map(Path::to_path_buf)
+}
+
+/// 规范化隐私屏历史壁纸列表：去空白、去重（保留靠前的最新项）、截断至 [`MAX_PRIVACY_WALLPAPER_HISTORY`]。
+/// 若 `active` 为 `Some(p)`，保证 `p` 位于列表首位，确保老版本配置迁移或切换纯黑息屏时零丢失。
+pub(crate) fn normalize_privacy_wallpaper_history(
+    active: Option<&str>,
+    raw_history: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(MAX_PRIVACY_WALLPAPER_HISTORY);
+    let mut push_unique = |item: &str| {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || out.len() >= MAX_PRIVACY_WALLPAPER_HISTORY {
+            return;
+        }
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    };
+    if let Some(p) = active {
+        push_unique(p);
+    }
+    for entry in raw_history {
+        push_unique(&entry);
+    }
+    out
+}
+
+fn read_privacy_wallpaper_history(doc: &DocumentMut) -> Vec<String> {
+    doc.get("privacy_wallpaper_history")
+        .and_then(Item::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// 配置文件现在的内容（不存在、读不了时为 `None`）
 pub fn read_text() -> Option<String> {
     std::fs::read_to_string(path()?).ok()
@@ -263,6 +310,10 @@ fn parse(text: &str) -> Result<Settings> {
             s.privacy_wallpaper = Some(trimmed.to_string());
         }
     }
+    s.privacy_wallpaper_history = normalize_privacy_wallpaper_history(
+        s.privacy_wallpaper.as_deref(),
+        read_privacy_wallpaper_history(&doc),
+    );
     if let Some(v) = doc.get("auto_receive_dir").and_then(|v| v.as_str()) {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
@@ -609,13 +660,18 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     {
         put_language(&mut doc, lang);
     }
-    if let Some(wp) = old
+    let old_wp = old
         .get("privacy_wallpaper")
         .and_then(Item::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    if let Some(wp) = old_wp {
         put_privacy_wallpaper(&mut doc, wp);
+    }
+    let old_wp_history =
+        normalize_privacy_wallpaper_history(old_wp, read_privacy_wallpaper_history(&old));
+    if !old_wp_history.is_empty() {
+        put_privacy_wallpaper_history(&mut doc, &old_wp_history);
     }
     if let Some(dir) = old
         .get("auto_receive_dir")
@@ -903,7 +959,8 @@ fn language_note() -> String {
     )
 }
 
-/// 保存隐私屏自定义壁纸路径（`None` 或空串表示清除并恢复纯黑屏）
+/// 保存隐私屏自定义壁纸路径（`None` 或空串表示切回纯黑息屏，同时零丢失保留之前的壁纸到 `privacy_wallpaper_history`）
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn save_privacy_wallpaper(path: Option<&str>) -> Result<()> {
     edit(|doc| {
         apply_privacy_wallpaper(doc, path);
@@ -911,12 +968,42 @@ pub fn save_privacy_wallpaper(path: Option<&str>) -> Result<()> {
     })
 }
 
+/// 一次性保存隐私屏当前壁纸与历史列表（供归档迁移、切换壁纸与清空历史使用）
+pub fn save_privacy_wallpaper_state(active: Option<&str>, history: &[String]) -> Result<()> {
+    edit(|doc| {
+        apply_privacy_wallpaper_state(doc, active, history);
+        Ok(())
+    })
+}
+
 fn apply_privacy_wallpaper(doc: &mut DocumentMut, path: Option<&str>) {
-    match path.map(str::trim).filter(|s| !s.is_empty()) {
+    let prev_active = doc
+        .get("privacy_wallpaper")
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let prev_history = normalize_privacy_wallpaper_history(
+        prev_active.as_deref(),
+        read_privacy_wallpaper_history(doc),
+    );
+    apply_privacy_wallpaper_state(doc, path, &prev_history);
+}
+
+fn apply_privacy_wallpaper_state(doc: &mut DocumentMut, active: Option<&str>, history: &[String]) {
+    let clean_active = active.map(str::trim).filter(|s| !s.is_empty());
+    let clean_history =
+        normalize_privacy_wallpaper_history(clean_active, history.iter().cloned());
+    match clean_active {
         Some(p) => put_privacy_wallpaper(doc, p),
         None => {
             doc.remove("privacy_wallpaper");
         }
+    }
+    if clean_history.is_empty() {
+        doc.remove("privacy_wallpaper_history");
+    } else {
+        put_privacy_wallpaper_history(doc, &clean_history);
     }
 }
 
@@ -930,11 +1017,33 @@ fn put_privacy_wallpaper(doc: &mut DocumentMut, path: &str) {
     );
 }
 
+/// 写入 `privacy_wallpaper_history`（模板里没有：加上时带一段说明）
+fn put_privacy_wallpaper_history(doc: &mut DocumentMut, history: &[String]) {
+    let mut arr = toml_edit::Array::new();
+    for entry in history {
+        arr.push(entry.as_str());
+    }
+    put_setting(
+        doc,
+        "privacy_wallpaper_history",
+        toml_edit::value(arr),
+        privacy_wallpaper_history_note,
+    );
+}
+
 /// `privacy_wallpaper` 前面的说明
 fn privacy_wallpaper_note() -> String {
     tr!(
         "# 隐私屏自定义壁纸图片路径（PNG/JPEG/WebP/BMP 等）：在托盘菜单里设置；删掉这一项恢复默认纯黑屏\n",
         "# Custom privacy screen wallpaper image path (PNG/JPEG/WebP/BMP, etc.), set from the tray menu. Delete this line to use the default black screen\n"
+    )
+}
+
+/// `privacy_wallpaper_history` 前面的说明
+fn privacy_wallpaper_history_note() -> String {
+    tr!(
+        "# 隐私屏历史壁纸列表（最近使用在前，最多保留 10 张；切回纯黑息屏时保留历史，可在托盘菜单一键切回）\n",
+        "# Privacy screen wallpaper history (most recent first, up to 10; kept when switching to Pure Black so you can switch back from the tray menu)\n"
     )
 }
 
@@ -2278,15 +2387,114 @@ mod tests {
             Some("/tmp/wall-2.jpg")
         );
 
-        // 清除壁纸（None 或空白字符串均移除该键）
+        // 清除当前壁纸切回纯黑（None 或空白字符串均移除 privacy_wallpaper，同时保留历史）
         apply_privacy_wallpaper(&mut doc, None);
         let cleared = doc.to_string();
-        assert_eq!(parse(&cleared).unwrap().privacy_wallpaper, None);
+        let parsed_cleared = parse(&cleared).unwrap();
+        assert_eq!(parsed_cleared.privacy_wallpaper, None);
+        assert_eq!(
+            parsed_cleared.privacy_wallpaper_history,
+            vec!["/tmp/wall-2.jpg", "/tmp/wall-1.png"]
+        );
         assert!(!cleared.contains("privacy_wallpaper ="));
 
         apply_privacy_wallpaper(&mut doc, Some("/tmp/wall-3.webp"));
         apply_privacy_wallpaper(&mut doc, Some("   "));
-        assert_eq!(parse(&doc.to_string()).unwrap().privacy_wallpaper, None);
+        let parsed_after_blank = parse(&doc.to_string()).unwrap();
+        assert_eq!(parsed_after_blank.privacy_wallpaper, None);
+        assert_eq!(
+            parsed_after_blank.privacy_wallpaper_history,
+            vec!["/tmp/wall-3.webp", "/tmp/wall-2.jpg", "/tmp/wall-1.png"]
+        );
+    }
+
+    #[test]
+    fn privacy_wallpaper_legacy_migration_history_cap_and_regenerate() {
+        // Legacy <= v0.5.5 config: only `privacy_wallpaper`, no `privacy_wallpaper_history`
+        let legacy = "privacy_wallpaper = \"/Users/alice/legacy.png\"\n[code]\n";
+        let parsed = parse(legacy).unwrap();
+        assert_eq!(
+            parsed.privacy_wallpaper.as_deref(),
+            Some("/Users/alice/legacy.png")
+        );
+        assert_eq!(
+            parsed.privacy_wallpaper_history,
+            vec!["/Users/alice/legacy.png"]
+        );
+
+        // Switching legacy config to Pure Black (None) MUST preserve legacy wallpaper in history!
+        let mut doc: DocumentMut = legacy.parse().unwrap();
+        apply_privacy_wallpaper(&mut doc, None);
+        let after_black = doc.to_string();
+        let s = parse(&after_black).unwrap();
+        assert_eq!(s.privacy_wallpaper, None);
+        assert_eq!(s.privacy_wallpaper_history, vec!["/Users/alice/legacy.png"]);
+        assert!(!after_black.contains("privacy_wallpaper ="));
+        assert!(after_black.contains("privacy_wallpaper_history"));
+
+        // Regenerate preserves history even while active wallpaper is Pure Black (None)
+        let regen = regenerate(Some(&after_black)).unwrap().to_string();
+        let s_regen = parse(&regen).unwrap();
+        assert_eq!(s_regen.privacy_wallpaper, None);
+        assert_eq!(
+            s_regen.privacy_wallpaper_history,
+            vec!["/Users/alice/legacy.png"]
+        );
+
+        // Deduplication (most-recent-first) and 10-item cap
+        let mut doc: DocumentMut = template().parse().unwrap();
+        for i in 1..=12 {
+            apply_privacy_wallpaper(&mut doc, Some(&format!("/tmp/wp-{i}.png")));
+        }
+        // Re-selecting an existing wallpaper moves it to index 0 without duplication
+        apply_privacy_wallpaper(&mut doc, Some("/tmp/wp-5.png"));
+        let s = parse(&doc.to_string()).unwrap();
+        assert_eq!(s.privacy_wallpaper.as_deref(), Some("/tmp/wp-5.png"));
+        assert_eq!(
+            s.privacy_wallpaper_history.len(),
+            MAX_PRIVACY_WALLPAPER_HISTORY
+        );
+        assert_eq!(s.privacy_wallpaper_history[0], "/tmp/wp-5.png");
+        assert_eq!(s.privacy_wallpaper_history[1], "/tmp/wp-12.png");
+        assert_eq!(
+            s.privacy_wallpaper_history
+                .iter()
+                .filter(|p| p.as_str() == "/tmp/wp-5.png")
+                .count(),
+            1
+        );
+        // Oldest entries (wp-1, wp-2) were evicted by the 10-item cap
+        assert!(!s.privacy_wallpaper_history.contains(&"/tmp/wp-1.png".to_string()));
+        assert!(!s.privacy_wallpaper_history.contains(&"/tmp/wp-2.png".to_string()));
+
+        // Explicit state write: clearing all history when on Pure Black removes both keys
+        apply_privacy_wallpaper_state(&mut doc, None, &[]);
+        let emptied = doc.to_string();
+        let s_empty = parse(&emptied).unwrap();
+        assert_eq!(s_empty.privacy_wallpaper, None);
+        assert!(s_empty.privacy_wallpaper_history.is_empty());
+        assert!(!emptied.contains("privacy_wallpaper_history"));
+
+        // End-to-end file test for save_privacy_wallpaper(None) on a legacy config.toml
+        let root = std::env::temp_dir().join(format!(
+            "airhand-wp-cfg-{:016x}",
+            rand::random::<u64>()
+        ));
+        let cfg_file = root.join(FILE_NAME);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&cfg_file, legacy).unwrap();
+        set_test_path(Some(cfg_file.clone()));
+        save_privacy_wallpaper(None).unwrap();
+        let saved_text = read_text().unwrap();
+        set_test_path(None);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let saved_parsed = parse(&saved_text).unwrap();
+        assert_eq!(saved_parsed.privacy_wallpaper, None);
+        assert_eq!(
+            saved_parsed.privacy_wallpaper_history,
+            vec!["/Users/alice/legacy.png"]
+        );
     }
 
     #[test]

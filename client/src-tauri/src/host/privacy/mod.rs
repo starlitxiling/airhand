@@ -16,7 +16,8 @@ pub(crate) mod wallpaper;
 pub(crate) mod windows;
 
 use std::collections::HashSet;
-use std::sync::{LazyLock, Mutex};
+use std::path::Path;
+use std::sync::{LazyLock, Mutex, Once};
 
 use airhand_proto::session::PrivacyState;
 use tokio::sync::watch;
@@ -207,16 +208,167 @@ impl Coordinator {
     }
 }
 
-/// 序列化所有平台黑屏操作，避免并发切换 / 销毁时与状态机交错
+/// 当前隐私屏壁纸选择与历史记录（单一真源，受 [`OP_LOCK`] 与自身互斥锁保护）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WallpaperState {
+    active: Option<String>,
+    history: Vec<String>,
+}
+
+impl WallpaperState {
+    fn from_parts(active: Option<String>, history: Vec<String>) -> Self {
+        let active = active
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let history =
+            crate::config::normalize_privacy_wallpaper_history(active.as_deref(), history);
+        Self { active, history }
+    }
+
+    /// 将当前壁纸和历史列表中的外部本地图片归档到 `archive_dir`；有路径发生变化时返回 `true`。
+    fn migrate_in(&mut self, archive_dir: Option<&Path>) -> bool {
+        let Some(dir) = archive_dir else {
+            return false;
+        };
+        let archive_if_external = |p: &str| -> String {
+            let path = Path::new(p);
+            if !wallpaper::is_in_archive_dir(path, dir) && path.is_file() {
+                match wallpaper::archive_wallpaper_into(path, dir) {
+                    Ok(archived) => archived.to_string_lossy().into_owned(),
+                    Err(e) => {
+                        warn!(
+                            path = %path.display(),
+                            "failed to archive existing privacy wallpaper during startup migration: {e:#}"
+                        );
+                        p.to_string()
+                    }
+                }
+            } else {
+                p.to_string()
+            }
+        };
+        let next_active = self.active.as_deref().map(&archive_if_external);
+        let next_history_raw: Vec<String> = self
+            .history
+            .iter()
+            .map(|p| archive_if_external(p))
+            .collect();
+        let next = Self::from_parts(next_active, next_history_raw);
+        let changed = next != *self;
+        if changed {
+            *self = next;
+        }
+        changed
+    }
+
+    /// 计算切换壁纸或切回纯黑息屏（`None`）后的目标状态（不直接修改 `self`，便于先落盘后提交）。
+    fn plan_select(
+        &self,
+        path: Option<String>,
+        archive_dir: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let clean = path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match clean {
+            None => {
+                // 切回纯黑息屏前，先确保当前壁纸若为外部文件且存在则已归档，保证历史零丢失
+                let mut migrated = self.clone();
+                if let (Some(prev), Some(dir)) = (migrated.active.as_deref(), archive_dir) {
+                    let prev_path = Path::new(prev);
+                    if !wallpaper::is_in_archive_dir(prev_path, dir) && prev_path.is_file() {
+                        match wallpaper::archive_wallpaper_into(prev_path, dir) {
+                            Ok(archived) => {
+                                let archived_str = archived.to_string_lossy().into_owned();
+                                for entry in &mut migrated.history {
+                                    if entry == prev {
+                                        *entry = archived_str.clone();
+                                    }
+                                }
+                                migrated.active = Some(archived_str);
+                            }
+                            Err(e) => {
+                                warn!(
+                                    path = %prev_path.display(),
+                                    "failed to archive previous privacy wallpaper before switching to Pure Black: {e:#}"
+                                );
+                            }
+                        }
+                    }
+                }
+                let next_history = crate::config::normalize_privacy_wallpaper_history(
+                    migrated.active.as_deref(),
+                    migrated.history,
+                );
+                Ok(Self {
+                    active: None,
+                    history: next_history,
+                })
+            }
+            Some(raw) => {
+                let resolved = match archive_dir {
+                    Some(dir) => wallpaper::archive_wallpaper_into(Path::new(&raw), dir)?
+                        .to_string_lossy()
+                        .into_owned(),
+                    None => {
+                        wallpaper::validate_file(Path::new(&raw))?;
+                        raw.clone()
+                    }
+                };
+                let mut base_history = crate::config::normalize_privacy_wallpaper_history(
+                    self.active.as_deref(),
+                    self.history.iter().cloned(),
+                );
+                if resolved != raw {
+                    base_history.retain(|entry| entry != &raw);
+                }
+                let next_history = crate::config::normalize_privacy_wallpaper_history(
+                    Some(&resolved),
+                    base_history,
+                );
+                Ok(Self {
+                    active: Some(resolved),
+                    history: next_history,
+                })
+            }
+        }
+    }
+
+    /// 计算清空历史壁纸后的目标状态：若当前处于壁纸模式则仅保留当前生效壁纸；若当前为纯黑息屏则清空全部历史。
+    fn plan_clear_history(&self) -> Self {
+        match &self.active {
+            Some(active) => Self {
+                active: Some(active.clone()),
+                history: vec![active.clone()],
+            },
+            None => Self {
+                active: None,
+                history: Vec::new(),
+            },
+        }
+    }
+}
+
+/// 序列化所有平台黑屏与壁纸变更操作，避免并发切换 / 销毁时与状态机交错
 static OP_LOCK: Mutex<()> = Mutex::new(());
 static STATE: LazyLock<Mutex<Coordinator>> =
     LazyLock::new(|| Mutex::new(Coordinator::new(platform_supported())));
 static WATCH: LazyLock<watch::Sender<Snapshot>> =
     LazyLock::new(|| watch::Sender::new(Snapshot::initial(platform_supported())));
 static HUB: Mutex<Option<StatusHub>> = Mutex::new(None);
-/// 当前生效的隐私屏自定义壁纸路径（启动时从 `config::settings()` 初始化，运行期由 `reload_wallpaper` 更新）
-static WALLPAPER: LazyLock<Mutex<Option<String>>> =
-    LazyLock::new(|| Mutex::new(crate::config::settings().privacy_wallpaper.clone()));
+/// 当前生效的隐私屏壁纸与历史列表（启动时从 `config::settings()` 初始化）
+static WALLPAPER_STATE: LazyLock<Mutex<WallpaperState>> = LazyLock::new(|| {
+    let s = crate::config::settings();
+    Mutex::new(WallpaperState::from_parts(
+        s.privacy_wallpaper.clone(),
+        s.privacy_wallpaper_history.clone(),
+    ))
+});
+static MIGRATE_ONCE: Once = Once::new();
 
 /// 本平台是否支持隐私屏（macOS / Windows 支持）
 #[allow(dead_code)]
@@ -224,12 +376,13 @@ pub fn supported() -> bool {
     platform_supported()
 }
 
-/// 当前配置的隐私屏自定义壁纸路径（`None` 表示使用默认纯黑屏）
+/// 当前配置的隐私屏自定义壁纸路径（`None` 表示使用默认纯黑息屏）
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub fn current_wallpaper() -> Option<std::path::PathBuf> {
-    WALLPAPER
+    WALLPAPER_STATE
         .lock()
         .unwrap()
+        .active
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -312,47 +465,120 @@ fn publish(snap: &Snapshot) {
     }
 }
 
-/// 绑定状态中心（`HostService::start` 调用），使托盘菜单同步显示“关闭隐私屏”与壁纸状态
+/// 绑定状态中心（`HostService::start` 调用），使托盘菜单同步显示“关闭隐私屏”与壁纸/历史状态，
+/// 并在后台将已有的外部壁纸路径归档迁移至受管目录。
 pub fn attach_hub(hub: StatusHub) {
     let on = WATCH.borrow().state == PrivacyState::On;
-    let wallpaper = WALLPAPER.lock().unwrap().clone();
+    let ws = WALLPAPER_STATE.lock().unwrap().clone();
     hub.send_if_modified(|st| {
         let mut changed = false;
         if st.host.privacy_screen != on {
             st.host.privacy_screen = on;
             changed = true;
         }
-        if st.host.privacy_wallpaper != wallpaper {
-            st.host.privacy_wallpaper = wallpaper.clone();
+        if st.host.privacy_wallpaper != ws.active {
+            st.host.privacy_wallpaper = ws.active.clone();
+            changed = true;
+        }
+        if st.host.privacy_wallpaper_history != ws.history {
+            st.host.privacy_wallpaper_history = ws.history.clone();
             changed = true;
         }
         changed
     });
     *HUB.lock().unwrap() = Some(hub);
-}
-
-/// 更新隐私屏自定义壁纸路径、刷新托盘状态，并在隐私屏开启时实时重绘全部显示器
-pub fn reload_wallpaper(path: Option<String>) {
-    let normalized = path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let _op = OP_LOCK.lock().unwrap();
-    *WALLPAPER.lock().unwrap() = normalized.clone();
-    if let Some(hub) = HUB.lock().unwrap().as_ref() {
-        hub.send_if_modified(|st| {
-            if st.host.privacy_wallpaper == normalized {
-                false
-            } else {
-                st.host.privacy_wallpaper = normalized.clone();
-                true
+    if platform_supported() && (ws.active.is_some() || !ws.history.is_empty()) {
+        MIGRATE_ONCE.call_once(|| {
+            if let Err(e) = std::thread::Builder::new()
+                .name("airhand-privacy-wp-init".into())
+                .spawn(migrate_wallpapers_to_archive)
+            {
+                warn!("failed to spawn privacy wallpaper archive migration thread: {e}");
             }
         });
     }
-    if STATE.lock().unwrap().active {
+}
+
+fn migrate_wallpapers_to_archive() {
+    let _op = OP_LOCK.lock().unwrap();
+    let Some(archive_dir) = wallpaper::archive_dir() else {
+        return;
+    };
+    let mut next = WALLPAPER_STATE.lock().unwrap().clone();
+    if !next.migrate_in(Some(&archive_dir)) {
+        return;
+    }
+    if let Err(e) =
+        crate::config::save_privacy_wallpaper_state(next.active.as_deref(), &next.history)
+    {
+        warn!("failed to persist migrated privacy wallpaper archive paths: {e:#}");
+        return;
+    }
+    *WALLPAPER_STATE.lock().unwrap() = next.clone();
+    if let Some(hub) = HUB.lock().unwrap().as_ref() {
+        hub.send_if_modified(|st| {
+            let mut changed = false;
+            if st.host.privacy_wallpaper != next.active {
+                st.host.privacy_wallpaper = next.active.clone();
+                changed = true;
+            }
+            if st.host.privacy_wallpaper_history != next.history {
+                st.host.privacy_wallpaper_history = next.history.clone();
+                changed = true;
+            }
+            changed
+        });
+    }
+    info!(
+        history_count = next.history.len(),
+        "migrated privacy wallpapers into managed archive"
+    );
+}
+
+/// 切换隐私屏背景：`None` 切至纯黑息屏（保留历史列表）；`Some(path)` 校验并归档壁纸后置于历史首位并设为当前背景。
+/// 落盘成功后同步托盘状态，并在隐私屏激活时实时热重载全部显示器。
+pub fn select_privacy_wallpaper(path: Option<String>) -> anyhow::Result<()> {
+    let _op = OP_LOCK.lock().unwrap();
+    let archive_dir = wallpaper::archive_dir();
+    let current = WALLPAPER_STATE.lock().unwrap().clone();
+    let next = current.plan_select(path, archive_dir.as_deref())?;
+    crate::config::save_privacy_wallpaper_state(next.active.as_deref(), &next.history)?;
+    if let Some(dir) = archive_dir.as_deref() {
+        wallpaper::prune_unreferenced_in(dir, &next.history);
+    }
+    *WALLPAPER_STATE.lock().unwrap() = next.clone();
+    if let Some(hub) = HUB.lock().unwrap().as_ref() {
+        hub.send_modify(|st| {
+            st.host.privacy_wallpaper = next.active.clone();
+            st.host.privacy_wallpaper_history = next.history.clone();
+        });
+    }
+    // 即使隐私屏未激活也通知后端（macOS 借此立即释放旧解码缓存；激活态下实时重绘全部显示器）
+    if STATE.lock().unwrap().active || next.active.is_none() {
         platform_reload_wallpaper();
     }
+    Ok(())
+}
+
+/// 清空历史壁纸：当前处于壁纸模式时仅保留当前生效壁纸，当前为纯黑息屏时清空全部历史，
+/// 并清理托管归档目录内不再被引用的文件（绝不触碰归档目录外文件）。
+pub fn clear_privacy_wallpaper_history() -> anyhow::Result<()> {
+    let _op = OP_LOCK.lock().unwrap();
+    let archive_dir = wallpaper::archive_dir();
+    let current = WALLPAPER_STATE.lock().unwrap().clone();
+    let next = current.plan_clear_history();
+    crate::config::save_privacy_wallpaper_state(next.active.as_deref(), &next.history)?;
+    if let Some(dir) = archive_dir.as_deref() {
+        wallpaper::prune_unreferenced_in(dir, &next.history);
+    }
+    *WALLPAPER_STATE.lock().unwrap() = next.clone();
+    if let Some(hub) = HUB.lock().unwrap().as_ref() {
+        hub.send_modify(|st| {
+            st.host.privacy_wallpaper = next.active.clone();
+            st.host.privacy_wallpaper_history = next.history.clone();
+        });
+    }
+    Ok(())
 }
 
 /// 订阅全局隐私屏状态变化
@@ -576,5 +802,133 @@ mod tests {
             PrivacyState::Unsupported
         );
         assert!(unsupported.disable_all_local(|_| Ok(())).is_none());
+    }
+
+    fn write_test_png(path: &Path, rgba: [u8; 4]) {
+        let mut img = image::RgbaImage::new(2, 2);
+        for px in img.pixels_mut() {
+            *px = image::Rgba(rgba);
+        }
+        img.save(path).unwrap();
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "airhand-privacy-{label}-{:016x}",
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn wallpaper_state_legacy_migration_pure_black_history_cap_and_clear() {
+        let tmp = TempDirGuard::new("wp-state");
+        let ext_dir = tmp.0.join("downloads");
+        let archive_dir = tmp.0.join(wallpaper::ARCHIVE_DIR_NAME);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        let legacy_src = ext_dir.join("privacy-wallpaper.png");
+        write_test_png(&legacy_src, [1, 2, 3, 255]);
+        let legacy_str = legacy_src.to_string_lossy().into_owned();
+
+        // 1. Legacy <= v0.5.5 state: active only, empty history -> normalized into history
+        let mut ws = WallpaperState::from_parts(Some(legacy_str.clone()), Vec::new());
+        assert_eq!(ws.active.as_deref(), Some(legacy_str.as_str()));
+        assert_eq!(ws.history, vec![legacy_str.clone()]);
+
+        // 2. Switching to Pure Black directly (even before startup migration finishes) archives & preserves legacy wallpaper!
+        let ws_black = ws.plan_select(None, Some(&archive_dir)).unwrap();
+        assert_eq!(ws_black.active, None);
+        assert_eq!(ws_black.history.len(), 1);
+        let archived_legacy = ws_black.history[0].clone();
+        assert!(wallpaper::is_in_archive_dir(
+            Path::new(&archived_legacy),
+            &archive_dir
+        ));
+        assert!(Path::new(&archived_legacy).is_file());
+        assert_eq!(
+            wallpaper::display_name(&archived_legacy),
+            "privacy-wallpaper.png"
+        );
+        // Original external file stays untouched
+        assert!(legacy_src.is_file());
+
+        // 3. Startup migration on a fresh legacy state also archives & updates both active and history
+        assert!(ws.migrate_in(Some(&archive_dir)));
+        assert_eq!(ws.active.as_deref(), Some(archived_legacy.as_str()));
+        assert_eq!(ws.history, vec![archived_legacy.clone()]);
+        // Second migration is idempotent (no-op)
+        assert!(!ws.migrate_in(Some(&archive_dir)));
+
+        // 4. Add 11 distinct wallpapers -> history capped at 10 (evicting oldest archived files on prune)
+        let mut cur = ws_black;
+        let mut external_files = vec![legacy_src.clone()];
+        for i in 1u8..=11 {
+            let p = ext_dir.join(format!("wall-{i}.png"));
+            write_test_png(&p, [i * 20, i * 10, 255 - i * 15, 255]);
+            external_files.push(p.clone());
+            cur = cur
+                .plan_select(Some(p.to_string_lossy().into_owned()), Some(&archive_dir))
+                .unwrap();
+            wallpaper::prune_unreferenced_in(&archive_dir, &cur.history);
+        }
+        assert_eq!(
+            cur.history.len(),
+            crate::config::MAX_PRIVACY_WALLPAPER_HISTORY
+        );
+        assert_eq!(
+            wallpaper::display_name(cur.active.as_deref().unwrap()),
+            "wall-11.png"
+        );
+        // Legacy wallpaper and wall-1 were evicted from history and pruned from archive
+        assert!(!Path::new(&archived_legacy).exists());
+        // Re-selecting an earlier wallpaper in history moves it to front without duplicating
+        let chosen_hist = cur.history[4].clone();
+        cur = cur
+            .plan_select(Some(chosen_hist.clone()), Some(&archive_dir))
+            .unwrap();
+        assert_eq!(cur.active.as_deref(), Some(chosen_hist.as_str()));
+        assert_eq!(cur.history[0], chosen_hist);
+        assert_eq!(
+            cur.history.len(),
+            crate::config::MAX_PRIVACY_WALLPAPER_HISTORY
+        );
+
+        // 5. Clear history while on an active wallpaper keeps ONLY the active entry & its archived file
+        let cleared_while_active = cur.plan_clear_history();
+        wallpaper::prune_unreferenced_in(&archive_dir, &cleared_while_active.history);
+        assert_eq!(
+            cleared_while_active.active.as_deref(),
+            Some(chosen_hist.as_str())
+        );
+        assert_eq!(cleared_while_active.history, vec![chosen_hist.clone()]);
+        assert!(Path::new(&chosen_hist).is_file());
+        let archived_count = std::fs::read_dir(&archive_dir).unwrap().count();
+        assert_eq!(archived_count, 1);
+
+        // 6. Switch to Pure Black then clear history -> empties history & archive dir, NEVER deletes external originals
+        let black_again = cleared_while_active
+            .plan_select(None, Some(&archive_dir))
+            .unwrap();
+        assert_eq!(black_again.active, None);
+        assert_eq!(black_again.history, vec![chosen_hist.clone()]);
+        let cleared_on_black = black_again.plan_clear_history();
+        wallpaper::prune_unreferenced_in(&archive_dir, &cleared_on_black.history);
+        assert_eq!(cleared_on_black.active, None);
+        assert!(cleared_on_black.history.is_empty());
+        assert_eq!(std::fs::read_dir(&archive_dir).unwrap().count(), 0);
+        // Every single external user file outside archive_dir is still intact!
+        for ext in &external_files {
+            assert!(ext.is_file(), "external file must not be deleted: {ext:?}");
+        }
     }
 }

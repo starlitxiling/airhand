@@ -154,15 +154,30 @@ impl Hosting {
         match self {
             Hosting::InProcess(_) => {
                 std::thread::spawn(move || {
-                    if let Err(e) = config::save_privacy_wallpaper(path.as_deref()) {
-                        warn!("can't save privacy wallpaper: {e:#}");
+                    if let Err(e) = host::privacy::select_privacy_wallpaper(path) {
+                        warn!("can't update privacy wallpaper: {e:#}");
                     }
-                    host::privacy::reload_wallpaper(path);
                 });
             }
             #[cfg(windows)]
             Hosting::Service(link) => {
                 link.send(winsvc::ipc::ToAgent::SetPrivacyWallpaper { path });
+            }
+        }
+    }
+
+    fn clear_privacy_wallpaper_history(&self) {
+        match self {
+            Hosting::InProcess(_) => {
+                std::thread::spawn(move || {
+                    if let Err(e) = host::privacy::clear_privacy_wallpaper_history() {
+                        warn!("can't clear privacy wallpaper history: {e:#}");
+                    }
+                });
+            }
+            #[cfg(windows)]
+            Hosting::Service(link) => {
+                link.send(winsvc::ipc::ToAgent::ClearPrivacyWallpaperHistory);
             }
         }
     }
@@ -421,10 +436,39 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
                 }
             });
         }
-        "clear_privacy_wallpaper" => {
-            if let Some(h) = &app.state::<AppState>().services.lock().unwrap().host {
+        "privacy_wp_black" | "clear_privacy_wallpaper" => {
+            let state = app.state::<AppState>();
+            if let Some(h) = &state.services.lock().unwrap().host {
                 h.set_privacy_wallpaper(None);
             }
+            // 勾选项被点击时系统会自动翻转勾选状态：先按当前状态重建菜单，待后台确认后再刷新
+            state.hub.send_modify(|_| {});
+        }
+        "clear_privacy_wallpaper_history" => {
+            if let Some(h) = &app.state::<AppState>().services.lock().unwrap().host {
+                h.clear_privacy_wallpaper_history();
+            }
+        }
+        id if id.starts_with("privacy_wp_hist_") => {
+            let state = app.state::<AppState>();
+            let selected = id
+                .strip_prefix("privacy_wp_hist_")
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|idx| {
+                    state
+                        .hub
+                        .borrow()
+                        .host
+                        .privacy_wallpaper_history
+                        .get(idx)
+                        .cloned()
+                });
+            if let Some(path) = selected
+                && let Some(h) = &state.services.lock().unwrap().host
+            {
+                h.set_privacy_wallpaper(Some(path));
+            }
+            state.hub.send_modify(|_| {});
         }
         "kick_all" | "new_code" => {
             let cmd = if id == "kick_all" {

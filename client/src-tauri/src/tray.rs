@@ -319,18 +319,7 @@ fn host_items(app: &AppHandle, menu: &Menu<Wry>, st: &AppStatus) -> tauri::Resul
                     tr!("关闭隐私屏", "Disable privacy screen"),
                 )?)?;
             }
-            menu.append(&item(
-                app,
-                "set_privacy_wallpaper",
-                tr!("设置隐私屏壁纸…", "Set Privacy Wallpaper…"),
-            )?)?;
-            if st.host.privacy_wallpaper.is_some() {
-                menu.append(&item(
-                    app,
-                    "clear_privacy_wallpaper",
-                    tr!("清除隐私屏壁纸", "Clear Privacy Wallpaper"),
-                )?)?;
-            }
+            menu.append(&privacy_wallpaper_menu(app, st)?)?;
         }
         if !st.host.controllers.is_empty() {
             menu.append(&PredefinedMenuItem::separator(app)?)?;
@@ -446,6 +435,60 @@ fn permission_items(app: &AppHandle, menu: &Menu<Wry>) -> tauri::Result<()> {
 
 fn item(app: &AppHandle, id: &str, text: String) -> tauri::Result<MenuItem<Wry>> {
     MenuItem::with_id(app, id, text, true, None::<&str>)
+}
+
+/// 隐私屏背景选择子菜单：纯黑息屏 + 历史壁纸列表 + 选择新壁纸 / 清空历史。
+fn privacy_wallpaper_menu(app: &AppHandle, st: &AppStatus) -> tauri::Result<Submenu<Wry>> {
+    let cur = match st.host.privacy_wallpaper.as_deref() {
+        Some(p) => crate::host::privacy::wallpaper::display_name(p),
+        None => tr!("纯黑息屏", "Pure Black"),
+    };
+    let title = tr!("隐私屏背景：{cur}", "Privacy Background: {cur}");
+    let sub = Submenu::new(app, title, true)?;
+    sub.append(&CheckMenuItem::with_id(
+        app,
+        "privacy_wp_black",
+        tr!("纯黑息屏（像没开机）", "Pure Black (Screen-Off)"),
+        true,
+        st.host.privacy_wallpaper.is_none(),
+        None::<&str>,
+    )?)?;
+    if !st.host.privacy_wallpaper_history.is_empty() {
+        sub.append(&PredefinedMenuItem::separator(app)?)?;
+        sub.append(&label(app, tr!("历史壁纸", "Saved Wallpapers"))?)?;
+        for (idx, entry) in st
+            .host
+            .privacy_wallpaper_history
+            .iter()
+            .take(crate::config::MAX_PRIVACY_WALLPAPER_HISTORY)
+            .enumerate()
+        {
+            let id = format!("privacy_wp_hist_{idx}");
+            let checked = st.host.privacy_wallpaper.as_deref() == Some(entry.as_str());
+            sub.append(&CheckMenuItem::with_id(
+                app,
+                id,
+                crate::host::privacy::wallpaper::display_name(entry),
+                true,
+                checked,
+                None::<&str>,
+            )?)?;
+        }
+    }
+    sub.append(&PredefinedMenuItem::separator(app)?)?;
+    sub.append(&item(
+        app,
+        "set_privacy_wallpaper",
+        tr!("选择新壁纸图片…", "Choose New Wallpaper…"),
+    )?)?;
+    if !st.host.privacy_wallpaper_history.is_empty() {
+        sub.append(&item(
+            app,
+            "clear_privacy_wallpaper_history",
+            tr!("清空历史壁纸", "Clear Saved Wallpapers"),
+        )?)?;
+    }
+    Ok(sub)
 }
 
 /// 语言子菜单。标题中英并列，看不懂当前语言的人也能找到；选项各用自己的语言书写。
