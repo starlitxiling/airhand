@@ -577,6 +577,11 @@ export class IpadVirtualDisplayAutoSelect<
  *   downgrades a `fullscreenchange` exact sync.
  */
 export class IpadDisplaySizeSync {
+  mountDeadline(now: number, platform: string | null): number {
+    // Windows can spend 1.5s resizing, 2s detaching, 6s in PnP and 5.5s settling.
+    return now + (platform === "windows" ? 18000 : 7000);
+  }
+
   private sessionId: string | null = null;
   private mountInFlight = false;
   private lastSent: { w: number; h: number } = { w: 0, h: 0 };

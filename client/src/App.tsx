@@ -256,7 +256,7 @@ function Console() {
             guard.setSid(sess, myGen, sess.sid);
             ipadSizeSyncRef.current.beginSession(sess.id, initial);
             sess.configureVirtualDisplay(true, initial.w, initial.h, hiDpi, refreshHz);
-            const vdDeadline = performance.now() + 7000;
+            const vdDeadline = ipadSizeSyncRef.current.mountDeadline(performance.now(), sess.hostPlatform);
             while (performance.now() < vdDeadline) {
               await new Promise((r) => setTimeout(r, 80));
               if (isSuperseded()) return;
