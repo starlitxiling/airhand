@@ -893,20 +893,14 @@ impl SessionVirtualDisplay {
         }
         #[cfg(windows)]
         {
-            let (gdi, tk) = if self.using_warm {
-                WARM_SCREEN
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|s| (s.gdi_source_name.clone(), s.target_key))
+            let tk = if self.using_warm {
+                WARM_SCREEN.lock().unwrap().as_ref()?.target_key
             } else {
-                self.active
-                    .as_ref()
-                    .map(|s| (s.gdi_source_name.clone(), s.target_key))
+                self.active.as_ref()?.target_key
             }?;
             let displays_owned = displays.to_vec();
             crate::host::desktop::on_input_desktop(move || {
-                win::match_dxgi_vdd(&displays_owned, gdi.as_deref(), tk, false).map(|(idx, _)| idx)
+                win::match_dxgi_vdd(&displays_owned, tk, None, false).map(|(idx, _)| idx)
             })
         }
         #[cfg(not(any(target_os = "macos", windows)))]
@@ -1019,6 +1013,9 @@ fn build_windows_vdd_modes(
     }
     modes
 }
+
+#[cfg(any(windows, test))]
+mod topology;
 
 #[cfg(any(windows, test))]
 fn find_windows_virtual_display_index(
@@ -2045,14 +2042,14 @@ mod win {
     /// 若 Windows 11 已抢先将 MttVDD（甚至休眠笔记本屏）编入跨适配器复制组（共享主屏 `sourceInfo`），
     /// 自动先剥离复制组释放 MttVDD 原生独立适配器路径，再一次性提交真扩展拓扑。
     fn extend_and_position_vdd_ccd(
-        vdd_key_hint: Option<TargetKey>,
+        target: TargetKey,
         allowed_keep_targets: Option<&HashSet<TargetKey>>,
         target_w: u32,
         target_h: u32,
         placement: crate::placement::RelativePlacement,
         allow_headless_primary: bool,
         last_err: &mut Option<String>,
-    ) -> Option<(TargetKey, String)> {
+    ) -> Option<TargetKey> {
         let Some((active_paths, active_modes)) = query_ccd(QDC_ONLY_ACTIVE_PATHS) else {
             *last_err = Some("query_ccd(ACTIVE) failed".into());
             return None;
@@ -2062,34 +2059,13 @@ mod win {
             return None;
         };
 
-        // M2：在无头兜底模式下（HEADLESS_VD 本身也是一块 MttVDD 主屏），当普通扩展副屏挂载（allow_headless_primary == false）
-        // 且有明确 `vdd_key_hint` 时，仅剥离本次正在定位的新副屏目标（或非无头主屏的 MttVDD），
-        // 完整保留 HEADLESS_VD 作为 `(0, 0)` 主屏锚点，避免把无头主屏和扩展副屏一起剔除导致挂载失败。
-        let headless_tk = super::headless_target_key();
-        let is_target_vdd = |p: &DISPLAYCONFIG_PATH_INFO| -> bool {
-            let tk = target_key(p);
-            if Some(tk) == vdd_key_hint {
-                return true;
-            }
-            if !allow_headless_primary && headless_tk == Some(tk) {
-                return false;
-            }
-            is_mtt_vdd_target(p)
-        };
-        let mut raw_kept: Vec<DISPLAYCONFIG_PATH_INFO> = active_paths
-            .iter()
-            .copied()
-            .filter(|p| {
-                let tk = target_key(p);
-                !is_target_vdd(p) && allowed_keep_targets.is_none_or(|allowed| allowed.contains(&tk))
-            })
-            .collect();
-        if raw_kept.is_empty() {
-            raw_kept = active_paths
-                .iter()
-                .copied()
-                .filter(|p| !is_target_vdd(p))
-                .collect();
+        let raw_kept: Vec<_> = active_paths.iter().copied().filter(|p| {
+            let key = target_key(p);
+            key != target && allowed_keep_targets.is_none_or(|allowed| allowed.contains(&key))
+        }).collect();
+        if allowed_keep_targets.is_some_and(|allowed| raw_kept.len() != allowed.len()) {
+            *last_err = Some("original display paths not available".into());
+            return None;
         }
         let (mut kept_paths, mut kept_modes, used_sources, vx, vy) = if raw_kept.is_empty() {
             if !allow_headless_primary {
@@ -2167,21 +2143,11 @@ mod win {
         };
 
         let pick_free_vdd = |paths: &[DISPLAYCONFIG_PATH_INFO]| -> Option<DISPLAYCONFIG_PATH_INFO> {
-            vdd_key_hint
-                .and_then(|hk| {
-                    paths.iter().copied().find(|p| {
-                        target_key(p) == hk
-                            && p.targetInfo.targetAvailable.as_bool()
-                            && !used_sources.contains(&source_key(p))
-                    })
-                })
-                .or_else(|| {
-                    paths.iter().copied().find(|p| {
-                        p.targetInfo.targetAvailable.as_bool()
-                            && is_mtt_vdd_target(p)
-                            && !used_sources.contains(&source_key(p))
-                    })
-                })
+            paths.iter().copied().find(|p| {
+                target_key(p) == target
+                    && p.targetInfo.targetAvailable.as_bool()
+                    && !used_sources.contains(&source_key(p))
+            })
         };
 
         let mut vdd_path = match pick_free_vdd(&all_paths) {
@@ -2257,8 +2223,7 @@ mod win {
             *last_err = Some(format!("SetDisplayConfig({target_w}x{target_h}) rc={rc}"));
             return None;
         }
-        let gdi_src = query_source_gdi_name(vdd_path.sourceInfo.adapterId, vdd_path.sourceInfo.id)?;
-        Some((actual_key, gdi_src))
+        Some(actual_key)
     }
 
     pub fn reposition_any_active(placement: crate::placement::RelativePlacement) -> bool {
@@ -2292,7 +2257,7 @@ mod win {
                 .unwrap_or((1920, 1344));
             let mut last_err = None;
             extend_and_position_vdd_ccd(
-                Some(target_key(vdd_path)),
+                target_key(vdd_path),
                 None,
                 cur_w,
                 cur_h,
@@ -2304,48 +2269,24 @@ mod win {
         })
     }
 
-    fn is_vdd_source_independent(active_paths: &[DISPLAYCONFIG_PATH_INFO], vdd_path: &DISPLAYCONFIG_PATH_INFO) -> bool {
-        let sk = source_key(vdd_path);
-        let tk = target_key(vdd_path);
-        !active_paths
-            .iter()
-            .any(|o| target_key(o) != tk && source_key(o) == sk)
-    }
-
     pub(super) fn match_dxgi_vdd<'a>(
         dxgi: &'a [airhand_proto::session::DisplayInfo],
-        gdi_source_name: Option<&str>,
-        vdd_key_hint: Option<TargetKey>,
+        target: TargetKey,
+        baseline: Option<&HashSet<TargetKey>>,
         allow_headless_primary: bool,
     ) -> Option<(u8, &'a airhand_proto::session::DisplayInfo)> {
-        let active_paths = query_ccd(QDC_ONLY_ACTIVE_PATHS).map(|(p, _)| p);
-        if let Some(paths) = active_paths.as_deref() {
-            // M2：遍历所有 MttVDD 路径（优先精确匹配 vdd_key_hint），避免在双 MttVDD（无头主屏 + iPad 扩展屏）场景下停在第一个主屏上
-            let candidates = paths
-                .iter()
-                .filter(|p| vdd_key_hint == Some(target_key(p)))
-                .chain(paths.iter().filter(|p| {
-                    vdd_key_hint != Some(target_key(p)) && is_mtt_vdd_target(p)
-                }));
-            for p in candidates {
-                if !is_vdd_source_independent(paths, p) {
-                    continue;
-                }
-                if let Some(src) = query_source_gdi_name(p.sourceInfo.adapterId, p.sourceInfo.id)
-                    && let Some(idx) =
-                        super::find_windows_virtual_display_index(dxgi, &src, allow_headless_primary)
-                {
-                    return Some((idx, &dxgi[idx as usize]));
-                }
-            }
+        let (paths, _) = query_ccd(QDC_ONLY_ACTIVE_PATHS)?;
+        if !super::topology::independent(
+            paths.iter().map(|p| (target_key(p), source_key(p))),
+            target,
+            baseline,
+        ) {
+            return None;
         }
-        if let Some(src) = gdi_source_name
-            && let Some(idx) =
-                super::find_windows_virtual_display_index(dxgi, src, allow_headless_primary)
-        {
-            return Some((idx, &dxgi[idx as usize]));
-        }
-        None
+        let p = paths.iter().find(|p| target_key(p) == target)?;
+        let src = query_source_gdi_name(p.sourceInfo.adapterId, p.sourceInfo.id)?;
+        let idx = super::find_windows_virtual_display_index(dxgi, &src, allow_headless_primary)?;
+        Some((idx, &dxgi[idx as usize]))
     }
 
     type SwWaitState = (Mutex<Option<i32>>, Condvar);
@@ -2370,7 +2311,6 @@ mod win {
     pub struct VirtualScreen {
         hsw: HSWDEVICE,
         prev_vdd_path: Option<String>,
-        pub gdi_source_name: Option<String>,
         pub target_key: Option<TargetKey>,
         pub width: u32,
         pub height: u32,
@@ -2423,18 +2363,19 @@ mod win {
             let rt_dir = runtime_vdd_dir();
             write_vdd_settings_xml(&rt_dir, req, allow_headless_primary)?;
 
+            let before_available: HashSet<_> = query_ccd(QDC_ALL_PATHS)
+                .ok_or("cannot enumerate display paths before mount")?.0.iter()
+                .filter(|p| p.targetInfo.targetAvailable.as_bool())
+                .map(target_key).collect();
+            let before_active_targets: HashSet<_> = query_ccd(QDC_ONLY_ACTIVE_PATHS)
+                .ok_or("cannot snapshot active displays before mount")?.0.iter().map(target_key).collect();
+            if !allow_headless_primary && before_active_targets.is_empty() {
+                return Err("no active desktop to extend".into());
+            }
+            tracing::info!(?before_active_targets, "captured pre-mount display targets");
             let rt_str = rt_dir.to_string_lossy().into_owned();
             let prev_vdd_path = read_vdd_reg_path().filter(|p| p != &rt_str);
             write_vdd_reg_path(&rt_str)?;
-
-            // 在拉起 SwDevice 前记录 QDC_ALL_PATHS 与当前活跃目标，既杜绝误激活第三方虚拟屏，
-            // 又可在 Windows 11 跨卡复制策略误拉起休眠笔记本屏时精准剥离还原
-            let before_all_targets: HashSet<TargetKey> = query_ccd(QDC_ALL_PATHS)
-                .map(|(paths, _)| paths.iter().map(target_key).collect())
-                .unwrap_or_default();
-            let before_active_targets: HashSet<TargetKey> = query_ccd(QDC_ONLY_ACTIVE_PATHS)
-                .map(|(paths, _)| paths.iter().map(target_key).collect())
-                .unwrap_or_default();
 
             // 双空终止多字符串（REG_MULTI_SZ 格式）："MttVDD\0Root\MttVDD\0\0"
             let hw_ids: Vec<u16> = "MttVDD\0Root\\MttVDD\0\0".encode_utf16().collect();
@@ -2514,7 +2455,6 @@ mod win {
             let mut screen = Self {
                 hsw,
                 prev_vdd_path,
-                gdi_source_name: None,
                 target_key: None,
                 width: target_w,
                 height: target_h,
@@ -2523,76 +2463,52 @@ mod win {
             // 轮询 QDC_ALL_PATHS 定位新出现的 MttVDD 目标，通过 CCD 拆掉任何默认复制组并精确挂到用户排布位置；
             // 若 Windows 异步热插拔策略短暂重设回复制模式，每 ~450ms 自动重试直到 DXGI 确认为独立非 (0,0) 扩展屏
             let placement = crate::placement::ipad_placement();
-            let poll_deadline = Instant::now() + Duration::from_millis(5500);
+            let start = Instant::now();
+            let mut settling = super::topology::Settling::default();
             let mut last_ccd_try: Option<Instant> = None;
-            let mut last_ccd_err: Option<String> = None;
-            let mut found_idx = None;
-            let mut actual_w = target_w;
-            let mut actual_h = target_h;
-
-            while Instant::now() < poll_deadline {
-                // 每次轮询刷新一次输入桌面附着，防止挂载期间发生锁屏/解锁切换
+            let mut last_ccd_err = None;
+            let mut found = None;
+            let mut applied = false;
+            while start.elapsed() < Duration::from_millis(5500) {
                 crate::host::desktop::follow();
                 if screen.target_key.is_none()
-                    && let Some((all_paths, _)) = query_ccd(QDC_ALL_PATHS)
-                    && let Some(p) = all_paths
-                        .iter()
-                        .find(|p| {
-                            p.targetInfo.targetAvailable.as_bool()
-                                && !before_all_targets.contains(&target_key(p))
-                                && is_mtt_vdd_target(p)
-                        })
-                        .or_else(|| {
-                            all_paths.iter().find(|p| {
-                                p.targetInfo.targetAvailable.as_bool() && is_mtt_vdd_target(p)
-                            })
-                        })
+                    && let Some((paths, _)) = query_ccd(QDC_ALL_PATHS)
                 {
-                    screen.target_key = Some(target_key(p));
+                    screen.target_key = paths.iter().find(|p| {
+                        p.targetInfo.targetAvailable.as_bool()
+                            && super::topology::newly_available(
+                                target_key(p), &before_available, &before_active_targets,
+                            )
+                            && is_mtt_vdd_target(p)
+                    }).map(target_key);
                 }
-
-                let need_ccd = last_ccd_try
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(450));
-                if let Some(vdd_key) = screen.target_key
-                    && need_ccd
-                {
-                    last_ccd_try = Some(Instant::now());
-                    let keep_filter = (!before_active_targets.is_empty()).then_some(&before_active_targets);
-                    if let Some((actual_key, gdi_src)) = extend_and_position_vdd_ccd(
-                        Some(vdd_key),
-                        keep_filter,
-                        target_w,
-                        target_h,
-                        placement,
-                        allow_headless_primary,
-                        &mut last_ccd_err,
-                    ) {
-                        screen.target_key = Some(actual_key);
-                        screen.gdi_source_name = Some(gdi_src);
-                        crate::placement::bump_arrangement_generation();
-                        crate::standby::refresh_after_topology_change();
-                        std::thread::sleep(Duration::from_millis(160));
-                    }
-                }
-
-                if screen.gdi_source_name.is_some() {
-                    let dxgi = crate::host::capture::displays();
-                    if let Some((idx, d)) = match_dxgi_vdd(
-                        &dxgi,
-                        screen.gdi_source_name.as_deref(),
-                        screen.target_key,
-                        allow_headless_primary,
-                    ) {
-                        found_idx = Some(idx);
-                        actual_w = d.width;
-                        actual_h = d.height;
+                if let Some(key) = screen.target_key {
+                    let sample = applied.then(|| {
+                        let dxgi = crate::host::capture::displays();
+                        match_dxgi_vdd(&dxgi, key, Some(&before_active_targets), allow_headless_primary)
+                            .map(|(idx, d)| (idx, d.width, d.height))
+                    }).flatten();
+                    if settling.observe(start.elapsed(), sample) {
+                        found = sample;
                         break;
+                    }
+                    if sample.is_none() && last_ccd_try.is_none_or(|t| t.elapsed() >= Duration::from_millis(450)) {
+                        last_ccd_try = Some(Instant::now());
+                        applied = extend_and_position_vdd_ccd(
+                            key, Some(&before_active_targets), target_w, target_h,
+                            placement, allow_headless_primary, &mut last_ccd_err,
+                        ).is_some();
+                        tracing::info!(?key, applied, ?last_ccd_err, "applying virtual display topology");
+                        if applied {
+                            crate::placement::bump_arrangement_generation();
+                            crate::standby::refresh_after_topology_change();
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(65));
             }
 
-            let Some(idx) = found_idx else {
+            let Some((idx, actual_w, actual_h)) = found else {
                 let diag = last_ccd_err
                     .map(|e| format!(" ({e})"))
                     .unwrap_or_default();
@@ -2609,11 +2525,10 @@ mod win {
         }
 
         pub fn current_display_index(&self) -> Option<u8> {
-            let gdi = self.gdi_source_name.clone();
-            let tk = self.target_key;
+            let tk = self.target_key?;
             crate::host::desktop::on_input_desktop(move || {
                 let dxgi = crate::host::capture::displays();
-                match_dxgi_vdd(&dxgi, gdi.as_deref(), tk, false).map(|(idx, _)| idx)
+                match_dxgi_vdd(&dxgi, tk, None, false).map(|(idx, _)| idx)
             })
         }
 
@@ -2623,40 +2538,32 @@ mod win {
             let res = crate::host::desktop::on_input_desktop(move || {
                 let (target_w, target_h, _hz) = compute_target_mode(&req, false);
                 let placement = crate::placement::ipad_placement();
-                let headless_tk = super::headless_target_key();
-                let vdd_key = prev_key.or_else(|| {
-                    query_ccd(QDC_ONLY_ACTIVE_PATHS).and_then(|(paths, _)| {
-                        paths
-                            .iter()
-                            .find(|p| is_mtt_vdd_target(p) && headless_tk != Some(target_key(p)))
-                            .map(target_key)
-                    })
-                })?;
+                let vdd_key = prev_key?;
+                let (paths, _) = query_ccd(QDC_ONLY_ACTIVE_PATHS)?;
+                let baseline: HashSet<_> = paths.iter().map(target_key)
+                    .filter(|&key| key != vdd_key).collect();
                 let mut last_err = None;
-                let (actual_key, gdi_src) = extend_and_position_vdd_ccd(
-                    Some(vdd_key),
-                    None,
-                    target_w,
-                    target_h,
-                    placement,
-                    false,
-                    &mut last_err,
+                extend_and_position_vdd_ccd(
+                    vdd_key, Some(&baseline), target_w, target_h, placement, false, &mut last_err,
                 )?;
                 crate::placement::bump_arrangement_generation();
                 crate::standby::refresh_after_topology_change();
-                std::thread::sleep(Duration::from_millis(120));
-                // 核对 DXGI 实际生效宽高是否与请求模式一致（SDC_ALLOW_CHANGES 下缺失的自定义比例会静默回退旧模式，
-                // 此时返回 None 触发重新生成 vdd_settings.xml 并重建一次即可 100% 匹配 iPad 比例）
-                let dxgi = crate::host::capture::displays();
-                let (idx, d) = match_dxgi_vdd(&dxgi, Some(&gdi_src), Some(actual_key), false)?;
-                if d.width != target_w || d.height != target_h {
-                    return None;
+                let start = Instant::now();
+                let mut settling = super::topology::Settling::default();
+                while start.elapsed() < Duration::from_millis(1500) {
+                    let dxgi = crate::host::capture::displays();
+                    let sample = match_dxgi_vdd(&dxgi, vdd_key, Some(&baseline), false)
+                        .filter(|(_, d)| d.width == target_w && d.height == target_h)
+                        .map(|(idx, d)| (idx, d.width, d.height));
+                    if settling.observe(start.elapsed(), sample) {
+                        return sample;
+                    }
+                    std::thread::sleep(Duration::from_millis(65));
                 }
-                Some((actual_key, gdi_src, idx, d.width, d.height))
+                tracing::warn!(?vdd_key, "virtual display mode did not stabilize");
+                None
             })?;
-            let (actual_key, gdi_src, idx, w, h) = res;
-            self.target_key = Some(actual_key);
-            self.gdi_source_name = Some(gdi_src);
+            let (idx, w, h) = res;
             self.width = w;
             self.height = h;
             crate::display_topo::trigger_align_virtual_display_dpi();
