@@ -766,23 +766,7 @@ impl SessionVirtualDisplay {
                     }
                 }
                 let mut warm = WARM_SCREEN.lock().unwrap();
-                if let Some(scr) = warm.as_mut()
-                    && let Some(idx) = scr.reuse_or_apply_mode(req)
-                {
-                    self.using_warm = true;
-                    return VirtualDisplayReply {
-                        state: VirtualDisplayState::Active,
-                        display_index: Some(idx),
-                        width: scr.width,
-                        height: scr.height,
-                        hi_dpi: false,
-                        detail: None,
-                    };
-                }
-                if warm.take().is_some() {
-                    win::wait_display_gone();
-                }
-                match win::VirtualScreen::create(WARM_SESSION_ID, req) {
+                match win::VirtualScreen::configure(&mut warm, WARM_SESSION_ID, req) {
                     Ok((screen, idx)) => {
                         let reply = VirtualDisplayReply {
                             state: VirtualDisplayState::Active,
@@ -799,8 +783,11 @@ impl SessionVirtualDisplay {
                         return reply;
                     }
                     Err(detail) => {
+                        let retained = warm.is_some();
                         drop(warm);
-                        self.release_active(false);
+                        if !retained {
+                            self.release_active(false);
+                        }
                         return VirtualDisplayReply {
                             state: VirtualDisplayState::Failed,
                             display_index: None,
@@ -813,21 +800,7 @@ impl SessionVirtualDisplay {
                 }
             }
             self.using_warm = false;
-            if let Some(scr) = self.active.as_mut()
-                && let Some(idx) = scr.reuse_or_apply_mode(req)
-            {
-                return VirtualDisplayReply {
-                    state: VirtualDisplayState::Active,
-                    display_index: Some(idx),
-                    width: scr.width,
-                    height: scr.height,
-                    hi_dpi: false,
-                    detail: None,
-                };
-            }
-            self.active = None;
-            win::wait_display_gone();
-            match win::VirtualScreen::create(self.session_id, req) {
+            match win::VirtualScreen::configure(&mut self.active, self.session_id, req) {
                 Ok((screen, idx)) => {
                     let reply = VirtualDisplayReply {
                         state: VirtualDisplayState::Active,
@@ -841,7 +814,9 @@ impl SessionVirtualDisplay {
                     reply
                 }
                 Err(detail) => {
-                    self.release_active(false);
+                    if self.active.is_none() {
+                        self.release_active(false);
+                    }
                     VirtualDisplayReply {
                         state: VirtualDisplayState::Failed,
                         display_index: None,
@@ -2349,7 +2324,7 @@ mod win {
             // 全部 CCD 查询、SetDisplayConfig 与 DXGI 探测均在当前活跃输入桌面（含锁屏 Winlogon）专用线程执行，
             // 解决合盖冷启动 / 锁屏态下 SetDisplayConfig 返回 ERROR_ACCESS_DENIED (5) 的问题。
             crate::host::desktop::on_input_desktop(move || {
-                Self::create_on_input_desktop(session_id, &req, allow_headless_primary)
+                Self::create_on_input_desktop(session_id, &req, allow_headless_primary, None)
             })
         }
 
@@ -2357,18 +2332,30 @@ mod win {
             session_id: u64,
             req: &VirtualDisplayReq,
             allow_headless_primary: bool,
+            rebuild: Option<super::topology::Rebuild>,
         ) -> Result<(Self, Option<u8>), String> {
             ensure_driver_staged()?;
             let (target_w, target_h, _hz) = compute_target_mode(req, allow_headless_primary);
             let rt_dir = runtime_vdd_dir();
             write_vdd_settings_xml(&rt_dir, req, allow_headless_primary)?;
 
-            let before_available: HashSet<_> = query_ccd(QDC_ALL_PATHS)
-                .ok_or("cannot enumerate display paths before mount")?.0.iter()
-                .filter(|p| p.targetInfo.targetAvailable.as_bool())
-                .map(target_key).collect();
-            let before_active_targets: HashSet<_> = query_ccd(QDC_ONLY_ACTIVE_PATHS)
-                .ok_or("cannot snapshot active displays before mount")?.0.iter().map(target_key).collect();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let (before_available, before_active_targets) = loop {
+                if let (Some((paths, _)), Some((active, _))) =
+                    (query_ccd(QDC_ALL_PATHS), query_ccd(QDC_ONLY_ACTIVE_PATHS))
+                {
+                    let available = paths.iter().filter(|p| p.targetInfo.targetAvailable.as_bool())
+                        .map(target_key).collect();
+                    let current = active.iter().map(target_key).collect();
+                    if rebuild.as_ref().is_none_or(|r| r.detached(&current, &available)) {
+                        break (available, rebuild.map_or(current, |r| r.keep));
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err("unable to confirm display paths before mounting virtual display".into());
+                }
+                std::thread::sleep(Duration::from_millis(65));
+            };
             if !allow_headless_primary && before_active_targets.is_empty() {
                 return Err("no active desktop to extend".into());
             }
@@ -2532,19 +2519,47 @@ mod win {
             })
         }
 
-        pub fn reuse_or_apply_mode(&mut self, req: &VirtualDisplayReq) -> Option<u8> {
+        pub(super) fn configure(
+            previous: &mut Option<Self>,
+            session_id: u64,
+            req: &VirtualDisplayReq,
+        ) -> Result<(Self, Option<u8>), String> {
+            let Some(existing) = previous.as_ref() else {
+                return Self::create(session_id, req);
+            };
+            let key = existing.target_key.ok_or("missing virtual display key")?;
+            let baseline = crate::host::desktop::on_input_desktop(move || {
+                let start = Instant::now();
+                loop {
+                    if let Some((paths, _)) = query_ccd(QDC_ONLY_ACTIVE_PATHS)
+                        && let Some(snapshot) = super::topology::Rebuild::capture(key, paths.iter().map(target_key))
+                    {
+                        return Some(snapshot);
+                    }
+                    if start.elapsed() >= Duration::from_millis(500) {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(65));
+                }
+            }).ok_or("cannot snapshot active displays; retaining existing virtual display")?;
+            let mut screen = previous.take().expect("existing screen held during snapshot");
             let req = req.clone();
-            let prev_key = self.target_key;
-            let res = crate::host::desktop::on_input_desktop(move || {
-                let (target_w, target_h, _hz) = compute_target_mode(&req, false);
+            crate::host::desktop::on_input_desktop(move || {
+                if let Some(idx) = screen.reuse_or_apply_mode(&req, key, &baseline.keep) {
+                    return Ok((screen, Some(idx)));
+                }
+                drop(screen);
+                Self::create_on_input_desktop(session_id, &req, false, Some(baseline))
+            })
+        }
+
+        fn reuse_or_apply_mode(&mut self, req: &VirtualDisplayReq, vdd_key: TargetKey, baseline: &HashSet<TargetKey>) -> Option<u8> {
+            let res = (|| {
+                let (target_w, target_h, _hz) = compute_target_mode(req, false);
                 let placement = crate::placement::ipad_placement();
-                let vdd_key = prev_key?;
-                let (paths, _) = query_ccd(QDC_ONLY_ACTIVE_PATHS)?;
-                let baseline: HashSet<_> = paths.iter().map(target_key)
-                    .filter(|&key| key != vdd_key).collect();
                 let mut last_err = None;
                 extend_and_position_vdd_ccd(
-                    vdd_key, Some(&baseline), target_w, target_h, placement, false, &mut last_err,
+                    vdd_key, Some(baseline), target_w, target_h, placement, false, &mut last_err,
                 )?;
                 crate::placement::bump_arrangement_generation();
                 crate::standby::refresh_after_topology_change();
@@ -2552,7 +2567,7 @@ mod win {
                 let mut settling = super::topology::Settling::default();
                 while start.elapsed() < Duration::from_millis(1500) {
                     let dxgi = crate::host::capture::displays();
-                    let sample = match_dxgi_vdd(&dxgi, vdd_key, Some(&baseline), false)
+                    let sample = match_dxgi_vdd(&dxgi, vdd_key, Some(baseline), false)
                         .filter(|(_, d)| d.width == target_w && d.height == target_h)
                         .map(|(idx, d)| (idx, d.width, d.height));
                     if settling.observe(start.elapsed(), sample) {
@@ -2562,7 +2577,7 @@ mod win {
                 }
                 tracing::warn!(?vdd_key, "virtual display mode did not stabilize");
                 None
-            })?;
+            })()?;
             let (idx, w, h) = res;
             self.width = w;
             self.height = h;

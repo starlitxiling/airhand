@@ -3,6 +3,22 @@ use std::time::Duration;
 
 pub(super) type Key = (i32, u32, u32);
 
+pub(super) struct Rebuild {
+    old: Key,
+    pub(super) keep: HashSet<Key>,
+}
+
+impl Rebuild {
+    pub(super) fn capture(old: Key, active: impl Iterator<Item = Key>) -> Option<Self> {
+        let keep: HashSet<_> = active.filter(|&k| k != old).collect();
+        (!keep.is_empty()).then_some(Self { old, keep })
+    }
+
+    pub(super) fn detached(&self, active: &HashSet<Key>, available: &HashSet<Key>) -> bool {
+        newly_available(self.old, available, active)
+    }
+}
+
 pub(super) fn newly_available(key: Key, available: &HashSet<Key>, active: &HashSet<Key>) -> bool {
     !available.contains(&key) && !active.contains(&key)
 }
@@ -72,6 +88,20 @@ mod tests {
             ipad,
             Some(&HashSet::from([external, internal]))
         ));
+    }
+
+    #[test]
+    fn rebuild_waits_for_detach_and_never_adopts_a_woken_panel() {
+        let old = (0, 2, 1);
+        let external = (0, 1, 2);
+        let internal = (0, 1, 1);
+        let request = Rebuild::capture(old, [external, old].into_iter()).unwrap();
+        let changed = HashSet::from([external, internal]);
+        assert!(!request.detached(&changed, &HashSet::from([old])));
+        assert!(!request.detached(&HashSet::from([old, external]), &HashSet::new()));
+        assert!(request.detached(&changed, &HashSet::new()));
+        assert_eq!(request.keep, HashSet::from([external]));
+        assert!(Rebuild::capture(old, [old].into_iter()).is_none());
     }
 
     #[test]

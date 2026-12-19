@@ -25,6 +25,20 @@ import {
   shouldSyncIpadDisplaySize,
 } from "../src/lib/ipad-launch.ts";
 
+test("Windows mount retains a rotation across slow driver creation and topology settling", () => {
+  const sync = new IpadDisplaySizeSync();
+  const start = 3200;
+  const landscape = { w: 1366, h: 1024 };
+  const portrait = { w: 1024, h: 1366 };
+  sync.beginSession("tablet", landscape);
+  const until = sync.mountDeadline(start, "windows");
+  assert.ok(until > start + 1500 + 2000 + 6000 + 5500);
+  assert.ok(until <= start + 20000);
+  assert.equal(sync.mountDeadline(start, "mac"), start + 7000);
+  assert.deepEqual(sync.finishMount("tablet", landscape, portrait, "windows"), portrait);
+  assert.equal(sync.finishMount("tablet", landscape, portrait, "windows"), null);
+});
+
 function mockBrowser(initialHash: string, hasIpadServerMeta = false) {
   const storage = new Map<string, string>();
   const session = new Map<string, string>();
