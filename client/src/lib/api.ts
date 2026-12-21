@@ -849,7 +849,7 @@ export interface Backend {
   unlockSecretHas?(code: string): Promise<boolean>;
   unlockSecretSave?(code: string, secret: string): Promise<void>;
   unlockSecretDelete?(code: string): Promise<boolean>;
-  unlockSession?(sid: number, code: string, platform: Platform): Promise<UnlockResult>;
+  unlockSession?(sid: number, code: string, platform: Platform, manual?: string): Promise<UnlockResult>;
   /** macOS system-level virtual microphone HAL driver (AirhandAudio.driver) management */
   macMicDriverStatus?(): Promise<MacMicDriverStatus | null>;
   installMacMicDriver?(restartCoreAudio: boolean): Promise<MacMicDriverStatus>;

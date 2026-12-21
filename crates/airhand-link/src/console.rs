@@ -122,6 +122,7 @@ pub trait ConsoleUnlock: Send + Sync + 'static {
         sid: u32,
         code: String,
         platform: Platform,
+        manual: Option<String>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, Problem>> + Send>>;
 }
 
@@ -204,6 +205,16 @@ fn file_message(req: u32, r: Result<&[u8], FileError>) -> Bytes {
     b.extend_from_slice(&err.to_le_bytes());
     b.extend_from_slice(data);
     Bytes::from(b)
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub struct ManualPassword(String);
+
+impl std::fmt::Debug for ManualPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
 }
 
 /// 控制台 → 服务的命令
@@ -332,6 +343,7 @@ pub enum Call {
         sid: u32,
         code: String,
         platform: Platform,
+        manual: Option<ManualPassword>,
     },
     /// 对会话的操作（输入、画质……）
     #[serde(untagged)]
@@ -1175,6 +1187,7 @@ impl Console {
                 sid,
                 code,
                 platform,
+                manual,
             } => {
                 let Some(unlock) = self.unlock.clone() else {
                     self.out.reply(
@@ -1185,9 +1198,14 @@ impl Console {
                     );
                     return;
                 };
+                if manual.is_some() && (!self.svc.matches_application(sid, &code)
+                    || !matches!(platform, Platform::Mac | Platform::Windows)) {
+                    self.out.reply(req.id, Err(Problem::failed("manual unlock requires a matching application session")));
+                    return;
+                }
                 let (svc, out) = (self.svc.clone(), self.out.clone());
                 self.tasks.spawn(async move {
-                    let r = unlock.unlock_session(svc, sid, code, platform).await;
+                    let r = unlock.unlock_session(svc, sid, code, platform, manual.map(|s| s.0)).await;
                     out.reply(req.id, r);
                 });
                 return;
@@ -1210,6 +1228,15 @@ fn fs_op_json(rep: FsHostMsg) -> Result<Value, Problem> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manual_unlock_is_transient_and_redacted() {
+        let req: Request = serde_json::from_str(
+            r#"{"id":1,"cmd":"unlockSession","sid":7,"code":"123456","platform":"mac","manual":"temporary-example"}"#,
+        ).unwrap();
+        assert!(!format!("{req:?}").contains("temporary-example"));
+        assert!(matches!(req.call, Call::UnlockSession { manual: Some(_), .. }));
+    }
+
     use super::*;
     use airhand_proto::session::{Codec, InputEvent, QualitySettings};
     use serde_json::json;

@@ -92,7 +92,9 @@ impl ConsoleUnlock for ConsoleUnlockRunner {
         sid: u32,
         code: String,
         platform: Platform,
+        manual: Option<String>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, Problem>> + Send>> {
+        let manual = manual.map(zeroize::Zeroizing::new);
         let coord = self.0.clone();
         Box::pin(async move {
             let Some(_guard) = coord.try_acquire(sid) else {
@@ -101,7 +103,7 @@ impl ConsoleUnlock for ConsoleUnlockRunner {
             let res = match platform {
                 Platform::Android => perform_android_pin_unlock(&svc, sid, &code).await,
                 Platform::Windows | Platform::Mac => {
-                    perform_desktop_unlock(&svc, sid, &code, platform, &coord).await
+                    perform_desktop_unlock(&svc, sid, &code, platform, &coord, manual).await
                 }
                 Platform::Linux | Platform::Unknown(_) => {
                     Err(anyhow!("lock-screen auto-unlock is not supported on Linux hosts"))
@@ -225,6 +227,7 @@ pub async fn perform_desktop_unlock(
     code: &str,
     platform: Platform,
     coord: &UnlockCoordinator,
+    manual: Option<zeroize::Zeroizing<String>>,
 ) -> Result<Value> {
     ensure_can_inject(svc, sid)?;
 
@@ -245,8 +248,13 @@ pub async fn perform_desktop_unlock(
         bail!("remote Windows requires Ctrl+Alt+Del before sign-in");
     }
 
-    let Some(secret) = store::load_unlock_secret(code)? else {
-        bail!("no encrypted unlock credential saved for this device");
+    let secret = match manual {
+        Some(text) if text.is_empty() || text.len() > 1024 || text.chars().any(char::is_control) => {
+            bail!("invalid manual password");
+        }
+        Some(text) => text,
+        None => store::load_unlock_secret(code)?
+            .ok_or_else(|| anyhow!("no encrypted unlock credential saved for this device"))?,
     };
 
     if coord.is_latched(code, &secret) {
@@ -256,7 +264,6 @@ pub async fn perform_desktop_unlock(
     info!(
         sid,
         ?platform,
-        secret_chars = secret.chars().count(),
         caps_lock = st0.caps_lock,
         desktop = %st0.desktop_name,
         "desktop unlock starting"
@@ -281,8 +288,8 @@ pub async fn perform_desktop_unlock(
             "systemStatus": st1,
         }));
     }
-    if st1.uac_prompt {
-        bail!("remote desktop switched to UAC prompt; aborting unlock");
+    if st1.uac_prompt || st1.sas_required {
+        bail!("remote desktop requires local confirmation; aborting unlock");
     }
     if st1.caps_lock {
         send_key_tap(svc, sid, "CapsLock").await?;

@@ -77,6 +77,7 @@ import {
   type Rect,
 } from "./screens";
 import { Popout } from "./popout";
+import { t } from "./i18n";
 import { ViewScroll } from "./scroll-style";
 
 /** waiting = 对方掉线了，等它重新上线（服务器会通知，见 hostOnline） */
@@ -2393,7 +2394,10 @@ export class RemoteSession implements GamepadTarget {
     }
   }
 
-  async triggerUnlock(): Promise<UnlockResult | null> {
+  async triggerUnlock(manual?: string): Promise<UnlockResult | null> {
+    if (manual !== undefined && (!manual || !this.application || this.appState !== "locked" || api.kind !== "desktop")) {
+      return null;
+    }
     if (this.disposed || this.sid === null || this.state !== "live" || !this.hostPlatform || !api.unlockSession) {
       return null;
     }
@@ -2402,7 +2406,7 @@ export class RemoteSession implements GamepadTarget {
     this.unlockError = null;
     this.emit();
     try {
-      const res = await api.unlockSession(this.sid, this.code, this.hostPlatform);
+      const res = await api.unlockSession(this.sid, this.code, this.hostPlatform, manual);
       if (this.disposed) return res;
       if (res.systemStatus) {
         this.systemStatus = res.systemStatus;
@@ -2421,10 +2425,11 @@ export class RemoteSession implements GamepadTarget {
             : e instanceof Error
               ? e.message
               : String(e);
-        if (msg.includes("unlock_latched")) {
+        if (manual === undefined && msg.includes("unlock_latched")) {
           this.unlockLatched = true;
         }
-        this.unlockError = msg || "unlock failed";
+        this.unlockError = manual !== undefined && msg.includes("unlock_latched")
+          ? t("apps.manualFailed") : msg || "unlock failed";
       }
       return null;
     } finally {

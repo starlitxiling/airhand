@@ -2811,6 +2811,14 @@ kbd {
   font-size: 12px;
   line-height: 1.45;
 }
+.app-once-password {
+  width: min(240px, 100%);
+  padding: 8px 10px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--edge-2);
+  border-radius: 6px;
+}
 .app-hero-actions {
   display: flex;
   align-items: center;

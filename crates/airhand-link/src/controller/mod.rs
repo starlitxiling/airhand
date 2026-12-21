@@ -441,6 +441,8 @@ struct Live {
 }
 
 struct SessionHandle {
+    #[cfg(feature = "console")]
+    application_code: Option<u32>,
     tx: queue::Sender,
     /// 大块通道（剪贴板）：编码好的消息
     bulk: mpsc::Sender<Bytes>,
@@ -858,6 +860,8 @@ impl ControllerService {
         sessions.insert(
             sid,
             SessionHandle {
+                #[cfg(feature = "console")]
+                application_code: application.then_some(code),
                 tx,
                 bulk: bulk_tx,
                 task: handle.abort_handle(),
@@ -1189,7 +1193,13 @@ impl ControllerService {
         }
     }
 
-    /// 检查指定会话是否存在
+    #[cfg(feature = "console")]
+    pub(crate) fn matches_application(&self, sid: u32, code: &str) -> bool {
+        self.inner.sessions.lock().unwrap().get(&sid)
+            .and_then(|s| s.application_code)
+            .is_some_and(|c| airhand_proto::parse_code(code) == Some(c))
+    }
+
     pub fn has_session(&self, sid: u32) -> bool {
         self.inner.sessions.lock().unwrap().contains_key(&sid)
     }
