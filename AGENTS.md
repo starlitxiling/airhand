@@ -1,5 +1,10 @@
 # Fork Maintenance Notes
 
+## 提交约定
+
+- 本仓库按功能独立提交，相关回归测试跟随功能，版本号单独提交。
+- 使用已有的人类 Git 身份，提交信息不附加自动化助手署名或共同作者尾注。此约定优先于全局默认署名规则。
+
 ## macOS Local Build & Stable Code Signing
 
 Always build and deploy macOS `Airhand.app` with `./scripts/build-macos-signed.sh` instead of raw ad-hoc `tauri build` alone, so the bundle is signed with the persistent local `Airhand Local Dev` certificate (`designated => identifier "app.airhand.client" and certificate leaf = H"..."`) and macOS TCC permissions (Screen Recording & Accessibility) remain valid across rebuilds.
