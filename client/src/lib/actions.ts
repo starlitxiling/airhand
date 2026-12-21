@@ -95,6 +95,9 @@ export async function openSession(code: string, settings: QualitySettings, opts:
       return;
     }
     store.add(s);
+    if (s.application && api.kind === "desktop" && OS === "mac") {
+      s.onApplicationClosed = () => store.remove(s.id);
+    }
     // 连上了就记进我的设备（在等对方上线的，等连上时再记）；之后每次重连、改画质也更新
     if (s.sid !== null) {
       rememberSession(s);

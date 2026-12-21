@@ -20,7 +20,7 @@ use super::mac_caps::{self, CapsTracker};
 use super::mackeys;
 use super::macos::{FLAG_CAPS, cg_button, modifier_flags};
 use super::thread::Inject;
-use crate::host::capture::window::Target;
+use crate::host::capture::window::{LogicalRect, Target};
 use crate::host::macos;
 
 const UNITS_PER_PIXEL: f64 = 1.2;
@@ -190,6 +190,7 @@ pub(crate) struct WindowInput {
     caps: CapsTracker,
     position: Option<(f32, f32)>,
     last_point: Option<CGPoint>,
+    drag_origin: Option<LogicalRect>,
     clicks: Option<Clicks>,
     wheel: (f64, f64),
     permission_checked: Option<Instant>,
@@ -205,6 +206,7 @@ impl WindowInput {
             caps: CapsTracker::default(),
             position: None,
             last_point: None,
+            drag_origin: None,
             clicks: None,
             wheel: (0.0, 0.0),
             permission_checked: None,
@@ -278,9 +280,9 @@ impl WindowInput {
     }
 
     /// 校验当前归一化坐标是否落在未被遮挡的目标窗口内，并将光标移至该点（按住鼠标键时发送 Dragged）。
-    fn move_to_target(&mut self) -> Option<CGPoint> {
+    fn move_to_target(&mut self, dragging: bool) -> Option<(CGPoint, LogicalRect)> {
         let (x, y) = self.position?;
-        let pt = self.target.point(x, y)?;
+        let (pt, origin) = self.target.point(x, y, if dragging { self.drag_origin } else { None })?;
         let prev = self.cursor_point();
         self.last_point = Some(pt);
         let (dx, dy) = (
@@ -288,7 +290,7 @@ impl WindowInput {
             (pt.y - prev.y).round() as i64,
         );
         self.post_move(pt, dx, dy);
-        Some(pt)
+        Some((pt, origin))
     }
 
     fn post_move(&mut self, p: CGPoint, dx: i64, dy: i64) {
@@ -460,6 +462,7 @@ impl WindowInput {
     }
 
     fn release_controls(&mut self) {
+        self.drag_origin = None;
         self.caps.reset();
         let to_release = self.held.drain_release_order();
         let p = self.cursor_point();
@@ -482,7 +485,7 @@ impl WindowInput {
             ACTIVATE_SETTLE_ATTEMPTS,
             ACTIVATE_SETTLE_STEP,
             || self.target.activate(),
-            || self.target.state() == State::Active && self.target.point(x, y).is_some(),
+            || self.target.state() == State::Active && self.target.point(x, y, None).is_some(),
         );
     }
 
@@ -514,7 +517,7 @@ impl WindowInput {
             InputEvent::MouseMove { stream: 0, x, y } => {
                 self.position = Some((*x, *y));
                 if state == State::Active {
-                    let _ = self.move_to_target();
+                    let _ = self.move_to_target(self.held.any_button().is_some());
                 }
             }
             InputEvent::MouseButton { button, down } if button.is_known() => {
@@ -522,22 +525,26 @@ impl WindowInput {
                     if state == State::Inactive {
                         self.activate_and_settle();
                     }
-                    let Some(pt) = self.move_to_target() else {
+                    let Some((pt, origin)) = self.move_to_target(false) else {
                         return;
                     };
+                    self.drag_origin.get_or_insert(origin);
                     self.held.press(Control::Button(*button));
                     self.post_mouse_button(*button, true, pt);
                 } else if self.held.release(Control::Button(*button)) {
                     let pt = self
                         .position
-                        .and_then(|(x, y)| self.target.point(x, y))
+                        .and_then(|(x, y)| self.target.point(x, y, self.drag_origin).map(|p| p.0))
                         .unwrap_or_else(|| self.cursor_point());
+                    if self.held.any_button().is_none() {
+                        self.drag_origin = None;
+                    }
                     self.last_point = Some(pt);
                     self.post_mouse_button(*button, false, pt);
                 }
             }
             InputEvent::Wheel { dx, dy } if allows_wheel_in_state(state) => {
-                if self.move_to_target().is_some() {
+                if self.move_to_target(false).is_some() {
                     self.post_wheel(*dx as f64, *dy as f64);
                 }
             }

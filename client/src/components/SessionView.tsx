@@ -222,10 +222,10 @@ const EDGE_SWITCH_COOLDOWN_MS = 700;
  * 工具栏会马上收起。这里只在鼠标明确离开（在网页里移到了工具栏附近以外）时才收起。
  * `win`：工具栏在哪个窗口里（弹出窗口的工具栏也用它，见 PopoutView）
  */
-export function useToolbarReveal(active: boolean, toolbar: RefObject<HTMLElement | null>, win: Window = window) {
+export function useToolbarReveal(active: boolean, toolbar: RefObject<HTMLElement | null>, win: Window = window, initiallyVisible = true) {
   // 全屏中切换到别的连接时会重新挂载，这时鼠标还在工具栏上：先显示
-  const [revealed, setRevealed] = useState(active);
-  const shown = useRef(active);
+  const [revealed, setRevealed] = useState(active && initiallyVisible);
+  const shown = useRef(active && initiallyVisible);
   useEffect(() => {
     const set = (v: boolean) => {
       shown.current = v;
@@ -805,6 +805,12 @@ export function SessionView({ s }: { s: RemoteSession }) {
           )}
           {live && s.appWindow && (
             <>
+              {s.supportsLocalIme && !detachedApp && (
+                <button className={`tb-btn icon ${s.localIme ? "on" : ""}`}
+                  title={t("apps.localIme")} aria-pressed={s.localIme} onClick={() => s.toggleLocalIme()}>
+                  <IconKeyboard size={17} />
+                </button>
+              )}
               <button
                 className="tb-btn"
                 title={t("apps.switch")}
