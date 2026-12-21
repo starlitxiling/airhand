@@ -1211,39 +1211,27 @@ fn ax_find_window_in_array(
 
 /// 经 Accessibility 核验 `window` 是否正是当前前台应用的 `AXFocusedWindow` / `AXMainWindow`
 ///（或目标 AX 窗口自身标记为 `AXFocused` / `AXMain`）。
-fn ax_is_target_active_window(window: Window, cg_info: &CgWindowInfo) -> bool {
+fn ax_is_target_active_window(window: Window, cg_info: &CgWindowInfo) -> Option<bool> {
     if unsafe { AXIsProcessTrusted() } == 0 {
-        return false;
+        return None;
     }
     let app_ax = CfOwned(unsafe { AXUIElementCreateApplication(window.pid as i32) });
     if app_ax.0.is_null() {
-        return false;
+        return None;
     }
     unsafe { AXUIElementSetMessagingTimeout(app_ax.0, 0.15) };
 
-    let mut saw_focus_attr = false;
     for attr in ["AXFocusedWindow", "AXMainWindow"] {
         if let Some(win_ax) = ax_copy_attr(app_ax.0, attr) {
-            saw_focus_attr = true;
-            if ax_element_matches_window(win_ax.0, window, Some(cg_info)) {
-                return true;
-            }
+            return Some(ax_element_matches_window(win_ax.0, window, Some(cg_info)));
         }
     }
-    if saw_focus_attr {
-        return false;
-    }
-
-    let Some(arr) = ax_copy_attr(app_ax.0, "AXWindows") else {
-        return false;
-    };
+    let arr = ax_copy_attr(app_ax.0, "AXWindows")?;
     if unsafe { CFGetTypeID(arr.0) != CFArrayGetTypeID() } {
-        return false;
+        return None;
     }
-    let Some(win_ax) = ax_find_window_in_array(&arr, window, Some(cg_info)) else {
-        return false;
-    };
-    ax_attr_bool(win_ax, "AXFocused") == Some(true) || ax_attr_bool(win_ax, "AXMain") == Some(true)
+    let win_ax = ax_find_window_in_array(&arr, window, Some(cg_info))?;
+    ax_attr_bool(win_ax, "AXFocused").or_else(|| ax_attr_bool(win_ax, "AXMain"))
 }
 
 /// 经 Accessibility 检查指定窗口的 `AXSubrole` 是否为 `AXStandardWindow`。
@@ -1350,6 +1338,8 @@ impl Presented {
 #[derive(Default)]
 struct PopupScope {
     trigger: Option<(Instant, Option<CGPoint>)>,
+    last_sample: Option<Instant>,
+    focus_gap: Option<Instant>,
     existing: HashSet<u32>,
     visible: Vec<Popup>,
 }
@@ -1357,12 +1347,46 @@ struct PopupScope {
 impl PopupScope {
     fn clear(&mut self) {
         self.trigger = None;
+        self.last_sample = None;
+        self.focus_gap = None;
         self.existing.clear();
         self.visible.clear();
     }
 
     fn arm(&mut self, now: Instant, at: Option<CGPoint>) {
         self.trigger = Some((now, at));
+    }
+
+    fn prepare(&mut self, now: Instant, windows: &[CgWindowInfo], front: bool, focused: bool) -> bool {
+        let Some((start, anchor)) = self.trigger else { return false };
+        if now < start || self.last_sample.is_some_and(|last| now < last) {
+            return false;
+        }
+        self.last_sample = Some(now);
+        if !front || now.saturating_duration_since(start) > Duration::from_secs(30) {
+            self.clear();
+            return false;
+        }
+        // An AX timeout revokes visibility immediately. Only retain the trigger briefly.
+        if !focused {
+            self.visible.clear();
+            self.focus_gap.get_or_insert(now);
+        }
+        if self.focus_gap.is_some_and(|t| now.saturating_duration_since(t) > Duration::from_millis(300)) {
+            self.clear();
+            return false;
+        }
+        if !focused {
+            return false;
+        }
+        self.focus_gap = None;
+        if anchor.is_none() {
+            // The input service hides and reuses panel IDs between compositions.
+            self.existing.retain(|id| windows.iter().any(|w| {
+                w.window_id == *id && w.on_screen && w.alpha > 0. && w.bounds.w >= 16. && w.bounds.h >= 12.
+            }));
+        }
+        true
     }
 
     fn accepts(&self, now: Instant, target: &CgWindowInfo, w: &CgWindowInfo, system_ime: bool) -> bool {
@@ -1447,8 +1471,10 @@ impl Target {
             return;
         }
         scope.clear();
-        scope.existing = cg_on_screen_windows().iter().map(|w| w.window_id).collect();
-        scope.arm(now, anchor);
+        scope.existing = cg_on_screen_windows().iter()
+            .filter(|w| anchor.is_some() || (w.alpha > 0. && w.bounds.w >= 16. && w.bounds.h >= 12.))
+            .map(|w| w.window_id).collect();
+        scope.arm(Instant::now(), anchor);
     }
 
     pub(crate) fn state(&self) -> ApplicationState {
@@ -1472,16 +1498,19 @@ impl Target {
         if !info.on_screen {
             return ApplicationState::Minimized;
         }
+        let sampled_at = Instant::now();
         let on_screen = cg_on_screen_windows();
         let front_pid = frontmost_app_pid();
-        let ax_active = front_pid == Some(self.window.pid)
-            && ax_is_target_active_window(self.window, &info);
+        let focus = if front_pid == Some(self.window.pid) {
+            ax_is_target_active_window(self.window, &info)
+        } else {
+            Some(false)
+        };
+        let ax_active = focus == Some(true);
         {
             let mut scope = self.popups.lock().unwrap();
             let now = Instant::now();
-            if !ax_active || scope.trigger.is_some_and(|(t, _)| now.saturating_duration_since(t) > Duration::from_secs(30)) {
-                scope.clear();
-            } else if scope.trigger.is_some() {
+            if scope.prepare(sampled_at, &on_screen, focus != Some(false), ax_active) {
                 let popups: Vec<_> = on_screen.iter().take_while(|w| w.window_id != info.window_id)
                     .filter(|w| scope.accepts(now, &info, w, w.pid != info.pid))
                     .filter(|w| w.pid == info.pid || system_ime(w.pid))
@@ -2002,6 +2031,28 @@ mod tests {
         assert!(frame.revoked_at(pt, now + Duration::from_millis(90)));
         assert!(!frame.revoked_at(pt, now + Duration::from_secs(1)));
         assert!(!frame.revoked_at(CGPoint::new(0., 0.), now));
+    }
+
+    #[test]
+    fn ime_reused_after_hiding_is_eligible_but_an_existing_panel_is_not() {
+        let now = Instant::now();
+        let mut scope = PopupScope::default();
+        let chat = win(10, 48482, 0, "WeChat", "", (0., 0., 900., 700.));
+        let panel = win(12, 817, 100, "SCIM_Extension", "", (50., 550., 450., 42.));
+        scope.existing.insert(panel.window_id);
+        scope.arm(now, None);
+        let windows = [panel.clone(), chat.clone()];
+        let earlier = now - Duration::from_millis(5);
+        assert!(!scope.prepare(earlier, std::slice::from_ref(&chat), true, true));
+        assert!(scope.existing.contains(&panel.window_id));
+        assert!(scope.prepare(now, &windows, true, true));
+        assert!(!scope.accepts(now, &chat, &panel, true));
+        assert!(scope.prepare(now, std::slice::from_ref(&chat), true, true));
+        assert!(scope.accepts(now, &chat, &panel, true));
+        assert!(!scope.prepare(now, &windows, true, false));
+        assert!(scope.prepare(now, &windows, true, true));
+        assert!(!scope.prepare(now, &windows, false, false));
+        assert!(!scope.prepare(now, &windows, true, true));
     }
 
     #[test]
