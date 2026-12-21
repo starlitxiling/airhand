@@ -238,7 +238,8 @@ unsafe extern "C" fn tap_callback(
     let flags = unsafe { CGEventGetFlags(event) };
     let capture = !crate::flow::is_remote_captured()
         && WINDOW_FOCUSED.load(Ordering::Acquire)
-        && FRONTEND_ACTIVE.load(Ordering::Acquire);
+        && FRONTEND_ACTIVE.load(Ordering::Acquire)
+        && FOCUSED_LABEL.lock().unwrap().as_deref().is_some_and(|label| captures_key(label, keycode));
     let (swallow, emit) = decide_key(
         keycode,
         event_type == CG_EVENT_KEY_DOWN,
@@ -257,8 +258,8 @@ unsafe extern "C" fn tap_callback(
     }
 }
 
-fn captures_window(label: &str) -> bool {
-    !label.starts_with(crate::popout::APP_PREFIX)
+fn captures_key(label: &str, keycode: u16) -> bool {
+    !label.starts_with(crate::popout::APP_PREFIX) || keycode == 0x31
 }
 
 /// 控制台或弹出窗口焦点变化时调用。
@@ -266,7 +267,7 @@ pub fn set_window_focused(label: &str, focused: bool) {
     let mut current = FOCUSED_LABEL.lock().unwrap();
     if focused {
         *current = Some(label.to_owned());
-        WINDOW_FOCUSED.store(captures_window(label), Ordering::Release);
+        WINDOW_FOCUSED.store(true, Ordering::Release);
     } else if current.as_deref() == Some(label) {
         *current = None;
         WINDOW_FOCUSED.store(false, Ordering::Release);
@@ -422,9 +423,10 @@ mod tests {
 
     #[test]
     fn application_popouts_keep_local_shortcuts() {
-        assert!(!captures_window("popout-app-first"));
-        assert!(captures_window("popout-first"));
-        assert!(captures_window("console"));
+        assert!(!captures_key("popout-app-first", 0x0d));
+        assert!(captures_key("popout-app-first", 0x31));
+        assert!(captures_key("popout-first", 0x0d));
+        assert!(captures_key("console", 0x31));
     }
 
     #[test]

@@ -44,7 +44,6 @@
 // 指针锁定、设备像素比例都按画面所在的窗口算（element.ownerDocument），不是主窗口的。
 import type { InputEvent, MouseButton, MouseMode, NativeKeyModifier, StylusPhase } from "./api";
 import { isPasteKey } from "./files.ts";
-import { ApplicationIme } from "./application-ime.ts";
 
 /** 指针在网页里的位置 */
 type Point = Pick<MouseEvent, "clientX" | "clientY">;
@@ -272,56 +271,9 @@ export class RemoteInput {
   }
 
   get interactive() { return this._interactive; }
-  private editor?: HTMLTextAreaElement;
-  private readonly ime = new ApplicationIme();
-
-  setLocalIme(enabled: boolean) {
-    if (enabled === Boolean(this.editor)) return;
-    const c = this.canvas;
-    if (!enabled) {
-      this.ime.reset();
-      this.editor?.ownerDocument.defaultView?.removeEventListener("blur", this.blurEditor);
-      this.editor?.remove();
-      this.editor = undefined;
-      return;
-    }
-    const editor = c.ownerDocument.createElement("textarea");
-    editor.className = "application-ime";
-    editor.tabIndex = -1;
-    editor.spellcheck = false;
-    editor.autocomplete = "off";
-    editor.autocapitalize = "off";
-    editor.setAttribute("autocorrect", "off");
-    const commit = (text: string | null) => {
-      if (text && this._interactive && this.editor === editor && editor.ownerDocument.activeElement === editor) {
-        this.enqueue([{ type: "text", text }], true);
-      }
-      if (!this.ime.composing) editor.value = "";
-    };
-    editor.addEventListener("compositionstart", () => this.ime.begin());
-    editor.addEventListener("compositionend", (e) => commit(this.ime.end(e.data)));
-    editor.oninput = (e) => commit(this.ime.input(editor.value, (e as globalThis.InputEvent).isComposing));
-    editor.onblur = this.blurEditor;
-    editor.ownerDocument.defaultView?.addEventListener("blur", this.blurEditor);
-    editor.onpaste = (e) => e.preventDefault();
-    this.editor = editor;
-    c.appendChild(editor);
-  }
-
-  private blurEditor = () => {
-    this.ime.reset();
-    if (this.editor) this.editor.value = "";
-    this.releaseAll();
-  };
-
   set interactive(v: boolean) {
     this._interactive = v;
-    if (v && this.editor && this.editor.ownerDocument.activeElement === this.canvas) {
-      this.focus();
-    }
     if (!v) {
-      this.ime.reset();
-      if (this.editor) this.editor.value = "";
       this.cancelEscHold();
       this.clearTouchState();
       this.unlock();
@@ -387,8 +339,6 @@ export class RemoteInput {
   }
 
   reset() {
-    this.ime.reset();
-    if (this.editor) this.editor.value = "";
     this.generation++;
     clearTimeout(this.timer);
     this.timer = undefined;
@@ -415,7 +365,7 @@ export class RemoteInput {
     this.cancelEscHold();
     this.unlock();
   }
-  dispose() { this.reset(); this.abort.abort(); this.setLocalIme(false); }
+  dispose() { this.reset(); this.abort.abort(); }
   releaseAll() {
     this.cancelPendingPaste();
     this.pressed.clear();
@@ -444,7 +394,7 @@ export class RemoteInput {
     this.settleRemoteCursor();
     this.onReleaseAll?.();
   }
-  focus() { (this.editor ?? this.canvas).focus({ preventScroll: true }); }
+  focus() { this.canvas.focus({ preventScroll: true }); }
   /**
    * 画面在指针下面移动了（原始大小时的滚屏方式，见 scroll-style.ts）：指着的地方变了，按指针现在的位置再发一次。
    * `at`：指针现在在哪（被推回去了），不给就是没动
@@ -720,11 +670,6 @@ export class RemoteInput {
     });
     on("pointerdown", e => {
       if (!this._interactive) return;
-      if (this.editor) {
-        const r = c.getBoundingClientRect();
-        this.editor.style.left = Math.max(0, Math.min(r.width - 24, e.clientX - r.left)) + "px";
-        this.editor.style.top = Math.max(0, Math.min(r.height - 22, e.clientY - r.top)) + "px";
-      }
       if (e.pointerType === "pen" && this.shouldUseStylus?.()) {
         e.preventDefault();
         this.focus();
@@ -818,15 +763,6 @@ export class RemoteInput {
     });
     on("keydown", e => {
       if (!this._interactive) return;
-      if (this.editor && e.target === this.editor) {
-        if (!this.ime.composing && !e.isComposing) this.ime.reset();
-        if (this.ime.composing || e.isComposing || e.keyCode === 229 ||
-            e.code === "CapsLock" || (e.ctrlKey && e.code === "Space") ||
-            (!e.metaKey && !e.ctrlKey && (e.key.length === 1 || e.key === "Dead"))) {
-          e.stopPropagation();
-          return;
-        }
-      }
       // 粘贴键：不拦住浏览器，它接着触发 paste 事件（见 onPaste）；这个键放到它后面发
       const paste = this.onPaste !== null && !e.repeat && isPasteKey(e, IS_MAC);
       if (!paste) e.preventDefault();
@@ -901,11 +837,6 @@ export class RemoteInput {
     });
     on("keyup", e => {
       if (!this._interactive) return;
-      if (this.editor && e.target === this.editor && !this.pressed.has(physicalCode(e)) &&
-          !this.swallowed.has(physicalCode(e))) {
-        e.stopPropagation();
-        return;
-      }
       e.preventDefault(); e.stopPropagation();
       const code = physicalCode(e);
       if (!code) return;
@@ -928,9 +859,7 @@ export class RemoteInput {
       if (!this.pressed.size) this.chordUsedNonExempt = false;
       this.enqueue(events, true);
     });
-    on("focus", () => { if (this.editor && this._interactive) this.focus(); });
-    on("blur", (e) => {
-      if (this.editor && e.relatedTarget === this.editor) return;
+    on("blur", () => {
       this.cancelEscHold();
       this.releaseAll();
     });
