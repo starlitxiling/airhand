@@ -134,6 +134,7 @@ export default {
   "apps.activating": "前置中…",
   "apps.dismissChip": "暂时收起提示",
   "apps.localIme": "使用本机输入法",
+  "apps.standalone": "独立窗口",
   "apps.detachedMac": "关闭独立窗口将断开连接，远端应用继续运行。",
   "apps.detached": "应用已在独立窗口打开。关闭本地窗口会把画面放回这里，远端程序继续运行。",
   "apps.focus": "切到独立窗口",

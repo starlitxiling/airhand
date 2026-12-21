@@ -227,7 +227,7 @@ export class RemoteSession implements GamepadTarget {
   appWindow: AppWindow | null = null;
   appReady = false;
   appPopupBlocked = false;
-  appSeparate = true;
+  appSeparate = OS !== "mac" || api.kind !== "desktop";
   onApplicationClosed?: () => void;
   localIme = true;
 

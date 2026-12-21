@@ -93,15 +93,15 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
   const fullscreen = p.fullscreen;
   const bar = useRef<HTMLElement>(null);
   const floating = fullscreen || s.application;
-  const revealed = useToolbarReveal(floating, bar, p.win, !s.application);
+  const revealed = useToolbarReveal(floating && !s.onApplicationClosed, bar, p.win, !s.application);
   const live = s.state === "live";
   const st = s.stats;
   const rtt = st.rttMs != null ? Math.round(st.rttMs) : null;
 
   return (
     <>
-      {floating && <div className="hot-edge" />}
-      <header ref={bar} className={`popout-bar ${revealed ? "revealed" : ""}`}>
+      {floating && !s.onApplicationClosed && <div className="hot-edge" />}
+      {!s.onApplicationClosed && <header ref={bar} className={`popout-bar ${revealed ? "revealed" : ""}`}>
         <span className={`dot ${s.state}`} />
         <span className="popout-title ellipsis">{title}</span>
         <span className="popout-stats">
@@ -142,7 +142,7 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
         >
           <IconPopIn size={17} />
         </button>
-      </header>
+      </header>}
       {!live && (
         <div className="stage-overlay">
           <div className="overlay-card">
