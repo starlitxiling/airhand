@@ -304,12 +304,14 @@ export class Popout {
         .focus(this.label)
         .catch(() => this.win.focus())
         .finally(() => {
-          if (this.ready && !this.closed) this.screen.focus({ preventScroll: true });
+          if (this.ready && !this.closed && !this.screen.contains(this.doc.activeElement)) {
+            this.screen.focus({ preventScroll: true });
+          }
         });
     } else {
       this.win.focus();
     }
-    if (this.ready) this.screen.focus({ preventScroll: true });
+    if (this.ready && !this.screen.contains(this.doc.activeElement)) this.screen.focus({ preventScroll: true });
   }
 
   /** 切换弹出窗口置顶显示（仅桌面版） */

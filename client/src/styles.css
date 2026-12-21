@@ -2032,6 +2032,19 @@ kbd {
   outline: none;
   touch-action: none;
 }
+.application-ime {
+  position: absolute;
+  inset: 50% auto auto 50%;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  font-size: 16px;
+  opacity: 0;
+  pointer-events: none;
+  resize: none;
+  overflow: hidden;
+}
 .remote-canvas {
   display: block;
   position: absolute;

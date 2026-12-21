@@ -14,6 +14,7 @@ import {
   IconAndroidHome,
   IconAndroidRecents,
   IconExpand,
+  IconKeyboard,
   IconPin,
   IconPopIn,
   IconShrink,
@@ -106,6 +107,12 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
         <span className="popout-stats">
           {live ? `${Math.round(st.fps)} fps · ${rtt != null ? rtt : "—"} ms` : sessionStateText(s)}
         </span>
+        {s.supportsLocalIme && (
+          <button className={`tb-btn icon ${s.localIme ? "on" : ""}`}
+            title={t("apps.localIme")} aria-pressed={s.localIme} onClick={() => s.toggleLocalIme()}>
+            <IconKeyboard size={17} />
+          </button>
+        )}
         {p.isPhone && api.popouts?.setAlwaysOnTop && (
           <button
             className={`tb-btn icon ${p.alwaysOnTop ? "on" : ""}`}

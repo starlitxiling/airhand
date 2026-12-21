@@ -229,6 +229,24 @@ export class RemoteSession implements GamepadTarget {
   appPopupBlocked = false;
   appSeparate = true;
   onApplicationClosed?: () => void;
+  localIme = true;
+
+  get supportsLocalIme() {
+    return this.application && OS === "mac" && api.kind === "desktop" && this.hostPlatform === "mac";
+  }
+
+  toggleLocalIme() {
+    if (!this.supportsLocalIme) return;
+    this.releaseAll();
+    this.localIme = !this.localIme;
+    for (const input of this.inputs) input.setLocalIme(this.localIme);
+    this.emit();
+    if (this.isPopped(0)) {
+      this.focusPopout(0);
+      this.popouts.get(this.displays[0].name)?.input.focus();
+    }
+    else this.focus();
+  }
   private appFirstSeq?: number;
   readonly code: string;
   /** 画面：包着每一路画面的 canvas（只看一个显示器时只有一个）。键盘焦点、鼠标事件、锁定指针都在它上面 */
@@ -601,6 +619,10 @@ export class RemoteSession implements GamepadTarget {
       for (const l of this.micLevelListeners) l(level);
     };
     shortcutSessions.add(this);
+    if (this.application && OS === "mac" && api.kind === "desktop") {
+      window.addEventListener("focus", this.refreshCapture);
+      window.addEventListener("blur", this.refreshCapture);
+    }
   }
 
   /**
@@ -626,6 +648,7 @@ export class RemoteSession implements GamepadTarget {
       locate,
     );
     input.allowGame = !this.application;
+    if (this.supportsLocalIme && this.localIme) input.setLocalIme(true);
     input.hoverToFocus = () => screen !== this.screen || this.hoverFocusMain;
     // 鼠标切换了绝对 / 相对、锁定了 / 解除了：本机指针显示与否、工具栏的状态跟着变
     input.onModeChange = () => {
@@ -957,6 +980,10 @@ export class RemoteSession implements GamepadTarget {
   dispose() {
     this.disposed = true;
     shortcutSessions.delete(this);
+    if (this.application && OS === "mac" && api.kind === "desktop") {
+      window.removeEventListener("focus", this.refreshCapture);
+      window.removeEventListener("blur", this.refreshCapture);
+    }
     syncShortcutCapture();
     this.attempt.invalidate();
     clearTimeout(this.retryTimer);
@@ -1045,6 +1072,9 @@ export class RemoteSession implements GamepadTarget {
         this.hostName = ev.hostname;
         this.hostOs = ev.os;
         this.hostPlatform = ev.platform;
+        if (this.application && OS === "mac" && api.kind === "desktop") {
+          this.input.setLocalIme(this.supportsLocalIme && this.localIme);
+        }
         // 手机点的是触屏，没有鼠标模式（工具栏也不显示）：一律按自动
         if (ev.platform === "android" && this.input.mode !== "auto") {
           for (const input of this.inputs) input.setMode("auto", false);
@@ -2731,6 +2761,12 @@ export class RemoteSession implements GamepadTarget {
   }
 
   /** 当前会话是否需要拦截 macOS 原生快捷键（Ctrl+方向键、Cmd+W/Q/H/M；有活跃可交互画面或弹出窗口） */
+  private refreshCapture = () => syncShortcutCapture();
+
+  get keepsLocalShortcuts() {
+    return this.interactive && this.supportsLocalIme && this.localIme && document.hasFocus();
+  }
+
   capturesShortcuts(): boolean {
     if (this.application && OS === "mac" && this.isPopped(0)) return false;
     return !this.disposed && this.state === "live" && (this.interactive || this.popouts.size > 0);
@@ -3659,10 +3695,11 @@ let unlistenNativeKey: (() => void) | null = null;
 function syncShortcutCapture() {
   let any = false;
   for (const s of shortcutSessions) {
-    if (s.capturesShortcuts()) {
-      any = true;
+    if (s.keepsLocalShortcuts) {
+      any = false;
       break;
     }
+    if (s.capturesShortcuts()) any = true;
   }
   if (any && !unlistenNativeKey && api.onNativeKey) {
     unlistenNativeKey = api.onNativeKey((ev) => {
