@@ -70,6 +70,8 @@ pub fn on_new_window(
     // 控制台是隐私模式（InPrivate）：弹出窗口要和它在同一个配置里，WebView2 才肯把它当作 window.open 的结果
     #[cfg(windows)]
     let builder = builder.incognito(true);
+    #[cfg(target_os = "macos")]
+    let builder = if is_app { builder.decorations(false) } else { builder };
     match builder.build() {
         Ok(window) => {
             if is_phone {
@@ -247,9 +249,32 @@ pub fn set_always_on_top(app: &AppHandle, label: &str, on: bool) -> Result<(), P
     w.set_always_on_top(on).map_err(Problem::failed)
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn app_min_size(w: u32, h: u32, scale: f64) -> (u32, u32) {
+    (w.min((260. * scale).round() as u32), h.min((160. * scale).round() as u32))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn app_size(current: u32, width: u32, height: u32, scale: f64, ratio: f64) -> (u32, u32) {
+    let min_width = scale * 260_f64.max(160. * ratio);
+    let target = f64::from(current).max(min_width).min(width.into()).min(f64::from(height) * ratio);
+    (target.round().max(1.) as u32, (target / ratio).round().max(1.) as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn application_size_respects_work_area_and_minimum_content_size() {
+        assert_eq!(app_size(400, 1920, 1080, 1., 4.), (640, 160));
+        assert_eq!(app_size(1200, 1920, 1080, 1., 0.5), (540, 1080));
+        assert_eq!(app_size(800, 2560, 1600, 2., 4.), (1280, 320));
+        assert_eq!(app_size(1200, 1000, 700, 1., 2.), (1000, 500));
+        assert_eq!(app_min_size(1440, 144, 1.), (260, 144));
+        assert_eq!(app_min_size(180, 1800, 2.), (180, 320));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

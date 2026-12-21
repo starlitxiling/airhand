@@ -54,8 +54,37 @@ export function stricter(a: number, b: number): number {
  * 画面 `fw`×`fh` 在 `vw`×`vh` 的区域里显示多大（都是设备像素）：
  * 和区域差不多大（放大不到 SNAP）时 1:1（`exact`），否则等比缩放到正好放下。
  */
-export function fitSize(fw: number, fh: number, vw: number, vh: number): { w: number; h: number; exact: boolean } {
+/** Serialize native geometry changes and coalesce resize bursts. */
+export class ApplicationFit {
+  private applied = 0;
+  private pending = 0;
+  private queued: [number, number] | null = null;
+
+  request(width: number, height: number): [number, number] | null {
+    const ratio = width / height;
+    if (this.pending) {
+      this.queued = ratio === this.pending ? null : [width, height];
+      return null;
+    }
+    if (Math.abs(this.applied - ratio) < 0.0005) return null;
+    this.pending = ratio;
+    return [width, height];
+  }
+
+  finish(success: boolean): [number, number] | null {
+    this.applied = success ? this.pending : 0;
+    this.pending = 0;
+    const next = this.queued;
+    this.queued = null;
+    return next && this.request(...next);
+  }
+}
+
+export function fitSize(fw: number, fh: number, vw: number, vh: number, nativeAspect = false): { w: number; h: number; exact: boolean } {
+  if (nativeAspect && Math.abs(fw * vh - fh * vw) <= 2 * Math.max(fw, fh)) {
+    return { w: vw, h: vh, exact: fw === vw && fh === vh };
+  }
   const s = Math.min(vw / fw, vh / fh);
-  if (s >= 1 && s < SNAP) return { w: fw, h: fh, exact: true };
+  if (!nativeAspect && s >= 1 && s < SNAP) return { w: fw, h: fh, exact: true };
   return { w: Math.max(1, Math.floor(fw * s)), h: Math.max(1, Math.floor(fh * s)), exact: false };
 }

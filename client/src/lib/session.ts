@@ -228,7 +228,7 @@ export class RemoteSession implements GamepadTarget {
   appReady = false;
   appPopupBlocked = false;
   appPopupTimedOut = false;
-  appSeparate = OS !== "mac" || api.kind !== "desktop";
+  appSeparate = true;
   onApplicationClosed?: () => void;
   private appFirstSeq?: number;
   readonly code: string;
@@ -1793,7 +1793,9 @@ export class RemoteSession implements GamepadTarget {
     const enhance = store.get().enhance;
     const display = this.displays.find((x) => x.name === d.name);
     const { w: fw, h: fh } = this.frames[i] ?? (display ? { w: display.width, h: display.height } : this.frameSize(i));
-    const size = fitSize(fw, fh, area.w, area.h);
+    const standalone = this.application && OS === "mac" && api.kind === "desktop";
+    if (standalone) void p.fitApplication(fw, fh);
+    const size = fitSize(fw, fh, area.w, area.h, standalone);
     this.sendLayout(i, area, enhance);
     const ss = p.screen.style;
     ss.width = `${size.w / dpr}px`;
