@@ -134,8 +134,10 @@ export class Popout {
         : `popup,width=${webW},height=${webH}`;
     // 远程应用优先按原始像素打开，过大时等比缩到工作区内（桌面版由 Rust 读 features.size()）
     if (isApp && opts?.width && opts?.height && opts.width > 0 && opts.height > 0) {
-      const scale = Math.min(
-        1 / (window.devicePixelRatio || 1),
+      const native = 1 / (window.devicePixelRatio || 1);
+      // AppKit will constrain the window to the actual destination work area.
+      const scale = OS === "mac" && api.kind === "desktop" ? native : Math.min(
+        native,
         (screen.availWidth * 0.9) / opts.width,
         (screen.availHeight * 0.85) / opts.height,
       );

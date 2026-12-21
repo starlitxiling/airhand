@@ -2,6 +2,15 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MIN_VIEW_SHORT, ApplicationFit, fitSize, stricter, targetSize, viewMaxShort } from "../src/lib/fit.ts";
 
+test("native application streams retain source pixels across Retina viewport changes", () => {
+  for (const [vw, vh] of [[2560, 1440], [1280, 720], [1440, 860]]) {
+    const limit = viewMaxShort(2866, 1718, vw, vh, true);
+    assert.deepEqual(targetSize(2866, 1718, limit), [2866, 1718]);
+    assert.ok(viewMaxShort(2866, 1718, vw, vh) > 0);
+    assert.equal(stricter(1080, limit), 1080);
+  }
+});
+
 test("standalone resizes coalesce to the latest aspect while a native request runs", () => {
   const fit = new ApplicationFit();
   assert.deepEqual(fit.request(400, 200), [400, 200]);

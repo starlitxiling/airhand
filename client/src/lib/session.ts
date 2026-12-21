@@ -1802,7 +1802,7 @@ export class RemoteSession implements GamepadTarget {
     const display = this.displays.find((x) => x.name === d.name);
     const { w: fw, h: fh } = this.frames[i] ?? (display ? { w: display.width, h: display.height } : this.frameSize(i));
     const standalone = this.application && OS === "mac" && api.kind === "desktop";
-    if (standalone) void p.fitApplication(fw, fh);
+    if (standalone) void p.fitApplication(display?.width || fw, display?.height || fh);
     const size = fitSize(fw, fh, area.w, area.h, standalone);
     this.sendLayout(i, area, enhance);
     const ss = p.screen.style;
@@ -2040,7 +2040,10 @@ export class RemoteSession implements GamepadTarget {
     ds.forEach((display, k) => {
       const area = this.homeOf(display)?.viewport;
       const d = this.displays[display];
-      if (area) limits[k] = viewMaxShort(d.width, d.height, area.w, area.h);
+      if (area) {
+        const nativeApp = this.application && OS === "mac" && api.kind === "desktop" && this.settings.maxShort === 0;
+        limits[k] = viewMaxShort(d.width, d.height, area.w, area.h, nativeApp);
+      }
     });
     return ds.map((display, k) => ({ display, maxShort: limits[k] }));
   }

@@ -150,6 +150,12 @@ fn display_rank(label: &str, console: bool, taken: bool) -> u8 {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn initial_app_size(points: LogicalSize<f64>, dpr: f64, width: u32, height: u32) -> (u32, u32) {
+    let scale = dpr.min(f64::from(width) / points.width).min(f64::from(height) / points.height);
+    ((points.width * scale).round() as u32, (points.height * scale).round() as u32)
+}
+
 fn place(app: &AppHandle, window: &WebviewWindow, size: Option<LogicalSize<f64>>) {
     let monitors = window.available_monitors().unwrap_or_default();
     let console = app
@@ -175,6 +181,11 @@ fn place(app: &AppHandle, window: &WebviewWindow, size: Option<LogicalSize<f64>>
     };
     let area = target.work_area();
     let (w, h) = match size {
+        #[cfg(target_os = "macos")]
+        Some(s) if s.width > 0.0 && s.height > 0.0 => {
+            initial_app_size(s, target.scale_factor(), area.size.width, area.size.height)
+        }
+        #[cfg(not(target_os = "macos"))]
         Some(s) if s.width > 0.0 && s.height > 0.0 => {
             let scale = target
                 .scale_factor()
@@ -284,6 +295,15 @@ mod tests {
         assert_eq!(pick("popout-app-test"), Some(2));
         assert_eq!(pick("popout-desktop"), Some(1));
         assert!(display_rank("popout-desktop", false, true) < display_rank("popout-desktop", true, false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_at_retina_source_size_if_it_fits_the_work_area() {
+        let points = LogicalSize::new(1433., 859.);
+        assert_eq!(initial_app_size(points, 2., 2940, 1790), (2866, 1718));
+        assert_eq!(initial_app_size(points, 2., 2560, 1440), (2402, 1440));
+        assert_eq!(initial_app_size(points, 1., 1920, 1080), (1433, 859));
     }
 
     #[cfg(target_os = "macos")]

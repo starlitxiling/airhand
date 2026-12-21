@@ -36,7 +36,8 @@ export function targetSize(w: number, h: number, maxShort: number): [number, num
  * 对方的屏幕 `w`×`h`（物理像素）完整显示在 `vw`×`vh`（设备像素）的区域里，需要请求的短边上限。
  * 不用缩小时返回 0（不限）。被控端按它算出的宽高四舍五入之后也不会超出显示区域。
  */
-export function viewMaxShort(w: number, h: number, vw: number, vh: number): number {
+export function viewMaxShort(w: number, h: number, vw: number, vh: number, preserveSource = false): number {
+  if (preserveSource) return 0;
   if (!(w > 0 && h > 0 && vw > 0 && vh > 0)) return 0;
   const s = Math.min(vw / w, vh / h);
   if (s >= 1) return 0;
