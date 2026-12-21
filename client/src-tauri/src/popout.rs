@@ -139,8 +139,17 @@ pub fn close_all(app: &AppHandle) {
     }
 }
 
-/// 新窗口放在哪：本机有好几个显示器时放到控制台不在、也还没有弹出窗口的那个显示器上（都有了就是控制台不在的那个），
-/// 只有一个显示器时放在控制台所在的显示器上。占那个显示器可用区域的 [`SHARE`]，居中
+// Application windows stay with the console. Desktop streams spread across monitors.
+fn display_rank(label: &str, console: bool, taken: bool) -> u8 {
+    if label.starts_with(APP_PREFIX) {
+        u8::from(!console)
+    } else if console {
+        2
+    } else {
+        u8::from(taken)
+    }
+}
+
 fn place(app: &AppHandle, window: &WebviewWindow, size: Option<LogicalSize<f64>>) {
     let monitors = window.available_monitors().unwrap_or_default();
     let console = app
@@ -153,12 +162,13 @@ fn place(app: &AppHandle, window: &WebviewWindow, size: Option<LogicalSize<f64>>
         .filter_map(|(_, w)| w.current_monitor().ok().flatten())
         .collect();
     let same = |a: &Monitor, b: &Monitor| a.position() == b.position() && a.size() == b.size();
-    let not_console = |m: &&Monitor| console.as_ref().is_none_or(|c| !same(m, c));
     let target = monitors
         .iter()
-        .filter(not_console)
-        .find(|m| !taken.iter().any(|t| same(m, t)))
-        .or_else(|| monitors.iter().find(not_console))
+        .min_by_key(|m| display_rank(
+            window.label(),
+            console.as_ref().is_some_and(|c| same(m, c)),
+            taken.iter().any(|t| same(m, t)),
+        ))
         .or(console.as_ref());
     let Some(target) = target else {
         return;
@@ -264,6 +274,17 @@ pub(super) fn app_size(current: u32, width: u32, height: u32, scale: f64, ratio:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_follows_the_console_but_desktop_prefers_an_unused_display() {
+        let screens = [(false, true), (false, false), (true, true)];
+        let pick = |label: &str| screens.iter().enumerate()
+            .min_by_key(|(_, (console, taken))| display_rank(label, *console, *taken))
+            .map(|(i, _)| i);
+        assert_eq!(pick("popout-app-test"), Some(2));
+        assert_eq!(pick("popout-desktop"), Some(1));
+        assert!(display_rank("popout-desktop", false, true) < display_rank("popout-desktop", true, false));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
