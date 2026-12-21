@@ -875,16 +875,29 @@ fn paused_video_is_a_trailing_extension_of_the_old_quality_settings() {
 #[test]
 fn application_session_messages_roundtrip() {
     use airhand_proto::session::{AppWindow, ApplicationState};
+    // v0.5.10 encoded tag 31 with a single window ID and tag 28 with three fields.
+    let old_request = [0x82, 0x18, 31, 0x81, 7];
+    assert!(matches!(
+        framing::decode_known::<ControllerMsg>(&old_request).unwrap(),
+        ControllerMsg::Application { id: Some(7), dedicated: None }
+    ));
+    let old_list = [0x82, 0x18, 28, 0x83, 0, 0x80, 0];
+    assert!(matches!(
+        framing::decode_known::<HostMsg>(&old_list).unwrap(),
+        HostMsg::Applications { supports_dedicated: None, .. }
+    ));
     for expected_id in [None, Some(7)] {
-        let msg = ControllerMsg::Application { id: expected_id };
+        let dedicated = expected_id.map(|_| true);
+        let msg = ControllerMsg::Application { id: expected_id, dedicated };
         assert_eq!(msg.lane(), SessionLane::Control);
         let wire = framing::to_vec(&msg);
         match framing::decode_known::<ControllerMsg>(&wire).unwrap() {
-            ControllerMsg::Application { id } => assert_eq!(id, expected_id),
+            ControllerMsg::Application { id, dedicated: got } => assert_eq!((id, got), (expected_id, dedicated)),
             other => panic!("unexpected: {other:?}"),
         }
     }
     let host_msg = HostMsg::Applications {
+        supports_dedicated: Some(true),
         state: ApplicationState::Active,
         windows: vec![AppWindow {
             id: 7,
@@ -901,7 +914,9 @@ fn application_session_messages_roundtrip() {
             state,
             windows,
             first_seq,
+            supports_dedicated,
         } => {
+            assert_eq!(supports_dedicated, Some(true));
             assert_eq!(state, ApplicationState::Active);
             assert_eq!(first_seq, 12);
             assert_eq!(windows.len(), 1);

@@ -76,9 +76,14 @@ test("输入事件、命令和连接选项的 JSON 形状与 Rust 一致", () =>
   assert.deepEqual(events[1], delta);
   const button = { type: "mouseButton", button: "right", down: true };
   assert.deepEqual(events[2], button);
+  assert.deepEqual(commands.filter((c) => c.cmd === "application"), [
+    { cmd: "application", sid: 3, window: 7 },
+    { cmd: "application", sid: 3, window: 7, dedicated: true },
+  ]);
   const cmds = commands.map((c) => c.cmd).sort();
   assert.deepEqual(cmds, [
     "ack",
+    "application",
     "application",
     "audio",
     "clipboard",

@@ -341,6 +341,8 @@ pub enum HostMsg {
         windows: Vec<AppWindow>,
         #[n(2)]
         first_seq: u32,
+        #[n(3)]
+        supports_dedicated: Option<bool>,
     },
     /// 被控端检测到本地物理人类接管（移动鼠标/点击/按键）或双击 Esc 紧急停机，主动推送给 MCP 控制端立即中止在途批次。
     #[n(29)]
@@ -1038,6 +1040,8 @@ pub enum ControllerMsg {
     Application {
         #[n(0)]
         id: Option<u32>,
+        #[n(1)]
+        dedicated: Option<bool>,
     },
     /// 在被控端屏幕绘制或清除免截屏透明标注叠加层（圈选/高亮框/箭头/气泡文字）。
     #[n(32)]

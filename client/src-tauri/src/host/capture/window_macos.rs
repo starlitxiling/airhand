@@ -37,6 +37,10 @@ use crate::host::desktop;
 use crate::host::macos::{self, Display};
 use crate::host::sck::{self, Sample};
 
+#[path = "app_display.rs"]
+mod app_display;
+pub(in crate::host) use app_display::AppDisplay;
+
 /// 最多返回 96 个窗口（与 Windows 保持一致，控制帧大小可控）
 const MAX_WINDOWS: usize = 96;
 /// 标题最长字符数（与 Windows 160 UTF-16 码元上限对齐）
@@ -218,6 +222,15 @@ pub(crate) struct LogicalRect {
 }
 
 impl LogicalRect {
+    fn centered_on(self, display: Self) -> Option<Self> {
+        let placed = Self {
+            x: display.x + ((display.w - self.w) / 2.).floor(),
+            y: display.y + ((display.h - self.h) / 2.).floor(),
+            ..self
+        };
+        placed.local_crop(display).map(|_| placed)
+    }
+
     fn matches_crop(self, monitor: Self, crop: CGRect) -> bool {
         self.local_crop(monitor) == Some(crop)
     }
@@ -2056,6 +2069,16 @@ mod tests {
         assert!(scope.prepare(now, &windows, true, true));
         assert!(!scope.prepare(now, &windows, false, false));
         assert!(!scope.prepare(now, &windows, true, true));
+    }
+
+    #[test]
+    fn dedicated_screen_keeps_the_entire_window_on_its_own_display() {
+        let screen = LogicalRect { x: -1600., y: 100., w: 1600., h: 1000. };
+        let window = LogicalRect { x: 231., y: 97., w: 1433., h: 859. };
+        let placed = window.centered_on(screen).unwrap();
+        assert!(placed.local_crop(screen).is_some());
+        assert_eq!((placed.w, placed.h), (window.w, window.h));
+        assert!(LogicalRect { w: 1800., ..window }.centered_on(screen).is_none());
     }
 
     #[test]

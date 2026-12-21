@@ -226,6 +226,13 @@ export class RemoteSession implements GamepadTarget {
   appState: ApplicationState | null = null;
   appWindows: AppWindow[] = [];
   appWindow: AppWindow | null = null;
+  supportsDedicated = false;
+  dedicated = false;
+
+  setDedicated(enabled: boolean) {
+    this.dedicated = enabled && this.supportsDedicated;
+    this.emit();
+  }
   appReady = false;
   appPopupBlocked = false;
   appPopupTimedOut = false;
@@ -2978,6 +2985,8 @@ export class RemoteSession implements GamepadTarget {
   }
 
   private onApplications(ev: Extract<SessionEvent, { type: "applications" }>) {
+    this.supportsDedicated = this.hostPlatform === "mac" && ev.supportsDedicated === true;
+    if (!this.supportsDedicated) this.dedicated = false;
     if (ev.state === "active" || ev.state === "inactive" || ev.state === "minimized") {
       const w = ev.windows[0];
       // 用户已经退回列表：忽略与命令交错到达的窗口更新。
@@ -3016,7 +3025,8 @@ export class RemoteSession implements GamepadTarget {
     this.appSeparate = separate;
     this.setApplication(w);
     if (separate) this.appPopupBlocked = !this.popOut(0);
-    this.command({ cmd: "application", sid: this.sid, window: id });
+    this.command({ cmd: "application", sid: this.sid, window: id,
+      ...(this.supportsDedicated && this.dedicated ? { dedicated: true } : {}) });
     this.emit();
   }
 

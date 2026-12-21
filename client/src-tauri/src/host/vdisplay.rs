@@ -1025,7 +1025,7 @@ fn find_macos_virtual_display_index(
 }
 
 #[cfg(target_os = "macos")]
-mod macos {
+pub(super) mod macos {
     use std::ffi::{CStr, c_void};
     use std::time::{Duration, Instant};
 
@@ -1282,6 +1282,14 @@ mod macos {
             session_id: u64,
             req: &VirtualDisplayReq,
         ) -> Result<(Self, Option<u8>), String> {
+            Self::create_screen(session_id, req, false)
+        }
+
+        pub(in crate::host) fn create_screen(
+            session_id: u64,
+            req: &VirtualDisplayReq,
+            dedicated: bool,
+        ) -> Result<(Self, Option<u8>), String> {
             let logical_w = req.width.clamp(640, 5120) & !1;
             let logical_h = req.height.clamp(480, 3200) & !1;
             let use_hidpi = req.hi_dpi && logical_w <= 3840 && logical_h <= 2400;
@@ -1303,7 +1311,7 @@ mod macos {
                         let desc: Option<Retained<AnyObject>> = msg_send![desc_cls, new];
                         let desc =
                             desc.ok_or_else(|| "failed to allocate descriptor".to_string())?;
-                        let name = NSString::from_str("Airhand Secondary Display");
+                        let name = NSString::from_str(if dedicated { "Airhand Application" } else { "Airhand Secondary Display" });
                         let _: () = msg_send![&desc, setName: &*name];
                         let _: () = msg_send![&desc, setMaxPixelsWide: max_w];
                         let _: () = msg_send![&desc, setMaxPixelsHigh: max_h];
@@ -1313,7 +1321,8 @@ mod macos {
                         };
                         let _: () = msg_send![&desc, setSizeInMillimeters: mm];
                         let _: () = msg_send![&desc, setVendorID: 0x4148u32];
-                        let _: () = msg_send![&desc, setProductID: 0x0400u32];
+                        let product = if dedicated { 0x0401u32 } else { AIRHAND_PRODUCT_ID };
+                        let _: () = msg_send![&desc, setProductID: product];
                         let _: () = msg_send![&desc, setSerialNum: (session_id as u32).max(1)];
                         // 标准 sRGB / Display P3 兼容色度坐标
                         let _: () =
@@ -1350,7 +1359,9 @@ mod macos {
                 })?;
 
             // 合盖锁屏 DarkWake 下挂载 CGVirtualDisplay 后立即推送一次用户活动声明，促使 WindowServer 将虚拟屏激活并渲染锁屏界面
-            crate::host::macos::pulse_user_activity_once();
+            if !dedicated {
+                crate::host::macos::pulse_user_activity_once();
+            }
 
             // 等待 WindowServer 将新虚拟屏登记进 CGGetActiveDisplayList（锁屏/DarkWake 唤醒放宽至 3 秒并适时补推）
             let started = Instant::now();
@@ -1368,8 +1379,8 @@ mod macos {
                     break;
                 }
                 let elapsed = started.elapsed();
-                if (repulsed == 0 && elapsed >= Duration::from_millis(600))
-                    || (repulsed == 1 && elapsed >= Duration::from_millis(1500))
+                if !dedicated && ((repulsed == 0 && elapsed >= Duration::from_millis(600))
+                    || (repulsed == 1 && elapsed >= Duration::from_millis(1500)))
                 {
                     repulsed += 1;
                     crate::host::macos::pulse_user_activity_once();
@@ -1384,7 +1395,7 @@ mod macos {
                         crate::placement::bump_arrangement_generation();
                         crate::standby::refresh_after_topology_change();
                     }
-                } else {
+                } else if !dedicated {
                     // 唯一无头主屏就绪后补推一次活动声明，确保 loginwindow 立即开始输出首帧
                     crate::host::macos::pulse_user_activity_once();
                 }

@@ -224,6 +224,8 @@ pub enum Command {
     Application {
         sid: u32,
         window: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dedicated: bool,
     },
     /// 看被控端的哪几个显示器：第 `i` 项是第 `i` 路画面，带着它按显示的大小要的短边上限
     /// （见 `airhand_proto::session` 的"多屏"）
@@ -937,8 +939,8 @@ impl ControllerService {
                 return s.tx.send(ControllerMsg::RequestKeyframe { after, stream });
             }
             Command::Display { sid, index } => (sid, ControllerMsg::SelectDisplay { index }),
-            Command::Application { sid, window } => {
-                (sid, ControllerMsg::Application { id: window })
+            Command::Application { sid, window, dedicated } => {
+                (sid, ControllerMsg::Application { id: window, dedicated: dedicated.then_some(true) })
             }
             Command::View { sid, mut streams } => {
                 streams.truncate(airhand_proto::MAX_STREAMS as usize);

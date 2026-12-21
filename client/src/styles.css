@@ -3013,6 +3013,7 @@ kbd {
 /* Sleek compact footer bar */
 .app-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -3028,6 +3029,10 @@ kbd {
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.app-footer:has(.app-mode-seg + .app-mode-seg) .app-footer-meta {
+  flex-basis: 100%;
+  overflow: hidden;
 }
 .app-footer-sep {
   opacity: 0.55;

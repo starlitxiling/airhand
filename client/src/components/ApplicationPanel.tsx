@@ -267,7 +267,7 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
             {showBanner && (
               <div className={`app-banner ${s.appState}`} role="status">
                 <IconWarn size={14} />
-                <span>{t(s.appState === "closed" ? "apps.closed" : "apps.failed")}</span>
+                <span>{t(s.appState === "closed" ? "apps.closed" : s.dedicated ? "apps.dedicatedFailed" : "apps.failed")}</span>
               </div>
             )}
             <div className="app-filter">
@@ -380,6 +380,15 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
                     : t("apps.countFiltered", { shown: windows.length, total: s.appWindows.length })}
                 </span>
               </div>
+              {s.supportsDedicated && (
+                <div className="segmented app-mode-seg" role="group" aria-label={t("apps.displayMode")}>
+                  <button type="button" className={!s.dedicated ? "active" : undefined}
+                    aria-pressed={!s.dedicated} onClick={() => s.setDedicated(false)}>{t("apps.single")}</button>
+                  <button type="button" className={s.dedicated ? "active" : undefined}
+                    title={t("apps.dedicatedHint")} aria-pressed={s.dedicated}
+                    onClick={() => s.setDedicated(true)}>{t("apps.dedicated")}</button>
+                </div>
+              )}
               <div className="segmented app-mode-seg" role="group" aria-label={t("apps.openMode")}>
                 <button
                   type="button"

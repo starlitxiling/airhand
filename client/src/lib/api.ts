@@ -568,7 +568,7 @@ export type SessionEvent =
   /** 被控端锁屏 / UAC / CapsLock 状态回报 */
   | ({ type: "systemStatus" } & SystemStatusReply)
   /** 单窗口应用会话：窗口列表或当前窗口状态 */
-  | { type: "applications"; state: ApplicationState; windows: AppWindow[]; firstSeq: number }
+  | { type: "applications"; state: ApplicationState; windows: AppWindow[]; firstSeq: number; supportsDedicated?: boolean }
   | { type: "closed"; reason: Problem; retry: boolean };
 
 export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
@@ -632,7 +632,7 @@ export type Command =
   /** 只看被控端的第 index 个显示器 */
   | { cmd: "display"; sid: number; index: number }
   /** 应用会话：选择一个窗口，或返回窗口列表 */
-  | { cmd: "application"; sid: number; window: number | null }
+  | { cmd: "application"; sid: number; window: number | null; dedicated?: boolean }
   /** 看被控端的哪几个显示器：第 i 项是第 i 路画面（多屏同时显示） */
   | { cmd: "view"; sid: number; streams: StreamView[] }
   /** 开启 / 关闭被控端的声音 */

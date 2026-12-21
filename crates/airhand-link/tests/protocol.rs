@@ -115,7 +115,12 @@ fn commands() -> Vec<(Value, Command)> {
             Command::Application {
                 sid: 3,
                 window: Some(7),
+                dedicated: false,
             },
+        ),
+        (
+            json!({ "cmd": "application", "sid": 3, "window": 7, "dedicated": true }),
+            Command::Application { sid: 3, window: Some(7), dedicated: true },
         ),
         // 多屏同时显示：第 i 项是第 i 路画面（Android 只看一个显示器，不用它）
         (
