@@ -526,7 +526,8 @@ impl Stream {
     /// 采集单个独立窗口（遮挡安全，不纳入全屏隐私屏排除过滤器更新列表）。
     /// 使用 `on_screen_only = false` 查找，兼容被完全遮挡或最小化的目标窗口。
     pub fn start_window_video(
-        window_id: u32,
+        parent: (u32, u32),
+        extras: &[(u32, u32)],
         crop: Option<(u32, objc2_core_foundation::CGRect)>,
         config: &SCStreamConfiguration,
         label: &str,
@@ -535,12 +536,21 @@ impl Stream {
     ) -> Result<Self> {
         let content = shareable_content(false)?;
         let windows = unsafe { content.windows() };
-        let window = (0..windows.count())
-            .map(|i| windows.objectAtIndex(i))
-            .find(|w| unsafe { w.windowID() } == window_id)
-            .ok_or_else(|| anyhow!("ScreenCaptureKit doesn't know window {window_id}"))?;
+        let find = |(id, pid): (u32, u32)| {
+            (0..windows.count()).map(|i| windows.objectAtIndex(i)).find(|w| unsafe {
+                w.windowID() == id && w.owningApplication().is_some_and(|owner| {
+                    let actual: i32 = msg_send![&*owner, processID];
+                    actual as u32 == pid
+                })
+            })
+        };
+        let window = find(parent).ok_or_else(|| anyhow!("selected window is unavailable"))?;
         // Child windows are supported only by display-bound filters. Never capture the desktop.
         let filter = if let Some((id, rect)) = crop {
+            let mut included = vec![window];
+            for &key in extras {
+                included.push(find(key).ok_or_else(|| anyhow!("popup window is unavailable"))?);
+            }
             let displays = unsafe { content.displays() };
             let display = (0..displays.count()).map(|i| displays.objectAtIndex(i))
                 .find(|d| unsafe { d.displayID() } == id)
@@ -550,7 +560,7 @@ impl Stream {
                 config.setIgnoreShadowsDisplay(true);
                 config.setIncludeChildWindows(true);
                 SCContentFilter::initWithDisplay_includingWindows(
-                    SCContentFilter::alloc(), &display, &NSArray::from_retained_slice(&[window]),
+                    SCContentFilter::alloc(), &display, &NSArray::from_retained_slice(&included),
                 )
             }
         } else {

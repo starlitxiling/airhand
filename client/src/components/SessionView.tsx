@@ -805,12 +805,6 @@ export function SessionView({ s }: { s: RemoteSession }) {
           )}
           {live && s.appWindow && (
             <>
-              {s.supportsLocalIme && !detachedApp && (
-                <button className={`tb-btn icon ${s.localIme ? "on" : ""}`}
-                  title={t("apps.localIme")} aria-pressed={s.localIme} onClick={() => s.toggleLocalIme()}>
-                  <IconKeyboard size={17} />
-                </button>
-              )}
               <button
                 className="tb-btn"
                 title={t("apps.switch")}
@@ -831,14 +825,15 @@ export function SessionView({ s }: { s: RemoteSession }) {
               </button>
               {!detachedApp && (
                 <button
-                  className="tb-btn icon"
+                  className="tb-btn"
                   title={t("session.popOut")}
-                  aria-label={t("session.popOut")}
+                  aria-label={t("apps.standalone")}
                   onClick={() => {
                     if (!s.popOut(0)) setToast(t("apps.blocked"));
                   }}
                 >
                   <IconPopOut size={17} />
+                  <span>{t("apps.standalone")}</span>
                 </button>
               )}
             </>

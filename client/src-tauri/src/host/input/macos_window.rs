@@ -529,6 +529,9 @@ impl WindowInput {
                         return;
                     };
                     self.drag_origin.get_or_insert(origin);
+                    if *button == MouseButton::Right {
+                        self.target.expect_popup(Some(pt));
+                    }
                     self.held.press(Control::Button(*button));
                     self.post_mouse_button(*button, true, pt);
                 } else if self.held.release(Control::Button(*button)) {
@@ -559,6 +562,9 @@ impl WindowInput {
                     self.activate_and_settle_for_keyboard()
                 }) {
                     return;
+                }
+                if *down && (code.starts_with("Key") || code == "Space" || kc == VK_CAPS_LOCK) {
+                    self.target.expect_popup(None);
                 }
                 if kc == VK_CAPS_LOCK {
                     let now = Instant::now();

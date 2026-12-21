@@ -1314,12 +1314,99 @@ fn ax_raise_and_unminimize(window: Window, cg_hint: Option<&CgWindowInfo>) -> bo
 
 // ───────────────────────────── Target ─────────────────────────────
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Popup {
+    id: u32,
+    pid: u32,
+    bounds: LogicalRect,
+}
+
+#[derive(Default)]
+struct Presented {
+    parent: Option<LogicalRect>,
+    popups: Vec<Popup>,
+    revoked: Vec<(Instant, LogicalRect)>,
+}
+
+impl Presented {
+    fn publish(&mut self, now: Instant, next: &[Popup]) {
+        self.revoked.retain(|(until, _)| *until > now);
+        if self.popups != next {
+            for p in &self.popups {
+                if !next.contains(p) {
+                    self.revoked.push((now + Duration::from_millis(500), p.bounds));
+                }
+            }
+            self.popups.clear();
+            self.popups.extend_from_slice(next);
+        }
+    }
+
+    fn revoked_at(&self, pt: CGPoint, now: Instant) -> bool {
+        self.revoked.iter().any(|(until, b)| *until > now && b.contains(pt))
+    }
+}
+
+#[derive(Default)]
+struct PopupScope {
+    trigger: Option<(Instant, Option<CGPoint>)>,
+    existing: HashSet<u32>,
+    visible: Vec<Popup>,
+}
+
+impl PopupScope {
+    fn clear(&mut self) {
+        self.trigger = None;
+        self.existing.clear();
+        self.visible.clear();
+    }
+
+    fn arm(&mut self, now: Instant, at: Option<CGPoint>) {
+        self.trigger = Some((now, at));
+    }
+
+    fn accepts(&self, now: Instant, target: &CgWindowInfo, w: &CgWindowInfo, system_ime: bool) -> bool {
+        let Some((start, anchor)) = self.trigger else { return false };
+        if now.saturating_duration_since(start) > Duration::from_secs(30)
+            || self.existing.contains(&w.window_id) || !w.on_screen || w.alpha <= 0.
+            || w.window_id == target.window_id || w.bounds.intersection_area(target.bounds) <= 0.
+            || w.bounds.w < 16. || w.bounds.h < 12.
+        {
+            return false;
+        }
+        if let Some(pt) = anchor {
+            let b = w.bounds;
+            let near = pt.x >= b.x - 32. && pt.x <= b.x + b.w + 32.
+                && pt.y >= b.y - 32. && pt.y <= b.y + b.h + 32.;
+            w.pid == target.pid && (w.layer > 0 || w.name.trim().is_empty())
+                && b.w <= 680. && b.h <= 1000. && near
+        } else {
+            system_ime && w.bounds.w <= 1100. && w.bounds.h <= 480.
+        }
+    }
+}
+
+fn system_ime(pid: u32) -> bool {
+    let mut path = [0u8; 4096];
+    let n = unsafe { libc::proc_pidpath(pid as i32, path.as_mut_ptr().cast(), path.len() as u32) };
+    if n <= 0 { return false; }
+    let executable = std::ffi::CStr::from_bytes_until_nul(&path).ok().and_then(|s| s.to_str().ok());
+    matches!(executable, Some(
+        "/System/Library/Input Methods/SCIM.app/Contents/PlugIns/SCIM_Extension.appex/Contents/MacOS/SCIM_Extension"
+        | "/System/Library/Input Methods/SCIM.app/Contents/MacOS/SCIM"
+        | "/System/Library/CoreServices/TextInputMenuAgent.app/Contents/MacOS/TextInputMenuAgent"
+        | "/System/Library/CoreServices/TextInputSwitcher.app/Contents/MacOS/TextInputSwitcher"
+        | "/System/Library/PrivateFrameworks/TextInputUIMacHelper.framework/Versions/A/XPCServices/CursorUIViewService.xpc/Contents/MacOS/CursorUIViewService"
+    ))
+}
+
 pub(crate) struct Target {
     pub(crate) source: u64,
     pub(crate) window: Window,
     pub(crate) id: u32,
     ready: AtomicBool,
-    displayed_bounds: Mutex<Option<LogicalRect>>,
+    popups: Mutex<PopupScope>,
+    presented: Mutex<Presented>,
     closed: AtomicBool,
     failed: AtomicBool,
 }
@@ -1331,7 +1418,8 @@ impl Target {
             window,
             id,
             ready: false.into(),
-            displayed_bounds: Mutex::new(None),
+            popups: Mutex::new(PopupScope::default()),
+            presented: Mutex::new(Presented::default()),
             closed: false.into(),
             failed: false.into(),
         })
@@ -1347,6 +1435,20 @@ impl Target {
 
     fn mark_ready(&self) {
         self.ready.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn expect_popup(&self, anchor: Option<CGPoint>) {
+        let now = Instant::now();
+        let mut scope = self.popups.lock().unwrap();
+        if anchor.is_none() && scope.trigger.is_some_and(|(t, a)| {
+            a.is_none() && now.duration_since(t) < Duration::from_secs(30)
+        }) {
+            scope.arm(now, None);
+            return;
+        }
+        scope.clear();
+        scope.existing = cg_on_screen_windows().iter().map(|w| w.window_id).collect();
+        scope.arm(now, anchor);
     }
 
     pub(crate) fn state(&self) -> ApplicationState {
@@ -1374,6 +1476,24 @@ impl Target {
         let front_pid = frontmost_app_pid();
         let ax_active = front_pid == Some(self.window.pid)
             && ax_is_target_active_window(self.window, &info);
+        {
+            let mut scope = self.popups.lock().unwrap();
+            let now = Instant::now();
+            if !ax_active || scope.trigger.is_some_and(|(t, _)| now.saturating_duration_since(t) > Duration::from_secs(30)) {
+                scope.clear();
+            } else if scope.trigger.is_some() {
+                let popups: Vec<_> = on_screen.iter().take_while(|w| w.window_id != info.window_id)
+                    .filter(|w| scope.accepts(now, &info, w, w.pid != info.pid))
+                    .filter(|w| w.pid == info.pid || system_ime(w.pid))
+                    .take(4)
+                    .map(|w| Popup { id: w.window_id, pid: w.pid, bounds: w.bounds })
+                    .collect();
+                if scope.visible != popups {
+                    tracing::debug!(parent = info.window_id, count = popups.len(), "application overlay membership changed");
+                    scope.visible = popups;
+                }
+            }
+        }
         classify_active_state(
             &on_screen,
             self.window.window_id,
@@ -1440,11 +1560,34 @@ impl Target {
         let target_win = windows
             .iter()
             .find(|w| w.window_id == self.window.window_id && w.pid == self.window.pid)?;
-        if drag.is_none() && self.displayed_bounds.lock().unwrap().is_some_and(|b| b != target_win.bounds) {
+        let frame = self.presented.lock().unwrap();
+        if drag.is_none() && frame.parent.is_some_and(|b| b != target_win.bounds) {
             return None;
         }
         let origin = drag.unwrap_or(target_win.bounds);
         let pt = map_normalized_point(origin, norm_x, norm_y)?;
+        let hit = frame.popups.iter().copied().find(|p| p.bounds.contains(pt));
+        if hit.is_none() && frame.revoked_at(pt, Instant::now()) {
+            return None;
+        }
+        drop(frame);
+        if let Some(popup) = hit {
+            if !self.popups.lock().unwrap().visible.contains(&popup)
+                || frontmost_app_pid() != Some(self.window.pid)
+                || !windows.iter().any(|w| w.window_id == popup.id && w.pid == popup.pid && w.bounds == popup.bounds)
+            {
+                return None;
+            }
+            let cocoa = cg_to_cocoa_point(pt, primary_display_height())?;
+            let overlays: Vec<_> = windows.iter().filter(|w| is_airhand_overlay_window(w, std::process::id()))
+                .map(|w| w.window_id).collect();
+            let top = run_on_main_for_hit_test(move |mtm| {
+                step_appkit_hit_test(&overlays, |below| {
+                    NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(cocoa, below, mtm)
+                })
+            })?;
+            return (top == AppKitHit::Window(popup.id)).then_some((pt, origin));
+        }
         appkit_hit_test(
             &windows,
             self.window.window_id,
@@ -1527,6 +1670,8 @@ struct WindowCapture {
     pixel_format: u32,
     output_size: (u32, u32),
     crop: Option<(u32, CGRect)>,
+    included: Vec<Popup>,
+    retry_at: Option<Instant>,
     size_checked: Instant,
 }
 
@@ -1551,7 +1696,7 @@ impl WindowCapture {
         let (raw_size, crop) = target.window.capture_geometry().unwrap_or(((64, 64), None));
         let output_size = crate::host::encoder::target_size(raw_size.0, raw_size.1, max_short);
         let config = make_stream_config(output_size, fps, pixel_format, chroma_444);
-        let (stream, inbox) = match Self::start_stream(target.window.window_id, crop, &config) {
+        let (stream, inbox) = match Self::start_stream(target.window, &[], crop, &config) {
             Ok((s, inbox)) => (Some(s), inbox),
             Err(e) if state == ApplicationState::Minimized => {
                 tracing::debug!(
@@ -1583,19 +1728,23 @@ impl WindowCapture {
             pixel_format,
             output_size,
             crop,
+            included: Vec::new(),
+            retry_at: None,
             size_checked: Instant::now(),
         })
     }
 
     fn start_stream(
-        window_id: u32,
+        window: Window,
+        extras: &[(u32, u32)],
         crop: Option<(u32, CGRect)>,
         config: &SCStreamConfiguration,
     ) -> Result<(sck::Stream, Arc<Inbox>)> {
         let inbox = Arc::new(Inbox::default());
         let (rx, stop) = (inbox.clone(), inbox.clone());
         let stream = sck::Stream::start_window_video(
-            window_id,
+            (window.window_id, window.pid),
+            extras,
             crop,
             config,
             "app.airhand.capture.window",
@@ -1626,12 +1775,47 @@ impl WindowCapture {
         self.config =
             make_stream_config(output_size, self.fps, self.pixel_format, self.chroma_444);
         self.output_size = output_size;
-        let (stream, inbox) = Self::start_stream(self.target.window.window_id, crop, &self.config)?;
+        let (stream, inbox) = Self::start_stream(self.target.window, &[], crop, &self.config)?;
         self.crop = crop;
+        self.included.clear();
+        self.retry_at = None;
         self.source = super::next_source();
         self.stream = Some(stream);
         self.inbox = inbox;
         self.size_checked = Instant::now();
+        Ok(())
+    }
+
+    fn sync_popups(&mut self) -> Result<()> {
+        let Some((display, parent_crop)) = self.crop else { return Ok(()) };
+        let wanted = self.target.popups.lock().unwrap().visible.clone();
+        if self.included == wanted {
+            self.retry_at = None;
+            return Ok(());
+        }
+        if self.included.is_empty() && self.retry_at.is_some_and(|t| Instant::now() < t) {
+            return Ok(());
+        }
+        let keys: Vec<_> = wanted.iter().map(|p| (p.id, p.pid)).collect();
+        let config = make_stream_config(self.output_size, self.fps, self.pixel_format, self.chroma_444);
+        // Separate inboxes prevent a late callback from publishing the previous filter's frame.
+        match Self::start_stream(self.target.window, &keys, Some((display, parent_crop)), &config) {
+            Ok((stream, inbox)) => {
+                self.inbox = inbox;
+                self.stream = Some(stream);
+                self.config = config;
+                self.included = wanted;
+                self.retry_at = None;
+                tracing::debug!(count = keys.len(), "updated application window group");
+            }
+            Err(e) => {
+                if !self.included.is_empty() {
+                    self.reopen_stream()?;
+                }
+                tracing::warn!("unable to include application popup: {e:#}");
+                self.retry_at = Some(Instant::now() + Duration::from_secs(1));
+            }
+        }
         Ok(())
     }
 
@@ -1726,6 +1910,7 @@ impl Capturer for WindowCapture {
             self.reopen_stream()?;
         }
         self.sync_window_size()?;
+        self.sync_popups()?;
 
         let sample = {
             let st = self.inbox.st.lock().unwrap();
@@ -1766,7 +1951,16 @@ impl Capturer for WindowCapture {
             if frame.width < 2 || frame.height < 2 {
                 return Ok(CaptureUpdate::default());
             }
-            *self.target.displayed_bounds.lock().unwrap() = bounds;
+            if !self.included.is_empty() && (self.target.state() != ApplicationState::Active
+                || self.target.popups.lock().unwrap().visible != self.included)
+            {
+                self.reopen_stream()?;
+                return Ok(CaptureUpdate::default());
+            }
+            let mut presented = self.target.presented.lock().unwrap();
+            presented.parent = bounds;
+            presented.publish(Instant::now(), &self.included);
+            drop(presented);
             self.target.mark_ready();
             return Ok(CaptureUpdate {
                 frame: Some(frame),
@@ -1794,6 +1988,41 @@ impl Capturer for WindowCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revoked_menu_does_not_forward_a_late_click_to_the_chat() {
+        let now = Instant::now();
+        let mut frame = Presented::default();
+        let rect = LogicalRect { x: 20., y: 40., w: 80., h: 110. };
+        let menu = Popup { id: 16, pid: 101, bounds: rect };
+        let pt = CGPoint::new(48., 80.);
+        frame.publish(now, &[menu]);
+        frame.publish(now, &[]);
+        frame.publish(now + Duration::from_millis(50), &[]);
+        assert!(frame.revoked_at(pt, now + Duration::from_millis(90)));
+        assert!(!frame.revoked_at(pt, now + Duration::from_secs(1)));
+        assert!(!frame.revoked_at(CGPoint::new(0., 0.), now));
+    }
+
+    #[test]
+    fn popup_selection_requires_recent_matching_input_and_focus() {
+        let now = Instant::now();
+        let base = win(10, 48482, 0, "WeChat", "Chat", (0., 0., 900., 700.));
+        let menu = win(11, 48482, 101, "WeChat", "", (160., 148., 200., 320.));
+        let candidate = win(12, 817, 100, "SCIM_Extension", "", (50., 550., 450., 42.));
+        let mut scope = PopupScope::default();
+        scope.arm(now, Some(CGPoint::new(155., 150.)));
+        assert!(scope.accepts(now, &base, &menu, false));
+        assert!(!scope.accepts(now, &base, &candidate, true));
+        assert!(!scope.accepts(now, &base, &CgWindowInfo { pid: 9000, ..menu.clone() }, false));
+        assert!(!scope.accepts(now, &base, &CgWindowInfo { layer: 0, name: "Document".into(), ..menu.clone() }, false));
+        scope.arm(now, None);
+        assert!(!scope.accepts(now, &base, &candidate, false));
+        assert!(scope.accepts(now, &base, &candidate, true));
+        assert!(!scope.accepts(now + Duration::from_secs(60), &base, &candidate, true));
+        scope.clear();
+        assert!(!scope.accepts(now, &base, &candidate, true));
+    }
 
     #[test]
     fn child_capture_is_display_local_and_never_clips_straddling_windows() {

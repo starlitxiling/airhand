@@ -14,7 +14,6 @@ import {
   IconAndroidHome,
   IconAndroidRecents,
   IconExpand,
-  IconKeyboard,
   IconPin,
   IconPopIn,
   IconShrink,
@@ -93,26 +92,20 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
   const fullscreen = p.fullscreen;
   const bar = useRef<HTMLElement>(null);
   const floating = fullscreen || s.application;
-  const revealed = useToolbarReveal(floating, bar, p.win, !s.application);
+  const revealed = useToolbarReveal(floating && !s.onApplicationClosed, bar, p.win, !s.application);
   const live = s.state === "live";
   const st = s.stats;
   const rtt = st.rttMs != null ? Math.round(st.rttMs) : null;
 
   return (
     <>
-      {floating && <div className="hot-edge" />}
-      <header ref={bar} className={`popout-bar ${revealed ? "revealed" : ""}`}>
+      {floating && !s.onApplicationClosed && <div className="hot-edge" />}
+      {!s.onApplicationClosed && <header ref={bar} className={`popout-bar ${revealed ? "revealed" : ""}`}>
         <span className={`dot ${s.state}`} />
         <span className="popout-title ellipsis">{title}</span>
         <span className="popout-stats">
           {live ? `${Math.round(st.fps)} fps · ${rtt != null ? rtt : "—"} ms` : sessionStateText(s)}
         </span>
-        {s.supportsLocalIme && (
-          <button className={`tb-btn icon ${s.localIme ? "on" : ""}`}
-            title={t("apps.localIme")} aria-pressed={s.localIme} onClick={() => s.toggleLocalIme()}>
-            <IconKeyboard size={17} />
-          </button>
-        )}
         {p.isPhone && api.popouts?.setAlwaysOnTop && (
           <button
             className={`tb-btn icon ${p.alwaysOnTop ? "on" : ""}`}
@@ -142,7 +135,7 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
         >
           <IconPopIn size={17} />
         </button>
-      </header>
+      </header>}
       {!live && (
         <div className="stage-overlay">
           <div className="overlay-card">
