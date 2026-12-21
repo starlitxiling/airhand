@@ -29,14 +29,14 @@ pub(crate) const APP_PREFIX: &str = "popout-app-";
 /// 新窗口占它所在显示器可用区域的多少
 const SHARE: f64 = 0.8;
 
-/// 控制台窗口里的网页要开新窗口：只认界面开的弹出窗口（`about:blank#popout-…`），别的一律不开
+/// Accept only the two internal popout routes.
 pub fn on_new_window(
     app: &AppHandle,
     url: Url,
     features: NewWindowFeatures,
 ) -> NewWindowResponse<tauri::Wry> {
     let Some(label) = label_of(&url) else {
-        warn!(%url, "refusing to open a window");
+        warn!("refusing an unrecognized popout route");
         return NewWindowResponse::Deny;
     };
     if app.get_webview_window(&label).is_some() {
@@ -92,12 +92,25 @@ fn blank() -> Url {
     Url::parse("about:blank").expect("about:blank is a valid URL")
 }
 
-/// `about:blank#popout-xxx` 里的 label（只允许小写字母、数字和 -，不太长）
+/// Use a real same-origin resource for WKWebView, not a fragment-only navigation.
 fn label_of(url: &Url) -> Option<String> {
-    if url.scheme() != "about" || url.path() != "blank" {
+    let label = if url.scheme() == "about" && url.path() == "blank" && url.query().is_none() {
+        url.fragment()?
+    } else if cfg!(target_os = "macos")
+        && url.host_str() == Some("localhost")
+        && url.username().is_empty() && url.password().is_none()
+        && ((url.scheme() == "tauri" && url.port().is_none())
+            || (cfg!(debug_assertions) && url.scheme() == "http" && url.port() == Some(1420)))
+        && url.path() == "/app-window.html" && url.fragment().is_none()
+    {
+        let query = url.query()?;
+        if query.strip_prefix(APP_PREFIX)?.is_empty() {
+            return None;
+        }
+        query
+    } else {
         return None;
-    }
-    let label = url.fragment()?;
+    };
     let rest = label.strip_prefix(PREFIX)?;
     let ok = !rest.is_empty()
         && label.len() <= 64
@@ -237,6 +250,25 @@ pub fn set_always_on_top(app: &AppHandle, label: &str, on: bool) -> Result<(), P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn application_page_requires_own_origin_and_a_valid_window_label() {
+        let label = |url: &str| label_of(&Url::parse(url).unwrap());
+        assert_eq!(label("tauri://localhost/app-window.html?popout-app-a-1").as_deref(),
+            Some("popout-app-a-1"));
+        for url in [
+            "tauri://localhost/app-window.html?popout-app-",
+            "tauri://localhost/app-window.html?popout-app-one%2Ftwo",
+            "tauri://localhost/app-window.html?popout-phone-one",
+            "tauri://localhost/app-window.html?popout-app-one#other",
+            "tauri://localhost/index.html?popout-app-one",
+            "https://localhost/app-window.html?popout-app-one",
+            "tauri://example.org/app-window.html?popout-app-one",
+        ] {
+            assert_eq!(label(url), None, "{url}");
+        }
+    }
 
     #[test]
     fn only_popout_labels_are_accepted() {
