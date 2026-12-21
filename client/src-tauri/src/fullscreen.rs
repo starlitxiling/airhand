@@ -199,6 +199,10 @@ mod mac {
     ];
 
     pub fn set(window: &WebviewWindow, on: bool) -> tauri::Result<()> {
+        // Native fullscreen has no saved custom frame to restore.
+        if !on && !is_window_active(window.label()) && window.is_fullscreen()? {
+            return window.set_fullscreen(false);
+        }
         let w = window.clone();
         window.run_on_main_thread(move || {
             let Some(mtm) = MainThreadMarker::new() else {

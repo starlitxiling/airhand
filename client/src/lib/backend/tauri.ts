@@ -115,12 +115,23 @@ class DesktopConsole extends ConsoleLink implements Backend {
   }
 
   // 不用 isFullscreen：macOS 上的全屏是自己把窗口铺满屏幕（见 src-tauri/src/fullscreen.rs），它不知道，进全屏时窗口一变大就会被当成退出了
-  onWindowFullscreenExit(cb: () => void) {
-    return unlistenLater(
+  onWindowFullscreenChange(cb: (on: boolean) => void) {
+    let revision = 0;
+    const stop = unlistenLater(
       getCurrentWindow().onResized(async () => {
-        if (!(await invoke<boolean>("window_fullscreen"))) cb();
+        const request = ++revision;
+        try {
+          const on = await invoke<boolean>("window_fullscreen");
+          if (revision === request) cb(on);
+        } catch (error) {
+          console.warn("Cannot read window fullscreen state", error);
+        }
       }),
     );
+    return () => {
+      revision++;
+      stop();
+    };
   }
 
   setShortcutCapture(active: boolean) {

@@ -755,8 +755,8 @@ export interface Backend {
   onLangChanged(cb: (lang: Lang) => void): () => void;
   /** 让窗口全屏（桌面版；网页版只有网页全屏，什么也不做） */
   setWindowFullscreen(on: boolean): Promise<void>;
-  /** 窗口退出了全屏（例如按了系统快捷键） */
-  onWindowFullscreenExit(cb: () => void): () => void;
+  /** Native fullscreen changes, including system shortcuts. */
+  onWindowFullscreenChange(cb: (on: boolean) => void): () => void;
   /**
    * 把系统指针移到主窗口网页里的 (x, y)（CSS 像素），见 scroll-style.ts 的边缘模式。只有桌面版（网页不能移动系统指针）；
    * 系统不让移（Linux 的 Wayland）时 reject

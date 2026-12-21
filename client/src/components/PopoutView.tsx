@@ -92,7 +92,7 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
   const fullscreen = p.fullscreen;
   const bar = useRef<HTMLElement>(null);
   const floating = fullscreen || s.application;
-  const revealed = useToolbarReveal(floating && !s.onApplicationClosed, bar, p.win, !s.application);
+  const revealed = useToolbarReveal(floating && !s.onApplicationClosed, bar, p.win);
   const live = s.state === "live";
   const st = s.stats;
   const rtt = st.rttMs != null ? Math.round(st.rttMs) : null;

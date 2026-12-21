@@ -134,9 +134,6 @@ function Console() {
     };
     window.addEventListener("beforeunload", confirmLeave);
     // Sync fullscreen state across standard and Safari WebKit fullscreen events.
-    const exitImmersive = () => {
-      if (store.get().immersive) store.setImmersive(false);
-    };
     const onFullscreenChange = () => {
       const fs = isWebFullscreen();
       setWebFullscreen(fs);
@@ -146,7 +143,11 @@ function Console() {
     };
     document.addEventListener("fullscreenchange", onFullscreenChange);
     document.addEventListener("webkitfullscreenchange", onFullscreenChange);
-    const unWinFs = api.onWindowFullscreenExit(exitImmersive);
+    const unWinFs = api.onWindowFullscreenChange((on) => {
+      const { view, immersive, sessions } = store.get();
+      if (on === immersive || (on && !sessions.some((s) => s.id === view))) return;
+      store.setImmersive(on);
+    });
     return () => {
       unVisibility();
       unStatus();

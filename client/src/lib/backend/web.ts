@@ -258,7 +258,7 @@ class WebConsole extends ConsoleLink implements Backend {
     return () => {};
   }
   async setWindowFullscreen() {}
-  onWindowFullscreenExit() {
+  onWindowFullscreenChange() {
     return () => {};
   }
   // 网页版通过 localStorage 持久化"我的设备"（Safari 隐私模式或存储受限时静默回退到内存）
