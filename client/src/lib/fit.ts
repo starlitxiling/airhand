@@ -81,11 +81,11 @@ export class ApplicationFit {
   }
 }
 
-export function fitSize(fw: number, fh: number, vw: number, vh: number, nativeAspect = false): { w: number; h: number; exact: boolean } {
+export function fitSize(fw: number, fh: number, vw: number, vh: number, nativeAspect = false, fullscreen = false): { w: number; h: number; exact: boolean } {
   if (nativeAspect && Math.abs(fw * vh - fh * vw) <= 2 * Math.max(fw, fh)) {
     return { w: vw, h: vh, exact: fw === vw && fh === vh };
   }
   const s = Math.min(vw / fw, vh / fh);
-  if (!nativeAspect && s >= 1 && s < SNAP) return { w: fw, h: fh, exact: true };
+  if (s === 1 || (!fullscreen && !nativeAspect && s > 1 && s < SNAP)) return { w: fw, h: fh, exact: true };
   return { w: Math.max(1, Math.floor(fw * s)), h: Math.max(1, Math.floor(fh * s)), exact: false };
 }

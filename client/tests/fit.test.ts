@@ -2,6 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MIN_VIEW_SHORT, ApplicationFit, fitSize, stricter, targetSize, viewMaxShort } from "../src/lib/fit.ts";
 
+test("fullscreen fits small gaps without cropping and restores windowed snapping", () => {
+  assert.deepEqual(fitSize(1920, 1080, 1984, 1116, false, true), { w: 1984, h: 1116, exact: false });
+  assert.deepEqual(fitSize(1920, 1080, 1984, 1200, false, true), { w: 1984, h: 1116, exact: false });
+  assert.deepEqual(fitSize(1920, 1080, 1984, 1116), { w: 1920, h: 1080, exact: true });
+});
+
 test("native application streams retain source pixels across Retina viewport changes", () => {
   for (const [vw, vh] of [[2560, 1440], [1280, 720], [1440, 860]]) {
     const limit = viewMaxShort(2866, 1718, vw, vh, true);

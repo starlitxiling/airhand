@@ -1722,7 +1722,7 @@ export class RemoteSession implements GamepadTarget {
     if (main.length === 1) {
       const m = main[0];
       const { w: fw, h: fh } = this.frameSize(m);
-      const size = area ? fitSize(fw, fh, area.w, area.h) : { w: Math.round(fw * zoom), h: Math.round(fh * zoom), exact: zoom === 1 };
+      const size = area ? fitSize(fw, fh, area.w, area.h, false, store.get().immersive) : { w: Math.round(fw * zoom), h: Math.round(fh * zoom), exact: zoom === 1 };
       tiles = [{ x: 0, y: 0, w: size.w, h: size.h }];
       box = size;
       // 1:1 显示，或者画面增强时 canvas 就是显示的大小（Worker 按同样的算法放大好了）：不能再让浏览器插值
@@ -1757,7 +1757,7 @@ export class RemoteSession implements GamepadTarget {
       if (main.length > 1) {
         // 这一路的画面还没到：先按它的显示器的宽高比
         const { w: fw, h: fh } = this.frameSize(i);
-        size = fitSize(fw, fh, tile.w, tile.h);
+        size = fitSize(fw, fh, tile.w, tile.h, false, store.get().immersive);
         this.sendLayout(i, area ? { w: tile.w, h: tile.h } : null, enhance);
       }
       const left = (tile.x + Math.floor((tile.w - size.w) / 2)) / dpr;
@@ -1803,7 +1803,7 @@ export class RemoteSession implements GamepadTarget {
     const { w: fw, h: fh } = this.frames[i] ?? (display ? { w: display.width, h: display.height } : this.frameSize(i));
     const standalone = this.application && OS === "mac" && api.kind === "desktop";
     if (standalone) void p.fitApplication(display?.width || fw, display?.height || fh);
-    const size = fitSize(fw, fh, area.w, area.h, standalone);
+    const size = fitSize(fw, fh, area.w, area.h, standalone, p.fullscreen);
     this.sendLayout(i, area, enhance);
     const ss = p.screen.style;
     ss.width = `${size.w / dpr}px`;
