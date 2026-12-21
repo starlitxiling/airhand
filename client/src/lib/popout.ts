@@ -59,6 +59,7 @@ export class Popout {
   bottomUi!: HTMLDivElement;
 
   ready = false;
+  loadTimedOut = false;
   closed = false;
   fullscreen = false;
   alwaysOnTop = false;
@@ -122,7 +123,10 @@ export class Popout {
     }
     let win: Window | null = null;
     try {
-      win = window.open(`about:blank#${label}`, label, features);
+      const target = isApp && OS === "mac" && api.kind === "desktop"
+        ? new URL(`/app-window.html?${label}`, window.location.href).href
+        : `about:blank#${label}`;
+      win = window.open(target, label, features);
     } catch (e) {
       console.warn("can't open a popout window", e);
     }
@@ -136,12 +140,17 @@ export class Popout {
       if (this.closed) return;
       let ok = false;
       try {
-        ok = this.win.location.href.endsWith(`#${this.label}`) && this.win.document.readyState === "complete";
+        const { location, document: doc } = this.win;
+        const appPage = location.pathname === "/app-window.html"
+          && location.search === `?${this.label}`
+          && doc.documentElement.hasAttribute("data-airhand-app-window");
+        ok = (appPage || location.href.endsWith(`#${this.label}`)) && doc.readyState === "complete";
       } catch {
         // 还没好
       }
       if (ok) return this.build(title);
       if (performance.now() - start > READY_TIMEOUT_MS) {
+        this.loadTimedOut = true;
         console.warn("the popout window didn't load");
         this.close();
         return;

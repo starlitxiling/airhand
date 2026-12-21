@@ -137,6 +137,7 @@ export default {
   "apps.detachedMac": "关闭独立窗口将断开连接，远端应用继续运行。",
   "apps.detached": "应用已在独立窗口打开。关闭本地窗口会把画面放回这里，远端程序继续运行。",
   "apps.focus": "切到独立窗口",
+  "apps.windowTimeout": "独立窗口已创建，但页面加载超时。已返回当前标签。",
   "apps.blocked": "无法打开独立窗口，已在当前标签显示。",
   "connect.terminal": "终端",
   "connect.terminalTip": "不传画面，只在对方电脑上开一个命令行终端（适合运行 claude、codex、pi 这类程序）",

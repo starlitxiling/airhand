@@ -227,6 +227,7 @@ export class RemoteSession implements GamepadTarget {
   appWindow: AppWindow | null = null;
   appReady = false;
   appPopupBlocked = false;
+  appPopupTimedOut = false;
   appSeparate = OS !== "mac" || api.kind !== "desktop";
   onApplicationClosed?: () => void;
   private appFirstSeq?: number;
@@ -2949,6 +2950,7 @@ export class RemoteSession implements GamepadTarget {
     this.appFirstSeq = undefined;
     this.appReady = false;
     this.appPopupBlocked = false;
+    this.appPopupTimedOut = false;
     this.appState = null;
     this.appWindow = null;
     this.appWindows = [];
@@ -3069,11 +3071,18 @@ export class RemoteSession implements GamepadTarget {
       this.application ? { application: true, width: this.appWindow?.width, height: this.appWindow?.height } : undefined,
     );
     if (!popout) return false;
+    if (this.application) {
+      this.appPopupBlocked = false;
+      this.appPopupTimedOut = false;
+    }
     this.opening.set(name, popout);
     popout.onClosed = () => {
       if (this.opening.get(name) === popout) {
         this.opening.delete(name);
-        if (this.application) this.appPopupBlocked = true;
+        if (this.application) {
+          this.appPopupTimedOut = popout.loadTimedOut;
+          this.appPopupBlocked = true;
+        }
       }
       this.emit();
     };
@@ -3089,6 +3098,7 @@ export class RemoteSession implements GamepadTarget {
   /** 弹出窗口准备好了：这个显示器的画面换过去，挂上鼠标键盘 */
   private attachPopout(name: string, popout: Popout) {
     this.appPopupBlocked = false;
+    this.appPopupTimedOut = false;
     if (this.application) popout.root.classList.add("application");
     const input = this.newInput(popout.screen, (x, y) => this.locatePopout(popout, x, y));
     input.onHoverFocus = () => popout.focus();

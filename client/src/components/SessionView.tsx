@@ -384,8 +384,8 @@ export function SessionView({ s }: { s: RemoteSession }) {
   const stageReady = live && s.videoReady;
   const detachedApp = s.application && s.isPopped(0);
   useEffect(() => {
-    if (s.appPopupBlocked) setToast(t("apps.blocked"));
-  }, [s.appPopupBlocked]);
+    if (s.appPopupBlocked) setToast(t(s.appPopupTimedOut ? "apps.windowTimeout" : "apps.blocked"));
+  }, [s.appPopupBlocked, s.appPopupTimedOut]);
   const MouseIcon = MOUSE_ICONS[s.mouseMode];
   // 同时看着好几个显示器（多屏）
   const showingAll = s.allDisplays && s.shown.length > 1;

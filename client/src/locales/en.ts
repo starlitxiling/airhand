@@ -133,6 +133,7 @@ const en: Record<MsgKey, Msg> = {
   "apps.detachedMac": "Closing the window disconnects the session. The remote app keeps running.",
   "apps.detached": "The app is open in a separate window. Closing that local window brings the view back here without quitting the remote app.",
   "apps.focus": "Show window",
+  "apps.windowTimeout": "The window opened but timed out loading. The app is back in this tab.",
   "apps.blocked": "Couldn’t open a new window. The app is in this tab instead.",
   "connect.terminal": "Terminal",
   "connect.terminalTip": "Open a command-line terminal on the remote computer, without the screen (for running programs like claude, codex or pi)",
