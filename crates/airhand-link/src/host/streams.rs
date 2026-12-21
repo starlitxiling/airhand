@@ -68,7 +68,7 @@ pub struct HostStreams {
     pub incoming: ControllerReceiver,
     /// 写任务：意外结束就是连接出了问题
     pub writer: Writer,
-    reader: OwnedTask<Result<()>>,
+    pub(super) reader: OwnedTask<Result<()>>,
     /// 直连任务（有直连时才有，见 [`crate::direct::host`]）：会话开始之后（[`HostStreams::started`]）才开始
     direct: Option<OwnedTask<()>>,
     /// 剪贴板文件处理端和收文件流的任务（见 [`crate::files`]）。
@@ -275,7 +275,9 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
             Request::Keyframe(Some((stream, after)))
         }
         ControllerMsg::SelectDisplay { index } => Request::View(vec![StreamView::display(index)]),
-        ControllerMsg::Application { id } => Request::Application(id),
+        ControllerMsg::Application { id, dedicated } => {
+            Request::Application(id.map(|window| (window, dedicated.unwrap_or(false))))
+        }
         ControllerMsg::View { mut streams } => {
             // 太长的不要（平台再按自己有几个显示器、能发几路去掉不要的，见 resolve_view）
             streams.truncate(MAX_STREAMS as usize);

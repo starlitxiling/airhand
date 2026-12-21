@@ -77,6 +77,7 @@ import {
   type Rect,
 } from "./screens";
 import { Popout } from "./popout";
+import { t } from "./i18n";
 import { ViewScroll } from "./scroll-style";
 
 /** waiting = 对方掉线了，等它重新上线（服务器会通知，见 hostOnline） */
@@ -225,10 +226,17 @@ export class RemoteSession implements GamepadTarget {
   appState: ApplicationState | null = null;
   appWindows: AppWindow[] = [];
   appWindow: AppWindow | null = null;
+  supportsDedicated = false;
+  dedicated = false;
+
+  setDedicated(enabled: boolean) {
+    this.dedicated = enabled && this.supportsDedicated;
+    this.emit();
+  }
   appReady = false;
   appPopupBlocked = false;
   appPopupTimedOut = false;
-  appSeparate = OS !== "mac" || api.kind !== "desktop";
+  appSeparate = true;
   onApplicationClosed?: () => void;
   private appFirstSeq?: number;
   readonly code: string;
@@ -1793,7 +1801,9 @@ export class RemoteSession implements GamepadTarget {
     const enhance = store.get().enhance;
     const display = this.displays.find((x) => x.name === d.name);
     const { w: fw, h: fh } = this.frames[i] ?? (display ? { w: display.width, h: display.height } : this.frameSize(i));
-    const size = fitSize(fw, fh, area.w, area.h);
+    const standalone = this.application && OS === "mac" && api.kind === "desktop";
+    if (standalone) void p.fitApplication(fw, fh);
+    const size = fitSize(fw, fh, area.w, area.h, standalone);
     this.sendLayout(i, area, enhance);
     const ss = p.screen.style;
     ss.width = `${size.w / dpr}px`;
@@ -2391,7 +2401,10 @@ export class RemoteSession implements GamepadTarget {
     }
   }
 
-  async triggerUnlock(): Promise<UnlockResult | null> {
+  async triggerUnlock(manual?: string): Promise<UnlockResult | null> {
+    if (manual !== undefined && (!manual || !this.application || this.appState !== "locked" || api.kind !== "desktop")) {
+      return null;
+    }
     if (this.disposed || this.sid === null || this.state !== "live" || !this.hostPlatform || !api.unlockSession) {
       return null;
     }
@@ -2400,7 +2413,7 @@ export class RemoteSession implements GamepadTarget {
     this.unlockError = null;
     this.emit();
     try {
-      const res = await api.unlockSession(this.sid, this.code, this.hostPlatform);
+      const res = await api.unlockSession(this.sid, this.code, this.hostPlatform, manual);
       if (this.disposed) return res;
       if (res.systemStatus) {
         this.systemStatus = res.systemStatus;
@@ -2419,10 +2432,11 @@ export class RemoteSession implements GamepadTarget {
             : e instanceof Error
               ? e.message
               : String(e);
-        if (msg.includes("unlock_latched")) {
+        if (manual === undefined && msg.includes("unlock_latched")) {
           this.unlockLatched = true;
         }
-        this.unlockError = msg || "unlock failed";
+        this.unlockError = manual !== undefined && msg.includes("unlock_latched")
+          ? t("apps.manualFailed") : msg || "unlock failed";
       }
       return null;
     } finally {
@@ -2971,6 +2985,8 @@ export class RemoteSession implements GamepadTarget {
   }
 
   private onApplications(ev: Extract<SessionEvent, { type: "applications" }>) {
+    this.supportsDedicated = this.hostPlatform === "mac" && ev.supportsDedicated === true;
+    if (!this.supportsDedicated) this.dedicated = false;
     if (ev.state === "active" || ev.state === "inactive" || ev.state === "minimized") {
       const w = ev.windows[0];
       // 用户已经退回列表：忽略与命令交错到达的窗口更新。
@@ -3009,7 +3025,8 @@ export class RemoteSession implements GamepadTarget {
     this.appSeparate = separate;
     this.setApplication(w);
     if (separate) this.appPopupBlocked = !this.popOut(0);
-    this.command({ cmd: "application", sid: this.sid, window: id });
+    this.command({ cmd: "application", sid: this.sid, window: id,
+      ...(this.supportsDedicated && this.dedicated ? { dedicated: true } : {}) });
     this.emit();
   }
 

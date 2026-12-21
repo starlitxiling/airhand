@@ -12,6 +12,7 @@
 // 全屏和主窗口一样（actions.ts 的 applyFullscreen）：网页全屏 + 键盘锁定（Win、Alt+Tab 等发给对方）+ 窗口全屏；
 // macOS 桌面版只有窗口全屏（弹出窗口用的是系统全屏）。
 import { api } from "./api";
+import { ApplicationFit } from "./fit";
 import { OS } from "./platform";
 import { watchVisibility } from "./visibility";
 
@@ -83,6 +84,25 @@ export class Popout {
   private fsAt = -Infinity;
   /** 最近一次量到的显示区域（窗口最小化时量不到） */
   private lastViewport: { w: number; h: number } | null = null;
+  private readonly appFit = new ApplicationFit();
+
+  async fitApplication(width: number, height: number) {
+    if (!api.popouts?.fitApplication || this.closed || !this.ready || this.fullscreen || width <= 0 || height <= 0) return;
+    let next = this.appFit.request(width, height);
+    while (next) {
+      if (this.closed || this.fullscreen) {
+        this.appFit.finish(false);
+        return;
+      }
+      try {
+        await api.popouts.fitApplication(this.label, ...next);
+        next = this.appFit.finish(true);
+      } catch (error) {
+        console.warn("cannot fit application window", error);
+        next = this.appFit.finish(false);
+      }
+    }
+  }
 
   private constructor(label: string, isPhone: boolean, win: Window, title: string) {
     this.label = label;

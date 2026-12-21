@@ -80,10 +80,14 @@ struct Selected {
     state: State,
     first_seq: u32,
     started: Instant,
+    #[cfg(target_os = "macos")]
+    display: Option<window::AppDisplay>,
 }
 
 pub(super) struct Application {
     session_id: u64,
+    #[cfg(target_os = "macos")]
+    lifetime: airhand_link::host::session::SessionLifetime,
     gate: Arc<DesktopGate>,
     senders: Senders,
     identity: Option<(IpAddr, Admitted)>,
@@ -107,6 +111,7 @@ pub(super) struct Application {
 impl Application {
     pub(super) fn new(
         session_id: u64,
+        #[cfg(target_os = "macos")] lifetime: airhand_link::host::session::SessionLifetime,
         gate: Arc<DesktopGate>,
         ip: IpAddr,
         admitted: Admitted,
@@ -116,6 +121,8 @@ impl Application {
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         Self {
             session_id,
+            #[cfg(target_os = "macos")]
+            lifetime,
             gate,
             senders,
             identity: Some((ip, admitted)),
@@ -193,6 +200,12 @@ impl Application {
         if let Some(mut s) = self.selected.take() {
             s.input.cancel();
             Pipeline::suspend(&mut s.pipeline).await;
+            #[cfg(target_os = "macos")]
+            if let Some(display) = s.display.take()
+                && let Err(error) = tokio::task::spawn_blocking(move || drop(display)).await
+            {
+                tracing::warn!(%error, "application display cleanup failed");
+            }
         }
         self.limit = 0;
         self.choices.clear();
@@ -215,6 +228,7 @@ impl Application {
             }
         }
         self.senders.out.send(&HostMsg::Applications {
+            supports_dedicated: Some(dedicated_supported()),
             state,
             windows: self.choices.iter().map(|(_, info)| info.clone()).collect(),
             first_seq: 0,
@@ -225,6 +239,7 @@ impl Application {
     fn report(&self) -> Result<()> {
         if let Some(s) = &self.selected {
             self.senders.out.send(&HostMsg::Applications {
+                supports_dedicated: Some(dedicated_supported()),
                 state: s.state,
                 windows: vec![s.info.clone()],
                 first_seq: s.first_seq,
@@ -233,7 +248,7 @@ impl Application {
         Ok(())
     }
 
-    async fn select(&mut self, id: u32) -> Result<()> {
+    async fn select(&mut self, id: u32, dedicated: bool) -> Result<()> {
         if let Some(s) = &self.selected
             && s.target.id == id
         {
@@ -248,6 +263,23 @@ impl Application {
             return self.list(State::Closed).await;
         };
         self.clear().await;
+        if dedicated && !dedicated_supported() {
+            return self.list(State::Failed).await;
+        }
+        #[cfg(target_os = "macos")]
+        let reservation = if dedicated {
+            let Some(lease) = window::AppDisplay::reserve() else {
+                return self.list(State::Failed).await;
+            };
+            Some(lease)
+        } else { None };
+        #[cfg(target_os = "macos")]
+        {
+            if self.lifetime.ended() {
+                return Ok(());
+            }
+            self._awake = Some(desktop::DisplayWakeGuard::with_display(!dedicated));
+        }
         let target = Target::new(window, id);
         let activate_target = target.clone();
         tokio::task::spawn_blocking(move || activate_target.activate()).await?;
@@ -255,7 +287,27 @@ impl Application {
         if !matches!(state, State::Active | State::Inactive | State::Minimized) {
             return self.list(state).await;
         }
+        #[cfg(target_os = "macos")]
+        let display = if let Some(reservation) = reservation {
+            let session = self.session_id;
+            let lifetime = self.lifetime.clone();
+            match tokio::task::spawn_blocking(move || {
+                window::AppDisplay::mount(reservation, session, window, &lifetime)
+            }).await? {
+                Ok(display) => Some(display),
+                Err(error) => {
+                    tracing::warn!(%error, "dedicated application display unavailable");
+                    return self.list(State::Failed).await;
+                }
+            }
+        } else { None };
+        #[cfg(target_os = "macos")]
+        if self.lifetime.ended() {
+            return Ok(());
+        }
         self.selected = Some(Selected {
+            #[cfg(target_os = "macos")]
+            display,
             input: InjectorThread::window(target.clone()),
             target,
             pipeline: None,
@@ -303,6 +355,12 @@ impl Application {
             return Ok(());
         };
         let state = s.target.state();
+        #[cfg(target_os = "macos")]
+        if matches!(state, State::Active | State::Inactive)
+            && s.display.as_ref().is_some_and(|d| !d.contains_window())
+        {
+            return self.list(State::Failed).await;
+        }
         if !matches!(state, State::Active | State::Inactive | State::Minimized) {
             return self.list(state).await;
         }
@@ -329,6 +387,13 @@ impl Application {
         }
         Ok(())
     }
+}
+
+fn dedicated_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    { objc2::available!(macos = 14.2) && super::vdisplay::is_supported() }
+    #[cfg(not(target_os = "macos"))]
+    { false }
 }
 
 impl Drop for Application {
@@ -372,7 +437,10 @@ impl Platform for Application {
     fn confirmed(&mut self) {
         if let Some((ip, admitted)) = self.identity.take() {
             self.gate.admitted(self.session_id, ip, &admitted);
-            self._awake = Some(desktop::DisplayWakeGuard::acquire());
+            #[cfg(target_os = "macos")]
+            { self._awake = Some(desktop::DisplayWakeGuard::with_display(false)); }
+            #[cfg(not(target_os = "macos"))]
+            { self._awake = Some(desktop::DisplayWakeGuard::acquire()); }
             self.tick.reset_immediately();
         }
     }
@@ -380,7 +448,7 @@ impl Platform for Application {
     async fn request(&mut self, req: Request) -> Result<()> {
         match req {
             Request::Application(id) if self.identity.is_none() => match id {
-                Some(id) => self.select(id).await?,
+                Some((id, dedicated)) => self.select(id, dedicated).await?,
                 None => self.list(State::Choose).await?,
             },
             Request::Input(events) => {

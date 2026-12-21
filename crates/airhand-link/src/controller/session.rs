@@ -338,6 +338,7 @@ pub enum SessionEvent {
         state: ApplicationState,
         windows: Vec<AppWindow>,
         first_seq: u32,
+        supports_dedicated: bool,
     },
     /// 每秒一次。`fps`：最快的那一路的帧率；`kbps`：所有的画面和声音；`width` / `height`：第 0 路画面的大小；
     /// `frames`：一共收到了几帧（所有的路）
@@ -837,8 +838,10 @@ pub(super) async fn run(
                     state,
                     windows,
                     first_seq,
+                    supports_dedicated,
                 } => {
                     let _ = out.event(SessionEvent::Applications {
+                        supports_dedicated: supports_dedicated.unwrap_or(false),
                         state: if state.is_known() {
                             state
                         } else {

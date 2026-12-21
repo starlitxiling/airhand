@@ -201,10 +201,12 @@ pub async fn run(inc: Incoming, gate: Arc<DesktopGate>) -> Result<()> {
     let result = {
         use airhand_link::host::Either;
         use airhand_proto::handshake::SessionMode;
-        serve(inc, &*gate, VIDEO_QUEUE, audio::QUEUE, |admitted, senders| {
+        serve(inc, &*gate, VIDEO_QUEUE, audio::QUEUE, |admitted, senders, _lifetime| {
             if admitted.mode == SessionMode::Application {
                 return Either::Right(super::application::Application::new(
                     session_id,
+                    #[cfg(target_os = "macos")]
+                    _lifetime,
                     gate.clone(),
                     ip,
                     admitted.clone(),
@@ -226,7 +228,7 @@ pub async fn run(inc: Incoming, gate: Arc<DesktopGate>) -> Result<()> {
         &*gate,
         VIDEO_QUEUE,
         audio::QUEUE,
-        |admitted, senders| {
+        |admitted, senders, _lifetime| {
             let is_mcp = DesktopGate::is_mcp_name(&admitted.name);
             gate.register_early(session_id, &admitted.name);
             let mut desktop =

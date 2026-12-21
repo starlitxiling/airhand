@@ -1,6 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { MIN_VIEW_SHORT, fitSize, stricter, targetSize, viewMaxShort } from "../src/lib/fit.ts";
+import { MIN_VIEW_SHORT, ApplicationFit, fitSize, stricter, targetSize, viewMaxShort } from "../src/lib/fit.ts";
+
+test("standalone resizes coalesce to the latest aspect while a native request runs", () => {
+  const fit = new ApplicationFit();
+  assert.deepEqual(fit.request(400, 200), [400, 200]);
+  assert.equal(fit.request(500, 400), null);
+  assert.equal(fit.request(200, 400), null);
+  assert.deepEqual(fit.finish(true), [200, 400]);
+  assert.equal(fit.finish(false), null);
+  assert.deepEqual(fit.request(200, 400), [200, 400]);
+  assert.equal(fit.finish(true), null);
+  assert.equal(fit.request(100, 200), null);
+});
+
+test("standalone application fills the native content area without pixel snapping", () => {
+  assert.deepEqual(fitSize(1433, 859, 1440, 863, true), { w: 1440, h: 863, exact: false });
+  assert.deepEqual(fitSize(1433, 859, 1433, 859, true), { w: 1433, h: 859, exact: true });
+});
 
 test("targetSize 与被控端 encoder::target_size 一致", () => {
   // 与 client/src-tauri/src/host/encoder/mod.rs 的 sizes 测试相同

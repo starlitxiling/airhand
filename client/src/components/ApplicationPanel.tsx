@@ -37,6 +37,8 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [unlockHolding, setUnlockHolding] = useState(false);
+  const [manual, setManual] = useState(false);
+  const password = useRef<HTMLInputElement>(null);
   const unlockTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const searchRef = useRef<HTMLInputElement>(null);
   const rowRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -47,12 +49,16 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
   const windows = view === "list" ? filterWindows(s.appWindows, query) : [];
   const activeIdx = clampSelectedIndex(selectedIndex, windows.length);
 
-  const canUnlock =
-    s.hasUnlockSecret &&
+  const canManual = api.kind === "desktop" &&
     Boolean(api.unlockSession) &&
     !s.viewOnly &&
     (s.hostPlatform === "windows" || s.hostPlatform === "mac");
+  const canUnlock = canManual && s.hasUnlockSecret;
   const unlocking = s.unlockBusy || unlockHolding;
+
+  useEffect(() => {
+    setManual(false);
+  }, [s.sid, s.appState, canManual]);
 
   useEffect(() => {
     if (s.appState !== "locked" || s.unlockLatched || Boolean(s.unlockError)) {
@@ -161,51 +167,55 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
             </p>
             {(s.unlockLatched || s.unlockError) && (
               <div className="app-hero-warn" role="alert">
-                {s.unlockLatched ? t("unlock.latched") : s.unlockError}
+                {s.unlockError && !s.unlockError.includes("unlock_latched") ? s.unlockError : t("unlock.latched")}
               </div>
             )}
-            <div className="app-hero-actions">
-              {canUnlock ? (
-                <>
-                  <button
-                    type="button"
-                    className="primary-btn small"
-                    disabled={unlocking || s.unlockLatched}
-                    onClick={triggerUnlock}
-                  >
+            {manual && canManual ? (
+              <form className="app-hero-actions" autoComplete="off"
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === "Escape") setManual(false);
+                }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const field = password.current;
+                  if (!field || !field.value || unlocking || s.appState !== "locked") return;
+                  const text = field.value;
+                  field.value = "";
+                  setManual(false);
+                  void s.triggerUnlock(text);
+                }}>
+                <input ref={password} type="password" required autoFocus autoComplete="off"
+                  maxLength={256} className="app-once-password" aria-label={t("apps.oncePassword")}
+                  placeholder={t("apps.oncePassword")} />
+                <button className="primary-btn small" type="submit" disabled={unlocking}>{t("apps.manualUnlock")}</button>
+                <button className="ghost-btn small" type="button" onClick={() => setManual(false)}>{t("confirm.cancel")}</button>
+              </form>
+            ) : (
+              <div className="app-hero-actions">
+                {canManual && (
+                  <button type="button" className="primary-btn small"
+                    title={!canUnlock ? t("unlock.menuHintUnset") : undefined}
+                    disabled={!canUnlock || unlocking || s.unlockLatched} onClick={triggerUnlock}>
                     {unlocking ? <span className="spinner tiny" /> : <IconKey size={15} />}
                     <span>{unlocking ? t("unlock.filling") : t("apps.oneClickUnlock")}</span>
                   </button>
+                )}
+                {canManual ? (
+                  <button type="button" className={canUnlock ? "ghost-btn small" : "primary-btn small"}
+                    disabled={unlocking} onClick={() => setManual(true)}>
+                    <IconKey size={15} />{t("apps.manualUnlock")}
+                  </button>
+                ) : (
                   <button type="button" className="ghost-btn small" onClick={openDesktop}>
-                    <IconMonitor size={15} />
-                    <span>{t("apps.openDesktop")}</span>
+                    <IconMonitor size={15} />{t("apps.openDesktopUnlock")}
                   </button>
-                  <button
-                    type="button"
-                    className="ghost-btn small subtle"
-                    onClick={() => s.listApplications()}
-                  >
-                    <IconRefresh size={14} />
-                    <span>{t("apps.recheck")}</span>
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button type="button" className="primary-btn small" onClick={openDesktop}>
-                    <IconMonitor size={15} />
-                    <span>{t("apps.openDesktopUnlock")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="ghost-btn small"
-                    onClick={() => s.listApplications()}
-                  >
-                    <IconRefresh size={14} />
-                    <span>{t("apps.recheck")}</span>
-                  </button>
-                </>
-              )}
-            </div>
+                )}
+                <button type="button" className="ghost-btn small subtle" disabled={unlocking} onClick={() => s.listApplications()}>
+                  <IconRefresh size={14} />{t("apps.recheck")}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -257,7 +267,7 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
             {showBanner && (
               <div className={`app-banner ${s.appState}`} role="status">
                 <IconWarn size={14} />
-                <span>{t(s.appState === "closed" ? "apps.closed" : "apps.failed")}</span>
+                <span>{t(s.appState === "closed" ? "apps.closed" : s.dedicated ? "apps.dedicatedFailed" : "apps.failed")}</span>
               </div>
             )}
             <div className="app-filter">
@@ -370,6 +380,15 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
                     : t("apps.countFiltered", { shown: windows.length, total: s.appWindows.length })}
                 </span>
               </div>
+              {s.supportsDedicated && (
+                <div className="segmented app-mode-seg" role="group" aria-label={t("apps.displayMode")}>
+                  <button type="button" className={!s.dedicated ? "active" : undefined}
+                    aria-pressed={!s.dedicated} onClick={() => s.setDedicated(false)}>{t("apps.single")}</button>
+                  <button type="button" className={s.dedicated ? "active" : undefined}
+                    title={t("apps.dedicatedHint")} aria-pressed={s.dedicated}
+                    onClick={() => s.setDedicated(true)}>{t("apps.dedicated")}</button>
+                </div>
+              )}
               <div className="segmented app-mode-seg" role="group" aria-label={t("apps.openMode")}>
                 <button
                   type="button"

@@ -224,6 +224,8 @@ pub enum Command {
     Application {
         sid: u32,
         window: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dedicated: bool,
     },
     /// 看被控端的哪几个显示器：第 `i` 项是第 `i` 路画面，带着它按显示的大小要的短边上限
     /// （见 `airhand_proto::session` 的"多屏"）
@@ -441,6 +443,8 @@ struct Live {
 }
 
 struct SessionHandle {
+    #[cfg(feature = "console")]
+    application_code: Option<u32>,
     tx: queue::Sender,
     /// 大块通道（剪贴板）：编码好的消息
     bulk: mpsc::Sender<Bytes>,
@@ -858,6 +862,8 @@ impl ControllerService {
         sessions.insert(
             sid,
             SessionHandle {
+                #[cfg(feature = "console")]
+                application_code: application.then_some(code),
                 tx,
                 bulk: bulk_tx,
                 task: handle.abort_handle(),
@@ -933,8 +939,8 @@ impl ControllerService {
                 return s.tx.send(ControllerMsg::RequestKeyframe { after, stream });
             }
             Command::Display { sid, index } => (sid, ControllerMsg::SelectDisplay { index }),
-            Command::Application { sid, window } => {
-                (sid, ControllerMsg::Application { id: window })
+            Command::Application { sid, window, dedicated } => {
+                (sid, ControllerMsg::Application { id: window, dedicated: dedicated.then_some(true) })
             }
             Command::View { sid, mut streams } => {
                 streams.truncate(airhand_proto::MAX_STREAMS as usize);
@@ -1189,7 +1195,13 @@ impl ControllerService {
         }
     }
 
-    /// 检查指定会话是否存在
+    #[cfg(feature = "console")]
+    pub(crate) fn matches_application(&self, sid: u32, code: &str) -> bool {
+        self.inner.sessions.lock().unwrap().get(&sid)
+            .and_then(|s| s.application_code)
+            .is_some_and(|c| airhand_proto::parse_code(code) == Some(c))
+    }
+
     pub fn has_session(&self, sid: u32) -> bool {
         self.inner.sessions.lock().unwrap().contains_key(&sid)
     }

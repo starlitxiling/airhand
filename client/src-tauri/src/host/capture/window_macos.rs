@@ -37,6 +37,10 @@ use crate::host::desktop;
 use crate::host::macos::{self, Display};
 use crate::host::sck::{self, Sample};
 
+#[path = "app_display.rs"]
+mod app_display;
+pub(in crate::host) use app_display::AppDisplay;
+
 /// 最多返回 96 个窗口（与 Windows 保持一致，控制帧大小可控）
 const MAX_WINDOWS: usize = 96;
 /// 标题最长字符数（与 Windows 160 UTF-16 码元上限对齐）
@@ -218,6 +222,15 @@ pub(crate) struct LogicalRect {
 }
 
 impl LogicalRect {
+    fn centered_on(self, display: Self) -> Option<Self> {
+        let placed = Self {
+            x: display.x + ((display.w - self.w) / 2.).floor(),
+            y: display.y + ((display.h - self.h) / 2.).floor(),
+            ..self
+        };
+        placed.local_crop(display).map(|_| placed)
+    }
+
     fn matches_crop(self, monitor: Self, crop: CGRect) -> bool {
         self.local_crop(monitor) == Some(crop)
     }
@@ -1405,7 +1418,10 @@ impl PopupScope {
             w.pid == target.pid && (w.layer > 0 || w.name.trim().is_empty())
                 && b.w <= 680. && b.h <= 1000. && near
         } else {
-            system_ime && w.bounds.w <= 1100. && w.bounds.h <= 480.
+            // AppKit may host the candidate strip in the focused application's own PID.
+            let inline = w.pid == target.pid && w.layer == 20 && w.name.trim().is_empty()
+                && w.bounds.h <= 96. && w.bounds.w >= w.bounds.h * 2.;
+            (inline || system_ime) && w.bounds.w <= 1100. && w.bounds.h <= 480.
         }
     }
 }
@@ -2053,6 +2069,37 @@ mod tests {
         assert!(scope.prepare(now, &windows, true, true));
         assert!(!scope.prepare(now, &windows, false, false));
         assert!(!scope.prepare(now, &windows, true, true));
+    }
+
+    #[test]
+    fn dedicated_screen_keeps_the_entire_window_on_its_own_display() {
+        let screen = LogicalRect { x: -1600., y: 100., w: 1600., h: 1000. };
+        let window = LogicalRect { x: 231., y: 97., w: 1433., h: 859. };
+        let placed = window.centered_on(screen).unwrap();
+        assert!(placed.local_crop(screen).is_some());
+        assert_eq!((placed.w, placed.h), (window.w, window.h));
+        assert!(LogicalRect { w: 1800., ..window }.centered_on(screen).is_none());
+    }
+
+    #[test]
+    fn wechat_inline_candidate_is_distinct_from_sibling_documents() {
+        let now = Instant::now();
+        let mut scope = PopupScope::default();
+        let parent = win(33268, 48482, 0, "WeChat", "", (231., 97., 1433., 859.));
+        let panel = win(36617, 48482, 20, "WeChat", "", (728., 752., 397., 28.));
+        assert!(!scope.accepts(now, &parent, &panel, false));
+        scope.arm(now, None);
+        assert!(scope.accepts(now, &parent, &panel, false));
+        for other in [
+            CgWindowInfo { layer: 0, ..panel.clone() },
+            CgWindowInfo { name: "Other".into(), ..panel.clone() },
+            CgWindowInfo { pid: 17, ..panel.clone() },
+            CgWindowInfo { bounds: parent.bounds, ..panel.clone() },
+        ] {
+            assert!(!scope.accepts(now, &parent, &other, false));
+        }
+        scope.existing.insert(panel.window_id);
+        assert!(!scope.accepts(now, &parent, &panel, false));
     }
 
     #[test]

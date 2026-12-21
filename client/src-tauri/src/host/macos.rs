@@ -105,18 +105,24 @@ pub struct DisplayWakeGuard {
 
 impl DisplayWakeGuard {
     pub fn acquire() -> Self {
+        Self::with_display(true)
+    }
+
+    pub(super) fn with_display(keep_display: bool) -> Self {
         let mut prevent_sleep_id = 0u32;
         let assertion_type = CFString::from_static_str("PreventUserIdleDisplaySleep");
         let reason = CFString::from_static_str("Airhand remote session");
-        let kr = unsafe {
+        let kr = if keep_display { unsafe {
             IOPMAssertionCreateWithName(
                 CFRetained::as_ptr(&assertion_type).as_ptr().cast(),
                 IOPM_ASSERTION_LEVEL_ON,
                 CFRetained::as_ptr(&reason).as_ptr().cast(),
                 &mut prevent_sleep_id,
             )
-        };
-        let prevent_sleep_id = if kr == IOPM_RETURN_SUCCESS && prevent_sleep_id != 0 {
+        } } else { IOPM_RETURN_SUCCESS };
+        let prevent_sleep_id = if !keep_display {
+            None
+        } else if kr == IOPM_RETURN_SUCCESS && prevent_sleep_id != 0 {
             Some(prevent_sleep_id)
         } else {
             tracing::warn!(kr, "failed to create PreventUserIdleDisplaySleep assertion");
@@ -149,7 +155,9 @@ impl DisplayWakeGuard {
             prevent_system_sleep_id,
             user_activity_id: 0,
         };
-        guard.pulse();
+        if keep_display {
+            guard.pulse();
+        }
         guard
     }
 

@@ -602,8 +602,8 @@ export class ConsoleLink {
     return this.call<FsOpReply>("fsWriteChunk", { sid, path, offset, truncate, dataB64 });
   }
 
-  unlockSession(sid: number, code: string, platform: Platform): Promise<UnlockResult> {
-    return this.call<UnlockResult>("unlockSession", { sid, code, platform });
+  unlockSession(sid: number, code: string, platform: Platform, manual?: string): Promise<UnlockResult> {
+    return this.call<UnlockResult>("unlockSession", { sid, code, platform, manual });
   }
 
   /** 对会话的操作。输入这类高频消息不等回复 */

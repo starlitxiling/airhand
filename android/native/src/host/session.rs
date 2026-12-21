@@ -32,7 +32,7 @@ pub async fn run(inc: Incoming, shared: Arc<Shared>) -> Result<()> {
         &*shared,
         video::QUEUE,
         audio::QUEUE,
-        move |admitted, senders| {
+        move |admitted, senders, _lifetime| {
             // 控制端确认了握手才在列表里显示它、提醒本机用户（Platform::confirmed）
             let mut phone = Phone::new(sh, id, senders);
             phone.publish = Some((ip, admitted.clone()));

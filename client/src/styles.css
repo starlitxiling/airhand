@@ -2811,6 +2811,14 @@ kbd {
   font-size: 12px;
   line-height: 1.45;
 }
+.app-once-password {
+  width: min(240px, 100%);
+  padding: 8px 10px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--edge-2);
+  border-radius: 6px;
+}
 .app-hero-actions {
   display: flex;
   align-items: center;
@@ -3005,6 +3013,7 @@ kbd {
 /* Sleek compact footer bar */
 .app-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -3020,6 +3029,10 @@ kbd {
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.app-footer:has(.app-mode-seg + .app-mode-seg) .app-footer-meta {
+  flex-basis: 100%;
+  overflow: hidden;
 }
 .app-footer-sep {
   opacity: 0.55;

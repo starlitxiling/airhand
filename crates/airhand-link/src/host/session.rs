@@ -157,7 +157,7 @@ pub enum Request {
     /// （[`resolve_view`]）。只看一个显示器（`ControllerMsg::SelectDisplay`）也是它
     View(Vec<StreamView>),
     /// 应用会话：选择窗口，或返回窗口列表。
-    Application(Option<u32>),
+    Application(Option<(u32, bool)>),
     /// 控制端复制了文本（不会超过 [`airhand_proto::session::MAX_CLIPBOARD_TEXT`]）
     Clipboard(String),
     /// 控制端复制了文件（见 [`crate::files`]）：放进本机剪贴板，本机有程序粘贴时才去取内容。
@@ -394,6 +394,38 @@ impl<A: Platform, B: Platform> Platform for Either<A, B> {
     }
 }
 
+/// Read-only cancellation signal for blocking platform operations.
+#[derive(Clone)]
+pub struct SessionLifetime {
+    kick: watch::Receiver<ByeReason>,
+    reader: tokio::task::AbortHandle,
+}
+
+impl SessionLifetime {
+    pub fn ended(&self) -> bool {
+        self.kick.has_changed().unwrap_or(true) || self.reader.is_finished()
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn session_lifetime_stops_on_kick_or_reader_exit() {
+    for kick_first in [true, false] {
+        let (tx, kick) = watch::channel(ByeReason::Kicked);
+        let (done, receive) = tokio::sync::oneshot::channel::<()>();
+        let reader = tokio::spawn(receive);
+        let lifetime = SessionLifetime { kick, reader: reader.abort_handle() };
+        assert!(!lifetime.ended());
+        if kick_first {
+            tx.send_replace(ByeReason::Kicked);
+            assert!(lifetime.ended());
+        }
+        done.send(()).unwrap();
+        reader.await.unwrap().unwrap();
+        assert!(lifetime.ended());
+    }
+}
+
 /// 一个会话，从端到端握手到结束。
 ///
 /// * `gate`：让不让这个控制端进来（拒绝时返回错误，还没有调用 `platform`）；
@@ -408,7 +440,7 @@ pub async fn serve<P, F>(
 ) -> Result<()>
 where
     P: Platform,
-    F: FnOnce(&Admitted, Senders) -> P,
+    F: FnOnce(&Admitted, Senders, SessionLifetime) -> P,
 {
     let session_id = inc.session_id;
     let mut kick = inc.kick.clone();
@@ -435,6 +467,7 @@ where
                 .cursor_pos
                 .then(|| CursorPosSender(io.datagrams.clone())),
         },
+        SessionLifetime { kick: kick.clone(), reader: io.reader.0.abort_handle() },
     );
     let result = drive(
         session_id,
