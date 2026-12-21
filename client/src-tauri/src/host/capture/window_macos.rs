@@ -17,7 +17,7 @@ use objc2::MainThreadMarker;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWindow, NSWorkspace};
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CGPoint, CGSize,
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGDisplayBounds, CGMainDisplayID, kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2,
@@ -188,20 +188,29 @@ impl Window {
         })
     }
 
-    fn physical_size(self) -> Option<(u32, u32)> {
+    fn capture_geometry(self) -> Option<((u32, u32), Option<(u32, CGRect)>)> {
         let info = cg_window_info(self.window_id)?;
         if info.pid != self.pid || info.layer != 0 || info.bounds.w <= 0.0 || info.bounds.h <= 0.0 {
             return None;
         }
-        let displays = display_rects();
+        let screens = macos::displays();
+        let displays = display_rects_from(&screens);
         let scale = scale_for_rect(info.bounds, &displays);
-        even_physical_size(info.bounds.w, info.bounds.h, scale)
+        let size = even_physical_size(info.bounds.w, info.bounds.h, scale)?;
+        let crop = if info.on_screen && objc2::available!(macos = 14.2) {
+            displays.iter().zip(&screens).find_map(|(d, screen)| {
+                info.bounds.local_crop(d.bounds).map(|rect| (screen.id, rect))
+            })
+        } else {
+            None
+        };
+        Some((size, crop))
     }
 }
 
 /// 逻辑坐标系矩形（点，主显示器左上角为原点，副屏坐标可为负值）。
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct LogicalRect {
+pub(crate) struct LogicalRect {
     x: f64,
     y: f64,
     w: f64,
@@ -209,6 +218,21 @@ struct LogicalRect {
 }
 
 impl LogicalRect {
+    fn matches_crop(self, monitor: Self, crop: CGRect) -> bool {
+        self.local_crop(monitor) == Some(crop)
+    }
+
+    fn local_crop(self, display: Self) -> Option<CGRect> {
+        let x = self.x - display.x;
+        let y = self.y - display.y;
+        (x >= 0. && y >= 0. && self.w > 0. && self.h > 0.
+            && x + self.w <= display.w && y + self.h <= display.h)
+            .then_some(CGRect {
+                origin: CGPoint { x, y },
+                size: CGSize { width: self.w, height: self.h },
+            })
+    }
+
     fn contains(self, pt: CGPoint) -> bool {
         self.w > 0.0
             && self.h > 0.0
@@ -1295,6 +1319,7 @@ pub(crate) struct Target {
     pub(crate) window: Window,
     pub(crate) id: u32,
     ready: AtomicBool,
+    displayed_bounds: Mutex<Option<LogicalRect>>,
     closed: AtomicBool,
     failed: AtomicBool,
 }
@@ -1306,6 +1331,7 @@ impl Target {
             window,
             id,
             ready: false.into(),
+            displayed_bounds: Mutex::new(None),
             closed: false.into(),
             failed: false.into(),
         })
@@ -1406,7 +1432,7 @@ impl Target {
 
     /// 在注入线程上实时换算目标窗口逻辑坐标并执行真实 WindowServer / AppKit 命中校验。
     /// 透明 click-through 覆盖层（如企业水印/应用内水印）自动穿透，真实交互遮挡仍返回 `None`，杜绝点穿。
-    pub(crate) fn point(&self, norm_x: f32, norm_y: f32) -> Option<CGPoint> {
+    pub(crate) fn point(&self, norm_x: f32, norm_y: f32, drag: Option<LogicalRect>) -> Option<(CGPoint, LogicalRect)> {
         if !norm_x.is_finite() || !norm_y.is_finite() {
             return None;
         }
@@ -1414,7 +1440,11 @@ impl Target {
         let target_win = windows
             .iter()
             .find(|w| w.window_id == self.window.window_id && w.pid == self.window.pid)?;
-        let pt = map_normalized_point(target_win.bounds, norm_x, norm_y)?;
+        if drag.is_none() && self.displayed_bounds.lock().unwrap().is_some_and(|b| b != target_win.bounds) {
+            return None;
+        }
+        let origin = drag.unwrap_or(target_win.bounds);
+        let pt = map_normalized_point(origin, norm_x, norm_y)?;
         appkit_hit_test(
             &windows,
             self.window.window_id,
@@ -1423,7 +1453,7 @@ impl Target {
             std::process::id(),
             pt,
         )
-        .then_some(pt)
+        .then_some((pt, origin))
     }
 }
 
@@ -1496,6 +1526,7 @@ struct WindowCapture {
     chroma_444: bool,
     pixel_format: u32,
     output_size: (u32, u32),
+    crop: Option<(u32, CGRect)>,
     size_checked: Instant,
 }
 
@@ -1517,10 +1548,10 @@ impl WindowCapture {
         } else {
             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         };
-        let raw_size = target.window.physical_size().unwrap_or((64, 64));
+        let (raw_size, crop) = target.window.capture_geometry().unwrap_or(((64, 64), None));
         let output_size = crate::host::encoder::target_size(raw_size.0, raw_size.1, max_short);
         let config = make_stream_config(output_size, fps, pixel_format, chroma_444);
-        let (stream, inbox) = match Self::start_stream(target.window.window_id, &config) {
+        let (stream, inbox) = match Self::start_stream(target.window.window_id, crop, &config) {
             Ok((s, inbox)) => (Some(s), inbox),
             Err(e) if state == ApplicationState::Minimized => {
                 tracing::debug!(
@@ -1551,18 +1582,21 @@ impl WindowCapture {
             chroma_444,
             pixel_format,
             output_size,
+            crop,
             size_checked: Instant::now(),
         })
     }
 
     fn start_stream(
         window_id: u32,
+        crop: Option<(u32, CGRect)>,
         config: &SCStreamConfiguration,
     ) -> Result<(sck::Stream, Arc<Inbox>)> {
         let inbox = Arc::new(Inbox::default());
         let (rx, stop) = (inbox.clone(), inbox.clone());
         let stream = sck::Stream::start_window_video(
             window_id,
+            crop,
             config,
             "app.airhand.capture.window",
             move |sb, kind| {
@@ -1586,13 +1620,14 @@ impl WindowCapture {
 
     fn reopen_stream(&mut self) -> Result<()> {
         self.stream = None;
-        let raw_size = self.target.window.physical_size().unwrap_or(self.output_size);
+        let (raw_size, crop) = self.target.window.capture_geometry().unwrap_or((self.output_size, None));
         let output_size =
             crate::host::encoder::target_size(raw_size.0, raw_size.1, self.max_short);
         self.config =
             make_stream_config(output_size, self.fps, self.pixel_format, self.chroma_444);
         self.output_size = output_size;
-        let (stream, inbox) = Self::start_stream(self.target.window.window_id, &self.config)?;
+        let (stream, inbox) = Self::start_stream(self.target.window.window_id, crop, &self.config)?;
+        self.crop = crop;
         self.source = super::next_source();
         self.stream = Some(stream);
         self.inbox = inbox;
@@ -1605,9 +1640,13 @@ impl WindowCapture {
             return Ok(());
         }
         self.size_checked = Instant::now();
-        let Some((phys_w, phys_h)) = self.target.window.physical_size() else {
+        let Some(((phys_w, phys_h), crop)) = self.target.window.capture_geometry() else {
             return Ok(());
         };
+        // A new stream gives the new geometry its own inbox, including during a move.
+        if self.crop != crop {
+            return self.reopen_stream();
+        }
         let next_size = crate::host::encoder::target_size(phys_w, phys_h, self.max_short);
         if next_size == self.output_size {
             return Ok(());
@@ -1707,10 +1746,27 @@ impl Capturer for WindowCapture {
         };
 
         if let Some(s) = sample {
+            let bounds = if let Some((id, crop)) = self.crop {
+                let display = CGDisplayBounds(id);
+                let monitor = LogicalRect {
+                    x: display.origin.x, y: display.origin.y,
+                    w: display.size.width, h: display.size.height,
+                };
+                let Some(info) = cg_window_info(self.target.window.window_id) else {
+                    return Ok(CaptureUpdate::default());
+                };
+                if info.pid != self.target.window.pid || !info.bounds.matches_crop(monitor, crop) {
+                    return Ok(CaptureUpdate::default());
+                }
+                Some(info.bounds)
+            } else {
+                None
+            };
             let frame = self.frame(&s.0).context("reading the window frame")?;
             if frame.width < 2 || frame.height < 2 {
                 return Ok(CaptureUpdate::default());
             }
+            *self.target.displayed_bounds.lock().unwrap() = bounds;
             self.target.mark_ready();
             return Ok(CaptureUpdate {
                 frame: Some(frame),
@@ -1738,6 +1794,19 @@ impl Capturer for WindowCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_capture_is_display_local_and_never_clips_straddling_windows() {
+        let monitor = LogicalRect { x: -1440., y: 50., w: 1440., h: 900. };
+        let window = LogicalRect { x: -1400., y: 110., w: 800., h: 600. };
+        let crop = window.local_crop(monitor).unwrap();
+        assert_eq!((crop.origin.x, crop.origin.y), (40., 60.));
+        assert_eq!((crop.size.width, crop.size.height), (800., 600.));
+        assert!(window.matches_crop(monitor, crop));
+        assert!(!LogicalRect { x: -1390., ..window }.matches_crop(monitor, crop));
+        assert!(LogicalRect { x: -790., ..window }.local_crop(monitor).is_none());
+        assert!(LogicalRect { y: 40., ..window }.local_crop(monitor).is_none());
+    }
 
     fn win(
         wid: u32,

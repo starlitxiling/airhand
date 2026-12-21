@@ -527,6 +527,7 @@ impl Stream {
     /// 使用 `on_screen_only = false` 查找，兼容被完全遮挡或最小化的目标窗口。
     pub fn start_window_video(
         window_id: u32,
+        crop: Option<(u32, objc2_core_foundation::CGRect)>,
         config: &SCStreamConfiguration,
         label: &str,
         on_sample: impl Fn(&CMSampleBuffer, SCStreamOutputType) + Send + Sync + 'static,
@@ -538,8 +539,22 @@ impl Stream {
             .map(|i| windows.objectAtIndex(i))
             .find(|w| unsafe { w.windowID() } == window_id)
             .ok_or_else(|| anyhow!("ScreenCaptureKit doesn't know window {window_id}"))?;
-        let filter = unsafe {
-            SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
+        // Child windows are supported only by display-bound filters. Never capture the desktop.
+        let filter = if let Some((id, rect)) = crop {
+            let displays = unsafe { content.displays() };
+            let display = (0..displays.count()).map(|i| displays.objectAtIndex(i))
+                .find(|d| unsafe { d.displayID() } == id)
+                .ok_or_else(|| anyhow!("window display {id} disappeared"))?;
+            unsafe {
+                config.setSourceRect(rect);
+                config.setIgnoreShadowsDisplay(true);
+                config.setIncludeChildWindows(true);
+                SCContentFilter::initWithDisplay_includingWindows(
+                    SCContentFilter::alloc(), &display, &NSArray::from_retained_slice(&[window]),
+                )
+            }
+        } else {
+            unsafe { SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window) }
         };
         Self::start_with_filter(
             &filter,
