@@ -188,6 +188,15 @@ export class Popout {
     doc.body.appendChild(this.root);
 
     const signal = this.abort.signal;
+    if (this.label.startsWith("popout-app-") && api.kind === "desktop" && html.classList.contains("os-mac")) {
+      win.addEventListener("keydown", (e) => {
+        if (e.metaKey && !e.altKey && !e.ctrlKey && !e.shiftKey && e.code === "KeyW") {
+          e.preventDefault();
+          e.stopPropagation();
+          this.close();
+        }
+      }, { capture: true, signal });
+    }
     const unVisibility = watchVisibility(
       doc,
       (hidden) => {

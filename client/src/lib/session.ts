@@ -228,6 +228,7 @@ export class RemoteSession implements GamepadTarget {
   appReady = false;
   appPopupBlocked = false;
   appSeparate = true;
+  onApplicationClosed?: () => void;
   private appFirstSeq?: number;
   readonly code: string;
   /** 画面：包着每一路画面的 canvas（只看一个显示器时只有一个）。键盘焦点、鼠标事件、锁定指针都在它上面 */
@@ -2731,6 +2732,7 @@ export class RemoteSession implements GamepadTarget {
 
   /** 当前会话是否需要拦截 macOS 原生快捷键（Ctrl+方向键、Cmd+W/Q/H/M；有活跃可交互画面或弹出窗口） */
   capturesShortcuts(): boolean {
+    if (this.application && OS === "mac" && this.isPopped(0)) return false;
     return !this.disposed && this.state === "live" && (this.interactive || this.popouts.size > 0);
   }
 
@@ -3094,6 +3096,10 @@ export class RemoteSession implements GamepadTarget {
     popout.onClosed = () => {
       if (this.popouts.get(name) !== d) return;
       this.dropPopout(name);
+      if (this.application && this.onApplicationClosed) {
+        this.onApplicationClosed();
+        return;
+      }
       if (this.borrowedDisplayName === name) {
         this.cleanupBorrowState();
       }

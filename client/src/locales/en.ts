@@ -129,6 +129,7 @@ const en: Record<MsgKey, Msg> = {
   "apps.bringFront": "Bring to front",
   "apps.activating": "Focusing…",
   "apps.dismissChip": "Dismiss",
+  "apps.detachedMac": "Closing the window disconnects the session. The remote app keeps running.",
   "apps.detached": "The app is open in a separate window. Closing that local window brings the view back here without quitting the remote app.",
   "apps.focus": "Show window",
   "apps.blocked": "Couldn’t open a new window. The app is in this tab instead.",

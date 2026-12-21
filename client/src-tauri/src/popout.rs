@@ -25,7 +25,7 @@ const PREFIX: &str = "popout-";
 /// 手机悬浮小窗（PiP）的 label 前缀：默认紧贴主控制台所在显示器右侧以紧凑竖屏尺寸打开
 const PHONE_PREFIX: &str = "popout-phone-";
 /// 远程单应用独立窗口的 label 前缀：优先按远端窗口原始像素比例打开
-const APP_PREFIX: &str = "popout-app-";
+pub(crate) const APP_PREFIX: &str = "popout-app-";
 /// 新窗口占它所在显示器可用区域的多少
 const SHARE: f64 = 0.8;
 
@@ -57,7 +57,7 @@ pub fn on_new_window(
     let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(blank()))
         // 和控制台共用 WebView 的环境（Windows）、配置（macOS）、关联的 webview（Linux），界面才能访问它
         .window_features(features)
-        .title("Airhand")
+        .title(if is_app { "" } else { "Airhand" })
         .min_inner_size(min_w, min_h)
         .visible(false)
         .disable_drag_drop_handler()

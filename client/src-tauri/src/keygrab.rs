@@ -257,12 +257,16 @@ unsafe extern "C" fn tap_callback(
     }
 }
 
+fn captures_window(label: &str) -> bool {
+    !label.starts_with(crate::popout::APP_PREFIX)
+}
+
 /// 控制台或弹出窗口焦点变化时调用。
 pub fn set_window_focused(label: &str, focused: bool) {
     let mut current = FOCUSED_LABEL.lock().unwrap();
     if focused {
         *current = Some(label.to_owned());
-        WINDOW_FOCUSED.store(true, Ordering::Release);
+        WINDOW_FOCUSED.store(captures_window(label), Ordering::Release);
     } else if current.as_deref() == Some(label) {
         *current = None;
         WINDOW_FOCUSED.store(false, Ordering::Release);
@@ -415,6 +419,13 @@ fn run_tap(tx: mpsc::Sender<NativeKeyEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_popouts_keep_local_shortcuts() {
+        assert!(!captures_window("popout-app-first"));
+        assert!(captures_window("popout-first"));
+        assert!(captures_window("console"));
+    }
 
     #[test]
     fn intercepts_ctrl_arrows_and_handles_rollover_release() {

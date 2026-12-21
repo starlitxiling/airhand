@@ -538,7 +538,7 @@ export function DetachedApplication({ s }: { s: RemoteSession }) {
     <div className="stage-overlay">
       <div className="overlay-card">
         <div className="overlay-title">{s.appWindow?.title}</div>
-        <p className="muted small">{t("apps.detached")}</p>
+        <p className="muted small">{t(s.onApplicationClosed ? "apps.detachedMac" : "apps.detached")}</p>
         <div className="overlay-actions">
           <button className="primary-btn small" onClick={() => s.focusPopout(0)}>
             <IconPopOut size={15} />
