@@ -1405,7 +1405,10 @@ impl PopupScope {
             w.pid == target.pid && (w.layer > 0 || w.name.trim().is_empty())
                 && b.w <= 680. && b.h <= 1000. && near
         } else {
-            system_ime && w.bounds.w <= 1100. && w.bounds.h <= 480.
+            // AppKit may host the candidate strip in the focused application's own PID.
+            let inline = w.pid == target.pid && w.layer == 20 && w.name.trim().is_empty()
+                && w.bounds.h <= 96. && w.bounds.w >= w.bounds.h * 2.;
+            (inline || system_ime) && w.bounds.w <= 1100. && w.bounds.h <= 480.
         }
     }
 }
@@ -2053,6 +2056,27 @@ mod tests {
         assert!(scope.prepare(now, &windows, true, true));
         assert!(!scope.prepare(now, &windows, false, false));
         assert!(!scope.prepare(now, &windows, true, true));
+    }
+
+    #[test]
+    fn wechat_inline_candidate_is_distinct_from_sibling_documents() {
+        let now = Instant::now();
+        let mut scope = PopupScope::default();
+        let parent = win(33268, 48482, 0, "WeChat", "", (231., 97., 1433., 859.));
+        let panel = win(36617, 48482, 20, "WeChat", "", (728., 752., 397., 28.));
+        assert!(!scope.accepts(now, &parent, &panel, false));
+        scope.arm(now, None);
+        assert!(scope.accepts(now, &parent, &panel, false));
+        for other in [
+            CgWindowInfo { layer: 0, ..panel.clone() },
+            CgWindowInfo { name: "Other".into(), ..panel.clone() },
+            CgWindowInfo { pid: 17, ..panel.clone() },
+            CgWindowInfo { bounds: parent.bounds, ..panel.clone() },
+        ] {
+            assert!(!scope.accepts(now, &parent, &other, false));
+        }
+        scope.existing.insert(panel.window_id);
+        assert!(!scope.accepts(now, &parent, &panel, false));
     }
 
     #[test]
