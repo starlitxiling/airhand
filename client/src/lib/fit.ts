@@ -55,6 +55,8 @@ export function stricter(a: number, b: number): number {
  * 画面 `fw`×`fh` 在 `vw`×`vh` 的区域里显示多大（都是设备像素）：
  * 和区域差不多大（放大不到 SNAP）时 1:1（`exact`），否则等比缩放到正好放下。
  */
+const ASPECT_EPSILON = 0.0005;
+
 /** Serialize native geometry changes and coalesce resize bursts. */
 export class ApplicationFit {
   private applied = 0;
@@ -63,11 +65,12 @@ export class ApplicationFit {
 
   request(width: number, height: number): [number, number] | null {
     const ratio = width / height;
+    if (!(ratio > 0 && Number.isFinite(ratio))) return null;
     if (this.pending) {
-      this.queued = ratio === this.pending ? null : [width, height];
+      this.queued = Math.abs(ratio - this.pending) < ASPECT_EPSILON ? null : [width, height];
       return null;
     }
-    if (Math.abs(this.applied - ratio) < 0.0005) return null;
+    if (Math.abs(this.applied - ratio) < ASPECT_EPSILON) return null;
     this.pending = ratio;
     return [width, height];
   }

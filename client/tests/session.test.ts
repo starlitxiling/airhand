@@ -18,6 +18,23 @@ import {
   placeDisplays,
 } from "../src/lib/screens.ts";
 import { RemoteInput } from "../src/lib/input.ts";
+import {
+  buildAppDisplayInfo,
+  isStandaloneMacApp,
+  isValidApplicationHello,
+  resolveApplicationEvent,
+  resolveApplicationHandoff,
+} from "../src/lib/session-app.ts";
+import {
+  applyRecheckResult,
+  applyUnlockResult,
+  applyUnlockSecretCheck,
+  canRunManualUnlock,
+  classifyUnlockError,
+  extractUnlockError,
+  reconcileSystemStatus,
+  supportsUnlockPlatform,
+} from "../src/lib/session-unlock.ts";
 
 /** 沙箱里建的对象原型不同，按 JSON 比较 */
 const plain = (v: unknown) => JSON.parse(JSON.stringify(v));
@@ -70,6 +87,9 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
   const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, AbortController, ConnectionAttempt,
     isUnicastMac, normalizeMac,
     downloadFiles, fitSize, stricter, viewMaxShort, renderPlan, media, applyMicCaptureCompleted, decideStreamCanvasReplacement, hitTest, layoutTiles, placeDisplays, RemoteInput, OS: localOs, devicePixelRatio: 1,
+    buildAppDisplayInfo, isStandaloneMacApp, isValidApplicationHello, resolveApplicationEvent, resolveApplicationHandoff,
+    applyRecheckResult, applyUnlockResult, applyUnlockSecretCheck, canRunManualUnlock, classifyUnlockError, extractUnlockError, reconcileSystemStatus, supportsUnlockPlatform,
+    t: (key: string) => key,
     codecUsable, bestCodec,
     store: {
       get: () => storeState,

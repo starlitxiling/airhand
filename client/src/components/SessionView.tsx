@@ -68,6 +68,7 @@ import { QualityPanel, fmtKbps } from "./QualityPanel";
 import { EdgeKvmStage, ScreenModeModal } from "./ScreenModeModal";
 import { TerminalModal } from "./TerminalModal";
 import { UnlockSecretModal } from "./UnlockSecretModal";
+import { resolveUnlockBanner } from "../lib/session-unlock";
 
 /** 把会话的 canvas 挂到当前位置（同一时刻只会挂在一个地方） */
 export function CanvasHost({
@@ -1796,17 +1797,11 @@ export function SessionView({ s }: { s: RemoteSession }) {
           autoUnlock={s.autoUnlock}
           onToggleAutoUnlock={s.hostPlatform === "android" ? undefined : (on) => s.setAutoUnlock(on)}
           onSaved={() => {
-            s.hasUnlockSecret = true;
-            s.unlockLatched = false;
-            s.unlockError = null;
-            void s.refreshUnlockSecretState();
+            void s.refreshUnlockSecretState(true);
             setToast(t("unlock.savedToast"));
           }}
           onDeleted={() => {
-            s.hasUnlockSecret = false;
-            s.unlockLatched = false;
-            s.unlockError = null;
-            void s.refreshUnlockSecretState();
+            void s.refreshUnlockSecretState(true);
             setToast(t("unlock.deletedToast"));
           }}
           onClose={() => {
@@ -1942,11 +1937,10 @@ function PowerMenu({
                 </button>
               )}
             </div>
-            {(s.unlockLatched || s.unlockError) && (
-              <div className="power-unlock-err">
-                {s.unlockError || t("unlock.latched")}
-              </div>
-            )}
+            {(() => {
+              const banner = resolveUnlockBanner(s.unlockLatched, s.unlockError, t("unlock.latched"));
+              return banner ? <div className="power-unlock-err">{banner}</div> : null;
+            })()}
           </div>
           <div className="dd-sep" />
         </>

@@ -11,6 +11,7 @@ import {
 } from "../lib/app-picker";
 import { useT } from "../lib/i18n";
 import type { RemoteSession } from "../lib/session";
+import { resolveUnlockBanner } from "../lib/session-unlock";
 import { useSessionTitle } from "../lib/store";
 import {
   IconAppWindow,
@@ -168,11 +169,14 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
               <span className="app-pulse-dot" aria-hidden />
               <span>{t("apps.lockedSub")}</span>
             </p>
-            {(s.unlockLatched || s.unlockError) && (
-              <div className="app-hero-warn" role="alert">
-                {s.unlockError && !s.unlockError.includes("unlock_latched") ? s.unlockError : t("unlock.latched")}
-              </div>
-            )}
+            {(() => {
+              const banner = resolveUnlockBanner(s.unlockLatched, s.unlockError, t("unlock.latched"));
+              return banner ? (
+                <div className="app-hero-warn" role="alert">
+                  {banner}
+                </div>
+              ) : null;
+            })()}
             {manual && canManual ? (
               <form className="app-hero-actions" autoComplete="off"
                 onKeyDown={(e) => {

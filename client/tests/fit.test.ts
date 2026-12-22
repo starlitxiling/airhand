@@ -38,6 +38,23 @@ test("standalone resizes coalesce to the latest aspect while a native request ru
   assert.equal(fit.request(100, 200), null);
 });
 
+test("ApplicationFit deduplicates float jitter within epsilon against pending and applied ratios", () => {
+  const fit = new ApplicationFit();
+  assert.equal(fit.request(0, 200), null);
+  assert.equal(fit.request(200, 0), null);
+  assert.equal(fit.request(Number.NaN, 200), null);
+  assert.deepEqual(fit.request(1000, 500), [1000, 500]); // ratio = 2.0
+  // Queue a distinct aspect first, then send a ratio within 0.0005 of pending (2.0004):
+  // should clear the queued duplicate instead of firing another native resize RPC.
+  assert.equal(fit.request(1000, 600), null);
+  assert.equal(fit.request(1000.2, 500), null);
+  assert.equal(fit.finish(true), null);
+  // Small jitter against applied ratio (2.0 vs 2.0004) is ignored.
+  assert.equal(fit.request(1000.2, 500), null);
+  // Delta >= 0.0005 triggers a new resize.
+  assert.deepEqual(fit.request(1000.3, 500), [1000.3, 500]);
+});
+
 test("standalone application fills the native content area without pixel snapping", () => {
   assert.deepEqual(fitSize(1433, 859, 1440, 863, true), { w: 1440, h: 863, exact: false });
   assert.deepEqual(fitSize(1433, 859, 1433, 859, true), { w: 1433, h: 859, exact: true });

@@ -14,6 +14,7 @@
 import { api } from "./api";
 import { ApplicationFit } from "./fit";
 import { OS } from "./platform";
+import { isStandaloneMacApp } from "./session-app";
 import { watchVisibility } from "./visibility";
 
 /** 等弹出窗口的空白页准备好最多这么久 */
@@ -136,7 +137,7 @@ export class Popout {
     if (isApp && opts?.width && opts?.height && opts.width > 0 && opts.height > 0) {
       const native = 1 / (window.devicePixelRatio || 1);
       // AppKit will constrain the window to the actual destination work area.
-      const scale = OS === "mac" && api.kind === "desktop" ? native : Math.min(
+      const scale = isStandaloneMacApp(isApp, OS, api.kind) ? native : Math.min(
         native,
         (screen.availWidth * 0.9) / opts.width,
         (screen.availHeight * 0.85) / opts.height,
@@ -145,7 +146,7 @@ export class Popout {
     }
     let win: Window | null = null;
     try {
-      const target = isApp && OS === "mac" && api.kind === "desktop"
+      const target = isStandaloneMacApp(isApp, OS, api.kind)
         ? new URL(`/app-window.html?${label}`, window.location.href).href
         : `about:blank#${label}`;
       win = window.open(target, label, features);
@@ -219,7 +220,7 @@ export class Popout {
     doc.body.appendChild(this.root);
 
     const signal = this.abort.signal;
-    if (this.label.startsWith("popout-app-") && api.kind === "desktop" && html.classList.contains("os-mac")) {
+    if (isStandaloneMacApp(this.label.startsWith("popout-app-"), html.classList.contains("os-mac") ? "mac" : "", api.kind)) {
       const grip = div("application-drag");
       this.root.appendChild(grip);
       grip.addEventListener("mousedown", (event) => {

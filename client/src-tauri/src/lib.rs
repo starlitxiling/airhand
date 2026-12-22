@@ -822,29 +822,73 @@ fn popout_set_always_on_top(app: AppHandle, label: String, on: bool) -> Result<(
 /// 查询某台设备是否已在本机加密保存了锁屏解锁凭据（绝不向前端返回明文）
 #[tauri::command]
 async fn unlock_secret_has(code: String) -> Result<bool, Problem> {
-    tauri::async_runtime::spawn_blocking(move || {
-        mcp::store::load_unlock_secret(&code).map(|value| value.is_some())
-    })
-    .await
-    .map_err(Problem::failed)?
-    .map_err(|_| Problem::failed("unlock_secret_unreadable"))
+    let log_code = code.clone();
+    tauri::async_runtime::spawn_blocking(move || mcp::store::try_has_unlock_secret(&code))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| {
+            tracing::warn!(
+                code = %unlock::mask_code(&log_code),
+                error = %format!("{e:#}"),
+                "unlock credential vault check failed"
+            );
+            Problem::failed("unlock_secret_unreadable")
+        })
 }
 
+/// 加密保存（或更新）某台设备的锁屏解锁凭据；仅在落盘成功后清除该设备的已保存凭据熔断锁存（不触发自动重试）
 #[tauri::command]
-async fn unlock_secret_save(code: String, secret: String) -> Result<(), Problem> {
+async fn unlock_secret_save(
+    state: tauri::State<'_, AppState>,
+    code: String,
+    secret: String,
+) -> Result<(), Problem> {
+    let unlock = state.unlock.clone();
+    let log_code = code.clone();
     let secret = zeroize::Zeroizing::new(secret);
-    tauri::async_runtime::spawn_blocking(move || mcp::store::save_unlock_secret(&code, &secret))
+    let res = tauri::async_runtime::spawn_blocking(move || mcp::store::save_unlock_secret(&code, &secret))
         .await
         .map_err(Problem::failed)?
-        .map_err(|e| Problem::failed(format!("{e:#}")))
+        .map_err(|e| Problem::failed(format!("{e:#}")));
+    match &res {
+        Ok(()) => {
+            unlock.clear_saved_code(&log_code);
+            unlock::log_secret_event(&log_code, "secret_saved", true, None);
+        }
+        Err(_) => {
+            unlock::log_secret_event(&log_code, "secret_saved", false, Some("vault_write_failed"));
+        }
+    }
+    res
 }
 
+/// 清除某台设备在本机加密保存的锁屏解锁凭据；仅在删除成功后清除该设备的已保存凭据熔断锁存
 #[tauri::command]
-async fn unlock_secret_delete(code: String) -> Result<bool, Problem> {
-    tauri::async_runtime::spawn_blocking(move || mcp::store::delete_unlock_secret(&code))
+async fn unlock_secret_delete(
+    state: tauri::State<'_, AppState>,
+    code: String,
+) -> Result<bool, Problem> {
+    let unlock = state.unlock.clone();
+    let log_code = code.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || mcp::store::delete_unlock_secret(&code))
         .await
         .map_err(Problem::failed)?
-        .map_err(|e| Problem::failed(format!("{e:#}")))
+        .map_err(|e| Problem::failed(format!("{e:#}")));
+    match &res {
+        Ok(removed) => {
+            unlock.clear_saved_code(&log_code);
+            unlock::log_secret_event(
+                &log_code,
+                "secret_deleted",
+                true,
+                Some(if *removed { "removed" } else { "absent" }),
+            );
+        }
+        Err(_) => {
+            unlock::log_secret_event(&log_code, "secret_deleted", false, Some("vault_delete_failed"));
+        }
+    }
+    res
 }
 
 #[tauri::command]
