@@ -1,7 +1,4 @@
-//! 桌面控制台与 MCP 共用的加密锁屏解锁协调器：
-//! * 所有凭据均在 Rust 内通过 [`crate::mcp::store`] 加解密并包装在 [`Zeroizing`] 中，绝不经 IPC/WebSocket 暴露给前端；
-//! * 内置 1 次失败即熔断器（按 `(clean_code, sha256(secret))` 锁存，更新或删除凭据后自动清零）；
-//! * 内置按会话 `sid` 互斥锁（防止 2s 轮询与手动点击并发重入）及只看模式 / 断线即时中止检查。
+//! Controller unlock attempts are serialized by session and device.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -10,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use airhand_link::Problem;
-use airhand_link::console::ConsoleUnlock;
+use airhand_link::console::{ConsoleUnlock, UnlockAction};
 use airhand_link::controller::{Command, ControllerService};
 use airhand_proto::session::{InputEvent, Platform, TouchPhase};
 use anyhow::{Result, anyhow, bail};
@@ -24,17 +21,17 @@ use crate::mcp::{human, keys, store};
 #[derive(Default)]
 pub struct UnlockCoordinator {
     failed: Mutex<HashSet<(String, [u8; 32])>>,
-    in_flight: Mutex<HashSet<u32>>,
+    in_flight: Mutex<HashSet<(u32, String)>>,
 }
 
 struct InFlightGuard {
     coord: Arc<UnlockCoordinator>,
-    sid: u32,
+    key: (u32, String),
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.coord.in_flight.lock().unwrap().remove(&self.sid);
+        self.coord.in_flight.lock().unwrap().remove(&self.key);
     }
 }
 
@@ -58,23 +55,38 @@ impl UnlockCoordinator {
         self.failed.lock().unwrap().contains(&key)
     }
 
-    pub fn latch_failure(&self, code: &str, secret: &str) {
+    fn record_submission(&self, code: &str, secret: &str, platform: Platform, enter_queued: bool) {
+        if platform == Platform::Windows || enter_queued {
+            self.latch_failure(code, secret);
+        }
+    }
+
+    fn latch_failure(&self, code: &str, secret: &str) {
         let key = (clean_code(code), secret_hash(secret));
         self.failed.lock().unwrap().insert(key);
     }
 
-    /// 保存、更新或删除某个设备的加密凭据时清除该设备的熔断锁存
-    pub fn clear_code(&self, code: &str) {
+    fn clear_code(&self, code: &str) {
         let clean = clean_code(code);
         self.failed.lock().unwrap().retain(|(c, _)| c != &clean);
     }
 
-    fn try_acquire(self: &Arc<Self>, sid: u32) -> Option<InFlightGuard> {
+    fn confirm_status(&self, code: &str, locked: bool, logged_in: bool, blocked: bool) -> bool {
+        if locked || !logged_in || blocked {
+            return false;
+        }
+        self.clear_code(code);
+        true
+    }
+
+    fn try_acquire(self: &Arc<Self>, sid: u32, code: &str) -> Option<InFlightGuard> {
+        let key = (sid, clean_code(code));
         let mut set = self.in_flight.lock().unwrap();
-        if set.insert(sid) {
+        if !set.iter().any(|(id, device)| *id == sid || *device == key.1) {
+            set.insert(key.clone());
             Some(InFlightGuard {
                 coord: self.clone(),
-                sid,
+                key,
             })
         } else {
             None
@@ -92,14 +104,24 @@ impl ConsoleUnlock for ConsoleUnlockRunner {
         sid: u32,
         code: String,
         platform: Platform,
-        manual: Option<String>,
+        action: UnlockAction,
     ) -> Pin<Box<dyn Future<Output = Result<Value, Problem>> + Send>> {
-        let manual = manual.map(zeroize::Zeroizing::new);
+        let check = matches!(action, UnlockAction::Check);
+        let manual = match action {
+            UnlockAction::Manual(text) => Some(zeroize::Zeroizing::new(text)),
+            _ => None,
+        };
         let coord = self.0.clone();
         Box::pin(async move {
-            let Some(_guard) = coord.try_acquire(sid) else {
+            let Some(_guard) = coord.try_acquire(sid, &code) else {
                 return Ok(json!({ "status": "in_progress" }));
             };
+            if check {
+                let st = svc.query_system_status(sid, Duration::from_secs(5)).await?;
+                let confirmed = coord.confirm_status(&code, st.locked, st.user_logged_in, st.uac_prompt || st.sas_required);
+                info!(sid, confirmed, "application lock rechecked");
+                return Ok(json!({ "status": if confirmed { "already_unlocked" } else { "unconfirmed" }, "systemStatus": st }));
+            }
             let res = match platform {
                 Platform::Android => perform_android_pin_unlock(&svc, sid, &code).await,
                 Platform::Windows | Platform::Mac => {
@@ -125,6 +147,11 @@ fn ensure_can_inject(svc: &ControllerService, sid: u32) -> Result<()> {
 }
 
 async fn send_key_tap(svc: &ControllerService, sid: u32, code: &str) -> Result<()> {
+    press_key(svc, sid, code)?;
+    release_key(svc, sid, code).await
+}
+
+fn press_key(svc: &ControllerService, sid: u32, code: &str) -> Result<()> {
     ensure_can_inject(svc, sid)?;
     svc.command(Command::Input {
         sid,
@@ -133,7 +160,10 @@ async fn send_key_tap(svc: &ControllerService, sid: u32, code: &str) -> Result<(
             down: true,
         }],
     })
-    .map_err(|e| anyhow!("{e}"))?;
+    .map_err(|e| anyhow!("{e}"))
+}
+
+async fn release_key(svc: &ControllerService, sid: u32, code: &str) -> Result<()> {
     tokio::time::sleep(Duration::from_millis(58)).await;
     ensure_can_inject(svc, sid)?;
     svc.command(Command::Input {
@@ -235,11 +265,14 @@ pub async fn perform_desktop_unlock(
         .query_system_status(sid, Duration::from_secs(5))
         .await
         .map_err(|e| anyhow!("failed to verify lock state: {e}"))?;
-    if !st0.locked {
+    if coord.confirm_status(code, st0.locked, st0.user_logged_in, st0.uac_prompt || st0.sas_required) {
         return Ok(json!({
             "status": "already_unlocked",
             "systemStatus": st0,
         }));
+    }
+    if !st0.locked {
+        bail!("unlock_not_submitted");
     }
     if st0.uac_prompt {
         bail!("remote desktop is showing a UAC elevation dialog; refusing to fill password");
@@ -248,6 +281,7 @@ pub async fn perform_desktop_unlock(
         bail!("remote Windows requires Ctrl+Alt+Del before sign-in");
     }
 
+    let temporary = manual.is_some();
     let secret = match manual {
         Some(text) if text.is_empty() || text.len() > 1024 || text.chars().any(char::is_control) => {
             bail!("invalid manual password");
@@ -258,12 +292,14 @@ pub async fn perform_desktop_unlock(
     };
 
     if coord.is_latched(code, &secret) {
-        bail!("unlock_latched: previous unlock attempt failed; update saved password before retrying");
+        warn!(sid, temporary, "unlock blocked before submission");
+        bail!("unlock_latched");
     }
 
     info!(
         sid,
         ?platform,
+        temporary,
         caps_lock = st0.caps_lock,
         desktop = %st0.desktop_name,
         "desktop unlock starting"
@@ -281,14 +317,14 @@ pub async fn perform_desktop_unlock(
         .query_system_status(sid, Duration::from_secs(5))
         .await
         .map_err(|e| anyhow!("failed to re-check lock state: {e}"))?;
-    if !st1.locked {
+    if coord.confirm_status(code, st1.locked, st1.user_logged_in, st1.uac_prompt || st1.sas_required) {
         return Ok(json!({
             "status": "unlocked",
             "method": "curtain_dismiss",
             "systemStatus": st1,
         }));
     }
-    if st1.uac_prompt || st1.sas_required {
+    if !st1.locked || st1.uac_prompt || st1.sas_required {
         bail!("remote desktop requires local confirmation; aborting unlock");
     }
     if st1.caps_lock {
@@ -321,35 +357,46 @@ pub async fn perform_desktop_unlock(
         }
     }
 
-    // 5. Windows Hello PIN auto-submits without Enter; macOS always submits with Enter
+    // Windows Hello may submit a PIN before the next status query.
+    coord.record_submission(code, &secret, platform, false);
     if platform == Platform::Windows {
         tokio::time::sleep(Duration::from_millis(400)).await;
-        ensure_can_inject(svc, sid)?;
+        ensure_can_inject(svc, sid).map_err(|_| anyhow!("unlock_unconfirmed"))?;
         let st2 = svc
             .query_system_status(sid, Duration::from_secs(5))
             .await
-            .map_err(|e| anyhow!("failed to verify unlock status: {e}"))?;
-        if !st2.locked {
+            .map_err(|_| anyhow!("unlock_unconfirmed"))?;
+        if coord.confirm_status(code, st2.locked, st2.user_logged_in, st2.uac_prompt || st2.sas_required) {
             return Ok(json!({
                 "status": "unlocked",
                 "method": "pin_auto_submit",
                 "systemStatus": st2,
             }));
         }
+        if !st2.locked || st2.uac_prompt || st2.sas_required {
+            bail!("unlock_unconfirmed");
+        }
     } else {
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
-    // 6. Submit password with Enter and poll up to 10s
-    send_key_tap(svc, sid, "Enter").await?;
+    // Once key-down is queued, even a missing key-up cannot rule out submission.
+    press_key(svc, sid, "Enter").map_err(|_| {
+        if platform == Platform::Windows { anyhow!("unlock_unconfirmed") } else { anyhow!("unlock_not_submitted") }
+    })?;
+    if platform != Platform::Windows {
+        coord.record_submission(code, &secret, platform, true);
+    }
+    info!(sid, temporary, "unlock awaiting confirmation");
+    release_key(svc, sid, "Enter").await.map_err(|_| anyhow!("unlock_unconfirmed"))?;
     for _ in 0..25 {
         tokio::time::sleep(Duration::from_millis(400)).await;
-        ensure_can_inject(svc, sid)?;
+        ensure_can_inject(svc, sid).map_err(|_| anyhow!("unlock_unconfirmed"))?;
         let st = svc
             .query_system_status(sid, Duration::from_secs(5))
             .await
-            .map_err(|e| anyhow!("failed to poll unlock status: {e}"))?;
-        if !st.locked {
+            .map_err(|_| anyhow!("unlock_unconfirmed"))?;
+        if coord.confirm_status(code, st.locked, st.user_logged_in, st.uac_prompt || st.sas_required) {
             info!(sid, ?platform, "desktop unlock succeeded via enter_submit");
             return Ok(json!({
                 "status": "unlocked",
@@ -359,9 +406,8 @@ pub async fn perform_desktop_unlock(
         }
     }
 
-    warn!(sid, ?platform, "desktop unlock timed out still locked; latching 1-strike breaker");
-    coord.latch_failure(code, &secret);
-    bail!("unlock_latched: screen remained locked after submitting credential; 1-strike protection latched")
+    warn!(sid, ?platform, "unlock confirmation timed out; protection remains active");
+    bail!("unlock_unconfirmed")
 }
 
 /// 桌面控制台手动触发 Android 手机解锁 PIN 填充（绝不自动触发，避免误输入普通输入框）
@@ -436,20 +482,59 @@ mod tests {
         assert!(coord.is_latched("620796", "secret1"));
         // Changing password immediately unlatches
         assert!(!coord.is_latched("620796", "secret2"));
-        // Clearing device code unlatches old secret too
-        coord.clear_code("620796");
+        assert!(coord.confirm_status("620796", false, true, false));
         assert!(!coord.is_latched("620796", "secret1"));
     }
 
     #[test]
-    fn in_flight_guard_enforces_single_unlock_per_session() {
+    fn submission_boundaries_survive_disconnect_until_verified() {
         let coord = UnlockCoordinator::new();
-        let g1 = coord.try_acquire(42);
-        assert!(g1.is_some());
-        assert!(coord.try_acquire(42).is_none());
-        assert!(coord.try_acquire(43).is_some());
-        drop(g1);
-        assert!(coord.try_acquire(42).is_some());
+        for (platform, enter_queued, protected) in [
+            (Platform::Mac, false, false),
+            (Platform::Mac, true, true),
+            (Platform::Windows, false, true),
+        ] {
+            let guard = coord.try_acquire(1, "620796").unwrap();
+            coord.record_submission("620796", "same", platform, enter_queued);
+            drop(guard);
+            let _next = coord.try_acquire(2, "620796").unwrap();
+            assert_eq!(coord.is_latched("620796", "same"), protected);
+            assert!(coord.confirm_status("620796", false, true, false));
+            assert!(!coord.is_latched("620796", "same"));
+        }
+    }
+
+    #[test]
+    fn device_guard_and_late_confirmation_dst() {
+        for seed in 1..=64u32 {
+            let coord = UnlockCoordinator::new();
+            let mut pending = None;
+            let mut protected = false;
+            let mut x = seed;
+            for step in 0..128 {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                match x >> 29 {
+                    0 if pending.is_none() => pending = Some(coord.try_acquire(42, "620 796").unwrap()),
+                    1 if pending.is_some() => {
+                        coord.latch_failure("620796", "same");
+                        protected = true;
+                    }
+                    2 => pending = None,
+                    3 if pending.is_none() => {
+                        let _check = coord.try_acquire(43, "620796").unwrap();
+                        coord.confirm_status("620796", false, true, false);
+                        protected = false;
+                    }
+                    4 => assert!(!coord.confirm_status("620796", true, true, false)),
+                    5 => assert!(!coord.confirm_status("620796", false, false, false)),
+                    6 => assert!(!coord.confirm_status("620796", false, true, true)),
+                    _ => {}
+                }
+                assert_eq!(coord.try_acquire(43, "620796").is_none(), pending.is_some(), "seed={seed} step={step}");
+                assert!(coord.try_acquire(44, "123456").is_some());
+                assert_eq!(coord.is_latched("620 796", "same"), protected, "seed={seed} step={step}");
+            }
+        }
     }
 
     #[test]

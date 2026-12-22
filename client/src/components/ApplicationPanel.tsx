@@ -217,7 +217,7 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
                     <IconMonitor size={15} />{t("apps.openDesktopUnlock")}
                   </button>
                 )}
-                <button type="button" className="ghost-btn small subtle" disabled={unlocking} onClick={() => s.listApplications()}>
+                <button type="button" className="ghost-btn small subtle" disabled={unlocking} onClick={() => void s.recheckApplicationLock()}>
                   <IconRefresh size={14} />{t("apps.recheck")}
                 </button>
               </div>

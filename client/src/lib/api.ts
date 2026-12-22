@@ -313,7 +313,7 @@ export interface SystemStatusReply {
 
 /** 桌面端加密锁屏解锁结果 */
 export interface UnlockResult {
-  status: "unlocked" | "already_unlocked" | "sent" | "in_progress";
+  status: "unlocked" | "already_unlocked" | "sent" | "in_progress" | "unconfirmed";
   method?: string;
   systemStatus?: SystemStatusReply;
 }
@@ -849,6 +849,7 @@ export interface Backend {
   unlockSecretHas?(code: string): Promise<boolean>;
   unlockSecretSave?(code: string, secret: string): Promise<void>;
   unlockSecretDelete?(code: string): Promise<boolean>;
+  checkApplicationLock?(sid: number, code: string, platform: Platform): Promise<UnlockResult>;
   unlockSession?(sid: number, code: string, platform: Platform, manual?: string): Promise<UnlockResult>;
   /** macOS system-level virtual microphone HAL driver (AirhandAudio.driver) management */
   macMicDriverStatus?(): Promise<MacMicDriverStatus | null>;

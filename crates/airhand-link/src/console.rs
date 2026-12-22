@@ -114,7 +114,11 @@ pub enum WsMessage {
     Close,
 }
 
-/// 桌面端本机加密解锁执行器：仅由桌面宿主注入，确保密码绝不经 WebSocket/IPC 暴露给前端界面
+pub enum UnlockAction {
+    Check,
+    Saved,
+    Manual(String),
+}
 pub trait ConsoleUnlock: Send + Sync + 'static {
     fn unlock_session(
         &self,
@@ -122,7 +126,7 @@ pub trait ConsoleUnlock: Send + Sync + 'static {
         sid: u32,
         code: String,
         platform: Platform,
-        manual: Option<String>,
+        action: UnlockAction,
     ) -> Pin<Box<dyn Future<Output = Result<Value, Problem>> + Send>>;
 }
 
@@ -339,6 +343,7 @@ pub enum Call {
         data_b64: String,
     },
     /// 桌面端本机加密凭据一键解锁当前会话（Windows / macOS 锁屏或 Android 手动 PIN）
+    CheckApplicationLock { sid: u32, code: String, platform: Platform },
     UnlockSession {
         sid: u32,
         code: String,
@@ -1183,12 +1188,15 @@ impl Console {
                 });
                 return;
             }
-            Call::UnlockSession {
-                sid,
-                code,
-                platform,
-                manual,
-            } => {
+            call @ (Call::UnlockSession { .. } | Call::CheckApplicationLock { .. }) => {
+                let (sid, code, platform, action) = match call {
+                    Call::CheckApplicationLock { sid, code, platform } => (sid, code, platform, UnlockAction::Check),
+                    Call::UnlockSession { sid, code, platform, manual } => (
+                        sid, code, platform,
+                        manual.map_or(UnlockAction::Saved, |s| UnlockAction::Manual(s.0)),
+                    ),
+                    _ => unreachable!(),
+                };
                 let Some(unlock) = self.unlock.clone() else {
                     self.out.reply(
                         req.id,
@@ -1198,14 +1206,15 @@ impl Console {
                     );
                     return;
                 };
-                if manual.is_some() && (!self.svc.matches_application(sid, &code)
-                    || !matches!(platform, Platform::Mac | Platform::Windows)) {
-                    self.out.reply(req.id, Err(Problem::failed("manual unlock requires a matching application session")));
+                let manual = matches!(action, UnlockAction::Manual(_));
+                if !self.svc.matches_device(sid, &code, manual)
+                    || (!matches!(action, UnlockAction::Saved) && !matches!(platform, Platform::Mac | Platform::Windows)) {
+                    self.out.reply(req.id, Err(Problem::failed("unlock requires a matching session")));
                     return;
                 }
                 let (svc, out) = (self.svc.clone(), self.out.clone());
                 self.tasks.spawn(async move {
-                    let r = unlock.unlock_session(svc, sid, code, platform, manual.map(|s| s.0)).await;
+                    let r = unlock.unlock_session(svc, sid, code, platform, action).await;
                     out.reply(req.id, r);
                 });
                 return;
@@ -1228,6 +1237,14 @@ fn fs_op_json(rep: FsHostMsg) -> Result<Value, Problem> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checking_application_lock_is_not_an_unlock_request() {
+        let req: Request = serde_json::from_str(
+            r#"{"id":2,"cmd":"checkApplicationLock","sid":7,"code":"123456","platform":"mac"}"#,
+        ).unwrap();
+        assert!(matches!(req.call, Call::CheckApplicationLock { sid: 7, .. }));
+    }
+
     #[test]
     fn manual_unlock_is_transient_and_redacted() {
         let req: Request = serde_json::from_str(

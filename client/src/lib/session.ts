@@ -337,6 +337,7 @@ export class RemoteSession implements GamepadTarget {
   hasUnlockSecret = false;
   /** 正在执行一次加密解锁 */
   unlockBusy = false;
+  private checkingLock = false;
   /** 最近一次解锁错误信息（或熔断提示） */
   unlockError: string | null = null;
   /** 当前设备的 1 次失败熔断器是否已被触发（更新/删除凭据后清除） */
@@ -2395,8 +2396,10 @@ export class RemoteSession implements GamepadTarget {
       clearTimeout(this.statusLegacyTimer);
       this.statusLegacyTimer = undefined;
     }
+    const wasLocked = this.systemStatus?.locked;
     this.systemStatus = rep;
     if (!rep.locked) {
+      if (!this.application && (wasLocked !== false || this.unlockLatched)) void this.recheckApplicationLock();
       this.entryLockChecked = true;
       this.justLockedLocally = false;
       this.unlockError = null;
@@ -2409,6 +2412,7 @@ export class RemoteSession implements GamepadTarget {
     this.entryLockChecked = true;
     this.justLockedLocally = false;
     if (
+      !this.application &&
       allowAuto &&
       this.autoUnlock &&
       this.hasUnlockSecret &&
@@ -2420,6 +2424,35 @@ export class RemoteSession implements GamepadTarget {
       !rep.sasRequired
     ) {
       void this.triggerUnlock();
+    }
+  }
+
+  async recheckApplicationLock() {
+    const sid = this.sid;
+    if (sid === null || this.checkingLock || this.unlockBusy || this.disposed) return;
+    if (!api.checkApplicationLock || api.kind !== "desktop" ||
+        (this.hostPlatform !== "mac" && this.hostPlatform !== "windows")) return this.listApplications();
+    this.checkingLock = true;
+    this.emit();
+    try {
+      const result = await api.checkApplicationLock(sid, this.code, this.hostPlatform);
+      if (this.disposed || sid !== this.sid || this.unlockBusy) return;
+      if (this.appState !== "locked") {
+        if (result.status === "already_unlocked") this.unlockLatched = false;
+        return;
+      }
+      if (result.status === "already_unlocked") {
+        this.unlockLatched = false;
+        this.unlockError = null;
+        this.listApplications();
+      } else {
+        this.unlockError = t(result.status === "in_progress" ? "unlock.busy" : "unlock.stillLocked");
+      }
+    } catch {
+      if (!this.disposed && sid === this.sid && !this.unlockBusy) this.unlockError = t("unlock.checkFailed");
+    } finally {
+      this.checkingLock = false;
+      if (!this.disposed) this.emit();
     }
   }
 
@@ -2435,9 +2468,15 @@ export class RemoteSession implements GamepadTarget {
     this.unlockBusy = true;
     this.unlockError = null;
     this.emit();
+    const sid = this.sid;
     try {
-      const res = await api.unlockSession(this.sid, this.code, this.hostPlatform, manual);
-      if (this.disposed) return res;
+      const res = await api.unlockSession(sid, this.code, this.hostPlatform, manual);
+      if (this.disposed || this.sid !== sid) return res;
+      if (res.status === "in_progress") {
+        this.unlockError = t("unlock.busy");
+        return res;
+      }
+      if (res.status === "already_unlocked" || res.status === "unlocked") this.unlockLatched = false;
       if (res.systemStatus) {
         this.systemStatus = res.systemStatus;
         if (this.application && !res.systemStatus.locked && this.appState === "locked" && this.sid !== null) {
@@ -2448,23 +2487,27 @@ export class RemoteSession implements GamepadTarget {
       }
       return res;
     } catch (e) {
-      if (!this.disposed) {
+      if (!this.disposed && this.sid === sid) {
         const msg =
           typeof e === "object" && e !== null && "detail" in e
             ? String((e as { detail?: unknown }).detail ?? "")
             : e instanceof Error
               ? e.message
               : String(e);
-        if (manual === undefined && msg.includes("unlock_latched")) {
+        if (msg.includes("unlock_not_submitted")) {
+          this.unlockError = t("unlock.notSubmitted");
+        } else if (msg.includes("unlock_latched") || msg.includes("unlock_unconfirmed")) {
           this.unlockLatched = true;
+          this.unlockError = t(msg.includes("unlock_unconfirmed") ? "unlock.unconfirmed" : "unlock.latched");
+        } else {
+          this.unlockError = manual !== undefined ? t("apps.manualFailed") : msg || "unlock failed";
         }
-        this.unlockError = manual !== undefined && msg.includes("unlock_latched")
-          ? t("apps.manualFailed") : msg || "unlock failed";
       }
       return null;
     } finally {
       if (!this.disposed) {
         this.unlockBusy = false;
+        if (this.sid === sid && this.unlockLatched && this.appState === "choose") void this.recheckApplicationLock();
         this.emit();
       }
     }
@@ -3025,11 +3068,15 @@ export class RemoteSession implements GamepadTarget {
       this.updateView();
       return;
     }
+    const previous = this.appState;
     this.clearApplication();
     this.appWindows = ev.windows;
     this.appState = ev.state;
     if (ev.state !== "locked") {
       this.unlockError = null;
+      if (ev.state === "choose" && (previous === "locked" || previous === null || this.unlockLatched)
+          && !this.unlockBusy && api.kind === "desktop" && api.checkApplicationLock
+          && (this.hostPlatform === "mac" || this.hostPlatform === "windows")) void this.recheckApplicationLock();
     }
   }
 

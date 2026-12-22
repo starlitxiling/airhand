@@ -602,6 +602,10 @@ export class ConsoleLink {
     return this.call<FsOpReply>("fsWriteChunk", { sid, path, offset, truncate, dataB64 });
   }
 
+  checkApplicationLock(sid: number, code: string, platform: Platform): Promise<UnlockResult> {
+    return this.call<UnlockResult>("checkApplicationLock", { sid, code, platform });
+  }
+
   unlockSession(sid: number, code: string, platform: Platform, manual?: string): Promise<UnlockResult> {
     return this.call<UnlockResult>("unlockSession", { sid, code, platform, manual });
   }

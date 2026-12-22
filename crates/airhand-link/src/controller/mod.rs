@@ -444,7 +444,7 @@ struct Live {
 
 struct SessionHandle {
     #[cfg(feature = "console")]
-    application_code: Option<u32>,
+    device: (u32, bool),
     tx: queue::Sender,
     /// 大块通道（剪贴板）：编码好的消息
     bulk: mpsc::Sender<Bytes>,
@@ -863,7 +863,7 @@ impl ControllerService {
             sid,
             SessionHandle {
                 #[cfg(feature = "console")]
-                application_code: application.then_some(code),
+                device: (code, application),
                 tx,
                 bulk: bulk_tx,
                 task: handle.abort_handle(),
@@ -1196,10 +1196,11 @@ impl ControllerService {
     }
 
     #[cfg(feature = "console")]
-    pub(crate) fn matches_application(&self, sid: u32, code: &str) -> bool {
-        self.inner.sessions.lock().unwrap().get(&sid)
-            .and_then(|s| s.application_code)
-            .is_some_and(|c| airhand_proto::parse_code(code) == Some(c))
+    pub(crate) fn matches_device(&self, sid: u32, code: &str, require_application: bool) -> bool {
+        self.inner.sessions.lock().unwrap().get(&sid).is_some_and(|s| {
+            let (connected, application) = s.device;
+            (!require_application || application) && airhand_proto::parse_code(code) == Some(connected)
+        })
     }
 
     pub fn has_session(&self, sid: u32) -> bool {

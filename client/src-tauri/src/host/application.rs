@@ -473,6 +473,9 @@ impl Platform for Application {
                             {
                                 self.gate.record_remote_input(self.session_id);
                             }
+                            if self.lock_input.is_none() {
+                                tracing::info!(session = self.session_id, "application lock input accepted");
+                            }
                             let inp = self.lock_input.get_or_insert_with(InjectorThread::new);
                             inp.handle(unlock_events, &[session::fallback_display()]);
                         } else {

@@ -830,37 +830,21 @@ async fn unlock_secret_has(code: String) -> Result<bool, Problem> {
     .map_err(|_| Problem::failed("unlock_secret_unreadable"))
 }
 
-/// 加密保存（或更新）某台设备的锁屏解锁凭据，并立即重置该设备的 1 次失败熔断器
 #[tauri::command]
-async fn unlock_secret_save(
-    state: tauri::State<'_, AppState>,
-    code: String,
-    secret: String,
-) -> Result<(), Problem> {
-    let unlock = state.unlock.clone();
-    let clean = code.clone();
+async fn unlock_secret_save(code: String, secret: String) -> Result<(), Problem> {
+    let secret = zeroize::Zeroizing::new(secret);
     tauri::async_runtime::spawn_blocking(move || mcp::store::save_unlock_secret(&code, &secret))
         .await
         .map_err(Problem::failed)?
-        .map_err(|e| Problem::failed(format!("{e:#}")))?;
-    unlock.clear_code(&clean);
-    Ok(())
+        .map_err(|e| Problem::failed(format!("{e:#}")))
 }
 
-/// 清除某台设备在本机加密保存的锁屏解锁凭据，并重置熔断器
 #[tauri::command]
-async fn unlock_secret_delete(
-    state: tauri::State<'_, AppState>,
-    code: String,
-) -> Result<bool, Problem> {
-    let unlock = state.unlock.clone();
-    let clean = code.clone();
-    let removed = tauri::async_runtime::spawn_blocking(move || mcp::store::delete_unlock_secret(&code))
+async fn unlock_secret_delete(code: String) -> Result<bool, Problem> {
+    tauri::async_runtime::spawn_blocking(move || mcp::store::delete_unlock_secret(&code))
         .await
         .map_err(Problem::failed)?
-        .map_err(|e| Problem::failed(format!("{e:#}")))?;
-    unlock.clear_code(&clean);
-    Ok(removed)
+        .map_err(|e| Problem::failed(format!("{e:#}")))
 }
 
 #[tauri::command]

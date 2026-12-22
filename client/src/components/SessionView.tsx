@@ -1944,7 +1944,7 @@ function PowerMenu({
             </div>
             {(s.unlockLatched || s.unlockError) && (
               <div className="power-unlock-err">
-                {s.unlockLatched ? t("unlock.latched") : s.unlockError}
+                {s.unlockError || t("unlock.latched")}
               </div>
             )}
           </div>
