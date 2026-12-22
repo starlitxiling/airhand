@@ -5,6 +5,11 @@ export interface VisibilityWindow {
   onFocusChanged(cb: () => void): Promise<() => void>;
 }
 
+export function applicationHandoff(ready: boolean, attached: boolean, current: boolean, otherIds: string[]) {
+  if (!ready || !attached || !current) return null;
+  return otherIds.at(-1) ?? "minimize";
+}
+
 /** 主窗口和每个弹出窗口单独观察。失焦不表示看不见，只用来重新询问系统。 */
 export function watchVisibility(
   doc: Document,

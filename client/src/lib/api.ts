@@ -699,6 +699,7 @@ export interface PopoutFrames {
   focus(label: string): Promise<void>;
   close(label: string): Promise<void>;
   /** 调整手机悬浮小窗（PiP）的紧凑尺寸与置顶状态 */
+  dragApplication?(label: string): Promise<void>;
   fitApplication?(label: string, width: number, height: number): Promise<void>;
   configurePhone?(label: string, width: number, height: number, alwaysOnTop?: boolean): Promise<void>;
   /** 切换弹出窗口的置顶显示 */

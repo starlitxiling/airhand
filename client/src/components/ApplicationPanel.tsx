@@ -569,10 +569,14 @@ export function DetachedApplication({ s }: { s: RemoteSession }) {
             <IconPopOut size={15} />
             {t("apps.focus")}
           </button>
-          <button className="ghost-btn small" onClick={() => s.dockDisplay(0)}>
-            <IconPopIn size={15} />
-            {t("session.popIn")}
-          </button>
+          {s.onApplicationClosed ? (
+            <button className="ghost-btn small" onClick={s.onApplicationClosed}>{t("session.disconnect")}</button>
+          ) : (
+            <button className="ghost-btn small" onClick={() => s.dockDisplay(0)}>
+              <IconPopIn size={15} />
+              {t("session.popIn")}
+            </button>
+          )}
         </div>
       </div>
     </div>

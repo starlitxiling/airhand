@@ -2,6 +2,15 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MIN_VIEW_SHORT, ApplicationFit, fitSize, stricter, targetSize, viewMaxShort } from "../src/lib/fit.ts";
 
+test("an application only leaves the console when its own popout is ready", async () => {
+  const { applicationHandoff } = await import("../src/lib/visibility.ts");
+  assert.equal(applicationHandoff(false, true, true, []), null);
+  assert.equal(applicationHandoff(true, false, true, []), null);
+  assert.equal(applicationHandoff(true, true, false, []), null);
+  assert.equal(applicationHandoff(true, true, true, []), "minimize");
+  assert.equal(applicationHandoff(true, true, true, ["desktop"]), "desktop");
+});
+
 test("fullscreen fits small gaps without cropping and restores windowed snapping", () => {
   assert.deepEqual(fitSize(1920, 1080, 1984, 1116, false, true), { w: 1984, h: 1116, exact: false });
   assert.deepEqual(fitSize(1920, 1080, 1984, 1200, false, true), { w: 1984, h: 1116, exact: false });

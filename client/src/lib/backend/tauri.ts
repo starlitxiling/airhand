@@ -60,6 +60,11 @@ const popoutFrames: PopoutFrames = {
   isFullscreen: (label) => invoke<boolean>("popout_fullscreen", { label }),
   focus: (label) => invoke<void>("popout_focus", { label }),
   close: (label) => invoke<void>("popout_close", { label }),
+  dragApplication: async (label) => {
+    if (!label.startsWith("popout-app-")) throw new Error("invalid application label");
+    const window = await TauriWindow.getByLabel(label);
+    if (window) await window.startDragging();
+  },
   fitApplication: (label, width, height) => invoke<void>("popout_fit_application", { label, width, height }),
   configurePhone: (label, width, height, alwaysOnTop) =>
     invoke<void>("popout_configure_phone", { label, width, height, alwaysOnTop: alwaysOnTop ?? null }),

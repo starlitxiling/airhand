@@ -66,6 +66,7 @@ import { RECOVERS, type SessionNotice } from "./messages";
 import { OS, type Os } from "./platform";
 import { CODEC_LABEL } from "./presets";
 import { store } from "./store";
+import { applicationHandoff } from "./visibility";
 import { fitSize, viewMaxShort } from "./fit";
 import { renderPlan, type Area, type EnhanceLevel } from "./enhance";
 import {
@@ -574,6 +575,7 @@ export class RemoteSession implements GamepadTarget {
         this.layout();
         if (this.application && !this.appReady) {
           this.appReady = true;
+          this.handoffApplication();
           this.emit();
         }
         if (stream === 0 && this.isPhonePopped) {
@@ -1805,7 +1807,7 @@ export class RemoteSession implements GamepadTarget {
     const display = this.displays.find((x) => x.name === d.name);
     const { w: fw, h: fh } = this.frames[i] ?? (display ? { w: display.width, h: display.height } : this.frameSize(i));
     const standalone = this.application && OS === "mac" && api.kind === "desktop";
-    if (standalone) void p.fitApplication(display?.width || fw, display?.height || fh);
+    if (standalone) void p.fitApplication(fw, fh);
     const size = fitSize(fw, fh, area.w, area.h, standalone, p.fullscreen);
     this.sendLayout(i, area, enhance);
     const ss = p.screen.style;
@@ -3025,6 +3027,18 @@ export class RemoteSession implements GamepadTarget {
     return this.appReady && (this.appState === "active" || this.appState === "inactive");
   }
 
+  private handoffApplication() {
+    if (!this.onApplicationClosed || this.disposed || this.state !== "live") return;
+    const { view, sessions } = store.get();
+    const next = applicationHandoff(this.appReady, this.popouts.size > 0, view === this.id,
+      sessions.filter(s => s !== this && !(s.application && s.isPopped(0))).map(s => s.id));
+    if (!next) return;
+    store.setImmersive(false);
+    if (next !== "minimize") return store.setView(next);
+    store.newTab();
+    void api.frame?.minimize().catch(error => console.warn("cannot minimize console", error));
+  }
+
   private clearApplication() {
     clearTimeout(this.viewTimer);
     this.appFirstSeq = undefined;
@@ -3220,6 +3234,7 @@ export class RemoteSession implements GamepadTarget {
     // 主窗口里按着的键、鼠标键先放开
     this.releaseAll();
     this.popoutsChanged();
+    this.handoffApplication();
     popout.focus();
   }
 

@@ -302,7 +302,7 @@ mod mac {
         window.setStyleMask(saved.style);
         for b in BUTTONS {
             if let Some(b) = window.standardWindowButton(b) {
-                b.setHidden(false);
+                b.setHidden(w.label().starts_with(crate::popout::APP_PREFIX));
             }
         }
         window.setMovable(saved.movable);

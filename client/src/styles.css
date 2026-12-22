@@ -2526,6 +2526,13 @@ kbd {
 .popout.immersive {
   background: #000;
 }
+.popout.application:not(.immersive) .application-drag {
+  position: absolute;
+  inset: 4px 30% auto;
+  height: 14px;
+  z-index: 6;
+  cursor: grab;
+}
 .popout-stage {
   position: absolute;
   inset: var(--popout-bar-h) 0 0 0;

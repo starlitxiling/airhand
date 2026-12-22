@@ -70,8 +70,27 @@ pub fn on_new_window(
     // 控制台是隐私模式（InPrivate）：弹出窗口要和它在同一个配置里，WebView2 才肯把它当作 window.open 的结果
     #[cfg(windows)]
     let builder = builder.incognito(true);
+    #[cfg(target_os = "macos")]
+    let builder = if is_app {
+        builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true)
+    } else {
+        builder
+    };
     match builder.build() {
         Ok(window) => {
+            #[cfg(target_os = "macos")]
+            if is_app {
+                use objc2_app_kit::{NSWindow, NSWindowButton};
+                // The native window is owned by Tauri during the main-thread creation callback.
+                if let Ok(ptr) = window.ns_window() {
+                    let ns = unsafe { &*ptr.cast::<NSWindow>() };
+                    for kind in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+                        if let Some(button) = ns.standardWindowButton(kind) {
+                            button.setHidden(true);
+                        }
+                    }
+                }
+            }
             if is_phone {
                 place_phone(app, &window);
             } else {

@@ -220,6 +220,13 @@ export class Popout {
 
     const signal = this.abort.signal;
     if (this.label.startsWith("popout-app-") && api.kind === "desktop" && html.classList.contains("os-mac")) {
+      const grip = div("application-drag");
+      this.root.appendChild(grip);
+      grip.addEventListener("mousedown", (event) => {
+        if (event.button !== 0 || this.fullscreen) return;
+        event.preventDefault();
+        void api.popouts?.dragApplication?.(this.label).catch(error => console.warn("cannot move application", error));
+      }, { signal });
       win.addEventListener("keydown", (e) => {
         if (e.metaKey && !e.altKey && !e.ctrlKey && !e.shiftKey && e.code === "KeyW") {
           e.preventDefault();
