@@ -821,10 +821,13 @@ fn popout_set_always_on_top(app: AppHandle, label: String, on: bool) -> Result<(
 
 /// 查询某台设备是否已在本机加密保存了锁屏解锁凭据（绝不向前端返回明文）
 #[tauri::command]
-async fn unlock_secret_has(code: String) -> bool {
-    tauri::async_runtime::spawn_blocking(move || mcp::store::has_unlock_secret(&code))
-        .await
-        .unwrap_or(false)
+async fn unlock_secret_has(code: String) -> Result<bool, Problem> {
+    tauri::async_runtime::spawn_blocking(move || {
+        mcp::store::load_unlock_secret(&code).map(|value| value.is_some())
+    })
+    .await
+    .map_err(Problem::failed)?
+    .map_err(|_| Problem::failed("unlock_secret_unreadable"))
 }
 
 /// 加密保存（或更新）某台设备的锁屏解锁凭据，并立即重置该设备的 1 次失败熔断器

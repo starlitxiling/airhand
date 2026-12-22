@@ -1687,12 +1687,7 @@ fn host_table(doc: &mut DocumentMut) -> Result<&mut toml_edit::Table> {
         .ok_or_else(|| anyhow::anyhow!("`host` in config.toml must be a table"))
 }
 
-/// 控制台的身份（端到端握手里的静态密钥）：`[controller]` 里这个账户解得开的那一把。
-///
-/// Windows 上配置文件是所有账户共用的，每个账户一把，用各自的 DPAPI 加密（和我的设备里的控制码一样）。
-/// 没有就生成一把，返回要保存的那一项（加密过的）：调用方自己写进去（[`save_controller_key`]），
-/// Windows 安装版经命名管道交给服务里的被控端写
-pub fn controller_identity() -> (Identity, Option<String>) {
+pub(crate) fn persisted_controller_identity() -> Option<Identity> {
     let doc = read_text().and_then(|t| t.parse::<DocumentMut>().ok());
     let found = doc.as_ref().and_then(|doc| {
         doc.get("controller")?
@@ -1703,8 +1698,17 @@ pub fn controller_identity() -> (Identity, Option<String>) {
             .find_map(|s| secret::open_bytes(s, secret::Kind::ControllerKey).ok())
             .and_then(|b| <[u8; 32]>::try_from(b).ok())
     });
-    if let Some(k) = found {
-        return (Identity::from_private(k), None);
+    found.map(Identity::from_private)
+}
+
+/// 控制台的身份（端到端握手里的静态密钥）：`[controller]` 里这个账户解得开的那一把。
+///
+/// Windows 上配置文件是所有账户共用的，每个账户一把，用各自的 DPAPI 加密（和我的设备里的控制码一样）。
+/// 没有就生成一把，返回要保存的那一项（加密过的）：调用方自己写进去（[`save_controller_key`]），
+/// Windows 安装版经命名管道交给服务里的被控端写
+pub fn controller_identity() -> (Identity, Option<String>) {
+    if let Some(id) = persisted_controller_identity() {
+        return (id, None);
     }
     let id = Identity::generate();
     let sealed = match secret::seal_bytes(id.private(), secret::Kind::ControllerKey) {

@@ -2319,7 +2319,12 @@ export class RemoteSession implements GamepadTarget {
       }
       return has;
     } catch {
-      return this.hasUnlockSecret;
+      if (!this.disposed) {
+        this.hasUnlockSecret = false;
+        this.unlockError = t("unlock.unreadable");
+        this.emit();
+      }
+      return false;
     }
   }
 

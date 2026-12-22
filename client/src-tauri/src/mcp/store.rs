@@ -1,9 +1,5 @@
-//! 本机解锁凭据存储：
-//! * Windows：账户级 DPAPI（`CRYPTPROTECT_UI_FORBIDDEN`）加密存储于 `%APPDATA%\airhand\app.airhand.mcp.unlock\`；
-//! * macOS / Linux：使用绑定「本机硬件 UUID + 当前账户 UID」派生的密钥进行 AES-256-GCM
-//!   认证加密，保存在独立 `0700` 目录、`0600` 权限文件中（`~/Library/Application Support/app.airhand.client/app.airhand.mcp.unlock/`），
-//!   即使在 `tmux` / SSH / 无 GUI 的后台会话中也不会触发 macOS Keychain `OSStatus -25308 (errSecInteractionNotAllowed)`，
-//!   且绝不写入 `config.toml`、绝不返回给大模型，文件被拷走也无法在其它机器或账户解密。
+//! New Unix writes require the persisted controller identity. Machine-only v2 is read-only.
+//! Windows uses account-scoped DPAPI.
 
 use anyhow::{bail, Context, Result};
 use zeroize::Zeroizing;
@@ -232,6 +228,14 @@ mod vault_store {
     }
 
     #[cfg(not(windows))]
+    pub(super) fn seal_new(
+        private: &[u8; 32], machine: &[u8], code: &str, plaintext: &[u8],
+    ) -> Result<String> {
+        let key = super::Zeroizing::new(derive_aead_key(private, machine, code));
+        seal_aead(&key, code, plaintext)
+    }
+
+    #[cfg(all(test, not(windows)))]
     pub(super) fn seal_machine_bound(
         key_bytes: &[u8; 32],
         code: &str,
@@ -297,8 +301,9 @@ mod vault_store {
 
         #[cfg(not(windows))]
         let sealed = {
-            let key = derive_machine_key(&machine_binding(), &clean);
-            seal_machine_bound(&key, &clean, secret.as_bytes())?
+            let id = crate::config::persisted_controller_identity()
+                .ok_or_else(|| anyhow!("controller identity unavailable; refusing credential write"))?;
+            seal_new(id.private(), &machine_binding(), &clean, secret.as_bytes())?
         };
 
         #[cfg(unix)]
@@ -349,10 +354,8 @@ mod vault_store {
                 let key = derive_machine_key(&machine_binding(), &clean);
                 open_aead(&key, &clean, &text)?
             } else {
-                let (id, unsaved) = crate::config::controller_identity();
-                if unsaved.is_some() {
-                    bail!("controller identity missing in config.toml");
-                }
+                let id = crate::config::persisted_controller_identity()
+                    .ok_or_else(|| anyhow!("controller identity unavailable"))?;
                 let key = derive_aead_key(id.private(), &machine_binding(), &clean);
                 open_aead(&key, &clean, &text)?
             };
@@ -377,6 +380,15 @@ mod tests {
     use super::vault_store::{
         derive_aead_key, derive_machine_key, open_aead, seal_aead, seal_machine_bound,
     };
+
+    #[test]
+    fn new_writes_require_a_persisted_identity() {
+        let key = rand::random::<[u8; 32]>();
+        let encoded = super::vault_store::seal_new(&key, b"machine", "620796", b"sample").unwrap();
+        assert!(encoded.starts_with("v1:"));
+        assert_eq!(open_aead(&derive_aead_key(&key, b"machine", "620796"), "620796", &encoded).unwrap(), b"sample");
+        assert!(open_aead(&derive_machine_key(b"machine", "620796"), "620796", &encoded).is_err());
+    }
 
     #[test]
     fn aead_vault_roundtrip_and_rejects_wrong_device_or_machine() {

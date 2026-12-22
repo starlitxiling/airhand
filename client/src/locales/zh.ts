@@ -751,6 +751,7 @@ export default {
   "unlock.autoToggle": "自动解锁",
   "unlock.manage": "管理",
   "unlock.update": "更新密码",
+  "unlock.unreadable": "无法读取已保存的密码，原凭据未改动。",
   "unlock.latched": "上次解锁未通过，已熔断保护，请核对或更新密码",
   "unlock.menuTitle": "锁屏加密密码",
   "unlock.menuHintSaved": "已加密保存 · 支持锁屏一键/自动解锁",

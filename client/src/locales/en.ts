@@ -732,6 +732,7 @@ const en: Record<MsgKey, Msg> = {
   "unlock.autoToggle": "Auto-Unlock",
   "unlock.manage": "Manage",
   "unlock.update": "Update Password",
+  "unlock.unreadable": "Cannot read the saved password. It has not been changed.",
   "unlock.latched": "Last unlock failed; 1-strike protection latched — update password to retry",
   "unlock.menuTitle": "Encrypted Lock Password",
   "unlock.menuHintSaved": "Encrypted locally · 1-click & auto-unlock ready",

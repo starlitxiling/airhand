@@ -402,8 +402,12 @@ function MyDevices({
 
   const openUnlockModal = async (d: SavedDevice) => {
     if (!api.unlockSecretHas) return;
-    const hasSecret = await api.unlockSecretHas(d.code).catch(() => false);
-    setUnlockModalDevice({ d, hasSecret });
+    try {
+      const hasSecret = await api.unlockSecretHas(d.code);
+      setUnlockModalDevice({ d, hasSecret });
+    } catch {
+      setWolNotice({ text: t("unlock.unreadable"), error: true });
+    }
   };
   const [waking, setWaking] = useState<string | null>(null);
 
