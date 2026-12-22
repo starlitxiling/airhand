@@ -11,18 +11,22 @@ import {
   doesActiveVirtualDisplayMatchViewport,
   enterIpadMode,
   exitIpadMode,
+  getActiveIpadHost,
   getIpadToken,
   IpadDisplaySizeSync,
   IpadMountGuard,
   IpadVirtualDisplayAutoSelect,
   isIpadMode,
   isIpadModeExited,
+  loadIpadHosts,
+  removeIpadHost,
   resolveImmersiveOnFullscreenChange,
   resolveIpadVirtualDisplayHiDpi,
   setIpadToken,
   shouldShowIpadFullscreenPill,
   shouldStartIpadVirtualDisplayMount,
   shouldSyncIpadDisplaySize,
+  upsertIpadHost,
 } from "../src/lib/ipad-launch.ts";
 
 test("Windows mount retains a rotation across slow driver creation and topology settling", () => {
@@ -566,4 +570,69 @@ test("detectIpadRefreshHz returns 60 for 16.67ms rAF and 120 for 8.33ms ProMotio
     (globalThis as any).requestAnimationFrame = prevRaf;
     (globalThis as any).cancelAnimationFrame = prevCancelRaf;
   }
+});
+
+test("iPad multi-host registry migrates legacy token, upserts, caps at 8, switches, and forgets cleanly", () => {
+  const { storage } = mockBrowser("#ipad=1&token=legacy-tok");
+  storage.set("airhand.ipad.token", "legacy-tok");
+  setIpadToken("legacy-tok");
+
+  // Auto-migrates existing single airhand.ipad.token entry.
+  const migrated = loadIpadHosts();
+  assert.equal(migrated.length, 1);
+  assert.equal(migrated[0].token, "legacy-tok");
+
+  // Upserting with same token enriches code/name without duplicating.
+  const enriched = upsertIpadHost({
+    code: "123 456",
+    name: "Studio Mac",
+    hostKey: "hk-mac",
+    token: "legacy-tok",
+    lastUsed: 100,
+  });
+  assert.equal(enriched.length, 1);
+  assert.equal(enriched[0].code, "123456");
+  assert.equal(enriched[0].name, "Studio Mac");
+  assert.equal(enriched[0].hostKey, "hk-mac");
+
+  // Adding a second host keeps both sorted by lastUsed descending.
+  const two = upsertIpadHost({
+    code: "654321",
+    name: "Work PC",
+    hostKey: "hk-pc",
+    token: "pc-tok",
+    lastUsed: 200,
+  });
+  assert.equal(two.length, 2);
+  assert.equal(two[0].code, "654321");
+  assert.equal(two[1].code, "123456");
+
+  // Active host follows airhand.ipad.token.
+  assert.equal(getActiveIpadHost(two)?.token, "legacy-tok");
+  setIpadToken("pc-tok");
+  assert.equal(getActiveIpadHost(two)?.code, "654321");
+
+  // Cap at 8 hosts.
+  for (let i = 0; i < 10; i++) {
+    upsertIpadHost({
+      code: `${100000 + i}`,
+      name: `Host ${i}`,
+      token: `tok-${i}`,
+      lastUsed: 300 + i,
+    });
+  }
+  const capped = loadIpadHosts();
+  assert.equal(capped.length, 8);
+  assert.equal(capped[0].token, "tok-9");
+
+  // Removing a non-existent host does not disturb active token.
+  setIpadToken("tok-9");
+  removeIpadHost("missing-token");
+  assert.equal(getIpadToken(), "tok-9");
+
+  // Removing the active host switches airhand.ipad.token to the next newest host.
+  const afterRemove = removeIpadHost("tok-9");
+  assert.equal(afterRemove.length, 7);
+  assert.equal(getIpadToken(), "tok-8");
+  assert.equal(storage.get("airhand.ipad.token"), "tok-8");
 });

@@ -3,7 +3,9 @@
 // 并在手输网址未携带令牌或密钥已重置时支持输入电脑端弹窗的 6 位临时配对码换取持久书签。
 import { useEffect, useRef, useState } from "react";
 import { t, useT } from "../lib/i18n";
+import type { IpadHostEntry } from "../lib/ipad-launch";
 import { IconDualScreen, IconKey, IconRefresh, IconWarn } from "./Icons";
+import { IpadHostChipBar } from "./IpadHostSwitcher";
 
 export type IpadOverlayMode =
   | "connecting"
@@ -19,6 +21,10 @@ export function IpadReconnectOverlay({
   onReconnect,
   onSubmitPin,
   onExitIpadMode,
+  hosts,
+  activeToken,
+  onSwitchHost,
+  onForgetHost,
 }: {
   mode: IpadOverlayMode;
   hostName: string | null;
@@ -27,6 +33,10 @@ export function IpadReconnectOverlay({
   onReconnect: () => void;
   onSubmitPin: (pin: string) => Promise<void>;
   onExitIpadMode: () => void;
+  hosts?: readonly IpadHostEntry[];
+  activeToken?: string | null;
+  onSwitchHost?: (host: IpadHostEntry) => void;
+  onForgetHost?: (host: IpadHostEntry) => void;
 }) {
   useT();
   const [pin, setPin] = useState("");
@@ -168,6 +178,15 @@ export function IpadReconnectOverlay({
         <button type="button" className="ghost-btn small ipad-reconnect-exit" onClick={onExitIpadMode}>
           {t("ipad.reconnectBackHome")}
         </button>
+
+        {hosts && hosts.length >= 2 && onSwitchHost && onForgetHost && (
+          <IpadHostChipBar
+            hosts={hosts}
+            activeToken={activeToken ?? null}
+            onSelect={onSwitchHost}
+            onForget={onForgetHost}
+          />
+        )}
       </div>
     </div>
   );

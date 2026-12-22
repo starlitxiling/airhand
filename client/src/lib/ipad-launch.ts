@@ -17,11 +17,154 @@ export type IpadLaunchFetchResult =
   | { ok: true; launch: IpadLaunchParams }
   | { ok: false; reason: "unauthorized" | "not_ready" | "offline" };
 
+export interface IpadHostEntry {
+  code: string;
+  name: string;
+  hostKey?: string | null;
+  resume?: ResumeToken | null;
+  token: string;
+  placement?: string | null;
+  lastUsed: number;
+}
+
 const IPAD_TOKEN_KEY = "airhand.ipad.token";
+const IPAD_HOSTS_KEY = "airhand.ipad.hosts";
 const IPAD_EXITED_KEY = "airhand.ipad.exited";
+const MAX_IPAD_HOSTS = 8;
 
 let cachedIpadToken: string | null = null;
 let cachedIpadExited = false;
+
+function normalizeHostCode(raw: string): string {
+  return raw.replace(/\D/g, "");
+}
+
+function readRawIpadHosts(): IpadHostEntry[] {
+  try {
+    const raw = globalThis.localStorage?.getItem(IPAD_HOSTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: IpadHostEntry[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      const token = typeof obj.token === "string" ? obj.token.trim() : "";
+      if (!token) continue;
+      const code = typeof obj.code === "string" ? normalizeHostCode(obj.code) : "";
+      const name = typeof obj.name === "string" ? obj.name.trim() : "";
+      const hostKey = typeof obj.hostKey === "string" && obj.hostKey.trim() ? obj.hostKey.trim() : null;
+      const placement = typeof obj.placement === "string" && obj.placement.trim() ? obj.placement.trim() : null;
+      const resume = Array.isArray(obj.resume) ? (obj.resume as ResumeToken) : null;
+      const lastUsed = typeof obj.lastUsed === "number" && Number.isFinite(obj.lastUsed) ? obj.lastUsed : 0;
+      out.push({
+        code,
+        name: name || code,
+        ...(hostKey ? { hostKey } : {}),
+        ...(resume ? { resume } : {}),
+        token,
+        ...(placement ? { placement } : {}),
+        lastUsed,
+      });
+    }
+    return out.sort((a, b) => b.lastUsed - a.lastUsed).slice(0, MAX_IPAD_HOSTS);
+  } catch (err) {
+    console.warn("ipad-launch: failed to load paired hosts", err);
+    return [];
+  }
+}
+
+function writeIpadHosts(list: readonly IpadHostEntry[]): IpadHostEntry[] {
+  const sorted = [...list].sort((a, b) => b.lastUsed - a.lastUsed).slice(0, MAX_IPAD_HOSTS);
+  try {
+    globalThis.localStorage?.setItem(IPAD_HOSTS_KEY, JSON.stringify(sorted));
+  } catch (err) {
+    console.warn("ipad-launch: failed to save paired hosts", err);
+  }
+  return sorted;
+}
+
+/**
+ * Loads paired iPad hosts from `airhand.ipad.hosts`, automatically migrating a legacy single
+ * `airhand.ipad.token` entry if it is not yet tracked in the registry.
+ */
+export function loadIpadHosts(): IpadHostEntry[] {
+  const list = readRawIpadHosts();
+  if (list.length === 0) {
+    const activeTok = getIpadToken();
+    if (activeTok) {
+      return writeIpadHosts([
+        {
+          code: "",
+          name: "",
+          token: activeTok,
+          lastUsed: Date.now(),
+        },
+      ]);
+    }
+  }
+  return list;
+}
+
+/** Upserts a paired host into `airhand.ipad.hosts`, merging by device code or token. */
+export function upsertIpadHost(
+  entry: Omit<IpadHostEntry, "lastUsed"> & { lastUsed?: number },
+): IpadHostEntry[] {
+  const token = entry.token.trim();
+  if (!token) return loadIpadHosts();
+  const code = normalizeHostCode(entry.code);
+  const current = readRawIpadHosts();
+  const existing = current.find(
+    (h) => (code.length === 6 && h.code === code) || h.token === token,
+  );
+  const nextCode = code || existing?.code || "";
+  const nextName = entry.name.trim() || existing?.name || nextCode;
+  const hostKey = entry.hostKey !== undefined ? (entry.hostKey?.trim() || null) : (existing?.hostKey ?? null);
+  const resume = entry.resume !== undefined ? entry.resume : (existing?.resume ?? null);
+  const placement = entry.placement !== undefined ? (entry.placement?.trim() || null) : (existing?.placement ?? null);
+  const merged: IpadHostEntry = {
+    code: nextCode,
+    name: nextName,
+    ...(hostKey ? { hostKey } : {}),
+    ...(resume ? { resume } : {}),
+    token,
+    ...(placement ? { placement } : {}),
+    lastUsed: entry.lastUsed ?? Date.now(),
+  };
+  const rest = current.filter(
+    (h) => h !== existing && h.token !== token && !(code.length === 6 && h.code === code),
+  );
+  return writeIpadHosts([merged, ...rest]);
+}
+
+/**
+ * Removes a paired host by token or 6-digit code. If the removed host was active, updates
+ * `airhand.ipad.token` to the most recently used remaining host (or clears it when empty).
+ */
+export function removeIpadHost(tokenOrCode: string): IpadHostEntry[] {
+  const key = tokenOrCode.trim();
+  const code = normalizeHostCode(key);
+  const current = readRawIpadHosts();
+  const removed = current.find(
+    (h) => h.token === key || (code.length === 6 && key === code && h.code === code),
+  );
+  const next = current.filter((h) => h !== removed);
+  const saved = writeIpadHosts(next);
+  if (removed && removed.token === getIpadToken()) {
+    setIpadToken(saved[0]?.token ?? null);
+  }
+  return saved;
+}
+
+/** Returns the currently active host entry matching `airhand.ipad.token` (or the newest host). */
+export function getActiveIpadHost(hosts: readonly IpadHostEntry[] = loadIpadHosts()): IpadHostEntry | null {
+  const tok = getIpadToken();
+  if (tok) {
+    const matched = hosts.find((h) => h.token === tok);
+    if (matched) return matched;
+  }
+  return hosts[0] ?? null;
+}
 
 function setIpadExitedFlag(exited: boolean): void {
   cachedIpadExited = exited;

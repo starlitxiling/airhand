@@ -2,6 +2,7 @@
 // and application lock-check gating helpers shared by session.ts, popout.ts, and unit tests.
 import type { AppWindow, ApplicationState, DisplayInfo, Platform, SessionEvent } from "./api";
 import { applicationHandoff } from "./visibility.ts";
+import { matchPreferredAppWindow } from "./workspaces.ts";
 
 interface ApplicationEventState {
   appWindow: AppWindow | null;
@@ -152,4 +153,27 @@ export function resolveApplicationEvent(
         hostPlatform: ctx.hostPlatform,
       }),
   };
+}
+
+/**
+ * Resolves a pending `preferredApp` auto-launch request when an application session receives a
+ * picker/list state update. Keeps `preferredApp` pending across `locked` / `null` so 1-click
+ * unlock seamlessly launches the target app once windows load.
+ */
+export function resolvePreferredAppAction(
+  preferredApp: string | null,
+  appState: ApplicationState | null,
+  windows: readonly AppWindow[],
+): { nextPreferred: string | null; matched: AppWindow | null; missedApp: string | null } {
+  const target = preferredApp?.trim() || null;
+  if (!target) return { nextPreferred: null, matched: null, missedApp: null };
+  if (appState === null || appState === "locked") {
+    return { nextPreferred: target, matched: null, missedApp: null };
+  }
+  if (appState === "choose" || appState === "closed" || appState === "failed") {
+    const matched = matchPreferredAppWindow(windows, target);
+    if (matched) return { nextPreferred: null, matched, missedApp: null };
+    return { nextPreferred: null, matched: null, missedApp: target };
+  }
+  return { nextPreferred: null, matched: null, missedApp: null };
 }

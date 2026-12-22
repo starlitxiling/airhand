@@ -24,7 +24,9 @@ import {
   isValidApplicationHello,
   resolveApplicationEvent,
   resolveApplicationHandoff,
+  resolvePreferredAppAction,
 } from "../src/lib/session-app.ts";
+import { recordQuickApp } from "../src/lib/workspaces.ts";
 import {
   applyRecheckResult,
   applyUnlockResult,
@@ -87,7 +89,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
   const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, AbortController, ConnectionAttempt,
     isUnicastMac, normalizeMac,
     downloadFiles, fitSize, stricter, viewMaxShort, renderPlan, media, applyMicCaptureCompleted, decideStreamCanvasReplacement, hitTest, layoutTiles, placeDisplays, RemoteInput, OS: localOs, devicePixelRatio: 1,
-    buildAppDisplayInfo, isStandaloneMacApp, isValidApplicationHello, resolveApplicationEvent, resolveApplicationHandoff,
+    buildAppDisplayInfo, isStandaloneMacApp, isValidApplicationHello, resolveApplicationEvent, resolveApplicationHandoff, resolvePreferredAppAction, recordQuickApp,
     applyRecheckResult, applyUnlockResult, applyUnlockSecretCheck, canRunManualUnlock, classifyUnlockError, extractUnlockError, reconcileSystemStatus, supportsUnlockPlatform,
     t: (key: string) => key,
     codecUsable, bestCodec,
@@ -2036,4 +2038,60 @@ test("远程应用模式：setAppSeparate 切换打开方式，锁屏态支持�
   });
   assert.equal(s.appState, "choose");
   assert.equal(s.unlockError, null, "离开锁屏态后自动清除旧解锁错误");
+});
+
+test("preferredApp defers across locked -> unlocked, auto-selects matching window, and reports miss", async () => {
+  const h = sessionHarness(async () => ({ sid: 9, resume: [], hostName: "StudioMac", hostOs: "macOS 15" }));
+  const s = h.session;
+  Object.assign(s, {
+    code: "123456",
+    application: true,
+    appSeparate: false,
+    preferredApp: "微信",
+    audioEnabled: false,
+    clipboardSync: false,
+    foreground: true,
+    input: { mode: "desktop", reset() {}, releaseAll() {} },
+    applyCursor() {},
+    emit() {},
+    popOut: () => false,
+  });
+
+  await s.start();
+  h.event({
+    type: "hello",
+    hostname: "StudioMac",
+    os: "macOS 15",
+    version: "0.5.14",
+    platform: "mac",
+    displays: [],
+    current: 0,
+    shown: [],
+    maxStreams: 1,
+    codecs: ["h264"],
+    actions: [],
+  });
+
+  const wechat = { id: 42, title: "微信 — 工作群", width: 1000, height: 700 };
+  const notes = { id: 43, title: "Notes — Todo", width: 900, height: 600 };
+
+  // Locked keeps preferredApp pending.
+  h.event({ type: "applications", state: "locked", windows: [], firstSeq: 0 });
+  assert.equal(s.preferredApp, "微信");
+  assert.equal(s.appWindow, null);
+
+  // Unlocked with matching window auto-selects it and clears preferredApp.
+  h.event({ type: "applications", state: "choose", windows: [notes, wechat], firstSeq: 1 });
+  assert.equal(s.preferredApp, null);
+  assert.equal(s.preferredAppMiss, null);
+  assert.equal(s.appWindow?.id, 42);
+  assert.deepEqual(h.calls.at(-1), ["application", 9, 42]);
+
+  // Missing preferred app clears pending and surfaces non-intrusive miss hint.
+  s.appWindow = null;
+  s.preferredApp = "Figma";
+  h.event({ type: "applications", state: "choose", windows: [notes], firstSeq: 2 });
+  assert.equal(s.preferredApp, null);
+  assert.equal(s.preferredAppMiss, "Figma");
+  assert.equal(s.appWindow, null);
 });

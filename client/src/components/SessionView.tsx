@@ -13,7 +13,8 @@ import { api, MOUSE_MODES, type MouseMode, type Platform, type PowerAction } fro
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { fmtBytes, fmtSpeed, LocalFiles } from "../lib/files";
 import { gamepads } from "../lib/gamepad";
-import { isIpadMode } from "../lib/ipad-launch";
+import { isIpadMode, type IpadHostEntry } from "../lib/ipad-launch";
+import { IpadHostSwitcherMenu } from "./IpadHostSwitcher";
 import { errorText, gamepadHint, noticeText, problemText, sessionStateText } from "../lib/messages";
 import { CODEC_LABEL } from "../lib/presets";
 import { findAdjacentDisplay, shouldEnableEdgeSwitch, type DisplayEdge } from "../lib/screens";
@@ -190,7 +191,8 @@ type Menu =
   | "gamepad"
   | "power"
   | "tools"
-  | "sessions";
+  | "sessions"
+  | "ipadHosts";
 
 /** 鼠标模式的图标（工具栏的鼠标按钮显示现在的） */
 const MOUSE_ICONS: Record<MouseMode, typeof IconMouse> = { auto: IconMouse, desktop: IconPointer, game: IconGamepad };
@@ -261,7 +263,19 @@ export function useToolbarReveal(active: boolean, toolbar: RefObject<HTMLElement
   return revealed;
 }
 
-export function SessionView({ s }: { s: RemoteSession }) {
+export function SessionView({
+  s,
+  ipadHosts,
+  ipadActiveToken,
+  onSwitchIpadHost,
+  onForgetIpadHost,
+}: {
+  s: RemoteSession;
+  ipadHosts?: readonly IpadHostEntry[];
+  ipadActiveToken?: string | null;
+  onSwitchIpadHost?: (host: IpadHostEntry) => void;
+  onForgetIpadHost?: (host: IpadHostEntry) => void;
+}) {
   // 订阅语言切换（文案直接用导入的 t）
   useT();
   useSession(s);
@@ -793,6 +807,30 @@ export function SessionView({ s }: { s: RemoteSession }) {
         })()}
 
         <div className="tb-right">
+          {ipadMode && ipadHosts && ipadHosts.length >= 2 && onSwitchIpadHost && onForgetIpadHost && (
+            <div className="menu-anchor">
+              <button
+                type="button"
+                className={`tb-btn ${menu === "ipadHosts" ? "on" : ""}`}
+                title={`${t("ipad.switchHost")} · ${t("ipad.switchHostHint")}`}
+                aria-label={t("ipad.switchHost")}
+                onClick={() => toggleMenu("ipadHosts")}
+              >
+                <IconDualScreen size={15} />
+                <span>{t("ipad.switchHost")}</span>
+                <IconChevron size={13} />
+              </button>
+              {menu === "ipadHosts" && (
+                <IpadHostSwitcherMenu
+                  hosts={ipadHosts}
+                  activeToken={ipadActiveToken ?? null}
+                  onSelect={onSwitchIpadHost}
+                  onForget={onForgetIpadHost}
+                  onClose={closeMenu}
+                />
+              )}
+            </div>
+          )}
           {live && !s.application && (s.hostPlatform === "windows" || s.hostPlatform === "mac") && (
             <button
               className="tb-btn icon"

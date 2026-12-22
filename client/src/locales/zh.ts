@@ -147,6 +147,10 @@ export default {
   "apps.focus": "切到独立窗口",
   "apps.windowTimeout": "独立窗口已创建，但页面加载超时。已返回当前标签。",
   "apps.blocked": "无法打开独立窗口，已在当前标签显示。",
+  "apps.preferredMiss": "未找到「{app}」，请从列表中手动选择",
+  "apps.pinQuick": "固定为快捷应用",
+  "apps.unpinQuick": "取消固定",
+  "apps.quickLaunch": "快捷启动 {app}",
   "connect.terminal": "终端",
   "connect.terminalTip": "不传画面，只在对方电脑上开一个命令行终端（适合运行 claude、codex、pi 这类程序）",
 
@@ -173,6 +177,19 @@ export default {
   "wol.sent": "已向 {mac} 发送 WOL 唤醒包",
   "wol.sentRelayed": "已向 {mac} 发送唤醒包（含 {n} 台在线设备跨网代发）",
   "wol.failed": "发送 WOL 唤醒包失败：{detail}",
+
+  // 跨设备工作区
+  "workspace.title": "工作区",
+  "workspace.saveCurrent": "保存当前工作区",
+  "workspace.namePlaceholder": "输入工作区名称",
+  "workspace.defaultCount": "{n} 台设备",
+  "workspace.save": "保存",
+  "workspace.update": "用当前会话覆盖",
+  "workspace.delete": "删除工作区",
+  "workspace.restore": "一键打开「{name}」",
+  "workspace.itemCount": "{n} 项",
+  "workspace.savedToast": "已保存工作区「{name}」",
+  "workspace.emptySessions": "当前没有可保存的打开会话",
 
   // 画质预设
   "preset.saver": "省流",
@@ -710,6 +727,10 @@ export default {
   "ipad.pinRotated": "多次输错，电脑端已自动刷新 6 位配对码，请查看新码后重试",
   "ipad.pinInvalid": "6 位配对码不正确，请核对电脑端弹窗上的数字",
   "ipad.fullscreenTap": "轻点铺满全屏",
+  "ipad.switchHost": "切换主机",
+  "ipad.switchHostHint": "无需重新扫码",
+  "ipad.hostActive": "当前",
+  "ipad.forgetHost": "移除此主机",
 
   // 可拖拽多屏排布画布
   "arr.dragHint": "拖动屏幕 2 环绕主屏调整方位，松手即时生效",

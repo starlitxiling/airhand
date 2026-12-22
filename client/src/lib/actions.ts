@@ -3,8 +3,10 @@ import { api, toProblem, type QualitySettings, type ResumeToken, type SavedDevic
 import { bestCodec, CODEC_PRIORITY } from "./codec";
 import * as devices from "./devices";
 import { OS } from "./platform";
+import { DEFAULT_PRESET, presetSettings } from "./presets";
 import { RemoteSession } from "./session";
 import { emptyDraft, store } from "./store";
+import type { Workspace } from "./workspaces";
 
 export { fmtCode } from "./devices";
 
@@ -21,6 +23,7 @@ export interface OpenOptions {
   resume?: ResumeToken | null;
   name?: string | null;
   application?: boolean;
+  preferredApp?: string | null;
 }
 
 /**
@@ -85,7 +88,15 @@ export async function openSession(code: string, settings: QualitySettings, opts:
           Date.now(),
         )[0]
       : undefined;
-  const s = new RemoteSession(code, initialSettings, saved, opts.pairing, "desktop", Boolean(opts.application));
+  const s = new RemoteSession(
+    code,
+    initialSettings,
+    saved,
+    opts.pairing,
+    "desktop",
+    Boolean(opts.application),
+    opts.preferredApp ?? null,
+  );
   pending = s;
   try {
     await s.open();
@@ -138,6 +149,25 @@ export function reopenLast() {
   if (!r) return;
   store.newTab();
   void openSession(r.code, r.settings, { application: r.application });
+}
+
+/** Sequentially restores all devices and remote apps recorded in a workspace snapshot. */
+export async function restoreWorkspace(ws: Workspace): Promise<void> {
+  const st = store.get();
+  const codec = bestCodec(st.decoders);
+  for (const item of ws.items) {
+    const saved = store.get().devices.find((d) => d.code === item.code);
+    const quality = item.preset
+      ? presetSettings(item.preset, codec)
+      : saved?.quality ?? presetSettings(DEFAULT_PRESET, codec);
+    await openSession(item.code, quality, {
+      hostKey: saved?.hostKey ?? item.hostKey ?? null,
+      resume: saved?.resume ?? null,
+      name: saved ? devices.deviceTitle(saved) : item.name,
+      application: item.mode === "application",
+      preferredApp: item.preferredApp ?? null,
+    });
+  }
 }
 
 // ── 我的设备 ──

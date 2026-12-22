@@ -13,6 +13,7 @@ import { useT } from "../lib/i18n";
 import type { RemoteSession } from "../lib/session";
 import { resolveUnlockBanner } from "../lib/session-unlock";
 import { useSessionTitle } from "../lib/store";
+import { loadQuickApps, togglePinQuickApp } from "../lib/workspaces";
 import {
   IconAppWindow,
   IconArrowRight,
@@ -21,6 +22,7 @@ import {
   IconKey,
   IconLock,
   IconMonitor,
+  IconPin,
   IconPopIn,
   IconPopOut,
   IconRefresh,
@@ -39,6 +41,7 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [unlockHolding, setUnlockHolding] = useState(false);
   const [manual, setManual] = useState(false);
+  const [quickApps, setQuickApps] = useState(() => loadQuickApps(s.code));
   const password = useRef<HTMLInputElement>(null);
   const unlockTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -108,7 +111,20 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
     searchRef.current?.focus();
   };
 
+  useEffect(() => {
+    setQuickApps(loadQuickApps(s.code));
+  }, [s.code, s.appState]);
+
+  const pinnedNames = new Set(
+    quickApps.filter((qa) => qa.pinned).map((qa) => qa.appName.toLocaleLowerCase()),
+  );
+
+  const togglePin = (windowTitle: string) => {
+    setQuickApps(togglePinQuickApp(s.code, windowTitle));
+  };
+
   const showBanner = view === "list" && (s.appState === "closed" || s.appState === "failed");
+  const showPreferredMiss = view === "list" && Boolean(s.preferredAppMiss);
 
   return (
     <section className="app-picker">
@@ -280,6 +296,20 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
                 <span>{t(s.appState === "closed" ? "apps.closed" : s.dedicated ? "apps.dedicatedFailed" : "apps.failed")}</span>
               </div>
             )}
+            {showPreferredMiss && s.preferredAppMiss && (
+              <div className="app-banner info" role="status">
+                <IconInfo size={14} />
+                <span>{t("apps.preferredMiss", { app: s.preferredAppMiss })}</span>
+                <button
+                  type="button"
+                  className="app-filter-clear"
+                  aria-label={t("apps.dismissChip")}
+                  onClick={() => s.clearPreferredAppMiss()}
+                >
+                  <IconClose size={12} />
+                </button>
+              </div>
+            )}
             <div className="app-filter">
               <label htmlFor={searchId} className="sr-only">
                 {t("apps.search")}
@@ -297,6 +327,7 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
                 onChange={(e) => {
                   setQuery(e.currentTarget.value);
                   setSelectedIndex(0);
+                  if (s.preferredAppMiss) s.clearPreferredAppMiss();
                 }}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing) return;
@@ -341,8 +372,9 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
                 {windows.map((w, idx) => {
                   const parsed = parseWindowTitle(w.title);
                   const selected = idx === activeIdx;
+                  const isPinned = pinnedNames.has(parsed.primary.toLocaleLowerCase());
                   return (
-                    <li key={w.id} role="presentation">
+                    <li key={w.id} role="presentation" className={`app-row ${isPinned ? "pinned" : ""}`}>
                       <button
                         ref={(el) => {
                           rowRefs.current[idx] = el;
@@ -371,6 +403,19 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
                         <span className="app-row-arrow" aria-hidden>
                           {s.appSeparate ? <IconPopOut size={14} /> : <IconArrowRight size={14} />}
                         </span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`app-pin-btn ${isPinned ? "active" : ""}`}
+                        aria-pressed={isPinned}
+                        title={t(isPinned ? "apps.unpinQuick" : "apps.pinQuick")}
+                        aria-label={`${t(isPinned ? "apps.unpinQuick" : "apps.pinQuick")} ${parsed.primary}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          togglePin(w.title);
+                        }}
+                      >
+                        <IconPin size={13} />
                       </button>
                     </li>
                   );

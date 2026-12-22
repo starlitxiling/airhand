@@ -36,12 +36,16 @@ import {
   isIpadMode,
   isIpadModeExited,
   isStandaloneDisplayMode,
+  loadIpadHosts,
   pairIpadPin,
+  removeIpadHost,
   resolveImmersiveOnFullscreenChange,
   resolveIpadVirtualDisplayHiDpi,
   setIpadToken,
   shouldShowIpadFullscreenPill,
   shouldStartIpadVirtualDisplayMount,
+  upsertIpadHost,
+  type IpadHostEntry,
   type IpadLaunchParams,
 } from "./lib/ipad-launch";
 import { bestCodec, supportedChroma444, supportedDecoders } from "./lib/codec";
@@ -172,6 +176,8 @@ function Console() {
   const [ipadBusy, setIpadBusy] = useState(false);
   const [ipadError, setIpadError] = useState<string | null>(null);
   const [ipadHostName, setIpadHostName] = useState<string | null>(null);
+  const [ipadHosts, setIpadHosts] = useState<IpadHostEntry[]>(() => (api.kind === "web" ? loadIpadHosts() : []));
+  const [ipadActiveToken, setIpadActiveToken] = useState<string | null>(() => (api.kind === "web" ? getIpadToken() : null));
   const ipadExtendRef = useRef(true);
   const ipadConnectingRef = useRef(false);
   const ipadSizeSyncRef = useRef(new IpadDisplaySizeSync());
@@ -310,10 +316,10 @@ function Console() {
     [getIpadRefreshHz],
   );
 
-  const connectIpadSession = useCallback(async () => {
+  const connectIpadSession = useCallback(async (targetHost?: IpadHostEntry) => {
     if (api.kind !== "web" || !ipadActive || ipadConnectingRef.current) return;
-    const token = getIpadToken();
-    const legacy = getLegacyIpadLaunchParams();
+    const token = targetHost?.token ?? getIpadToken();
+    const legacy = targetHost ? null : getLegacyIpadLaunchParams();
     if (!token && !legacy) {
       setIpadOverlayMode("needs_pin");
       setIpadBusy(false);
@@ -331,8 +337,19 @@ function Console() {
         const res = await fetchIpadLaunch(token);
         if (res.ok) {
           launch = res.launch;
+        } else if (targetHost && targetHost.code.length === 6) {
+          // Cross-host switch: fall back to saved host credentials without clearing its token.
+          launch = {
+            code: targetHost.code,
+            name: targetHost.name || targetHost.code,
+            pairing: null,
+            hostKey: targetHost.hostKey ?? null,
+            resume: targetHost.resume ?? null,
+            extendDisplay: ipadExtendRef.current,
+          };
         } else if (res.reason === "unauthorized") {
           setIpadToken(null);
+          setIpadActiveToken(null);
           for (const existing of [...store.get().sessions]) {
             if (existing.state !== "live") {
               closeTab(existing.id);
@@ -361,10 +378,24 @@ function Console() {
 
       setIpadHostName(launch.name || launch.code);
       ipadExtendRef.current = launch.extendDisplay;
+      if (token) {
+        setIpadToken(token);
+        setIpadActiveToken(token);
+        setIpadHosts(
+          upsertIpadHost({
+            code: launch.code,
+            name: launch.name || targetHost?.name || launch.code,
+            hostKey: launch.hostKey ?? targetHost?.hostKey ?? null,
+            resume: launch.resume ?? targetHost?.resume ?? null,
+            token,
+            placement: targetHost?.placement ?? null,
+          }),
+        );
+      }
 
       // 清理已断开的旧会话标签，避免每次重连堆叠重复标签
       for (const existing of [...store.get().sessions]) {
-        if (existing.state !== "live") {
+        if (existing.state !== "live" || (targetHost && existing.code !== launch.code)) {
           closeTab(existing.id);
         }
       }
@@ -542,6 +573,40 @@ function Console() {
   const active = sessions.find((s) => s.id === view);
   useSession(active);
 
+  const handleSwitchIpadHost = useCallback(
+    (host: IpadHostEntry) => {
+      setIpadToken(host.token);
+      setIpadActiveToken(host.token);
+      setIpadHosts(upsertIpadHost({ ...host, lastUsed: Date.now() }));
+      setIpadHostName(host.name || host.code);
+      void connectIpadSession(host);
+    },
+    [connectIpadSession],
+  );
+
+  const handleForgetIpadHost = useCallback((host: IpadHostEntry) => {
+    const next = removeIpadHost(host.token);
+    setIpadHosts(next);
+    setIpadActiveToken(getIpadToken());
+  }, []);
+
+  // Keep paired host friendly name fresh once Hello arrives from the connected host.
+  useEffect(() => {
+    if (!ipadActive || !active?.hostName || !ipadActiveToken) return;
+    const match = ipadHosts.find((h) => h.token === ipadActiveToken);
+    if (!match || (match.name === active.hostName && match.code === active.code)) return;
+    setIpadHosts(
+      upsertIpadHost({
+        ...match,
+        code: active.code || match.code,
+        name: active.hostName,
+        hostKey: active.hostKey ?? match.hostKey ?? null,
+        resume: active.resumeToken ?? match.resume ?? null,
+        lastUsed: match.lastUsed,
+      }),
+    );
+  }, [ipadActive, active?.hostName, active?.code, active?.hostKey, active?.resumeToken, ipadActiveToken, ipadHosts]);
+
   // Re-select virtual display after post-mount resize / rotation / Safari fullscreen recreates
   // (e.g. MttVDD or CGVirtualDisplay recreation briefly snapping host follow_view back to Main [0]).
   useEffect(() => {
@@ -591,7 +656,14 @@ function Console() {
         {view === "grid" && sessions.length > 0 ? (
           <GridView />
         ) : active ? (
-          <SessionView key={active.id} s={active} />
+          <SessionView
+            key={active.id}
+            s={active}
+            ipadHosts={ipadActive ? ipadHosts : undefined}
+            ipadActiveToken={ipadActive ? ipadActiveToken : undefined}
+            onSwitchIpadHost={ipadActive ? handleSwitchIpadHost : undefined}
+            onForgetIpadHost={ipadActive ? handleForgetIpadHost : undefined}
+          />
         ) : (
           <ConnectView />
         )}
@@ -626,10 +698,15 @@ function Console() {
           busy={ipadBusy || active?.state === "connecting"}
           errorText={ipadError}
           onReconnect={() => void connectIpadSession()}
+          hosts={ipadHosts}
+          activeToken={ipadActiveToken}
+          onSwitchHost={handleSwitchIpadHost}
+          onForgetHost={handleForgetIpadHost}
           onSubmitPin={async (pin) => {
             setIpadError(null);
             const res = await pairIpadPin(pin);
             if (res.ok) {
+              setIpadActiveToken(res.token);
               api.reconnectConsole?.(true);
               setIpadOverlayMode("connecting");
               void connectIpadSession();

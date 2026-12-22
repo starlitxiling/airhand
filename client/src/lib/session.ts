@@ -68,8 +68,9 @@ import { CODEC_LABEL } from "./presets";
 import { store } from "./store";
 import {
   buildAppDisplayInfo, isStandaloneMacApp, isValidApplicationHello,
-  resolveApplicationEvent, resolveApplicationHandoff,
+  resolveApplicationEvent, resolveApplicationHandoff, resolvePreferredAppAction,
 } from "./session-app";
+import { recordQuickApp } from "./workspaces";
 import {
   applyRecheckResult, applyUnlockResult, applyUnlockSecretCheck, canRunManualUnlock,
   classifyUnlockError, extractUnlockError, reconcileSystemStatus, supportsUnlockPlatform,
@@ -245,6 +246,8 @@ export class RemoteSession implements GamepadTarget {
   appPopupBlocked = false;
   appPopupTimedOut = false;
   appSeparate = true;
+  preferredApp: string | null = null;
+  preferredAppMiss: string | null = null;
   onApplicationClosed?: () => void;
   private appFirstSeq?: number;
   readonly code: string;
@@ -547,9 +550,11 @@ export class RemoteSession implements GamepadTarget {
     pairing?: string | null,
     kind: "desktop" | "terminal" = "desktop",
     application = false,
+    preferredApp?: string | null,
   ) {
     this.kind = kind;
     this.application = application;
+    this.preferredApp = application && preferredApp?.trim() ? preferredApp.trim() : null;
     this.code = code;
     this.codeNum = Number(code.replace(/\D/g, ""));
     this.settings = settings;
@@ -3084,6 +3089,18 @@ export class RemoteSession implements GamepadTarget {
     this.appState = outcome.appState;
     if (outcome.clearUnlockError) this.unlockError = null;
     if (outcome.recheckLock) void this.recheckApplicationLock();
+    if (this.preferredApp) {
+      const action = resolvePreferredAppAction(this.preferredApp, outcome.appState, outcome.windows);
+      this.preferredApp = action.nextPreferred;
+      if (action.matched) {
+        this.preferredAppMiss = null;
+        this.selectApplication(action.matched.id, this.appSeparate);
+        return;
+      }
+      if (action.missedApp) {
+        this.preferredAppMiss = action.missedApp;
+      }
+    }
   }
 
   setAppSeparate(separate: boolean) {
@@ -3096,6 +3113,9 @@ export class RemoteSession implements GamepadTarget {
   selectApplication(id: number, separate: boolean) {
     const w = this.appWindows.find((item) => item.id === id);
     if (!this.application || !w || this.appWindow || this.sid === null || this.state !== "live") return;
+    this.preferredApp = null;
+    this.preferredAppMiss = null;
+    if (this.code) recordQuickApp(this.code, w.title);
     this.appWindows = [];
     this.appState = null;
     this.appSeparate = separate;
@@ -3108,8 +3128,16 @@ export class RemoteSession implements GamepadTarget {
 
   listApplications() {
     if (!this.application || this.sid === null || this.state !== "live") return;
+    this.preferredApp = null;
+    this.preferredAppMiss = null;
     this.clearApplication();
     this.command({ cmd: "application", sid: this.sid, window: null });
+    this.emit();
+  }
+
+  clearPreferredAppMiss() {
+    if (!this.preferredAppMiss) return;
+    this.preferredAppMiss = null;
     this.emit();
   }
 

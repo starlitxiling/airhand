@@ -5814,3 +5814,330 @@ html.os-web .app:not(.immersive) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ───────── 跨设备工作区 & 快捷应用启动 & iPad 多主机切换 ───────── */
+.nt-workspaces {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ws-save-trigger {
+  font-size: 12px;
+  font-weight: 500;
+}
+.ws-inline-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ws-name-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid var(--edge-2);
+  background: var(--well);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+.ws-name-input:focus {
+  border-color: var(--accent);
+}
+.ws-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.ws-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  border-radius: 11px;
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.02));
+  border: 1px solid var(--edge);
+  box-shadow: var(--sheen);
+  overflow: hidden;
+  transition:
+    border-color 0.12s,
+    background 0.12s;
+}
+.ws-chip:hover {
+  border-color: var(--edge-2);
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.04));
+}
+.ws-chip.disabled {
+  opacity: 0.55;
+}
+.ws-chip-launch {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: none;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.ws-chip-launch:disabled {
+  cursor: default;
+}
+.ws-chip-name {
+  max-width: 160px;
+}
+.ws-chip-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--glass-3);
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+.ws-chip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding-right: 4px;
+}
+
+.device-quick-apps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+.quick-app-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 112px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--edge);
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition:
+    background 0.12s,
+    border-color 0.12s,
+    color 0.12s;
+}
+.quick-app-pill:hover:not(:disabled) {
+  background: rgba(124, 149, 255, 0.16);
+  border-color: rgba(124, 149, 255, 0.36);
+  color: var(--text);
+}
+.quick-app-pill:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+.quick-app-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: hsl(var(--hue, 228) 85% 68%);
+}
+
+.app-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px;
+}
+.app-pin-btn {
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-3);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 0.12s ease,
+    color 0.12s ease,
+    background 0.12s ease;
+}
+.app-row:hover .app-pin-btn,
+.app-row:focus-within .app-pin-btn,
+.app-row.pinned .app-pin-btn,
+.app-pin-btn.active {
+  opacity: 1;
+}
+.app-pin-btn:hover {
+  background: var(--glass-2);
+  color: var(--text);
+}
+.app-pin-btn.active {
+  color: var(--accent);
+}
+.app-banner.info {
+  background: rgba(124, 149, 255, 0.11);
+  border-color: rgba(124, 149, 255, 0.28);
+  color: var(--text-2);
+}
+.app-banner .app-filter-clear {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.ipad-host-menu {
+  min-width: 240px;
+}
+.ipad-host-menu .dd-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 8px 4px;
+}
+.ipad-host-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ipad-host-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px;
+  border-radius: 9px;
+  transition: background 0.12s;
+}
+.ipad-host-row:hover {
+  background: var(--glass-2);
+}
+.ipad-host-row.active {
+  background: rgba(124, 149, 255, 0.13);
+}
+.ipad-host-pick {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 7px 8px;
+  border: none;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.ipad-host-icon {
+  color: var(--text-2);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.ipad-host-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ipad-host-name {
+  font-size: 13px;
+  font-weight: 500;
+}
+.ipad-host-code {
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.ipad-host-active {
+  color: var(--accent);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.ipad-host-forget {
+  width: 26px;
+  height: 26px;
+  margin-right: 4px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-3);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.ipad-host-forget:hover {
+  background: rgba(255, 92, 92, 0.14);
+  color: var(--danger);
+}
+.ipad-host-strip {
+  width: 100%;
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+}
+.ipad-host-strip-label {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.ipad-host-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+.ipad-host-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+.ipad-host-chip.active {
+  background: rgba(124, 149, 255, 0.18);
+  border-color: rgba(124, 149, 255, 0.4);
+}
+.ipad-host-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 150px;
+  height: 30px;
+  padding: 0 9px;
+  border: none;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.ipad-host-chip-del {
+  width: 24px;
+  height: 30px;
+  border: none;
+  background: none;
+  color: var(--text-3);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.ipad-host-chip-del:hover {
+  color: var(--danger);
+}

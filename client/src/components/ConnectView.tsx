@@ -1,7 +1,7 @@
 // 新建连接标签：输入控制码连接；下面是"我的设备"（连接过的电脑，保存在 config.toml 里），点一下就连。
 //
 // 输入的内容放在 store 里（Draft），切到别的标签再回来时还在。
-import { useEffect, useRef, useState } from "react";
+import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { api, type SavedDevice } from "../lib/api";
 import {
   fmtCode,
@@ -10,10 +10,12 @@ import {
   renameDevice,
   resetDraft,
   restoreDevice,
+  restoreWorkspace,
   setDeviceAutoUnlock,
   setDeviceMac,
   wakeDeviceWithRelay,
 } from "../lib/actions";
+import { parseWindowTitle } from "../lib/app-picker";
 import { deviceTitle, matchDevice, relativeTime, supportsRemoteAppOs } from "../lib/devices";
 import { findActivePrivacyWallpaper } from "../lib/privacy-wallpaper";
 import { getLang, useT } from "../lib/i18n";
@@ -22,6 +24,15 @@ import { bestCodec } from "../lib/codec";
 import { CODEC_LABEL, PRESETS, matchPreset, presetDesc, presetName, presetSettings } from "../lib/presets";
 import type { RemoteSession } from "../lib/session";
 import { store, useSession, useStore, type Draft } from "../lib/store";
+import {
+  defaultWorkspaceName,
+  deleteWorkspace,
+  loadQuickApps,
+  loadWorkspaces,
+  saveWorkspaceSnapshot,
+  snapshotSessionsForWorkspace,
+  type Workspace,
+} from "../lib/workspaces";
 
 /** 这些问题要用户输入配对码（对方的身份变了也是：重新配对才认新的身份） */
 const PAIRING_PROBLEMS = new Set(["pairingRequired", "pairingFailed", "pairingUnavailable", "hostKeyChanged"]);
@@ -134,8 +145,11 @@ export function ConnectView() {
   /** 我的设备：用上次的画质连（没记下画质的用默认预设） */
   const openDevice = (d: SavedDevice) =>
     void openSession(d.code, d.quality ?? presetSettings(preset, codec), { application });
-  const openDeviceApp = (d: SavedDevice) =>
-    void openSession(d.code, d.quality ?? presetSettings(preset, codec), { application: true });
+  const openDeviceApp = (d: SavedDevice, preferredApp?: string) =>
+    void openSession(d.code, d.quality ?? presetSettings(preset, codec), {
+      application: true,
+      ...(preferredApp ? { preferredApp } : {}),
+    });
 
   return (
     <div className="newtab">
@@ -366,6 +380,8 @@ export function ConnectView() {
           })()}
         </section>
 
+        <WorkspaceStrip busy={busy} online={online} />
+
         <MyDevices onOpen={openDevice} onOpenApp={openDeviceApp} application={application} busy={busy} online={online} />
       </div>
       {ipadOpen && <IpadDisplayModal onClose={() => setIpadOpen(false)} />}
@@ -376,6 +392,167 @@ export function ConnectView() {
 /** 超过这么多台时显示搜索框 */
 const SEARCH_FROM = 7;
 
+/** 跨设备工作区：仅在已有保存工作区或存在打开会话时出现，保持新用户首页干净无干扰 */
+function WorkspaceStrip({ busy, online }: { busy: boolean; online: boolean }) {
+  const t = useT();
+  const sessions = useStore((s) => s.sessions);
+  const devices = useStore((s) => s.devices);
+  const [workspaces, setWorkspaces] = useState<Workspace[]>(() => loadWorkspaces());
+  const [naming, setNaming] = useState(false);
+  const [draftName, setDraftName] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 3200);
+    return () => clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(() => {
+    if (naming) {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }
+  }, [naming]);
+
+  if (workspaces.length === 0 && sessions.length === 0) return null;
+
+  const currentItems = snapshotSessionsForWorkspace(sessions, devices);
+  const startSave = () => {
+    if (currentItems.length === 0) {
+      setNotice(t("workspace.emptySessions"));
+      return;
+    }
+    const fallback = t("workspace.defaultCount", { n: currentItems.length });
+    setDraftName(defaultWorkspaceName(currentItems, fallback));
+    setNaming(true);
+  };
+
+  const commitSave = () => {
+    const name = draftName.trim();
+    if (!name || currentItems.length === 0) {
+      setNaming(false);
+      return;
+    }
+    setWorkspaces(saveWorkspaceSnapshot(name, currentItems));
+    setNaming(false);
+    setNotice(t("workspace.savedToast", { name }));
+  };
+
+  const overwriteWorkspace = (ws: Workspace) => {
+    if (currentItems.length === 0) return;
+    setWorkspaces(saveWorkspaceSnapshot(ws.name, currentItems, ws.id));
+    setNotice(t("workspace.savedToast", { name: ws.name }));
+  };
+
+  const canLaunch = (ws: Workspace) =>
+    !busy && (online || ws.items.some((item) => Boolean(item.hostKey || devices.find((d) => d.code === item.code)?.hostKey)));
+
+  return (
+    <section className="nt-workspaces" aria-label={t("workspace.title")}>
+      <div className="section-title">
+        <span>
+          <IconDualScreen size={14} />
+          {t("workspace.title")}
+          {workspaces.length > 0 && <span className="count">{workspaces.length}</span>}
+        </span>
+        {sessions.length > 0 && !naming && (
+          <button type="button" className="text-btn ws-save-trigger" onClick={startSave}>
+            {t("workspace.saveCurrent")}
+          </button>
+        )}
+      </div>
+
+      {naming && (
+        <form
+          className="ws-inline-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            commitSave();
+          }}
+        >
+          <input
+            ref={inputRef}
+            type="text"
+            className="ws-name-input"
+            maxLength={48}
+            placeholder={t("workspace.namePlaceholder")}
+            aria-label={t("workspace.namePlaceholder")}
+            value={draftName}
+            onChange={(e) => setDraftName(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setNaming(false);
+            }}
+          />
+          <button type="submit" className="primary-btn small" disabled={!draftName.trim()}>
+            {t("workspace.save")}
+          </button>
+          <button type="button" className="ghost-btn small" onClick={() => setNaming(false)}>
+            {t("confirm.cancel")}
+          </button>
+        </form>
+      )}
+
+      {notice && (
+        <div className="undo-bar" role="status">
+          <span>{notice}</span>
+        </div>
+      )}
+
+      {workspaces.length > 0 && (
+        <div className="ws-list">
+          {workspaces.map((ws) => {
+            const disabled = !canLaunch(ws);
+            return (
+              <div key={ws.id} className={`ws-chip ${disabled ? "disabled" : ""}`}>
+                <button
+                  type="button"
+                  className="ws-chip-launch"
+                  disabled={disabled}
+                  title={t("workspace.restore", { name: ws.name })}
+                  onClick={() => void restoreWorkspace(ws)}
+                >
+                  <span className="ws-chip-name ellipsis">{ws.name}</span>
+                  <span className="ws-chip-count">{t("workspace.itemCount", { n: ws.items.length })}</span>
+                </button>
+                <span className="ws-chip-actions">
+                  {sessions.length > 0 && (
+                    <button
+                      type="button"
+                      className="icon-btn subtle"
+                      title={t("workspace.update")}
+                      aria-label={`${t("workspace.update")} ${ws.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        overwriteWorkspace(ws);
+                      }}
+                    >
+                      <IconBolt size={12} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="icon-btn subtle"
+                    title={t("workspace.delete")}
+                    aria-label={`${t("workspace.delete")} ${ws.name}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setWorkspaces(deleteWorkspace(ws.id));
+                    }}
+                  >
+                    <IconClose size={12} />
+                  </button>
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
 /** 我的设备：连接过的电脑，最近连过的在前面。点一下就连；可以重命名、移除（能撤销） */
 function MyDevices({
   onOpen,
@@ -385,7 +562,7 @@ function MyDevices({
   online,
 }: {
   onOpen: (d: SavedDevice) => void;
-  onOpenApp: (d: SavedDevice) => void;
+  onOpenApp: (d: SavedDevice, preferredApp?: string) => void;
   application: boolean;
   busy: boolean;
   online: boolean;
@@ -502,7 +679,7 @@ function MyDevices({
             editMode={editing?.code === d.code ? editing.mode : null}
             waking={waking === d.code}
             onOpen={() => onOpen(d)}
-            onOpenApp={() => onOpenApp(d)}
+            onOpenApp={(preferredApp) => onOpenApp(d, preferredApp)}
             onEdit={(mode) => setEditing(mode ? { code: d.code, mode } : null)}
             onWake={() => void wakeDevice(d)}
             onManageUnlock={() => void openUnlockModal(d)}
@@ -573,7 +750,7 @@ function DeviceItem({
   editMode: "rename" | "mac" | null;
   waking: boolean;
   onOpen: () => void;
-  onOpenApp: () => void;
+  onOpenApp: (preferredApp?: string) => void;
   onEdit: (mode: "rename" | "mac" | null) => void;
   onWake: () => void;
   onManageUnlock: () => void;
@@ -586,6 +763,7 @@ function DeviceItem({
   const skippedBlur = useRef(false);
   const editing = editMode !== null;
   const title = deviceTitle(d);
+  const quickApps = !application && supportsRemoteAppOs(d.os) ? loadQuickApps(d.code).slice(0, 3) : [];
   // 打开着的可以随时切过去；其余的要等服务器连上、没有正在进行的连接
   const off = disabled && !session;
   const status = session
@@ -683,6 +861,33 @@ function DeviceItem({
             </>
           )}
         </span>
+        {!editing && quickApps.length > 0 && (
+          <span className="device-quick-apps">
+            {quickApps.map((qa) => {
+              const parsed = parseWindowTitle(qa.windowTitle);
+              return (
+                <button
+                  key={qa.appName}
+                  type="button"
+                  className="quick-app-pill"
+                  disabled={disabled}
+                  title={t("apps.quickLaunch", { app: qa.appName })}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenApp(qa.appName);
+                  }}
+                >
+                  <span
+                    className="quick-app-dot"
+                    style={{ "--hue": parsed.hue } as CSSProperties}
+                    aria-hidden
+                  />
+                  <span className="ellipsis">{qa.appName}</span>
+                </button>
+              );
+            })}
+          </span>
+        )}
       </span>
       {!editing && (
         <span className="device-actions">
