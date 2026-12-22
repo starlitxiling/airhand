@@ -1,11 +1,11 @@
 //! 本机解锁凭据存储：
 //! * Windows：账户级 DPAPI（`CRYPTPROTECT_UI_FORBIDDEN`）加密存储于 `%APPDATA%\airhand\app.airhand.mcp.unlock\`；
-//! * macOS / Linux：使用绑定「本机硬件 UUID + 当前账户 UID + 本机 Airhand 控制器私钥」派生的密钥进行 AES-256-GCM
+//! * macOS / Linux：使用绑定「本机硬件 UUID + 当前账户 UID」派生的密钥进行 AES-256-GCM
 //!   认证加密，保存在独立 `0700` 目录、`0600` 权限文件中（`~/Library/Application Support/app.airhand.client/app.airhand.mcp.unlock/`），
 //!   即使在 `tmux` / SSH / 无 GUI 的后台会话中也不会触发 macOS Keychain `OSStatus -25308 (errSecInteractionNotAllowed)`，
 //!   且绝不写入 `config.toml`、绝不返回给大模型，文件被拷走也无法在其它机器或账户解密。
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use zeroize::Zeroizing;
 
 const SERVICE_NAME: &str = "app.airhand.mcp.unlock";
@@ -114,8 +114,8 @@ pub fn read_secret_interactive(prompt: &str, from_stdin: bool) -> Result<String>
 }
 
 mod vault_store {
+    use anyhow::{anyhow, bail, Context, Result};
     use std::path::PathBuf;
-    use anyhow::{Context, Result, anyhow, bail};
 
     use super::SERVICE_NAME;
 
@@ -197,11 +197,22 @@ mod vault_store {
     }
 
     #[cfg(not(windows))]
+    pub(super) fn derive_machine_key(machine: &[u8], code: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"airhand.mcp.unlock.aead.v2:");
+        h.update(machine);
+        h.update(b":");
+        h.update(code.as_bytes());
+        h.finalize().into()
+    }
+
+    #[cfg(not(windows))]
     pub(super) fn seal_aead(key_bytes: &[u8; 32], code: &str, plaintext: &[u8]) -> Result<String> {
         use aes_gcm::aead::{Aead, KeyInit, Payload};
         use aes_gcm::{Aes256Gcm, Nonce};
-        use base64::Engine;
         use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
 
         let cipher = Aes256Gcm::new_from_slice(key_bytes).map_err(|e| anyhow!("{e}"))?;
         let nonce_bytes: [u8; 12] = rand::random();
@@ -221,15 +232,25 @@ mod vault_store {
     }
 
     #[cfg(not(windows))]
+    pub(super) fn seal_machine_bound(
+        key_bytes: &[u8; 32],
+        code: &str,
+        plaintext: &[u8],
+    ) -> Result<String> {
+        Ok(seal_aead(key_bytes, code, plaintext)?.replacen("v1:", "v2:", 1))
+    }
+
+    #[cfg(not(windows))]
     pub(super) fn open_aead(key_bytes: &[u8; 32], code: &str, encoded: &str) -> Result<Vec<u8>> {
         use aes_gcm::aead::{Aead, KeyInit, Payload};
         use aes_gcm::{Aes256Gcm, Nonce};
-        use base64::Engine;
         use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
 
         let b64 = encoded
             .trim()
             .strip_prefix("v1:")
+            .or_else(|| encoded.trim().strip_prefix("v2:"))
             .ok_or_else(|| anyhow!("unrecognized unlock credential format"))?;
         let blob = STANDARD.decode(b64).context("decoding unlock credential")?;
         if blob.len() < 12 + 16 {
@@ -276,12 +297,8 @@ mod vault_store {
 
         #[cfg(not(windows))]
         let sealed = {
-            let (id, unsaved) = crate::config::controller_identity();
-            if let Some(s) = unsaved {
-                let _ = crate::config::save_controller_key(&s);
-            }
-            let key = derive_aead_key(id.private(), &machine_binding(), &clean);
-            seal_aead(&key, &clean, secret.as_bytes())?
+            let key = derive_machine_key(&machine_binding(), &clean);
+            seal_machine_bound(&key, &clean, secret.as_bytes())?
         };
 
         #[cfg(unix)]
@@ -328,12 +345,17 @@ mod vault_store {
 
         #[cfg(not(windows))]
         {
-            let (id, unsaved) = crate::config::controller_identity();
-            if unsaved.is_some() {
-                bail!("controller identity missing in config.toml");
-            }
-            let key = derive_aead_key(id.private(), &machine_binding(), &clean);
-            let mut bytes = open_aead(&key, &clean, &text)?;
+            let mut bytes = if text.trim_start().starts_with("v2:") {
+                let key = derive_machine_key(&machine_binding(), &clean);
+                open_aead(&key, &clean, &text)?
+            } else {
+                let (id, unsaved) = crate::config::controller_identity();
+                if unsaved.is_some() {
+                    bail!("controller identity missing in config.toml");
+                }
+                let key = derive_aead_key(id.private(), &machine_binding(), &clean);
+                open_aead(&key, &clean, &text)?
+            };
             let s = String::from_utf8(std::mem::take(&mut bytes))?;
             bytes.zeroize();
             Ok(Some(super::Zeroizing::new(s)))
@@ -352,7 +374,9 @@ mod vault_store {
 
 #[cfg(all(test, not(windows)))]
 mod tests {
-    use super::vault_store::{derive_aead_key, open_aead, seal_aead};
+    use super::vault_store::{
+        derive_aead_key, derive_machine_key, open_aead, seal_aead, seal_machine_bound,
+    };
 
     #[test]
     fn aead_vault_roundtrip_and_rejects_wrong_device_or_machine() {
@@ -369,5 +393,16 @@ mod tests {
         assert!(open_aead(&key, "931258", &ct).is_err());
         let wrong_machine_key = derive_aead_key(&priv_key, b"other-mac", "620796");
         assert!(open_aead(&wrong_machine_key, "620796", &ct).is_err());
+    }
+
+    #[test]
+    fn machine_bound_v2_roundtrip_does_not_depend_on_controller_identity() {
+        let key = derive_machine_key(b"mac-uuid-1234", "620796");
+        let ct = seal_machine_bound(&key, "620796", b"MyPin1234!").expect("seal");
+        assert!(ct.starts_with("v2:"));
+        assert_eq!(open_aead(&key, "620796", &ct).expect("open"), b"MyPin1234!");
+
+        let other_controller = derive_aead_key(&[0x99u8; 32], b"mac-uuid-1234", "620796");
+        assert!(open_aead(&other_controller, "620796", &ct).is_err());
     }
 }
