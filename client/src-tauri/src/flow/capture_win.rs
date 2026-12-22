@@ -83,7 +83,7 @@ fn emit(ev: HookEvent) {
 }
 
 fn post_helper_capture(engaged: bool) {
-    let raw = LIFECYCLE.lock().unwrap().helper_hwnd;
+    let raw = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner()).helper_hwnd;
     if raw != 0 {
         let hwnd = HWND(raw as *mut std::ffi::c_void);
         unsafe {
@@ -336,7 +336,7 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
 
 pub fn start(tx: mpsc::Sender<HookEvent>) -> bool {
     let stale_handle = {
-        let mut lc = LIFECYCLE.lock().unwrap();
+        let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
         if lc.want_running && lc.join_handle.is_some() {
             return true;
         }
@@ -353,7 +353,7 @@ pub fn start(tx: mpsc::Sender<HookEvent>) -> bool {
         let _ = h.join();
     }
 
-    let mut lc = LIFECYCLE.lock().unwrap();
+    let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     if lc.want_running && lc.join_handle.is_some() {
         return true;
     }
@@ -361,6 +361,14 @@ pub fn start(tx: mpsc::Sender<HookEvent>) -> bool {
     match std::thread::Builder::new()
         .name("airhand-flow-winhook".into())
         .spawn(move || {
+            struct ReleaseGuard;
+            impl Drop for ReleaseGuard {
+                fn drop(&mut self) {
+                    release_remote_capture(None);
+                }
+            }
+            let _release_guard = ReleaseGuard;
+
             crate::host::dpi_aware(|| unsafe {
                 let tid = GetCurrentThreadId();
                 let mut msg = MSG::default();
@@ -412,13 +420,13 @@ pub fn start(tx: mpsc::Sender<HookEvent>) -> bool {
                             let _ = DestroyWindow(helper_hwnd);
                         }
                         LOCAL_TX.with(|cell| *cell.borrow_mut() = None);
-                        LIFECYCLE.lock().unwrap().want_running = false;
+                        LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner()).want_running = false;
                         return;
                     }
                 };
 
                 let should_run = {
-                    let mut lc = LIFECYCLE.lock().unwrap();
+                    let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
                     if !lc.want_running {
                         false
                     } else {
@@ -445,7 +453,7 @@ pub fn start(tx: mpsc::Sender<HookEvent>) -> bool {
                 }
 
                 {
-                    let mut lc = LIFECYCLE.lock().unwrap();
+                    let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
                     if lc.tid == tid {
                         lc.tid = 0;
                     }
@@ -459,7 +467,6 @@ pub fn start(tx: mpsc::Sender<HookEvent>) -> bool {
                     let _ = DestroyWindow(helper_hwnd);
                 }
                 LOCAL_TX.with(|cell| *cell.borrow_mut() = None);
-                release_remote_capture(None);
                 debug!("Windows Flow 2.0 low-level hooks uninstalled");
             });
         }) {
@@ -478,7 +485,7 @@ pub fn start(tx: mpsc::Sender<HookEvent>) -> bool {
 pub fn stop() {
     release_remote_capture(None);
     let handle = {
-        let mut lc = LIFECYCLE.lock().unwrap();
+        let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
         lc.want_running = false;
         if lc.tid != 0 {
             unsafe {
@@ -492,4 +499,5 @@ pub fn stop() {
     {
         let _ = h.join();
     }
+    release_remote_capture(None);
 }

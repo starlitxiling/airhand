@@ -17,7 +17,9 @@ pub(crate) mod windows;
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, Once};
+use std::time::Duration;
 
 use airhand_proto::session::PrivacyState;
 use tokio::sync::watch;
@@ -94,9 +96,8 @@ impl Coordinator {
         if !self.supported {
             return false;
         }
-        if self.active {
+        if self.active && self.state == PrivacyState::On {
             self.wanted.insert(session_id);
-            self.state = PrivacyState::On;
             self.detail = None;
             return false;
         }
@@ -137,11 +138,24 @@ impl Coordinator {
         false
     }
 
-    fn finish_disable(&mut self) -> Snapshot {
-        if self.wanted.is_empty() {
-            self.active = false;
-            self.state = PrivacyState::Off;
+    fn finish_disable(&mut self, res: Result<(), String>) -> Snapshot {
+        if !self.wanted.is_empty() {
+            self.state = PrivacyState::On;
             self.detail = None;
+            return self.snapshot();
+        }
+        match res {
+            Ok(()) => {
+                self.active = false;
+                self.state = PrivacyState::Off;
+                self.detail = None;
+            }
+            Err(detail) => {
+                // Keep `active = true` truthfully when teardown failed so callers / watchdog retry it.
+                self.active = true;
+                self.state = PrivacyState::Failed;
+                self.detail = Some(detail);
+            }
         }
         self.snapshot()
     }
@@ -157,12 +171,22 @@ impl Coordinator {
         Some(self.active)
     }
 
-    fn finish_local_exit(&mut self) -> Snapshot {
+    fn finish_local_exit(&mut self, res: Result<(), String>) -> Snapshot {
         let was_active = self.active || !self.wanted.is_empty();
         self.wanted.clear();
-        self.active = false;
-        self.state = PrivacyState::Off;
-        self.detail = None;
+        match res {
+            Ok(()) => {
+                self.active = false;
+                self.state = PrivacyState::Off;
+                self.detail = None;
+            }
+            Err(detail) => {
+                // Keep `active = true` truthfully so subsequent disable/local-exit/shutdown retries teardown.
+                self.active = true;
+                self.state = PrivacyState::Failed;
+                self.detail = Some(detail);
+            }
+        }
         if was_active {
             self.local_exit_seq += 1;
         }
@@ -191,8 +215,8 @@ impl Coordinator {
         if !self.begin_disable(session_id) {
             return self.snapshot();
         }
-        let _ = backend_set(false);
-        self.finish_disable()
+        let res = backend_set(false);
+        self.finish_disable(res)
     }
 
     #[cfg(test)]
@@ -201,10 +225,8 @@ impl Coordinator {
         backend_set: impl FnOnce(bool) -> Result<(), String>,
     ) -> Option<Snapshot> {
         let need_off = self.begin_local_exit()?;
-        if need_off {
-            let _ = backend_set(false);
-        }
-        Some(self.finish_local_exit())
+        let res = if need_off { backend_set(false) } else { Ok(()) };
+        Some(self.finish_local_exit(res))
     }
 }
 
@@ -396,12 +418,103 @@ pub fn supported() -> bool {
     platform_supported()
 }
 
+const TEARDOWN_RETRY_ATTEMPTS: usize = 3;
+const TEARDOWN_RETRY_BASE_MS: u64 = 100;
+const TEARDOWN_BG_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+static TEARDOWN_RETRY_SCHEDULED: AtomicBool = AtomicBool::new(false);
+
+fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn disable_with_retry(
+    attempts: usize,
+    mut disable_once: impl FnMut() -> Result<(), String>,
+    mut sleep_fn: impl FnMut(Duration),
+) -> Result<(), String> {
+    let max = attempts.max(1);
+    let mut last_err = String::new();
+    for attempt in 0..max {
+        match disable_once() {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e;
+                if attempt + 1 < max {
+                    sleep_fn(Duration::from_millis(
+                        TEARDOWN_RETRY_BASE_MS.saturating_mul((attempt + 1) as u64),
+                    ));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn platform_disable_with_retry() -> Result<(), String> {
+    disable_with_retry(
+        TEARDOWN_RETRY_ATTEMPTS,
+        || platform_set_enabled(false),
+        std::thread::sleep,
+    )
+}
+
+fn retry_pending_teardown() {
+    let _op = lock_unpoison(&OP_LOCK);
+    let need_retry = {
+        let st = lock_unpoison(&STATE);
+        st.supported && st.active && st.wanted.is_empty()
+    };
+    if !need_retry {
+        return;
+    }
+    let res = platform_disable_with_retry();
+    match &res {
+        Ok(()) => info!("privacy screen background teardown retry succeeded"),
+        Err(e) => warn!("privacy screen background teardown retry failed: {e}"),
+    }
+    let snap = lock_unpoison(&STATE).finish_disable(res);
+    publish(&snap);
+}
+
+fn schedule_teardown_retry() {
+    if TEARDOWN_RETRY_SCHEDULED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("airhand-privacy-retry".into())
+        .spawn(|| {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    TEARDOWN_RETRY_SCHEDULED.store(false, Ordering::Release);
+                }
+            }
+            let _guard = Guard;
+            for _ in 0..TEARDOWN_RETRY_ATTEMPTS {
+                std::thread::sleep(TEARDOWN_BG_RETRY_DELAY);
+                let still_pending = {
+                    let st = lock_unpoison(&STATE);
+                    st.supported && st.active && st.wanted.is_empty()
+                };
+                if !still_pending {
+                    return;
+                }
+                retry_pending_teardown();
+            }
+        });
+    if spawned.is_err() {
+        TEARDOWN_RETRY_SCHEDULED.store(false, Ordering::Release);
+    }
+}
+
 /// 当前配置的隐私屏自定义壁纸路径（`None` 表示使用默认纯黑息屏）
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub fn current_wallpaper() -> Option<std::path::PathBuf> {
-    WALLPAPER_STATE
-        .lock()
-        .unwrap()
+    lock_unpoison(&WALLPAPER_STATE)
         .active
         .as_deref()
         .map(str::trim)
@@ -411,7 +524,7 @@ pub fn current_wallpaper() -> Option<std::path::PathBuf> {
 
 /// 当前进程内隐私屏壁纸状态快照 `(active, history)`
 pub fn wallpaper_snapshot() -> (Option<String>, Vec<String>) {
-    let ws = WALLPAPER_STATE.lock().unwrap();
+    let ws = lock_unpoison(&WALLPAPER_STATE);
     (ws.active.clone(), ws.history.clone())
 }
 
@@ -479,7 +592,7 @@ fn publish(snap: &Snapshot) {
         }
     });
     let on = snap.state == PrivacyState::On;
-    if let Some(hub) = HUB.lock().unwrap().as_ref() {
+    if let Some(hub) = lock_unpoison(&HUB).as_ref() {
         hub.send_if_modified(|st| {
             if st.host.privacy_screen == on {
                 false
@@ -495,7 +608,7 @@ fn publish(snap: &Snapshot) {
 /// 并在后台将已有的外部壁纸路径归档迁移至受管目录。
 pub fn attach_hub(hub: StatusHub) {
     let on = WATCH.borrow().state == PrivacyState::On;
-    let ws = WALLPAPER_STATE.lock().unwrap().clone();
+    let ws = lock_unpoison(&WALLPAPER_STATE).clone();
     hub.send_if_modified(|st| {
         let mut changed = false;
         if st.host.privacy_screen != on {
@@ -512,7 +625,7 @@ pub fn attach_hub(hub: StatusHub) {
         }
         changed
     });
-    *HUB.lock().unwrap() = Some(hub);
+    *lock_unpoison(&HUB) = Some(hub);
     if platform_supported() && (ws.active.is_some() || !ws.history.is_empty()) {
         MIGRATE_ONCE.call_once(|| {
             if let Err(e) = std::thread::Builder::new()
@@ -526,11 +639,11 @@ pub fn attach_hub(hub: StatusHub) {
 }
 
 fn migrate_wallpapers_to_archive() {
-    let _op = OP_LOCK.lock().unwrap();
+    let _op = lock_unpoison(&OP_LOCK);
     let Some(archive_dir) = wallpaper::archive_dir() else {
         return;
     };
-    let mut next = WALLPAPER_STATE.lock().unwrap().clone();
+    let mut next = lock_unpoison(&WALLPAPER_STATE).clone();
     if !next.migrate_in(Some(&archive_dir)) {
         return;
     }
@@ -540,8 +653,8 @@ fn migrate_wallpapers_to_archive() {
         warn!("failed to persist migrated privacy wallpaper archive paths: {e:#}");
         return;
     }
-    *WALLPAPER_STATE.lock().unwrap() = next.clone();
-    if let Some(hub) = HUB.lock().unwrap().as_ref() {
+    *lock_unpoison(&WALLPAPER_STATE) = next.clone();
+    if let Some(hub) = lock_unpoison(&HUB).as_ref() {
         hub.send_if_modified(|st| {
             let mut changed = false;
             if st.host.privacy_wallpaper != next.active {
@@ -564,23 +677,23 @@ fn migrate_wallpapers_to_archive() {
 /// 切换隐私屏背景：`None` 切至纯黑息屏（保留历史列表）；`Some(path)` 校验并归档壁纸后置于历史首位并设为当前背景。
 /// 落盘成功后同步托盘状态，并在隐私屏激活时实时热重载全部显示器。
 pub fn select_privacy_wallpaper(path: Option<String>) -> anyhow::Result<()> {
-    let _op = OP_LOCK.lock().unwrap();
+    let _op = lock_unpoison(&OP_LOCK);
     let archive_dir = wallpaper::archive_dir();
-    let current = WALLPAPER_STATE.lock().unwrap().clone();
+    let current = lock_unpoison(&WALLPAPER_STATE).clone();
     let next = current.plan_select(path, archive_dir.as_deref())?;
     crate::config::save_privacy_wallpaper_state(next.active.as_deref(), &next.history)?;
     if let Some(dir) = archive_dir.as_deref() {
         wallpaper::prune_unreferenced_in(dir, &next.history);
     }
-    *WALLPAPER_STATE.lock().unwrap() = next.clone();
-    if let Some(hub) = HUB.lock().unwrap().as_ref() {
+    *lock_unpoison(&WALLPAPER_STATE) = next.clone();
+    if let Some(hub) = lock_unpoison(&HUB).as_ref() {
         hub.send_modify(|st| {
             st.host.privacy_wallpaper = next.active.clone();
             st.host.privacy_wallpaper_history = next.history.clone();
         });
     }
     // 即使隐私屏未激活也通知后端（macOS 借此立即释放旧解码缓存；激活态下实时重绘全部显示器）
-    if STATE.lock().unwrap().active || next.active.is_none() {
+    if lock_unpoison(&STATE).active || next.active.is_none() {
         platform_reload_wallpaper();
     }
     Ok(())
@@ -589,9 +702,9 @@ pub fn select_privacy_wallpaper(path: Option<String>) -> anyhow::Result<()> {
 /// 移除单条隐私屏历史壁纸：若该路径为当前生效壁纸，则自动切回纯黑息屏并热重载活动隐私屏，
 /// 同时清理托管归档目录内不再被引用的文件与缩略图缓存（绝不触碰归档目录外文件）。
 pub fn remove_privacy_wallpaper_item(path: &str) -> anyhow::Result<()> {
-    let _op = OP_LOCK.lock().unwrap();
+    let _op = lock_unpoison(&OP_LOCK);
     let archive_dir = wallpaper::archive_dir();
-    let current = WALLPAPER_STATE.lock().unwrap().clone();
+    let current = lock_unpoison(&WALLPAPER_STATE).clone();
     let next = current.plan_remove(path);
     let active_was_removed = current.active.is_some() && next.active.is_none();
     crate::config::save_privacy_wallpaper_state(next.active.as_deref(), &next.history)?;
@@ -599,8 +712,8 @@ pub fn remove_privacy_wallpaper_item(path: &str) -> anyhow::Result<()> {
         wallpaper::prune_unreferenced_in(dir, &next.history);
     }
     wallpaper::evict_thumbnail(Path::new(path.trim()));
-    *WALLPAPER_STATE.lock().unwrap() = next.clone();
-    if let Some(hub) = HUB.lock().unwrap().as_ref() {
+    *lock_unpoison(&WALLPAPER_STATE) = next.clone();
+    if let Some(hub) = lock_unpoison(&HUB).as_ref() {
         hub.send_modify(|st| {
             st.host.privacy_wallpaper = next.active.clone();
             st.host.privacy_wallpaper_history = next.history.clone();
@@ -616,17 +729,17 @@ pub fn remove_privacy_wallpaper_item(path: &str) -> anyhow::Result<()> {
 /// 清空历史壁纸：当前处于壁纸模式时仅保留当前生效壁纸，当前为纯黑息屏时清空全部历史，
 /// 并清理托管归档目录内不再被引用的文件（绝不触碰归档目录外文件）。
 pub fn clear_privacy_wallpaper_history() -> anyhow::Result<()> {
-    let _op = OP_LOCK.lock().unwrap();
+    let _op = lock_unpoison(&OP_LOCK);
     let archive_dir = wallpaper::archive_dir();
-    let current = WALLPAPER_STATE.lock().unwrap().clone();
+    let current = lock_unpoison(&WALLPAPER_STATE).clone();
     let next = current.plan_clear_history();
     crate::config::save_privacy_wallpaper_state(next.active.as_deref(), &next.history)?;
     if let Some(dir) = archive_dir.as_deref() {
         wallpaper::prune_unreferenced_in(dir, &next.history);
     }
     wallpaper::retain_thumbnails(&next.history);
-    *WALLPAPER_STATE.lock().unwrap() = next.clone();
-    if let Some(hub) = HUB.lock().unwrap().as_ref() {
+    *lock_unpoison(&WALLPAPER_STATE) = next.clone();
+    if let Some(hub) = lock_unpoison(&HUB).as_ref() {
         hub.send_modify(|st| {
             st.host.privacy_wallpaper = next.active.clone();
             st.host.privacy_wallpaper_history = next.history.clone();
@@ -647,56 +760,75 @@ pub fn snapshot() -> Snapshot {
 
 /// 启用或关闭会话 `session_id` 对隐私屏的请求（阻塞操作，应在 `spawn_blocking` 中调用）
 pub fn set(session_id: u64, enabled: bool) -> Snapshot {
-    let _op = OP_LOCK.lock().unwrap();
+    let _op = lock_unpoison(&OP_LOCK);
+    let mut needs_bg_retry = false;
     let snap = if enabled {
-        let need_on = STATE.lock().unwrap().begin_enable(session_id);
+        let need_on = lock_unpoison(&STATE).begin_enable(session_id);
         if need_on {
             let res = platform_set_enabled(true);
             match &res {
                 Ok(()) => info!(session_id, "privacy screen enabled"),
                 Err(detail) => warn!(session_id, %detail, "failed to enable privacy screen"),
             }
-            STATE.lock().unwrap().finish_enable(session_id, res)
+            lock_unpoison(&STATE).finish_enable(session_id, res)
         } else {
-            STATE.lock().unwrap().snapshot()
+            lock_unpoison(&STATE).snapshot()
         }
     } else {
-        let need_off = STATE.lock().unwrap().begin_disable(session_id);
+        let need_off = lock_unpoison(&STATE).begin_disable(session_id);
         if need_off {
-            if let Err(e) = platform_set_enabled(false) {
-                warn!(session_id, "failed to disable privacy screen: {e}");
+            let res = platform_disable_with_retry();
+            match &res {
+                Ok(()) => info!(session_id, "privacy screen disabled"),
+                Err(e) => {
+                    warn!(session_id, "failed to disable privacy screen: {e}");
+                    needs_bg_retry = true;
+                }
             }
-            info!(session_id, "privacy screen disabled");
-            STATE.lock().unwrap().finish_disable()
+            lock_unpoison(&STATE).finish_disable(res)
         } else {
-            STATE.lock().unwrap().snapshot()
+            lock_unpoison(&STATE).snapshot()
         }
     };
     publish(&snap);
+    if needs_bg_retry {
+        schedule_teardown_retry();
+    }
     snap
 }
 
 /// 本机用户触发退出隐私屏（物理快捷键或托盘菜单“关闭隐私屏”）：撤销所有会话的隐私屏并广播通知
 pub fn disable_all_local() {
-    let _op = OP_LOCK.lock().unwrap();
-    let Some(need_off) = STATE.lock().unwrap().begin_local_exit() else {
+    let _op = lock_unpoison(&OP_LOCK);
+    let Some(need_off) = lock_unpoison(&STATE).begin_local_exit() else {
         return;
     };
-    if need_off && let Err(e) = platform_set_enabled(false) {
+    let res = if need_off {
+        platform_disable_with_retry()
+    } else {
+        Ok(())
+    };
+    let needs_bg_retry = res.is_err();
+    if let Err(e) = &res {
         warn!("disabling privacy screen on local exit: {e}");
     }
-    let snap = STATE.lock().unwrap().finish_local_exit();
-    info!(
-        local_exit_seq = snap.local_exit_seq,
-        "privacy screen disabled by local user"
-    );
+    let snap = lock_unpoison(&STATE).finish_local_exit(res);
+    if !needs_bg_retry {
+        info!(
+            local_exit_seq = snap.local_exit_seq,
+            "privacy screen disabled by local user"
+        );
+    }
     publish(&snap);
+    if needs_bg_retry {
+        schedule_teardown_retry();
+    }
 }
 
 /// 显示器列表/分辨率变化时同步调整黑屏窗口尺寸（阻塞操作，应在 `spawn_blocking` 中调用）
 pub fn sync_displays() {
-    let _op = OP_LOCK.lock().unwrap();
-    let active = STATE.lock().unwrap().active;
+    let _op = lock_unpoison(&OP_LOCK);
+    let active = lock_unpoison(&STATE).active;
     if active {
         platform_sync_displays();
     }
@@ -704,22 +836,21 @@ pub fn sync_displays() {
 
 /// 进程退出或卸载时的同步兜底清理（确保不残留任何黑屏窗口或事件钩子）
 pub fn shutdown() {
-    let _op = OP_LOCK.lock().unwrap();
+    let _op = lock_unpoison(&OP_LOCK);
     let need_off = {
-        let mut st = STATE.lock().unwrap();
+        let mut st = lock_unpoison(&STATE);
         st.wanted.clear();
-        let was = st.active;
-        st.active = false;
-        if st.supported {
-            st.state = PrivacyState::Off;
-            st.detail = None;
-        }
-        was
+        st.active
     };
-    if need_off && let Err(e) = platform_set_enabled(false) {
+    let res = if need_off {
+        platform_disable_with_retry()
+    } else {
+        Ok(())
+    };
+    if let Err(e) = &res {
         warn!("cleaning up privacy screen on shutdown: {e}");
     }
-    let snap = STATE.lock().unwrap().snapshot();
+    let snap = lock_unpoison(&STATE).finish_disable(res);
     publish(&snap);
 }
 
@@ -747,14 +878,26 @@ impl PrivacyLease {
         if self.set_active(false) {
             let id = self.session_id;
             let handle = tokio::task::spawn_blocking(move || set(id, false));
-            if tokio::time::timeout(std::time::Duration::from_secs(3), handle)
-                .await
-                .is_err()
-            {
-                warn!(
-                    session_id = id,
-                    "privacy screen release timed out; continuing disconnect cleanup in background"
-                );
+            match tokio::time::timeout(std::time::Duration::from_secs(3), handle).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    warn!(
+                        session_id = id,
+                        "privacy screen release task panicked/cancelled: {e}; scheduling fallback teardown"
+                    );
+                    let _ = std::thread::Builder::new()
+                        .name("airhand-privacy-recover".into())
+                        .spawn(move || {
+                            set(id, false);
+                        });
+                }
+                Err(_) => {
+                    warn!(
+                        session_id = id,
+                        "privacy screen release timed out; continuing disconnect cleanup and scheduling retry"
+                    );
+                    schedule_teardown_retry();
+                }
             }
         }
     }
@@ -766,11 +909,15 @@ impl Drop for PrivacyLease {
             self.active = false;
             let id = self.session_id;
             // 会话可能被突然 abort：在独立线程中释放，避免阻塞 async 运行时或触发主线程重入
-            let _ = std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name("airhand-privacy-drop".into())
                 .spawn(move || {
                     set(id, false);
-                });
+                })
+                .is_err()
+            {
+                schedule_teardown_retry();
+            }
         }
     }
 }
@@ -856,6 +1003,129 @@ mod tests {
             PrivacyState::Unsupported
         );
         assert!(unsupported.disable_all_local(|_| Ok(())).is_none());
+    }
+
+    #[test]
+    fn teardown_failure_keeps_truthful_state_and_recovers_on_retry() {
+        let mut c = Coordinator::new(true);
+        assert_eq!(c.enable(1, |_| Ok(())).state, PrivacyState::On);
+
+        // Disable fails -> MUST NOT lie Off! Keep active=true and state=Failed.
+        let failed = c.disable(1, |_| Err("main thread timed out".into()));
+        assert_eq!(failed.state, PrivacyState::Failed);
+        assert_eq!(failed.detail.as_deref(), Some("main thread timed out"));
+        assert!(c.active);
+        assert!(c.wanted.is_empty());
+
+        // Subsequent local exit retries teardown because active is still true.
+        let recovered = c.disable_all_local(|on| {
+            assert!(!on);
+            Ok(())
+        });
+        let snap = recovered.expect("pending failed teardown must be retried");
+        assert_eq!(snap.state, PrivacyState::Off);
+        assert_eq!(snap.detail, None);
+        assert_eq!(snap.local_exit_seq, 1);
+        assert!(!c.active);
+        assert!(c.wanted.is_empty());
+
+        // Retry helper stops after first success and reports last error when exhausted.
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let res = disable_with_retry(
+            3,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(format!("transient-{attempts}"))
+                } else {
+                    Ok(())
+                }
+            },
+            |d| sleeps.push(d),
+        );
+        assert!(res.is_ok());
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(TEARDOWN_RETRY_BASE_MS),
+                Duration::from_millis(TEARDOWN_RETRY_BASE_MS * 2),
+            ]
+        );
+
+        let mut fail_attempts = 0usize;
+        let err = disable_with_retry(
+            2,
+            || {
+                fail_attempts += 1;
+                Err(format!("hard-{fail_attempts}"))
+            },
+            |_| {},
+        );
+        assert_eq!(err.unwrap_err(), "hard-2");
+        assert_eq!(fail_attempts, 2);
+    }
+
+    #[test]
+    fn rapid_toggle_and_multi_session_release_under_teardown_failure() {
+        let mut c = Coordinator::new(true);
+        let mut backend_on = false;
+
+        // Session 1 and 2 enable together.
+        assert_eq!(
+            c.enable(1, |on| {
+                backend_on = on;
+                Ok(())
+            })
+            .state,
+            PrivacyState::On
+        );
+        assert_eq!(c.enable(2, |_| unreachable!("already on")).state, PrivacyState::On);
+        assert!(backend_on);
+
+        // Session 1 releases -> stays On for session 2.
+        assert_eq!(c.disable(1, |_| unreachable!("session 2 still active")).state, PrivacyState::On);
+
+        // Session 2 begins disable, platform teardown fails transiently while active stays true.
+        assert!(c.begin_disable(2));
+        let mid_fail = c.finish_disable(Err("busy".into()));
+        assert_eq!(mid_fail.state, PrivacyState::Failed);
+        assert!(c.active);
+
+        // Session 3 rapidly re-enables during failed teardown -> must call backend (not skip!).
+        assert!(c.begin_enable(3));
+        let re_enabled = c.finish_enable(3, Ok(()));
+        assert_eq!(re_enabled.state, PrivacyState::On);
+        assert_eq!(re_enabled.detail, None);
+        assert!(c.active);
+
+        // Race: begin_disable(3) while session 4 re-enables before finish_disable arrives.
+        assert!(c.begin_disable(3));
+        assert!(c.wanted.insert(4));
+        let raced = c.finish_disable(Err("cancelled".into()));
+        assert_eq!(raced.state, PrivacyState::On);
+        assert!(c.active);
+
+        // Emergency local exit clears session 4; if teardown fails, state is truthful Failed.
+        let exit_failed = c
+            .disable_all_local(|_| Err("hook hung".into()))
+            .expect("active");
+        assert_eq!(exit_failed.state, PrivacyState::Failed);
+        assert_eq!(exit_failed.local_exit_seq, 1);
+        assert!(c.active);
+        assert!(c.wanted.is_empty());
+
+        // Simulated shutdown retry clears curtain truthfully.
+        let need_off = {
+            c.wanted.clear();
+            c.active
+        };
+        assert!(need_off);
+        let shut = c.finish_disable(Ok(()));
+        assert_eq!(shut.state, PrivacyState::Off);
+        assert_eq!(shut.detail, None);
+        assert!(!c.active);
     }
 
     fn write_test_png(path: &Path, rgba: [u8; 4]) {

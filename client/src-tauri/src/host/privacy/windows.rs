@@ -1244,13 +1244,24 @@ pub(super) fn set_enabled(on: bool, on_local_exit: fn()) -> Result<(), String> {
             guard.take()
         };
         if let Some(mut handle) = handle {
-            unsafe {
-                let _ = PostMessageW(
+            let post_res = unsafe {
+                PostMessageW(
                     Some(handle.controller_hwnd()),
                     WM_APP_STOP,
                     WPARAM(0),
                     LPARAM(0),
-                );
+                )
+            };
+            if let Err(e) = post_res {
+                let already_exited = handle
+                    .thread
+                    .as_ref()
+                    .is_none_or(|t| t.is_finished());
+                if !already_exited {
+                    // Put the handle back so subsequent teardown retries can still reach the curtain thread.
+                    *STATE.lock().unwrap_or_else(|err| err.into_inner()) = Some(handle);
+                    return Err(format!("PostMessageW(WM_APP_STOP) failed: {e}"));
+                }
             }
             if let Some(thread) = handle.thread.take() {
                 let _ = thread.join();

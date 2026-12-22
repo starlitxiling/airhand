@@ -583,9 +583,13 @@ pub(super) fn decode_via_appkit(path: &Path) -> Option<WallpaperImage> {
 }
 
 /// 在后台线程加载当前配置的隐私屏壁纸（命中缓存时零解码开销）；未设置或加载失败时返回 `None`（安全回退纯黑屏）。
+fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn load_configured_wallpaper() -> Option<Arc<WallpaperImage>> {
     let Some(path) = super::current_wallpaper() else {
-        *WALLPAPER_CACHE.lock().unwrap() = None;
+        *lock_unpoison(&WALLPAPER_CACHE) = None;
         return None;
     };
     let meta = std::fs::metadata(&path).ok();
@@ -593,7 +597,7 @@ fn load_configured_wallpaper() -> Option<Arc<WallpaperImage>> {
         .as_ref()
         .map(|m| (m.modified().ok(), m.len()))
         .unwrap_or((None, 0));
-    if let Some(cached) = WALLPAPER_CACHE.lock().unwrap().as_ref()
+    if let Some(cached) = lock_unpoison(&WALLPAPER_CACHE).as_ref()
         && cached.path == path
         && cached.modified == modified
         && cached.len == len
@@ -621,7 +625,7 @@ fn load_configured_wallpaper() -> Option<Arc<WallpaperImage>> {
         }
     };
     if let Some(ref image) = loaded {
-        *WALLPAPER_CACHE.lock().unwrap() = Some(CachedWallpaper {
+        *lock_unpoison(&WALLPAPER_CACHE) = Some(CachedWallpaper {
             path,
             modified,
             len,
@@ -1180,26 +1184,36 @@ fn wait_and_exclude(exclude_ids: &[u32], required_ids: &[u32]) -> Result<(), Str
 
 fn rollback_curtains() {
     SCREEN_SYNC.clear_pending();
-    *LOADED_WALLPAPER.lock().unwrap() = None;
-    *EXCLUDED_IDS.lock().unwrap() = Vec::new();
-    let _ = on_main(teardown_curtains_and_observer);
-    let _ = sck::set_excluded_windows(sck::ExclusionOwner::Privacy, Vec::new(), &[]);
-    if let Some(tap) = ESCAPE_TAP.lock().unwrap().take() {
-        tap.stop();
+    let teardown_res = on_main(teardown_curtains_and_observer);
+    if teardown_res.is_ok() {
+        *lock_unpoison(&LOADED_WALLPAPER) = None;
+        *lock_unpoison(&EXCLUDED_IDS) = Vec::new();
+        let _ = sck::set_excluded_windows(sck::ExclusionOwner::Privacy, Vec::new(), &[]);
+        if let Some(tap) = lock_unpoison(&ESCAPE_TAP).take() {
+            tap.stop();
+        }
+    } else {
+        warn!("rollback_curtains: main-thread teardown failed; keeping escape tap and SCK exclusions active");
     }
 }
 
 pub(super) fn set_enabled(on: bool, on_local_exit: fn()) -> Result<(), String> {
     if !on {
         SCREEN_SYNC.clear_pending();
-        if let Some(tap) = ESCAPE_TAP.lock().unwrap().take() {
-            tap.stop();
-        }
+        // Tear down curtains first; keep escape tap & SCK exclusions alive if main-thread teardown fails
+        // so the local user retains their escape hatch and capture never exposes stuck curtains.
         let res = on_main(teardown_curtains_and_observer);
-        *LOADED_WALLPAPER.lock().unwrap() = None;
-        *EXCLUDED_IDS.lock().unwrap() = Vec::new();
-        if let Err(e) = sck::set_excluded_windows(sck::ExclusionOwner::Privacy, Vec::new(), &[]) {
-            debug!("clearing ScreenCaptureKit exclusion filter: {e:#}");
+        if res.is_ok() {
+            if let Some(tap) = lock_unpoison(&ESCAPE_TAP).take() {
+                tap.stop();
+            }
+            *lock_unpoison(&LOADED_WALLPAPER) = None;
+            *lock_unpoison(&EXCLUDED_IDS) = Vec::new();
+            if let Err(e) =
+                sck::set_excluded_windows(sck::ExclusionOwner::Privacy, Vec::new(), &[])
+            {
+                debug!("clearing ScreenCaptureKit exclusion filter: {e:#}");
+            }
         }
         return res;
     }
@@ -1213,13 +1227,13 @@ pub(super) fn set_enabled(on: bool, on_local_exit: fn()) -> Result<(), String> {
 
     // 1. 先安装物理按键紧急退出监听器，确保本机用户永远不会失去退路
     let tap = EscapeTap::start(on_local_exit)?;
-    if let Some(old) = ESCAPE_TAP.lock().unwrap().replace(tap) {
+    if let Some(old) = lock_unpoison(&ESCAPE_TAP).replace(tap) {
         old.stop();
     }
 
     // 在后台线程加载并缓存壁纸原图（失败则安全回退纯黑屏，不阻塞主线程）
     let wallpaper = load_configured_wallpaper();
-    *LOADED_WALLPAPER.lock().unwrap() = wallpaper.clone();
+    *lock_unpoison(&LOADED_WALLPAPER) = wallpaper.clone();
 
     // 2. 在主线程创建 alpha=0 的全屏黑屏窗口，拿到 CGWindowID
     let (ids, layout) = match on_main(move |mtm| stage_curtains_hidden(wallpaper.as_deref(), mtm)) {
@@ -1234,9 +1248,11 @@ pub(super) fn set_enabled(on: bool, on_local_exit: fn()) -> Result<(), String> {
         }
     };
 
-    // 3. 写入排除表并在线更新所有活动 ScreenCaptureKit 视频流过滤器
-    *EXCLUDED_IDS.lock().unwrap() = ids.clone();
-    if let Err(e) = wait_and_exclude(&ids, &ids) {
+    // 3. 写入排除表（合并可能因上次销毁失败残留的旧窗口 ID）并在线更新所有活动 ScreenCaptureKit 视频流过滤器
+    let old_ids = lock_unpoison(&EXCLUDED_IDS).clone();
+    let merged_ids = merge_window_ids(&old_ids, &ids);
+    *lock_unpoison(&EXCLUDED_IDS) = merged_ids.clone();
+    if let Err(e) = wait_and_exclude(&merged_ids, &ids) {
         rollback_curtains();
         return Err(e);
     }
@@ -1250,6 +1266,14 @@ pub(super) fn set_enabled(on: bool, on_local_exit: fn()) -> Result<(), String> {
         rollback_curtains();
         return Err(e);
     }
+
+    // 5. 若此前存在残留旧窗口 ID（上次销毁失败），commit 已关闭旧窗口，此时安全收敛排除表
+    if !old_ids.is_empty() {
+        *lock_unpoison(&EXCLUDED_IDS) = ids.clone();
+        if let Err(e) = sck::set_excluded_windows(sck::ExclusionOwner::Privacy, ids.clone(), &[]) {
+            debug!("pruning stale curtain window IDs after re-enable: {e:#}");
+        }
+    }
     info!(
         windows = ?ids,
         displays = display_count,
@@ -1261,13 +1285,13 @@ pub(super) fn set_enabled(on: bool, on_local_exit: fn()) -> Result<(), String> {
 /// 隐私屏激活期间切换或清除壁纸：在后台解码后就地更新全部显示器视图（零闪烁、不触碰 SCK 过滤器）
 pub(super) fn reload_wallpaper() {
     if super::current_wallpaper().is_none() {
-        *WALLPAPER_CACHE.lock().unwrap() = None;
+        *lock_unpoison(&WALLPAPER_CACHE) = None;
     }
-    if EXCLUDED_IDS.lock().unwrap().is_empty() {
+    if lock_unpoison(&EXCLUDED_IDS).is_empty() {
         return;
     }
     let wallpaper = load_configured_wallpaper();
-    *LOADED_WALLPAPER.lock().unwrap() = wallpaper.clone();
+    *lock_unpoison(&LOADED_WALLPAPER) = wallpaper.clone();
     if let Err(e) = on_main(move |mtm| apply_wallpaper_to_live_curtains(wallpaper.as_deref(), mtm))
     {
         warn!("reloading macOS privacy curtain wallpaper: {e}");
@@ -1276,13 +1300,13 @@ pub(super) fn reload_wallpaper() {
 
 /// 显示器增删、排列或分辨率变化时，以双缓冲顺序无缝重建黑屏窗口并同步更新全部 SCK 视频流
 pub(super) fn sync_displays() {
-    let old_ids = EXCLUDED_IDS.lock().unwrap().clone();
+    let old_ids = lock_unpoison(&EXCLUDED_IDS).clone();
     if old_ids.is_empty() {
         return;
     }
 
     // 1. 保留旧黑屏不动，若屏幕布局确有变化则使用已缓存壁纸创建 alpha=0 的新黑屏窗口
-    let wallpaper = LOADED_WALLPAPER.lock().unwrap().clone();
+    let wallpaper = lock_unpoison(&LOADED_WALLPAPER).clone();
     let (new_ids, next_layout) =
         match on_main(move |mtm| stage_curtains_if_changed(wallpaper.as_deref(), mtm)) {
             Ok(StageOutcome::Unchanged) => return,
@@ -1295,11 +1319,11 @@ pub(super) fn sync_displays() {
 
     // 2. 合并 old_ids + new_ids 写入排除表，等待 SCShareableContent 看到全部 new_ids 并刷新所有活动流
     let merged_ids = merge_window_ids(&old_ids, &new_ids);
-    *EXCLUDED_IDS.lock().unwrap() = merged_ids.clone();
+    *lock_unpoison(&EXCLUDED_IDS) = merged_ids.clone();
     if let Err(e) = wait_and_exclude(&merged_ids, &new_ids) {
         warn!("updating ScreenCaptureKit filter after display change: {e}");
         let _ = on_main(discard_staged_curtains);
-        *EXCLUDED_IDS.lock().unwrap() = old_ids.clone();
+        *lock_unpoison(&EXCLUDED_IDS) = old_ids.clone();
         let _ = sck::set_excluded_windows(sck::ExclusionOwner::Privacy, old_ids, &[]);
         return;
     }
@@ -1309,13 +1333,13 @@ pub(super) fn sync_displays() {
     if let Err(e) = on_main(move |mtm| commit_staged_curtains(mtm, next_layout)) {
         warn!("committing rebuilt macOS privacy curtains: {e}");
         let _ = on_main(discard_staged_curtains);
-        *EXCLUDED_IDS.lock().unwrap() = old_ids.clone();
+        *lock_unpoison(&EXCLUDED_IDS) = old_ids.clone();
         let _ = sck::set_excluded_windows(sck::ExclusionOwner::Privacy, old_ids, &[]);
         return;
     }
 
     // 4. 仅保留新窗口 ID，并清理各活动流里已关闭旧窗口的引用
-    *EXCLUDED_IDS.lock().unwrap() = new_ids.clone();
+    *lock_unpoison(&EXCLUDED_IDS) = new_ids.clone();
     if let Err(e) = sck::set_excluded_windows(sck::ExclusionOwner::Privacy, new_ids.clone(), &[]) {
         debug!("pruning old curtain window IDs from ScreenCaptureKit filter: {e:#}");
     }

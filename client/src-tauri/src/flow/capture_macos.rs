@@ -176,9 +176,20 @@ pub fn engage_remote_capture() {
     REMOTE_CAPTURED.store(true, Ordering::Release);
     LAST_ESC_MS.store(0, Ordering::Release);
     unsafe {
-        let _ = CGAssociateMouseAndMouseCursorPosition(false);
+        let assoc_err = CGAssociateMouseAndMouseCursorPosition(false);
+        if assoc_err != 0 {
+            warn!(
+                err = assoc_err,
+                "CGAssociateMouseAndMouseCursorPosition(false) failed; keeping cursor visible"
+            );
+            return;
+        }
         if !CURSOR_HIDDEN.swap(true, Ordering::AcqRel) {
-            let _ = CGDisplayHideCursor(CGMainDisplayID());
+            let hide_err = CGDisplayHideCursor(CGMainDisplayID());
+            if hide_err != 0 {
+                CURSOR_HIDDEN.store(false, Ordering::Release);
+                warn!(err = hide_err, "CGDisplayHideCursor failed");
+            }
         }
     }
 }
@@ -397,7 +408,7 @@ unsafe extern "C" fn tap_callback(
 
 pub fn start(tx: mpsc::Sender<HookEvent>) -> bool {
     let stale_handle = {
-        let mut lc = LIFECYCLE.lock().unwrap();
+        let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
         if lc.want_running && lc.join_handle.is_some() {
             return true;
         }
@@ -412,7 +423,7 @@ pub fn start(tx: mpsc::Sender<HookEvent>) -> bool {
         let _ = h.join();
     }
 
-    let mut lc = LIFECYCLE.lock().unwrap();
+    let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     if lc.want_running && lc.join_handle.is_some() {
         return true;
     }
@@ -421,6 +432,14 @@ pub fn start(tx: mpsc::Sender<HookEvent>) -> bool {
     match std::thread::Builder::new()
         .name("airhand-flow-tap".into())
         .spawn(move || {
+            struct ReleaseGuard;
+            impl Drop for ReleaseGuard {
+                fn drop(&mut self) {
+                    release_remote_capture(None);
+                }
+            }
+            let _release_guard = ReleaseGuard;
+
             let mask: u64 = (1 << EV_LEFT_DOWN)
                 | (1 << EV_LEFT_UP)
                 | (1 << EV_RIGHT_DOWN)
@@ -466,7 +485,7 @@ pub fn start(tx: mpsc::Sender<HookEvent>) -> bool {
             if port.is_null() {
                 warn!("macOS Flow 2.0 CGEventTap creation failed (missing Accessibility / Input Monitoring permission)");
                 unsafe { drop(Box::from_raw(ctx_ptr)) };
-                LIFECYCLE.lock().unwrap().want_running = false;
+                LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner()).want_running = false;
                 return;
             }
             unsafe {
@@ -475,7 +494,7 @@ pub fn start(tx: mpsc::Sender<HookEvent>) -> bool {
                 let rl = CFRunLoopGetCurrent();
 
                 let should_run = {
-                    let mut lc = LIFECYCLE.lock().unwrap();
+                    let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
                     if !lc.want_running {
                         false
                     } else {
@@ -494,7 +513,7 @@ pub fn start(tx: mpsc::Sender<HookEvent>) -> bool {
                     );
                     // Use bounded CFRunLoopRunInMode so a stop() racing before CFRunLoop enters
                     // its current mode (where CFRunLoopStop is a no-op) exits within <=200ms.
-                    while LIFECYCLE.lock().unwrap().want_running {
+                    while LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner()).want_running {
                         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, 0);
                     }
                     CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
@@ -503,12 +522,11 @@ pub fn start(tx: mpsc::Sender<HookEvent>) -> bool {
                 CFMachPortInvalidate(port);
                 CFRelease(source);
                 CFRelease(port);
-                if let Some(held) = LIFECYCLE.lock().unwrap().run_loop.take() {
+                if let Some(held) = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner()).run_loop.take() {
                     CFRelease(held.0);
                 }
                 drop(Box::from_raw(ctx_ptr));
             }
-            release_remote_capture(None);
             debug!("macOS Flow 2.0 CGEventTap stopped");
         }) {
         Ok(handle) => {
@@ -526,7 +544,7 @@ pub fn start(tx: mpsc::Sender<HookEvent>) -> bool {
 pub fn stop() {
     release_remote_capture(None);
     let handle = {
-        let mut lc = LIFECYCLE.lock().unwrap();
+        let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
         lc.want_running = false;
         if let Some(rl) = lc.run_loop.as_ref() {
             unsafe { CFRunLoopStop(rl.0) };
@@ -538,4 +556,5 @@ pub fn stop() {
     {
         let _ = h.join();
     }
+    release_remote_capture(None);
 }
