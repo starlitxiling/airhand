@@ -19,7 +19,6 @@ import {
   IconShrink,
   IconWarn,
 } from "./Icons";
-import { ApplicationStatus } from "./ApplicationPanel";
 import { useToolbarReveal } from "./SessionView";
 
 /** 所有会话的弹出窗口里的界面 */
@@ -145,7 +144,6 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
           </div>
         </div>
       )}
-      {live && s.application && <ApplicationStatus s={s} />}
       {live && gamePaused && <div className="lock-hint">{t("session.clickToLock")}</div>}
     </>
   );
