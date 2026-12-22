@@ -318,6 +318,8 @@ struct SlotState {
     drawn: Option<Arc<Frame>>,
     error: Option<String>,
     cursor: CursorSnapshot,
+    /// 控制唤醒计数（停止、改画质、请求关键帧），防止 `wait_timeout_while` 丢失唤醒
+    wake_seq: u64,
 }
 
 impl FrameSlot {
@@ -336,6 +338,7 @@ impl FrameSlot {
                     here: true,
                     shape: None,
                 },
+                wake_seq: 0,
             }),
             cv: Condvar::new(),
         }
@@ -384,8 +387,21 @@ impl FrameSlot {
         self.state.lock().unwrap().cursor.clone()
     }
 
+    /// 唤醒正在等待新帧的编码线程（停止、改画质、请求关键帧），递增计数以避免丢失唤醒
+    pub fn wake(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.wake_seq = st.wake_seq.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    /// 当前唤醒计数（配合 [`FrameSlot::wait_change_or_wake`] 使用）
+    pub fn wake_seq(&self) -> u64 {
+        self.state.lock().unwrap().wake_seq
+    }
+
     /// 等待新帧或光标变化，返回 (帧序号, 光标序号)。超时也会返回。`drawn`：看带光标的那一路画面（见模块说明），
     /// 帧序号也是那一路的
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub fn wait_change(
         &self,
         frame_after: u64,
@@ -398,6 +414,27 @@ impl FrameSlot {
             .cv
             .wait_timeout_while(st, timeout, |s| {
                 s.seq_of(drawn) <= frame_after && s.cursor.seq <= cursor_after
+            })
+            .unwrap();
+        (st.seq_of(drawn), st.cursor.seq)
+    }
+
+    /// 等待新帧、光标变化或 [`FrameSlot::wake`]，返回 (帧序号, 光标序号)。超时也会返回。
+    pub fn wait_change_or_wake(
+        &self,
+        frame_after: u64,
+        cursor_after: u64,
+        wake_after: u64,
+        timeout: Duration,
+        drawn: bool,
+    ) -> (u64, u64) {
+        let st = self.state.lock().unwrap();
+        let (st, _) = self
+            .cv
+            .wait_timeout_while(st, timeout, |s| {
+                s.seq_of(drawn) <= frame_after
+                    && s.cursor.seq <= cursor_after
+                    && s.wake_seq == wake_after
             })
             .unwrap();
         (st.seq_of(drawn), st.cursor.seq)
@@ -530,7 +567,7 @@ impl Source {
         }
         let shared = Arc::new(CaptureShared {
             key,
-            slot: FrameSlot::new(),
+            slot: Arc::new(FrameSlot::new()),
             stop: AtomicBool::new(false),
             self_paced: AtomicBool::new(false),
             subs: Mutex::new(HashMap::from([(id, want)])),
@@ -559,7 +596,7 @@ struct Want {
 
 struct CaptureShared {
     key: Key,
-    slot: FrameSlot,
+    slot: Arc<FrameSlot>,
     stop: AtomicBool,
     self_paced: AtomicBool,
     subs: Mutex<HashMap<u64, Want>>,
@@ -596,6 +633,10 @@ pub struct Subscription {
 impl Subscription {
     pub fn slot(&self) -> &FrameSlot {
         &self.shared.slot
+    }
+
+    pub fn slot_arc(&self) -> Arc<FrameSlot> {
+        self.shared.slot.clone()
     }
 
     pub fn set_fps(&self, fps: u8) {
@@ -898,7 +939,7 @@ mod tests {
         let key = source.key(settings.max_short, false, false);
         let shared = Arc::new(CaptureShared {
             key,
-            slot: FrameSlot::new(),
+            slot: Arc::new(FrameSlot::new()),
             stop: AtomicBool::new(false),
             self_paced: AtomicBool::new(false),
             subs: Mutex::default(),
@@ -1081,7 +1122,7 @@ mod tests {
         let key = (u8::MAX - 1, 0, false, false, 0);
         let shared = Arc::new(CaptureShared {
             key,
-            slot: FrameSlot::new(),
+            slot: Arc::new(FrameSlot::new()),
             stop: AtomicBool::new(false),
             self_paced: AtomicBool::new(false),
             subs: Mutex::new(HashMap::from([(1, Want { fps: 60, draw: false })])),
@@ -1092,5 +1133,37 @@ mod tests {
         assert!(shared.is_self_paced());
         shared.subs.lock().unwrap().insert(2, Want { fps: 120, draw: false });
         assert_eq!(shared.max_fps(), 120);
+    }
+
+    #[test]
+    fn frame_slot_wake_interrupts_static_wait_and_avoids_lost_wakeup() {
+        use super::*;
+
+        let slot = Arc::new(FrameSlot::new());
+        // Pre-wait wake advances wake_seq so the waiter returns immediately (no lost wakeup)
+        let before = slot.wake_seq();
+        slot.wake();
+        assert_ne!(slot.wake_seq(), before);
+        let start = Instant::now();
+        let (fs, cs) = slot.wait_change_or_wake(0, 0, before, Duration::from_millis(250), false);
+        assert_eq!((fs, cs), (0, 0));
+        assert!(start.elapsed() < Duration::from_millis(50));
+
+        // Concurrent wake interrupts an active 250ms static-desktop wait promptly
+        let current = slot.wake_seq();
+        let s = slot.clone();
+        let waiter = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let got = s.wait_change_or_wake(0, 0, current, Duration::from_millis(250), false);
+            (got, t0.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        slot.wake();
+        let ((fs, cs), elapsed) = waiter.join().unwrap();
+        assert_eq!((fs, cs), (0, 0));
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "wake took {elapsed:?} instead of interrupting the 250ms wait"
+        );
     }
 }

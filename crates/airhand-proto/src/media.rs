@@ -556,6 +556,7 @@ mod tests {
         };
         let wire = frame(&h.encode(), &[&[7; 3], &[8; 2]]);
         assert_eq!(u32::from_le_bytes(wire[..4].try_into().unwrap()), 29);
+        assert!(wire.capacity() >= wire.len() + crate::handshake::SEAL_OVERHEAD);
         let p = &wire[4..];
         assert_eq!(Kind::of(p), Some(Kind::Video));
         assert_eq!(VideoHeader::decode(p), Some(h));

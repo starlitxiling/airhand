@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use airhand_proto::SessionLane;
 use airhand_proto::datagram;
+use airhand_proto::handshake::SEAL_OVERHEAD;
 use airhand_proto::media::VideoHeader;
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -25,7 +26,7 @@ use crate::lanes::open_lane;
 use crate::paths::{Paths, send_datagram};
 use crate::secure::Sealer;
 use crate::tasks::try_join_all;
-use crate::transport::{WRITE_TIMEOUT, seal, write_lane};
+use crate::transport::{WRITE_TIMEOUT, write_lane};
 
 /// 本端各条通道的写任务要的东西
 pub(super) struct Writers {
@@ -131,6 +132,31 @@ struct Target {
     paths: Paths,
 }
 
+/// Encrypt a video frame without a second full-frame reallocation.
+///
+/// Uniquely owned frames from `media::frame` reclaim their backing `Vec` in place with
+/// `SEAL_OVERHEAD` already reserved; tightly sized unique frames reserve only the exact tag
+/// and counter bytes; shared frames allocate once with exact ciphertext + tag capacity.
+fn seal_video_frame(frame: Bytes, sealer: &mut Sealer) -> Result<Bytes> {
+    let mut v = if frame.is_unique() {
+        let mut v = Vec::from(frame);
+        if v.capacity() - v.len() < SEAL_OVERHEAD {
+            v.reserve_exact(SEAL_OVERHEAD);
+        }
+        v
+    } else {
+        let cap = frame
+            .len()
+            .checked_add(SEAL_OVERHEAD)
+            .context("video frame too large to seal")?;
+        let mut v = Vec::with_capacity(cap);
+        v.extend_from_slice(&frame);
+        v
+    };
+    sealer.seal_frame(&mut v)?;
+    Ok(Bytes::from(v))
+}
+
 /// 帧流（见模块说明）：每一帧加密后开一条帧流写进去、结束这条流，记进 `streams`。
 /// 直连上写不进去：这一帧改从中转发，告诉直连任务。
 /// 中转上开不了流（连接断了、对方一直不给开新流）是错误，会话结束；开了流却写不进去（对方叫停了这条流）只是丢了这一帧，
@@ -153,7 +179,7 @@ async fn write_frames(
             .and_then(VideoHeader::decode_any)
             .context("not a video packet")?;
         let seq = h.seq;
-        let sealed = seal(frame, &mut sealer)?;
+        let sealed = seal_video_frame(frame, &mut sealer)?;
         if let Some(conn) = paths.media() {
             // 开流、写这一帧加起来最多等这么久：直连卡住了就改从中转发，不先在开流上等好几秒
             let deadline = Instant::now() + DIRECT_WRITE_TIMEOUT;
@@ -584,5 +610,55 @@ mod tests {
         assert_eq!(streams.abandon(1), 1);
         assert_eq!(left(&streams), [1]);
         assert_eq!(streams.abandon(1), 0);
+    }
+
+    #[test]
+    fn seal_video_frame_matches_transport_seal_and_reuses_unique_buffer() {
+        let payload = vec![0x5au8; 4096];
+        let h = VideoHeader {
+            seq: 7,
+            stream: 0,
+            key: true,
+            codec: Codec::H265,
+            width: 1920,
+            height: 1080,
+            capture_us: 123_456,
+            reference: None,
+        };
+        let wire = media::frame(&h.encode(), &[&payload]);
+        let expected_len = wire.len() + SEAL_OVERHEAD;
+        assert!(wire.capacity() >= expected_len);
+
+        // Unique fast path reclaims the original backing allocation without copying
+        let orig_ptr = wire.as_ptr();
+        let frame_unique = Bytes::from(wire.clone());
+        let (mut s1, _) = crate::secure::test_lane(false);
+        let (mut s2, _) = crate::secure::test_lane(false);
+        let ref_sealed = crate::transport::seal(frame_unique.clone(), &mut s1).unwrap();
+        let fast_unique = seal_video_frame(Bytes::from(wire), &mut s2).unwrap();
+        assert_eq!(fast_unique.as_ptr(), orig_ptr);
+        assert_eq!(fast_unique.len(), expected_len);
+        assert_eq!(fast_unique, ref_sealed);
+
+        // Shared path (!is_unique) produces bit-identical output with a single exact allocation
+        let shared = frame_unique.clone();
+        let _keep = shared.clone();
+        let (mut s3, _) = crate::secure::test_lane(false);
+        let (mut s4, _) = crate::secure::test_lane(false);
+        let ref_shared = crate::transport::seal(frame_unique, &mut s3).unwrap();
+        let fast_shared = seal_video_frame(shared, &mut s4).unwrap();
+        assert_eq!(fast_shared.len(), expected_len);
+        assert_eq!(fast_shared, ref_shared);
+
+        // Tightly sized unique Bytes (cap == len) reserves exact SEAL_OVERHEAD without doubling
+        let mut tight_vec = Vec::from(ref_shared.clone());
+        tight_vec.truncate(tight_vec.len() - SEAL_OVERHEAD);
+        tight_vec.shrink_to_fit();
+        let (mut s5, _) = crate::secure::test_lane(false);
+        let (mut s6, _) = crate::secure::test_lane(false);
+        let ref_tight = crate::transport::seal(Bytes::from(tight_vec.clone()), &mut s5).unwrap();
+        let fast_tight = seal_video_frame(Bytes::from(tight_vec), &mut s6).unwrap();
+        assert_eq!(fast_tight.len(), ref_tight.len());
+        assert_eq!(fast_tight, ref_tight);
     }
 }

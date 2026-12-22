@@ -26,7 +26,7 @@ use bytes::Bytes;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use super::capture::{self, Frame};
+use super::capture::{self, Frame, FrameSlot};
 use super::cursor::{Reported, SharedCursor};
 use super::encoder::{Encoder, LtrControl};
 use super::pace::Pacer;
@@ -37,6 +37,43 @@ const REFINE_FRAMES: u8 = 6;
 const REFINE_AFTER: Duration = Duration::from_millis(150);
 /// 补的这一帧不到这么大，说明已经没什么可补的了
 const REFINE_DONE_BYTES: usize = 512;
+/// 活跃/补帧/等待首帧时的槽位回退超时
+const ACTIVE_IDLE_WAIT: Duration = Duration::from_millis(40);
+/// 静态桌面（已有上一帧且质量补帧已完成）时的槽位回退超时：condvar 仍会在新帧/光标变化时立即唤醒
+const STATIC_IDLE_WAIT: Duration = Duration::from_millis(250);
+/// 编码器创建失败时的快速阶梯退避（瞬态表面/VideoToolbox 预热 hiccup 无需白等 500ms）
+const ENCODER_RETRY_BACKOFF: [Duration; 3] = [
+    Duration::from_millis(50),
+    Duration::from_millis(150),
+    Duration::from_millis(500),
+];
+
+fn idle_wait_timeout(
+    has_last_frame: bool,
+    refine_left: u8,
+    refine_due: Instant,
+    now: Instant,
+    control_pending: bool,
+    retry_soon: bool,
+) -> Duration {
+    if control_pending {
+        return Duration::ZERO;
+    }
+    if refine_left > 0 {
+        refine_due
+            .saturating_duration_since(now)
+            .clamp(Duration::from_millis(1), ACTIVE_IDLE_WAIT)
+    } else if has_last_frame && !retry_soon {
+        STATIC_IDLE_WAIT
+    } else {
+        ACTIVE_IDLE_WAIT
+    }
+}
+
+fn encoder_retry_delay(attempt: u32) -> Duration {
+    let idx = (attempt as usize).min(ENCODER_RETRY_BACKOFF.len() - 1);
+    ENCODER_RETRY_BACKOFF[idx]
+}
 
 pub struct Pipeline {
     ctrl: Arc<Ctrl>,
@@ -53,6 +90,16 @@ struct Ctrl {
     flow: Arc<Flow>,
     /// 会话的光标（整个会话一份，几路画面谁报的算数见 [`SharedCursor`]）
     cursor: Arc<Mutex<SharedCursor>>,
+    /// 当前订阅的帧槽位（用于立即唤醒 `250ms` 静态等待）
+    slot: Mutex<Option<Arc<FrameSlot>>>,
+}
+
+impl Ctrl {
+    fn wake_slot(&self) {
+        if let Some(slot) = self.slot.lock().unwrap().as_ref() {
+            slot.wake();
+        }
+    }
 }
 
 /// 一路画面的编码管线要的东西
@@ -92,6 +139,7 @@ impl Pipeline {
             stop: AtomicBool::new(false),
             flow,
             cursor,
+            slot: Mutex::new(None),
         });
         let c = ctrl.clone();
         let thread = std::thread::Builder::new()
@@ -108,6 +156,7 @@ impl Pipeline {
         debug_assert!(!s.video_paused);
         *self.ctrl.settings.lock().unwrap() = s;
         self.ctrl.settings_ver.fetch_add(1, Ordering::Release);
+        self.ctrl.wake_slot();
     }
 
     /// 要一个关键帧。`after`：控制端收到的最后一帧：在那之后已经发过关键帧（还在路上）就不再编。
@@ -121,6 +170,7 @@ impl Pipeline {
             return;
         }
         self.ctrl.force_key.store(true, Ordering::Release);
+        self.ctrl.wake_slot();
     }
 
     /// Join off the async worker before replacing a pipeline: old encoded frames
@@ -128,6 +178,7 @@ impl Pipeline {
     pub async fn stop(mut self) {
         self.ctrl.stop.store(true, Ordering::Release);
         self.ctrl.flow.wake();
+        self.ctrl.wake_slot();
         if let Some(thread) = self.thread.take() {
             let _ = tokio::task::spawn_blocking(move || thread.join()).await;
         }
@@ -148,6 +199,7 @@ impl Drop for Pipeline {
     fn drop(&mut self) {
         self.ctrl.stop.store(true, Ordering::Release);
         self.ctrl.flow.wake();
+        self.ctrl.wake_slot();
     }
 }
 
@@ -203,11 +255,17 @@ fn run(
             && super::encoder::supports_chroma_444()
     };
     let mut cap_444 = want_cap_444(&settings);
+    let pipeline_started = Instant::now();
     let mut sub = screen.subscribe(settings.fps, settings.max_short, draw, cap_444);
+    *ctrl.slot.lock().unwrap() = Some(sub.slot_arc());
     let mut enc: Option<Encoder> = None;
     // 硬件编码器连续失败时改用软件编码；GPU 零拷贝连续失败时硬件编码器改用内存里的画面
     let mut hw_failures = 0u32;
     let mut gpu_failures = 0u32;
+    let mut encoder_retry_attempt = 0u32;
+    let mut first_capture_ms: Option<u64> = None;
+    let mut encoder_init_ms: Option<u64> = None;
+    let mut first_frame_logged = false;
     let (mut frame_seq, mut cursor_seq, mut shape_seq) = (0u64, 0u64, 0u64);
     // 光标有变化还没发出去（大块通道的队列满了）：下一轮再发最新的
     let mut cursor_pending = false;
@@ -251,6 +309,7 @@ fn run(
                 draw = settings.draw_cursor;
                 cap_444 = next_cap_444;
                 sub = screen.subscribe(settings.fps, settings.max_short, draw, cap_444);
+                *ctrl.slot.lock().unwrap() = Some(sub.slot_arc());
                 (frame_seq, cursor_seq, shape_seq) = (0, 0, 0);
                 last_frame = None;
                 refine_left = 0;
@@ -272,15 +331,24 @@ fn run(
             info!(?settings, "quality settings updated");
         }
 
-        let wait = if refine_left > 0 {
-            refine_due
-                .saturating_duration_since(Instant::now())
-                .clamp(Duration::from_millis(1), Duration::from_millis(40))
-        } else {
-            Duration::from_millis(40)
-        };
         let slot = sub.slot();
-        let (fs, cs) = slot.wait_change(frame_seq, cursor_seq, wait, draw);
+        // Read wake_seq before checking control/keyframe flags so any concurrent wake()
+        // increments it past wake_seq and wait_change_or_wake returns immediately.
+        let wake_seq = slot.wake_seq();
+        let control_pending = ctrl.stop.load(Ordering::Acquire)
+            || ctrl.settings_ver.load(Ordering::Acquire) != ver;
+        let retry_soon = cursor_pending
+            || (last_frame.is_some()
+                && (ctrl.force_key.load(Ordering::Acquire) || ctrl.flow.recovering()));
+        let wait = idle_wait_timeout(
+            last_frame.is_some(),
+            refine_left,
+            refine_due,
+            Instant::now(),
+            control_pending,
+            retry_soon,
+        );
+        let (fs, cs) = slot.wait_change_or_wake(frame_seq, cursor_seq, wake_seq, wait, draw);
 
         // 光标变化：可见性和形状引用走控制通道（只留最新值）；控制端还没有的形状（动画光标第一次转到的帧）
         // 先把图像排进大块通道，和剪贴板共用：队列满了不等，下一轮再发最新形状（见 CursorCache）。
@@ -368,6 +436,8 @@ fn run(
         let (frame, fresh) = match slot.try_newer(frame_seq, draw) {
             Some((s, f)) => {
                 frame_seq = s;
+                first_capture_ms
+                    .get_or_insert_with(|| pipeline_started.elapsed().as_millis() as u64);
                 (f, true)
             }
             None => match &last_frame {
@@ -384,6 +454,7 @@ fn run(
             .is_some_and(|e| e.compatible(&frame, &settings))
         {
             enc = None;
+            let enc_started = Instant::now();
             match Encoder::new(
                 &frame,
                 &settings,
@@ -392,6 +463,8 @@ fn run(
                 gpu_failures < 2,
             ) {
                 Ok(e) => {
+                    encoder_retry_attempt = 0;
+                    encoder_init_ms = Some(enc_started.elapsed().as_millis() as u64);
                     let mut info = e.info().clone();
                     info.stream = stream;
                     if !send(&HostMsg::Encoder(info)) {
@@ -401,9 +474,15 @@ fn run(
                     force = true;
                 }
                 Err(e) => {
-                    warn!("can't create the encoder: {e:#}");
+                    let delay = encoder_retry_delay(encoder_retry_attempt);
+                    encoder_retry_attempt = encoder_retry_attempt.saturating_add(1);
+                    warn!(
+                        attempt = encoder_retry_attempt,
+                        retry_ms = delay.as_millis() as u64,
+                        "can't create the encoder: {e:#}"
+                    );
                     ctrl.force_key.store(true, Ordering::Release);
-                    std::thread::sleep(Duration::from_millis(500));
+                    std::thread::sleep(delay);
                     continue;
                 }
             }
@@ -482,6 +561,19 @@ fn run(
                     ctrl.flow.discard(seq);
                     break;
                 }
+                if !first_frame_logged {
+                    first_frame_logged = true;
+                    info!(
+                        stream,
+                        first_capture_ms = first_capture_ms.unwrap_or(0),
+                        encoder_init_ms = encoder_init_ms.unwrap_or(0),
+                        first_frame_ms = pipeline_started.elapsed().as_millis() as u64,
+                        codec = ?info.codec,
+                        w = info.width,
+                        h = info.height,
+                        "first video frame encoded and queued"
+                    );
+                }
             }
             Ok(None) => {
                 if force {
@@ -504,6 +596,7 @@ fn run(
         }
         last_frame = Some(frame);
     }
+    *ctrl.slot.lock().unwrap() = None;
     info!(stream, "encoding pipeline stopped");
 }
 
@@ -549,5 +642,51 @@ mod tests {
         drop(control);
         stop.store(false, Ordering::Release);
         assert!(!send_msg_cancellable(&out, &stop, &HostMsg::Notice(None)));
+    }
+
+    #[test]
+    fn static_desktop_backs_off_wait_timeout_without_delaying_active_or_control_paths() {
+        let now = Instant::now();
+        // Static screen with refinement finished backs off to 250ms
+        assert_eq!(
+            idle_wait_timeout(true, 0, now, now, false, false),
+            Duration::from_millis(250)
+        );
+        // Pending control update or stop returns immediately
+        assert_eq!(
+            idle_wait_timeout(true, 0, now, now, true, false),
+            Duration::ZERO
+        );
+        // Pending cursor/keyframe/recovery stays at 40ms max
+        assert_eq!(
+            idle_wait_timeout(true, 0, now, now, false, true),
+            Duration::from_millis(40)
+        );
+        // Waiting for the very first frame stays at 40ms
+        assert_eq!(
+            idle_wait_timeout(false, 0, now, now, false, false),
+            Duration::from_millis(40)
+        );
+        // Refining clamps to 1..=40ms
+        assert_eq!(
+            idle_wait_timeout(true, 3, now, now, false, false),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            idle_wait_timeout(true, 3, now + Duration::from_millis(17), now, false, false),
+            Duration::from_millis(17)
+        );
+        assert_eq!(
+            idle_wait_timeout(true, 3, now + Duration::from_millis(150), now, false, false),
+            Duration::from_millis(40)
+        );
+    }
+
+    #[test]
+    fn encoder_retry_delay_steps_and_caps() {
+        assert_eq!(encoder_retry_delay(0), Duration::from_millis(50));
+        assert_eq!(encoder_retry_delay(1), Duration::from_millis(150));
+        assert_eq!(encoder_retry_delay(2), Duration::from_millis(500));
+        assert_eq!(encoder_retry_delay(10), Duration::from_millis(500));
     }
 }

@@ -137,6 +137,50 @@ impl CursorPosFilter {
     }
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
+#[derive(Debug, Clone)]
+struct CursorPollBackoff {
+    last_activity: std::time::Instant,
+    last_mapped: Option<(u8, u16, u16)>,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+impl CursorPollBackoff {
+    const ACTIVE_PERIOD: std::time::Duration = std::time::Duration::from_millis(8);
+    const WARM_PERIOD: std::time::Duration = std::time::Duration::from_millis(16);
+    const IDLE_PERIOD: std::time::Duration = std::time::Duration::from_millis(32);
+    const IDLE_AFTER: std::time::Duration = std::time::Duration::from_millis(1_500);
+    const DEEP_IDLE_AFTER: std::time::Duration = std::time::Duration::from_millis(2_000);
+
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            last_activity: now,
+            last_mapped: None,
+        }
+    }
+
+    fn next_interval(
+        &mut self,
+        mapped: Option<(u8, u16, u16)>,
+        activity: bool,
+        now: std::time::Instant,
+    ) -> std::time::Duration {
+        if activity || mapped != self.last_mapped {
+            self.last_mapped = mapped;
+            self.last_activity = now;
+            return Self::ACTIVE_PERIOD;
+        }
+        let idle = now.saturating_duration_since(self.last_activity);
+        if idle >= Self::DEEP_IDLE_AFTER {
+            Self::IDLE_PERIOD
+        } else if idle >= Self::IDLE_AFTER {
+            Self::WARM_PERIOD
+        } else {
+            Self::ACTIVE_PERIOD
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", windows))]
 mod sampler {
     use std::collections::HashMap;
@@ -145,9 +189,10 @@ mod sampler {
 
     use airhand_link::host::CursorPosSender;
 
-    use super::{CursorPosFilter, CursorPosSample, DisplayBounds, map_cursor_point};
+    use super::{
+        CursorPollBackoff, CursorPosFilter, CursorPosSample, DisplayBounds, map_cursor_point,
+    };
 
-    const POLL_PERIOD: Duration = Duration::from_millis(8);
     const DISPLAY_REFRESH: Duration = Duration::from_millis(500);
 
     struct Sub {
@@ -294,16 +339,17 @@ mod sampler {
         init_sampler_thread();
         let mut bounds = current_bounds();
         let mut refreshed_at = Instant::now();
+        let mut backoff = CursorPollBackoff::new(refreshed_at);
         let mut to_send: Vec<(CursorPosSender, CursorPosSample)> = Vec::new();
         loop {
-            let need_refresh = {
+            let (dirty, need_refresh) = {
                 let mut hub = HUB.lock().unwrap();
                 if hub.subs.is_empty() {
                     hub.running = false;
                     return;
                 }
                 let dirty = std::mem::take(&mut hub.dirty_displays);
-                dirty || refreshed_at.elapsed() >= DISPLAY_REFRESH
+                (dirty, dirty || refreshed_at.elapsed() >= DISPLAY_REFRESH)
             };
             if need_refresh {
                 refresh_sampler_desktop();
@@ -327,7 +373,7 @@ mod sampler {
             for (sender, sample) in to_send.drain(..) {
                 sender.send(sample.display, sample.x, sample.y, sample.inside);
             }
-            std::thread::sleep(POLL_PERIOD);
+            std::thread::sleep(backoff.next_interval(mapped, dirty, Instant::now()));
         }
     }
 }
@@ -562,6 +608,55 @@ mod tests {
         assert_eq!(
             map_cursor_point((1920.0, 1080.0), &bounds),
             Some((0, 32768, 32768))
+        );
+    }
+
+    #[test]
+    fn adaptive_cursor_poll_backoff_steps_down_and_snaps_back_immediately() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut backoff = CursorPollBackoff::new(t0);
+        let p1 = Some((0, 1000, 2000));
+        let p2 = Some((0, 1001, 2000));
+
+        // Initial move -> active 8ms
+        assert_eq!(backoff.next_interval(p1, false, t0), Duration::from_millis(8));
+        // Stationary within 1500ms -> remains at 8ms
+        assert_eq!(
+            backoff.next_interval(p1, false, t0 + Duration::from_millis(1_499)),
+            Duration::from_millis(8)
+        );
+        // Stationary >= 1500ms -> smoothly steps to 16ms
+        assert_eq!(
+            backoff.next_interval(p1, false, t0 + Duration::from_millis(1_500)),
+            Duration::from_millis(16)
+        );
+        // Stationary >= 2000ms -> settles at 32ms
+        assert_eq!(
+            backoff.next_interval(p1, false, t0 + Duration::from_millis(2_000)),
+            Duration::from_millis(32)
+        );
+        assert_eq!(
+            backoff.next_interval(p1, false, t0 + Duration::from_millis(10_000)),
+            Duration::from_millis(32)
+        );
+        // First position change snaps immediately back to 8ms
+        let t_move = t0 + Duration::from_millis(10_032);
+        assert_eq!(backoff.next_interval(p2, false, t_move), Duration::from_millis(8));
+        // Stays at 8ms for the next 1500ms after moving
+        assert_eq!(
+            backoff.next_interval(p2, false, t_move + Duration::from_millis(1_499)),
+            Duration::from_millis(8)
+        );
+        assert_eq!(
+            backoff.next_interval(p2, false, t_move + Duration::from_millis(2_000)),
+            Duration::from_millis(32)
+        );
+        // External activity (e.g. shape/display subscription change) also snaps back to 8ms
+        assert_eq!(
+            backoff.next_interval(p2, true, t_move + Duration::from_millis(2_100)),
+            Duration::from_millis(8)
         );
     }
 }
