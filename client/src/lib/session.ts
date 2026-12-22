@@ -342,6 +342,8 @@ export class RemoteSession implements GamepadTarget {
   /** 当前设备的 1 次失败熔断器是否已被触发（更新/删除凭据后清除） */
   unlockLatched = false;
   private autoUnlockPref: boolean | undefined;
+  /** 用户已经打开手动解锁表单；在提交或取消前禁止状态轮询抢先走自动解锁。 */
+  private manualUnlockPending = false;
   private statusPollTimer: ReturnType<typeof setInterval> | undefined;
   private statusLegacyTimer: ReturnType<typeof setTimeout> | undefined;
   private statusSupported: boolean | null = null;
@@ -2321,6 +2323,17 @@ export class RemoteSession implements GamepadTarget {
     }
   }
 
+  beginManualUnlock() {
+    this.manualUnlockPending = true;
+    this.emit();
+  }
+
+  cancelManualUnlock() {
+    if (!this.manualUnlockPending) return;
+    this.manualUnlockPending = false;
+    this.emit();
+  }
+
   async saveUnlockSecret(secret: string): Promise<void> {
     if (!api.unlockSecretSave) throw new Error("not supported");
     await api.unlockSecretSave(this.code, secret);
@@ -2395,6 +2408,7 @@ export class RemoteSession implements GamepadTarget {
       this.autoUnlock &&
       this.hasUnlockSecret &&
       !this.viewOnly &&
+      !this.manualUnlockPending &&
       !this.unlockBusy &&
       !this.unlockLatched &&
       !rep.uacPrompt &&
@@ -2412,6 +2426,7 @@ export class RemoteSession implements GamepadTarget {
       return null;
     }
     if (this.viewOnly || this.unlockBusy) return null;
+    if (manual !== undefined) this.manualUnlockPending = false;
     this.unlockBusy = true;
     this.unlockError = null;
     this.emit();

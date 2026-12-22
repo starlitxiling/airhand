@@ -58,7 +58,10 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
 
   useEffect(() => {
     setManual(false);
+    s.cancelManualUnlock();
   }, [s.sid, s.appState, canManual]);
+
+  useEffect(() => () => s.cancelManualUnlock(), [s]);
 
   useEffect(() => {
     if (s.appState !== "locked" || s.unlockLatched || Boolean(s.unlockError)) {
@@ -174,7 +177,10 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
               <form className="app-hero-actions" autoComplete="off"
                 onKeyDown={(e) => {
                   e.stopPropagation();
-                  if (e.key === "Escape") setManual(false);
+                  if (e.key === "Escape") {
+                    setManual(false);
+                    s.cancelManualUnlock();
+                  }
                 }}
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -189,7 +195,7 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
                   maxLength={256} className="app-once-password" aria-label={t("apps.oncePassword")}
                   placeholder={t("apps.oncePassword")} />
                 <button className="primary-btn small" type="submit" disabled={unlocking}>{t("apps.manualUnlock")}</button>
-                <button className="ghost-btn small" type="button" onClick={() => setManual(false)}>{t("confirm.cancel")}</button>
+                <button className="ghost-btn small" type="button" onClick={() => { setManual(false); s.cancelManualUnlock(); }}>{t("confirm.cancel")}</button>
               </form>
             ) : (
               <div className="app-hero-actions">
@@ -203,7 +209,7 @@ export function ApplicationPicker({ s }: { s: RemoteSession }) {
                 )}
                 {canManual ? (
                   <button type="button" className={canUnlock ? "ghost-btn small" : "primary-btn small"}
-                    disabled={unlocking} onClick={() => setManual(true)}>
+                    disabled={unlocking} onClick={() => { s.beginManualUnlock(); setManual(true); }}>
                     <IconKey size={15} />{t("apps.manualUnlock")}
                   </button>
                 ) : (
