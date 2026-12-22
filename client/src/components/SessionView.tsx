@@ -58,7 +58,7 @@ import {
   IconVolumeOff,
   IconWarn,
 } from "./Icons";
-import { ApplicationPicker, ApplicationStatus, DetachedApplication } from "./ApplicationPanel";
+import { ApplicationPicker, ApplicationStatus } from "./ApplicationPanel";
 import { FileManagerModal } from "./FileManagerModal";
 import { MoreToolsMenu, type ToolDialogKind } from "./MoreToolsMenu";
 import { PhoneControlDeck } from "./PhoneControlDeck";
@@ -1538,7 +1538,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
                   (!s.appWindow ? (
                     <ApplicationPicker s={s} />
                   ) : detachedApp ? (
-                    <DetachedApplication s={s} />
+                    null
                   ) : (
                     <>
                       <CanvasHost

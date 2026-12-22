@@ -90,7 +90,7 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
   useEffect(() => p.setTitle(title), [p, title]);
   const fullscreen = p.fullscreen;
   const bar = useRef<HTMLElement>(null);
-  const floating = fullscreen || s.application;
+  const floating = fullscreen && !s.application;
   const revealed = useToolbarReveal(floating && !s.onApplicationClosed, bar, p.win);
   const live = s.state === "live";
   const st = s.stats;
@@ -98,8 +98,8 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
 
   return (
     <>
-      {floating && !s.onApplicationClosed && <div className="hot-edge" />}
-      {!s.onApplicationClosed && <header ref={bar} className={`popout-bar ${revealed ? "revealed" : ""}`}>
+      {!s.application && floating && !s.onApplicationClosed && <div className="hot-edge" />}
+      {!s.application && !s.onApplicationClosed && <header ref={bar} className={`popout-bar ${revealed ? "revealed" : ""}`}>
         <span className={`dot ${s.state}`} />
         <span className="popout-title ellipsis">{title}</span>
         <span className="popout-stats">

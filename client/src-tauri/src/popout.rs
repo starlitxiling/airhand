@@ -70,8 +70,6 @@ pub fn on_new_window(
     // 控制台是隐私模式（InPrivate）：弹出窗口要和它在同一个配置里，WebView2 才肯把它当作 window.open 的结果
     #[cfg(windows)]
     let builder = builder.incognito(true);
-    #[cfg(target_os = "macos")]
-    let builder = if is_app { builder.decorations(false) } else { builder };
     match builder.build() {
         Ok(window) => {
             if is_phone {
