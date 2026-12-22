@@ -67,6 +67,65 @@ fn wait_for_active_blocking(
     Some(state)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisplayWakeDecision {
+    /// 保持现有 `DisplayWakeGuard`（未变更）。
+    KeepCurrent,
+    /// 将守护设为 `with_display(false)`（仅防整机休眠，不点亮物理屏）。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    KeepSystemOnly,
+    /// 创建/升级为 `with_display(true)`（`acquire()`），并触发唤醒。
+    AcquireAndWake,
+    /// 已持有 `with_display(true)` 但物理屏仍处于休眠态，补发唤醒脉冲并等待点亮。
+    PulseAndWait,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeContext {
+    /// 会话刚通过确认（`confirmed()`），尚未选择窗口。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Confirm { locked: bool },
+    /// 锁屏路径检查（`list` / `QuerySystemStatus` / `Request::Input` 锁屏解锁前）。
+    LockCheck {
+        locked: bool,
+        has_display_guard: bool,
+        has_active_displays: bool,
+    },
+    /// 用户已解锁并选择了目标窗口（`select(id, dedicated)`）。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Select { dedicated: bool },
+}
+
+/// 决定单窗口会话在各生命周期节点的显示器防息屏/唤醒策略。
+///
+/// - 锁屏态必须持有显示器常亮断言并确保显示器点亮，否则 macOS `loginwindow`
+///   在息屏态会静默丢弃 `CGEvent::post` 注入的解锁按键（影响一键与手动解锁）。
+/// - 已解锁且未选择窗口或使用独立虚拟屏时保留 `with_display(false)`，不无故点亮物理屏。
+fn decide_display_wake(ctx: WakeContext) -> DisplayWakeDecision {
+    match ctx {
+        WakeContext::Confirm { locked: true } => DisplayWakeDecision::AcquireAndWake,
+        WakeContext::Confirm { locked: false } => DisplayWakeDecision::KeepSystemOnly,
+        WakeContext::LockCheck { locked: false, .. } => DisplayWakeDecision::KeepCurrent,
+        WakeContext::LockCheck {
+            locked: true,
+            has_display_guard: false,
+            ..
+        } => DisplayWakeDecision::AcquireAndWake,
+        WakeContext::LockCheck {
+            locked: true,
+            has_display_guard: true,
+            has_active_displays: false,
+        } => DisplayWakeDecision::PulseAndWait,
+        WakeContext::LockCheck {
+            locked: true,
+            has_display_guard: true,
+            has_active_displays: true,
+        } => DisplayWakeDecision::KeepCurrent,
+        WakeContext::Select { dedicated: true } => DisplayWakeDecision::KeepSystemOnly,
+        WakeContext::Select { dedicated: false } => DisplayWakeDecision::AcquireAndWake,
+    }
+}
+
 /// 锁屏原位解锁期间仅放行键盘、文本与释放事件，拦截鼠标、滚轮、触控及桌面级控制事件。
 fn filter_lock_screen_unlock_events(events: Vec<InputEvent>) -> Vec<InputEvent> {
     events
@@ -236,6 +295,139 @@ impl Application {
         Ok(())
     }
 
+    /// 在锁屏状态下立即发起非阻塞的显示器防息屏断言升级与唤醒脉冲（不等待点亮），
+    /// 避免拖慢 `QuerySystemStatus`（部分探测调用方超时仅 600ms）。
+    fn request_lock_screen_display_wake(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let has_display_guard = self
+                ._awake
+                .as_ref()
+                .is_some_and(desktop::DisplayWakeGuard::has_display);
+            let has_active_displays = if has_display_guard {
+                super::macos::has_active_displays()
+            } else {
+                false
+            };
+            match decide_display_wake(WakeContext::LockCheck {
+                locked: true,
+                has_display_guard,
+                has_active_displays,
+            }) {
+                DisplayWakeDecision::AcquireAndWake => {
+                    self._awake = Some(desktop::DisplayWakeGuard::acquire());
+                }
+                DisplayWakeDecision::PulseAndWait => {
+                    if let Some(guard) = self._awake.as_mut() {
+                        guard.pulse();
+                    }
+                }
+                DisplayWakeDecision::KeepCurrent | DisplayWakeDecision::KeepSystemOnly => {}
+            }
+        }
+        #[cfg(windows)]
+        {
+            // Windows 上 `DisplayWakeGuard::acquire()` 会同步等待唤醒线程确认（最长 2s），
+            // 不能在 `QuerySystemStatus` 热路径同步调用，以免超过 `PEER_PROBE_TIMEOUT`（600ms）：
+            // 已有守护时直接非阻塞发送 `pulse()`；缺失守护时留待 `list()` / `Request::Input`
+            // 里的 `ensure_lock_screen_display_awake()` 经 `spawn_blocking` 恢复。
+            if let Some(guard) = self._awake.as_ref() {
+                guard.pulse();
+            }
+        }
+    }
+
+    /// 确保锁屏状态下宿主显示器已持有常亮断言并完成唤醒等待（置于 `spawn_blocking` 中），
+    /// 消除息屏状态下向 `loginwindow` 注入解锁按键被静默丢弃的竞态。
+    async fn ensure_lock_screen_display_awake(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let has_display_guard = self
+                ._awake
+                .as_ref()
+                .is_some_and(desktop::DisplayWakeGuard::has_display);
+            let has_active_displays = if has_display_guard {
+                super::macos::has_active_displays()
+            } else {
+                false
+            };
+            let decision = decide_display_wake(WakeContext::LockCheck {
+                locked: true,
+                has_display_guard,
+                has_active_displays,
+            });
+            if decision == DisplayWakeDecision::KeepCurrent {
+                return;
+            }
+            // 合盖无任何在线显示器时，已持有断言后再次收到按键仅补发脉冲，避免每次按键重复等待 450ms。
+            if decision == DisplayWakeDecision::PulseAndWait
+                && self.lock_input.is_some()
+                && !super::macos::has_any_online_display()
+            {
+                if let Some(guard) = self._awake.as_mut() {
+                    guard.pulse();
+                }
+                return;
+            }
+            let existing = if decision == DisplayWakeDecision::PulseAndWait {
+                self._awake.take()
+            } else {
+                None
+            };
+            let session_id = self.session_id;
+            match tokio::task::spawn_blocking(move || {
+                let mut guard = existing.unwrap_or_else(desktop::DisplayWakeGuard::acquire);
+                if decision == DisplayWakeDecision::PulseAndWait {
+                    guard.pulse();
+                }
+                let awake = super::macos::wait_for_awake_displays(&mut guard);
+                (guard, awake)
+            })
+            .await
+            {
+                Ok((guard, awake)) => {
+                    if !awake {
+                        tracing::warn!(
+                            session_id,
+                            "lock screen display remained asleep after wake attempt"
+                        );
+                    }
+                    self._awake = Some(guard);
+                }
+                Err(error) => {
+                    tracing::warn!(session_id, %error, "lock screen display wake task failed");
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let has_display_guard = self._awake.is_some();
+            if decide_display_wake(WakeContext::LockCheck {
+                locked: true,
+                has_display_guard,
+                has_active_displays: has_display_guard,
+            }) == DisplayWakeDecision::KeepCurrent
+            {
+                return;
+            }
+            let session_id = self.session_id;
+            match tokio::task::spawn_blocking(|| {
+                let guard = desktop::DisplayWakeGuard::acquire();
+                let _ = desktop::wait_for_displays(&guard);
+                guard
+            })
+            .await
+            {
+                Ok(guard) => {
+                    self._awake = Some(guard);
+                }
+                Err(error) => {
+                    tracing::warn!(session_id, %error, "lock screen display wake task failed");
+                }
+            }
+        }
+    }
+
     fn clear_lock_input(&mut self) {
         if let Some(mut inp) = self.lock_input.take() {
             inp.abort_and_release_all();
@@ -296,6 +488,7 @@ impl Application {
         self.locked = !desktop::user_desktop();
         if self.locked {
             state = State::Locked;
+            self.ensure_lock_screen_display_awake().await;
         } else {
             self.choices = tokio::task::spawn_blocking(window::list).await?;
             for (_, item) in &mut self.choices {
@@ -359,7 +552,11 @@ impl Application {
             if self.lifetime.ended() {
                 return Ok(());
             }
-            self._awake = Some(desktop::DisplayWakeGuard::with_display(!dedicated));
+            let keep_display = matches!(
+                decide_display_wake(WakeContext::Select { dedicated }),
+                DisplayWakeDecision::AcquireAndWake
+            );
+            self._awake = Some(desktop::DisplayWakeGuard::with_display(keep_display));
         }
         let target = Target::new(window, id);
         #[cfg(target_os = "macos")]
@@ -609,7 +806,14 @@ impl Platform for Application {
         if let Some((ip, admitted)) = self.identity.take() {
             self.gate.admitted(self.session_id, ip, &admitted);
             #[cfg(target_os = "macos")]
-            { self._awake = Some(desktop::DisplayWakeGuard::with_display(false)); }
+            {
+                let locked = !desktop::user_desktop();
+                let keep_display = matches!(
+                    decide_display_wake(WakeContext::Confirm { locked }),
+                    DisplayWakeDecision::AcquireAndWake
+                );
+                self._awake = Some(desktop::DisplayWakeGuard::with_display(keep_display));
+            }
             #[cfg(not(target_os = "macos"))]
             { self._awake = Some(desktop::DisplayWakeGuard::acquire()); }
             self.tick.reset_immediately();
@@ -638,6 +842,7 @@ impl Platform for Application {
                     let unlock_events = filter_lock_screen_unlock_events(events);
                     if !unlock_events.is_empty() {
                         if is_unlockable_lock_screen().await {
+                            self.ensure_lock_screen_display_awake().await;
                             if unlock_events
                                 .iter()
                                 .any(|e| !matches!(e, InputEvent::ReleaseAll))
@@ -659,16 +864,19 @@ impl Platform for Application {
                 let (human_controllers, remote_human_idle_ms) =
                     self.gate.co_control_snapshot(self.session_id);
                 let out = self.senders.out.clone();
-                tokio::task::spawn_blocking(move || {
-                    let status = super::automation::desktop_state::query(
+                let status = tokio::task::spawn_blocking(move || {
+                    super::automation::desktop_state::query(
                         req_id,
                         human_controllers,
                         remote_human_idle_ms,
-                    );
-                    let stop = std::sync::atomic::AtomicBool::new(false);
-                    let _ =
-                        super::automation::send_reply(&out, &stop, &HostMsg::SystemStatus(status));
-                });
+                    )
+                })
+                .await?;
+                if self.identity.is_none() && status.locked {
+                    self.request_lock_screen_display_wake();
+                }
+                let stop = std::sync::atomic::AtomicBool::new(false);
+                let _ = super::automation::send_reply(&out, &stop, &HostMsg::SystemStatus(status));
             }
             Request::Settings(settings) => {
                 self.settings = settings;
@@ -825,6 +1033,74 @@ mod tests {
             None
         );
         assert!(!called);
+    }
+
+    #[test]
+    fn display_wake_policy_covers_lock_and_selection_states() {
+        // Confirming a session while locked must immediately keep & wake the display.
+        assert_eq!(
+            decide_display_wake(WakeContext::Confirm { locked: true }),
+            DisplayWakeDecision::AcquireAndWake
+        );
+        // Confirming while unlocked with no window selected stays system-only (4c08c59).
+        assert_eq!(
+            decide_display_wake(WakeContext::Confirm { locked: false }),
+            DisplayWakeDecision::KeepSystemOnly
+        );
+        // Unlocked LockCheck never upgrades or pulses the display.
+        assert_eq!(
+            decide_display_wake(WakeContext::LockCheck {
+                locked: false,
+                has_display_guard: false,
+                has_active_displays: false,
+            }),
+            DisplayWakeDecision::KeepCurrent
+        );
+        // Locked with missing or system-only guard upgrades to acquire + wake.
+        assert_eq!(
+            decide_display_wake(WakeContext::LockCheck {
+                locked: true,
+                has_display_guard: false,
+                has_active_displays: true,
+            }),
+            DisplayWakeDecision::AcquireAndWake
+        );
+        assert_eq!(
+            decide_display_wake(WakeContext::LockCheck {
+                locked: true,
+                has_display_guard: false,
+                has_active_displays: false,
+            }),
+            DisplayWakeDecision::AcquireAndWake
+        );
+        // Locked with display guard held but screen still asleep re-pulses and waits.
+        assert_eq!(
+            decide_display_wake(WakeContext::LockCheck {
+                locked: true,
+                has_display_guard: true,
+                has_active_displays: false,
+            }),
+            DisplayWakeDecision::PulseAndWait
+        );
+        // Locked with display guard held and screen awake is a fast no-op.
+        assert_eq!(
+            decide_display_wake(WakeContext::LockCheck {
+                locked: true,
+                has_display_guard: true,
+                has_active_displays: true,
+            }),
+            DisplayWakeDecision::KeepCurrent
+        );
+        // Unlocked dedicated virtual-display app stays system-only (4c08c59).
+        assert_eq!(
+            decide_display_wake(WakeContext::Select { dedicated: true }),
+            DisplayWakeDecision::KeepSystemOnly
+        );
+        // Unlocked shared-desktop window keeps the physical display awake.
+        assert_eq!(
+            decide_display_wake(WakeContext::Select { dedicated: false }),
+            DisplayWakeDecision::AcquireAndWake
+        );
     }
 
     #[test]

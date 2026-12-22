@@ -12,8 +12,8 @@ use airhand_proto::session::DisplayInfo;
 use anyhow::{Result, anyhow};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString};
 use objc2_core_graphics::{
-    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsMain,
-    CGDisplayMirrorsDisplay, CGDisplayMode, CGError, CGGetActiveDisplayList,
+    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsAsleep,
+    CGDisplayIsMain, CGDisplayMirrorsDisplay, CGDisplayMode, CGError, CGGetActiveDisplayList,
 };
 use objc2_core_media::{CMClock, CMTime, CMTimeFlags};
 
@@ -75,6 +75,20 @@ pub fn has_any_online_display() -> bool {
     let mut ids = [0 as CGDirectDisplayID; 16];
     let rc = unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
     rc == 0 && count > 0
+}
+
+/// 检测当前是否存在至少一个活跃且未休眠（`!CGDisplayIsAsleep`）的显示器。
+pub fn has_active_displays() -> bool {
+    let mut ids = [0 as CGDirectDisplayID; 32];
+    let mut n = 0u32;
+    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) }
+        != CGError::Success
+    {
+        return false;
+    }
+    ids[..(n as usize).min(ids.len())]
+        .iter()
+        .any(|&id| !CGDisplayIsAsleep(id))
 }
 
 /// 独立触发一次用户活动唤醒声明并立即释放句柄，用于合盖锁屏 DarkWake 下挂载 `CGVirtualDisplay` 后促使 WindowServer 立即渲染锁屏画面。
@@ -161,6 +175,11 @@ impl DisplayWakeGuard {
         guard
     }
 
+    /// 当前守护是否持有物理显示器防息屏断言（`PreventUserIdleDisplaySleep`）。
+    pub fn has_display(&self) -> bool {
+        self.prevent_sleep_id.is_some()
+    }
+
     /// 触发一次用户活动声明以点亮息屏中的显示器（复用同一个 assertion_id 避免泄漏）。
     pub fn pulse(&mut self) {
         let _synth = crate::host::automation::idle::begin_synthetic();
@@ -244,6 +263,49 @@ pub fn wait_for_displays(guard: &mut DisplayWakeGuard) -> Vec<DisplayInfo> {
         "no active macOS displays after waking screen"
     );
     Vec::new()
+}
+
+/// 唤醒后等待至少一个显示器真正退出休眠（`!CGDisplayIsAsleep`），用于锁屏注入解锁按键前消除息屏竞态。
+///
+/// * 已有未休眠显示器立即返回 `true`；
+/// * 若存在在线显示器（含息屏中），最多等 3 秒并在 500ms/1500ms 补推唤醒；
+/// * 若当前没有任何在线显示器（如合盖拔线），450ms 快速退出返回 `false`，避免阻塞解锁流程。
+pub fn wait_for_awake_displays(guard: &mut DisplayWakeGuard) -> bool {
+    if has_active_displays() {
+        return true;
+    }
+    let has_online = has_any_online_display();
+    let timeout = if has_online {
+        WAKE_DISPLAY_TIMEOUT
+    } else {
+        WAKE_HEADLESS_TIMEOUT
+    };
+    let started = Instant::now();
+    let mut repulsed = 0u8;
+    while started.elapsed() < timeout {
+        std::thread::sleep(WAKE_DISPLAY_POLL);
+        if has_active_displays() {
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "macOS display woke from sleep"
+            );
+            return true;
+        }
+        let elapsed = started.elapsed();
+        if has_online
+            && ((repulsed == 0 && elapsed >= Duration::from_millis(500))
+                || (repulsed == 1 && elapsed >= Duration::from_millis(1500)))
+        {
+            repulsed += 1;
+            guard.pulse();
+        }
+    }
+    tracing::warn!(
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        has_online,
+        "macOS display remained asleep after wake"
+    );
+    false
 }
 
 /// 被控端需要的系统权限是否已经授予。
@@ -571,7 +633,7 @@ mod tests {
     #[test]
     fn wake_guard_acquire_pulse_and_drop() {
         let mut guard = DisplayWakeGuard::acquire();
-        assert!(guard.prevent_sleep_id.is_some());
+        assert!(guard.has_display());
         assert_ne!(guard.user_activity_id, 0);
         let first_id = guard.user_activity_id;
         guard.pulse();
@@ -579,7 +641,13 @@ mod tests {
         let list = wait_for_displays(&mut guard);
         // 有物理/虚拟显示器时唤醒后应当能枚举到至少一个活跃显示器
         println!("displays after wake: {}", list.len());
+        let awake = wait_for_awake_displays(&mut guard);
+        println!("display awake after wake: {awake}, has_active: {}", has_active_displays());
         drop(guard);
+
+        let sys_only = DisplayWakeGuard::with_display(false);
+        assert!(!sys_only.has_display());
+        drop(sys_only);
     }
 
     #[test]
