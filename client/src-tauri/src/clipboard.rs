@@ -13,19 +13,176 @@ use std::time::{Duration, Instant};
 
 use airhand_link::controller::Clip;
 use airhand_link::files::RemoteOffer;
+use airhand_proto::files::MAX_CLIPBOARD_IMAGE_BYTES;
 use airhand_proto::session::{ClipboardKind, MAX_CLIPBOARD_TEXT};
 use bytes::Bytes;
 
 use crate::clipboard_img;
 
+const RECENT_WRITES_CAP: usize = 8;
+const ECHO_WINDOW: Duration = Duration::from_millis(1500);
+const ECHO_SEQ_TOLERANCE: u32 = 2;
+const OVERSIZED_LOG_INTERVAL_MS: u64 = 5_000;
+const TRANSIENT_ORIGIN: u64 = 0;
+
 static MONO_START: OnceLock<Instant> = OnceLock::new();
 static TRANSIENT_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
-static LAST_WRITTEN_SEQ: AtomicU32 = AtomicU32::new(0);
-static LAST_WRITTEN_HASH: AtomicU64 = AtomicU64::new(0);
+static LAST_OVERSIZED_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static NEXT_SYNC_ID: AtomicU64 = AtomicU64::new(1);
 
-fn record_written(seq: u32, h: u64) {
-    LAST_WRITTEN_HASH.store(h, Ordering::Release);
-    LAST_WRITTEN_SEQ.store(seq, Ordering::Release);
+fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RecentWrite {
+    seq: u32,
+    hash: u64,
+    at: Instant,
+    origin: u64,
+}
+
+/// 线程安全、定长环形缓冲的近期写入记录：消除分离原子标量撕裂竞态，
+/// 并抑制 OS/剪贴板管理器在写入后 `+1/+2` 序号归一化引发的回声（同时保留跨会话转发与用户新复制即刻捕获）。
+#[derive(Default)]
+struct RecentWrites {
+    entries: [Option<RecentWrite>; RECENT_WRITES_CAP],
+    next: usize,
+}
+
+impl RecentWrites {
+    fn record(&mut self, seq: u32, hash: u64, origin: u64, at: Instant) {
+        if hash == 0 {
+            return;
+        }
+        self.entries[self.next] = Some(RecentWrite {
+            seq,
+            hash,
+            at,
+            origin,
+        });
+        self.next = (self.next + 1) % RECENT_WRITES_CAP;
+    }
+
+    /// 仅在序号完全匹配且当前会话已对齐该哈希时跳过读取，避免 OS `+1/+2` 序号变化掩盖用户刚复制的新内容。
+    fn should_skip_read(&self, seq: u32, synced_hash: u64, at: Instant) -> bool {
+        if seq == 0 || synced_hash == 0 {
+            return false;
+        }
+        self.entries.iter().flatten().any(|entry| {
+            entry.seq == seq
+                && entry.hash == synced_hash
+                && at.saturating_duration_since(entry.at) <= ECHO_WINDOW
+        })
+    }
+
+    /// 读取内容哈希后判定是否为本会话近期写入引发的回声（含 OS `+1/+2` 格式归一化抖动与 `u32` 序号回绕）。
+    fn is_echo(&self, seq: u32, content_hash: u64, origin: u64, at: Instant) -> bool {
+        if content_hash == 0 {
+            return false;
+        }
+        self.entries.iter().flatten().any(|entry| {
+            if entry.hash != content_hash {
+                return false;
+            }
+            if entry.origin != origin && entry.origin != TRANSIENT_ORIGIN {
+                return false;
+            }
+            if at.saturating_duration_since(entry.at) > ECHO_WINDOW {
+                return false;
+            }
+            seq == entry.seq
+                || (entry.seq != 0 && seq.wrapping_sub(entry.seq) <= ECHO_SEQ_TOLERANCE)
+        })
+    }
+}
+
+fn recent_writes() -> &'static Mutex<RecentWrites> {
+    static RECENT: OnceLock<Mutex<RecentWrites>> = OnceLock::new();
+    RECENT.get_or_init(Mutex::default)
+}
+
+fn record_written(seq: u32, h: u64, origin: u64) {
+    lock_unpoison(recent_writes()).record(seq, h, origin, Instant::now());
+}
+
+fn should_emit_read_clip(
+    seq: u32,
+    clip: &Clip,
+    origin: u64,
+    synced: &AtomicU64,
+    recent: &RecentWrites,
+    now: Instant,
+) -> bool {
+    let h = hash_clip(clip);
+    if recent.is_echo(seq, h, origin, now) {
+        return false;
+    }
+    synced.swap(h, Ordering::AcqRel) != h
+}
+
+fn should_log_oversized(now_ms: u64) -> bool {
+    loop {
+        let prev = LAST_OVERSIZED_LOG_MS.load(Ordering::Acquire);
+        if prev != 0 && now_ms.saturating_sub(prev) < OVERSIZED_LOG_INTERVAL_MS {
+            return false;
+        }
+        if LAST_OVERSIZED_LOG_MS
+            .compare_exchange_weak(prev, now_ms.max(1), Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+fn log_oversized_payload(direction: &'static str, kind: &'static str, bytes: usize, limit: usize) {
+    if should_log_oversized(now_mono_ms()) {
+        tracing::warn!(
+            direction,
+            kind,
+            bytes,
+            limit,
+            "ignoring oversized clipboard payload"
+        );
+    } else {
+        tracing::debug!(
+            direction,
+            kind,
+            bytes,
+            limit,
+            "ignoring oversized clipboard payload"
+        );
+    }
+}
+
+fn filter_clip(clip: Clip) -> Option<Clip> {
+    match &clip {
+        Clip::Text(t) => {
+            if t.is_empty() {
+                return None;
+            }
+            if t.len() > MAX_CLIPBOARD_TEXT {
+                log_oversized_payload("read", "text", t.len(), MAX_CLIPBOARD_TEXT);
+                return None;
+            }
+        }
+        Clip::Files(f) => {
+            if f.is_empty() {
+                return None;
+            }
+        }
+        Clip::Image { png, .. } => {
+            if png.is_empty() {
+                return None;
+            }
+            if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                log_oversized_payload("read", "image", png.len(), MAX_CLIPBOARD_IMAGE_BYTES);
+                return None;
+            }
+        }
+    }
+    Some(clip)
 }
 
 fn now_mono_ms() -> u64 {
@@ -319,6 +476,8 @@ struct Writes {
 }
 
 struct Update {
+    write_gen: u64,
+    origin: u64,
     op: WriteOp,
     synced: Option<Weak<AtomicU64>>,
     transient: bool,
@@ -326,12 +485,12 @@ struct Update {
 
 impl ClipboardWriter {
     fn busy(&self) -> bool {
-        self.0.lock().unwrap().running
+        lock_unpoison(&self.0).running
     }
 
     /// 预留新的剪贴板写入代际（`apply_image`、`apply_files`、`Drop` 调用），使早先在途的异步图片拉取失效。
     fn reserve_gen(&self) -> u64 {
-        let mut state = self.0.lock().unwrap();
+        let mut state = lock_unpoison(&self.0);
         state.latest_gen = state.latest_gen.wrapping_add(1);
         if state.pending.as_ref().is_some_and(|u| !u.transient) {
             state.pending = None;
@@ -340,10 +499,19 @@ impl ClipboardWriter {
     }
 
     /// true 表示调用方需要启动唯一的写任务。
-    fn push(&self, op: WriteOp, synced: Option<&Arc<AtomicU64>>, transient: bool) -> bool {
-        let mut state = self.0.lock().unwrap();
+    fn push(
+        &self,
+        op: WriteOp,
+        origin: u64,
+        synced: Option<&Arc<AtomicU64>>,
+        transient: bool,
+    ) -> bool {
+        let mut state = lock_unpoison(&self.0);
         state.latest_gen = state.latest_gen.wrapping_add(1);
+        let write_gen = state.latest_gen;
         state.pending = Some(Update {
+            write_gen,
+            origin,
             op,
             synced: synced.map(Arc::downgrade),
             transient,
@@ -355,14 +523,17 @@ impl ClipboardWriter {
     fn push_if_gen(
         &self,
         expected_gen: u64,
+        origin: u64,
         op: WriteOp,
         synced: Option<&Arc<AtomicU64>>,
     ) -> Option<bool> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = lock_unpoison(&self.0);
         if state.latest_gen != expected_gen {
             return None;
         }
         state.pending = Some(Update {
+            write_gen: expected_gen,
+            origin,
             op,
             synced: synced.map(Arc::downgrade),
             transient: false,
@@ -377,7 +548,7 @@ impl ClipboardWriter {
     ) {
         loop {
             let update = {
-                let mut state = self.0.lock().unwrap();
+                let mut state = lock_unpoison(&self.0);
                 match state.pending.take() {
                     Some(update) => update,
                     None => {
@@ -395,16 +566,21 @@ impl ClipboardWriter {
                     WriteOp::Text(text) => {
                         if let Some(seq) = write_txt(text) {
                             let h = hash(text);
-                            synced.store(h, Ordering::Release);
-                            record_written(seq, h);
+                            record_written(seq, h, update.origin);
+                            // 仅当代际未被更新的写入/文件覆盖取代时更新 synced，避免在途写回覆盖 apply_files 重置后的状态。
+                            if lock_unpoison(&self.0).latest_gen == update.write_gen {
+                                synced.store(h, Ordering::Release);
+                            }
                         } else {
                             tracing::debug!("writing the clipboard failed");
                         }
                     }
                     WriteOp::Image { png, hash: img_h } => {
                         if let Some(seq) = write_img(png) {
-                            synced.store(*img_h, Ordering::Release);
-                            record_written(seq, *img_h);
+                            record_written(seq, *img_h, update.origin);
+                            if lock_unpoison(&self.0).latest_gen == update.write_gen {
+                                synced.store(*img_h, Ordering::Release);
+                            }
                         } else {
                             tracing::debug!("writing clipboard image failed");
                         }
@@ -418,12 +594,20 @@ impl ClipboardWriter {
             }
             match &update.op {
                 WriteOp::Text(text) => {
-                    if write_txt(text).is_none() {
+                    if let Some(seq) = write_txt(text) {
+                        if update.transient {
+                            record_written(seq, hash(text), TRANSIENT_ORIGIN);
+                        }
+                    } else {
                         tracing::debug!("writing transient clipboard text failed");
                     }
                 }
-                WriteOp::Image { png, .. } => {
-                    if write_img(png).is_none() {
+                WriteOp::Image { png, hash: img_h } => {
+                    if let Some(seq) = write_img(png) {
+                        if update.transient {
+                            record_written(seq, *img_h, TRANSIENT_ORIGIN);
+                        }
+                    } else {
                         tracing::debug!("writing transient clipboard image failed");
                     }
                 }
@@ -464,7 +648,7 @@ impl ClipboardReader {
         seq: u32,
         read: impl FnOnce() -> Result<Option<Clip>, arboard::Error> + Send + 'static,
     ) -> Option<Option<Arc<Clip>>> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = lock_unpoison(&self.0);
         if let Some((at, rx)) = &mut state.pending {
             match rx.try_recv() {
                 Ok(Ok(text)) => {
@@ -488,14 +672,7 @@ impl ClipboardReader {
             state.pending = Some((seq, rx));
             tokio::task::spawn_blocking(move || {
                 let clip = read()
-                    .map(|clip| {
-                        clip.filter(|c| match c {
-                            Clip::Text(t) => !t.is_empty() && t.len() <= MAX_CLIPBOARD_TEXT,
-                            Clip::Files(f) => !f.is_empty(),
-                            Clip::Image { png, .. } => !png.is_empty(),
-                        })
-                        .map(Arc::new)
-                    })
+                    .map(|clip| clip.and_then(filter_clip).map(Arc::new))
                     .map_err(|_| ());
                 let _ = tx.send(clip);
             });
@@ -503,7 +680,7 @@ impl ClipboardReader {
         None
     }
     fn clear_cached_image(&self) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = lock_unpoison(&self.0);
         if let Some((_, Some(clip))) = &state.latest
             && matches!(clip.as_ref(), Clip::Image { .. })
         {
@@ -519,7 +696,8 @@ fn reader() -> &'static ClipboardReader {
 
 /// 单个会话的同步状态。
 pub struct ClipSync {
-    last_seq: u32,
+    id: u64,
+    last_seq: AtomicU32,
     synced: Arc<AtomicU64>,
     /// 最近放进本机剪贴板的对方的文件：会话结束时还在剪贴板里的话拿掉
     applied: Mutex<Option<RemoteOffer>>,
@@ -531,7 +709,8 @@ impl ClipSync {
     pub fn new() -> Self {
         // 从"当前状态"开始，只同步之后的变化
         Self {
-            last_seq: sequence(),
+            id: NEXT_SYNC_ID.fetch_add(1, Ordering::Relaxed),
+            last_seq: AtomicU32::new(sequence()),
             synced: Arc::new(AtomicU64::new(0)),
             applied: Mutex::new(None),
             image_fetch: Mutex::new(None),
@@ -539,7 +718,7 @@ impl ClipSync {
     }
 
     fn cancel_image_fetch(&self) {
-        if let Some(handle) = self.image_fetch.lock().unwrap().take() {
+        if let Some(handle) = lock_unpoison(&self.image_fetch).take() {
             handle.abort();
         }
     }
@@ -551,29 +730,28 @@ impl ClipSync {
             return None;
         }
         let seq = sequence();
-        if seq == self.last_seq {
+        if seq == self.last_seq.load(Ordering::Acquire) {
             return None;
         }
         // 本进程刚写完且当前会话已对齐该哈希时直接跳过，省去数 MB 图片的重复读取与解码；
-        // 其他并发会话（synced != last_hash）照常往下读取并转发。
-        let last_seq = LAST_WRITTEN_SEQ.load(Ordering::Acquire);
-        let last_hash = LAST_WRITTEN_HASH.load(Ordering::Acquire);
-        if seq != 0
-            && seq == last_seq
-            && last_hash != 0
-            && self.synced.load(Ordering::Acquire) == last_hash
-        {
-            self.last_seq = seq;
+        // 其他并发会话（synced != entry.hash）照常往下读取并转发；
+        // 序号出现 +1/+2 归一化变化时仍读取内容并由 `is_echo` 判定，避免掩盖用户刚复制的新内容。
+        let synced_hash = self.synced.load(Ordering::Acquire);
+        if lock_unpoison(recent_writes()).should_skip_read(seq, synced_hash, Instant::now()) {
+            self.last_seq.store(seq, Ordering::Release);
             return None;
         }
         let clip = reader().poll(seq, read_clip)?;
         if writer().busy() || sequence() != seq {
             return None;
         }
-        self.last_seq = seq;
+        self.last_seq.store(seq, Ordering::Release);
         let clip = clip?;
-        let h = hash_clip(&clip);
-        if self.synced.swap(h, Ordering::AcqRel) == h {
+        let emit = {
+            let recent = lock_unpoison(recent_writes());
+            should_emit_read_clip(seq, &clip, self.id, &self.synced, &recent, Instant::now())
+        };
+        if !emit {
             return None;
         }
         Some((*clip).clone())
@@ -585,18 +763,22 @@ impl ClipSync {
         let _ = writer().reserve_gen();
         // 之后本机再复制同样的东西也要同步过去
         self.synced.store(0, Ordering::Release);
-        *self.applied.lock().unwrap() = Some(offer.clone());
+        *lock_unpoison(&self.applied) = Some(offer.clone());
         crate::clipfiles::apply(offer);
+        // 记录应用后的剪贴板序号，避免撤回或应用前的旧本机剪贴板条目被误当新内容回传。
+        self.last_seq.store(sequence(), Ordering::Release);
     }
 
     /// 对方复制了内存图片：后台经文件通道拉取 PNG，校验像素哈希与写入代际后串行写入本机原生图片剪贴板。
     pub fn apply_image(&self, offer: RemoteOffer) {
         self.cancel_image_fetch();
         #[cfg(target_os = "macos")]
-        if let Some(prev) = self.applied.lock().unwrap().take() {
+        if let Some(prev) = lock_unpoison(&self.applied).take() {
             crate::clipfiles::withdraw(&prev);
+            self.last_seq.store(sequence(), Ordering::Release);
         }
         let write_gen = writer().reserve_gen();
+        let origin = self.id;
         let synced = self.synced.clone();
         let rt = offer.runtime().clone();
         let task = rt.spawn(async move {
@@ -604,6 +786,10 @@ impl ClipSync {
                 return;
             };
             if !offer.is_current() {
+                return;
+            }
+            if png.is_empty() || png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                log_oversized_payload("apply", "image", png.len(), MAX_CLIPBOARD_IMAGE_BYTES);
                 return;
             }
             let png_for_decode = png.clone();
@@ -626,6 +812,7 @@ impl ClipSync {
             }
             if let Some(true) = writer.push_if_gen(
                 write_gen,
+                origin,
                 WriteOp::Image { png, hash: img_hash },
                 Some(&synced),
             ) {
@@ -633,24 +820,26 @@ impl ClipSync {
                 tokio::task::spawn_blocking(move || writer.drain(write_text, write_image));
             }
         });
-        *self.image_fetch.lock().unwrap() = Some(task.abort_handle());
+        *lock_unpoison(&self.image_fetch) = Some(task.abort_handle());
     }
 
     /// 串行写入对端的最新文本。只有写入成功才更新同步哈希；写入期间 poll 不回传中间状态。
     pub fn apply(&self, text: String) {
         if text.len() > MAX_CLIPBOARD_TEXT {
+            log_oversized_payload("apply", "text", text.len(), MAX_CLIPBOARD_TEXT);
             return;
         }
         self.cancel_image_fetch();
         #[cfg(target_os = "macos")]
-        if let Some(offer) = self.applied.lock().unwrap().take() {
+        if let Some(offer) = lock_unpoison(&self.applied).take() {
             crate::clipfiles::withdraw(&offer);
+            self.last_seq.store(sequence(), Ordering::Release);
         }
         let writer = writer();
         if !writer.busy() && self.synced.load(Ordering::Acquire) == hash(&text) {
             return;
         }
-        if writer.push(WriteOp::Text(text), Some(&self.synced), false) {
+        if writer.push(WriteOp::Text(text), self.id, Some(&self.synced), false) {
             let writer = writer.clone();
             tokio::task::spawn_blocking(move || writer.drain(write_text, write_image));
         }
@@ -662,6 +851,7 @@ pub fn apply_transient_mcp(text: Option<String>) {
     if let Some(ref t) = text
         && t.len() > MAX_CLIPBOARD_TEXT
     {
+        log_oversized_payload("apply_transient", "text", t.len(), MAX_CLIPBOARD_TEXT);
         return;
     }
     suppress_transient_for(650);
@@ -670,7 +860,7 @@ pub fn apply_transient_mcp(text: Option<String>) {
         None => WriteOp::Clear,
     };
     let writer = writer();
-    if writer.push(op, None, true) {
+    if writer.push(op, TRANSIENT_ORIGIN, None, true) {
         let writer = writer.clone();
         tokio::task::spawn_blocking(move || writer.drain(write_text, write_image));
     }
@@ -700,7 +890,7 @@ impl Drop for ClipSync {
     fn drop(&mut self) {
         self.cancel_image_fetch();
         let _ = writer().reserve_gen();
-        if let Some(offer) = self.applied.lock().unwrap().take() {
+        if let Some(offer) = lock_unpoison(&self.applied).take() {
             crate::clipfiles::withdraw(&offer);
         }
         reader().clear_cached_image();
@@ -762,7 +952,7 @@ mod tests {
     fn clipboard_writes_are_serial_and_keep_only_the_latest_pending_value() {
         let writer = Arc::new(ClipboardWriter::default());
         let synced = Arc::new(AtomicU64::new(0));
-        assert!(writer.push(WriteOp::Text("A".into()), Some(&synced), false));
+        assert!(writer.push(WriteOp::Text("A".into()), 1, Some(&synced), false));
         let (started, ready) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let w = writer.clone();
@@ -783,16 +973,16 @@ mod tests {
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(writer.busy());
-        assert!(!writer.push(WriteOp::Text("B".into()), Some(&synced), false));
-        assert!(!writer.push(WriteOp::Text("C".into()), Some(&synced), false));
+        assert!(!writer.push(WriteOp::Text("B".into()), 1, Some(&synced), false));
+        assert!(!writer.push(WriteOp::Text("C".into()), 1, Some(&synced), false));
         release.send(()).unwrap();
         assert_eq!(task.join().unwrap(), ["A", "C"]);
         assert_eq!(synced.load(Ordering::Acquire), hash("C"));
         assert!(!writer.busy());
-        assert!(writer.push(WriteOp::Text("failed".into()), Some(&synced), false));
+        assert!(writer.push(WriteOp::Text("failed".into()), 1, Some(&synced), false));
         writer.drain(|_| None, |_| None);
         assert_eq!(synced.load(Ordering::Acquire), hash("C"));
-        assert!(writer.push(WriteOp::Text("cancelled".into()), Some(&synced), false));
+        assert!(writer.push(WriteOp::Text("cancelled".into()), 1, Some(&synced), false));
         drop(synced);
         writer.drain(
             |_| panic!("a closed session must not write queued text"),
@@ -806,11 +996,12 @@ mod tests {
         let synced = Arc::new(AtomicU64::new(0));
         let img_gen = writer.reserve_gen();
         // Newer text arrives while image download was still finishing
-        assert!(writer.push(WriteOp::Text("newer".into()), Some(&synced), false));
+        assert!(writer.push(WriteOp::Text("newer".into()), 1, Some(&synced), false));
         // Late async image completion must be rejected atomically
         assert_eq!(
             writer.push_if_gen(
                 img_gen,
+                1,
                 WriteOp::Image {
                     png: Bytes::from_static(b"png"),
                     hash: 0x1235,
@@ -829,6 +1020,143 @@ mod tests {
         );
         assert_eq!(texts, ["newer"]);
         assert_eq!(synced.load(Ordering::Acquire), hash("newer"));
+    }
+
+    #[test]
+    fn in_flight_write_does_not_clobber_synced_after_newer_generation_reserved() {
+        let writer = Arc::new(ClipboardWriter::default());
+        let synced = Arc::new(AtomicU64::new(0));
+        assert!(writer.push(WriteOp::Text("old".into()), 1, Some(&synced), false));
+        let (started, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let w = writer.clone();
+        let task = std::thread::spawn(move || {
+            w.drain(
+                |_| {
+                    started.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Some(50)
+                },
+                |_| None,
+            );
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Simulate apply_files() reserving a newer generation and clearing synced
+        let _ = writer.reserve_gen();
+        synced.store(0, Ordering::Release);
+        release.send(()).unwrap();
+        task.join().unwrap();
+        assert_eq!(synced.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn recent_writes_suppresses_os_seq_bump_echo_without_blocking_user_copy_or_other_sessions() {
+        let mut recent = RecentWrites::default();
+        let t0 = Instant::now();
+        let h_remote = hash("remote");
+        let h_user = hash("user-new");
+        let s1 = 101;
+        let s2 = 202;
+
+        recent.record(10, h_remote, s1, t0);
+
+        // Exact seq fast-skip only matches when synced equals recorded hash within window
+        assert!(recent.should_skip_read(10, h_remote, t0));
+        assert!(!recent.should_skip_read(10, h_user, t0));
+        assert!(!recent.should_skip_read(11, h_remote, t0));
+        assert!(!recent.should_skip_read(10, h_remote, t0 + ECHO_WINDOW + Duration::from_millis(1)));
+
+        // OS +1/+2 format normalization with identical hash is suppressed for originating session
+        let s1_synced = AtomicU64::new(0);
+        assert!(!should_emit_read_clip(
+            10,
+            &Clip::Text("remote".into()),
+            s1,
+            &s1_synced,
+            &recent,
+            t0 + Duration::from_millis(100),
+        ));
+        assert!(!should_emit_read_clip(
+            11,
+            &Clip::Text("remote".into()),
+            s1,
+            &s1_synced,
+            &recent,
+            t0 + Duration::from_millis(200),
+        ));
+        assert!(!should_emit_read_clip(
+            12,
+            &Clip::Text("remote".into()),
+            s1,
+            &s1_synced,
+            &recent,
+            t0 + Duration::from_millis(300),
+        ));
+        // Preserves cleared synced state so future intentional copy after window can still sync
+        assert_eq!(s1_synced.load(Ordering::Acquire), 0);
+
+        // Beyond +2 seq delta or after window, echo tracker expires
+        assert!(!recent.is_echo(13, h_remote, s1, t0 + Duration::from_millis(100)));
+        assert!(!recent.is_echo(11, h_remote, s1, t0 + ECHO_WINDOW + Duration::from_millis(1)));
+
+        // Genuinely different content copied right after (+1 seq) is emitted immediately
+        assert!(should_emit_read_clip(
+            11,
+            &Clip::Text("user-new".into()),
+            s1,
+            &s1_synced,
+            &recent,
+            t0 + Duration::from_millis(50),
+        ));
+        assert_eq!(s1_synced.load(Ordering::Acquire), h_user);
+
+        // Another session still forwards the written content (Session 1 -> Host -> Session 2)
+        let s2_synced = AtomicU64::new(0);
+        assert!(should_emit_read_clip(
+            11,
+            &Clip::Text("remote".into()),
+            s2,
+            &s2_synced,
+            &recent,
+            t0 + Duration::from_millis(100),
+        ));
+        assert_eq!(s2_synced.load(Ordering::Acquire), h_remote);
+
+        // u32::MAX wraparound +1/+2 tolerance (including 0)
+        recent.record(u32::MAX, h_remote, s1, t0);
+        assert!(recent.is_echo(0, h_remote, s1, t0 + Duration::from_millis(50)));
+        assert!(recent.is_echo(1, h_remote, s1, t0 + Duration::from_millis(50)));
+        assert!(recent.is_echo(u32::MAX.wrapping_add(1), h_remote, s1, t0));
+        assert!(!recent.is_echo(2, h_remote, s1, t0 + Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn filter_clip_rejects_empty_and_oversized_text_and_images() {
+        assert!(filter_clip(Clip::Text(String::new())).is_none());
+        assert!(filter_clip(Clip::Text("a".repeat(MAX_CLIPBOARD_TEXT))).is_some());
+        assert!(filter_clip(Clip::Text("a".repeat(MAX_CLIPBOARD_TEXT + 1))).is_none());
+
+        let img_ok = Clip::Image {
+            png: Bytes::from(vec![1u8; 16]),
+            width: 1,
+            height: 1,
+            hash: 1,
+        };
+        let img_empty = Clip::Image {
+            png: Bytes::new(),
+            width: 1,
+            height: 1,
+            hash: 1,
+        };
+        let img_oversized = Clip::Image {
+            png: Bytes::from(vec![1u8; MAX_CLIPBOARD_IMAGE_BYTES + 1]),
+            width: 1,
+            height: 1,
+            hash: 1,
+        };
+        assert!(filter_clip(img_ok).is_some());
+        assert!(filter_clip(img_empty).is_none());
+        assert!(filter_clip(img_oversized).is_none());
     }
 
     #[test]

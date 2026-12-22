@@ -7,12 +7,77 @@
 //!   以及受限广播 `255.255.255.255`，向 UDP 端口 9 和端口 7 发送魔术包。
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use if_addrs::IfAddr;
+use if_addrs::{IfAddr, IfOperStatus, Interface};
 use tracing::{debug, info, warn};
 
 const WOL_PORTS: [u16; 2] = [9, 7];
+const WOL_COOLDOWN: Duration = Duration::from_secs(3);
+const WOL_DEDUP_PRUNE_THRESHOLD: usize = 64;
+
+/// 线程安全、可确定性测试的按 MAC 冷却去重器：避免双击或本机+中继重复触发造成 UDP 广播风暴。
+#[derive(Debug)]
+struct WolDedup {
+    cooldown: Duration,
+    last_sent: HashMap<[u8; 6], Instant>,
+}
+
+impl WolDedup {
+    fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            last_sent: HashMap::new(),
+        }
+    }
+
+    fn try_acquire(&mut self, mac: [u8; 6], now: Instant) -> Result<(), Duration> {
+        if self.last_sent.len() > WOL_DEDUP_PRUNE_THRESHOLD {
+            let cooldown = self.cooldown;
+            self.last_sent
+                .retain(|_, ts| now.saturating_duration_since(*ts) < cooldown);
+        }
+        if let Some(prev) = self.last_sent.get(&mac).copied() {
+            let elapsed = now.saturating_duration_since(prev);
+            if elapsed < self.cooldown {
+                return Err(self.cooldown - elapsed);
+            }
+        }
+        self.last_sent.insert(mac, now);
+        Ok(())
+    }
+
+    fn release(&mut self, mac: [u8; 6], token: Instant) {
+        if self.last_sent.get(&mac).copied() == Some(token) {
+            self.last_sent.remove(&mac);
+        }
+    }
+}
+
+fn wol_dedup() -> &'static Mutex<WolDedup> {
+    static DEDUP: OnceLock<Mutex<WolDedup>> = OnceLock::new();
+    DEDUP.get_or_init(|| Mutex::new(WolDedup::new(WOL_COOLDOWN)))
+}
+
+struct WolDedupGuard {
+    mac: [u8; 6],
+    token: Instant,
+    armed: bool,
+}
+
+impl Drop for WolDedupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            wol_dedup()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release(self.mac, self.token);
+        }
+    }
+}
 
 /// 虚拟/隧道网卡名称与描述关键字（小写子串匹配），自动探测主物理网卡 MAC 时跳过
 #[cfg(any(windows, target_os = "linux", test))]
@@ -460,31 +525,54 @@ fn subnet_broadcast(ip: Ipv4Addr, netmask: Ipv4Addr) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from((u32::from(ip) & mask) | !mask))
 }
 
-/// 枚举本机所有非回环 IPv4 网卡的定向广播地址并追加 `255.255.255.255`（去重）。
-pub fn broadcast_targets() -> Vec<Ipv4Addr> {
+fn is_broadcast_eligible_iface(iface: &Interface) -> bool {
+    !iface.is_loopback()
+        && !iface.is_p2p()
+        && !matches!(
+            iface.oper_status,
+            IfOperStatus::Down
+                | IfOperStatus::Dormant
+                | IfOperStatus::NotPresent
+                | IfOperStatus::LowerLayerDown
+        )
+}
+
+/// 从网卡清单提取定向子网广播地址（跳过回环、点对点、显式下线及 `/32`/`/0` 接口），并追加受限广播 `255.255.255.255`。
+/// 返回 `(去重目标列表, 定向子网广播数量)`。
+fn broadcast_targets_from(ifaces: &[Interface]) -> (Vec<Ipv4Addr>, usize) {
     let mut targets = Vec::new();
-    match if_addrs::get_if_addrs() {
-        Ok(ifaces) => {
-            for iface in ifaces {
-                if iface.is_loopback() {
-                    continue;
-                }
-                if let IfAddr::V4(v4) = iface.addr
-                    && let Some(bcast) = subnet_broadcast(v4.ip, v4.netmask)
-                    && !targets.contains(&bcast)
-                {
-                    targets.push(bcast);
-                }
-            }
+    for iface in ifaces {
+        if !is_broadcast_eligible_iface(iface) {
+            continue;
         }
-        Err(e) => {
-            warn!("couldn't enumerate network interfaces for WOL broadcast: {e}");
+        if let IfAddr::V4(v4) = &iface.addr
+            && let Some(bcast) = subnet_broadcast(v4.ip, v4.netmask)
+            && !targets.contains(&bcast)
+        {
+            targets.push(bcast);
         }
     }
+    let directed_count = targets.len();
     if !targets.contains(&Ipv4Addr::BROADCAST) {
         targets.push(Ipv4Addr::BROADCAST);
     }
-    targets
+    (targets, directed_count)
+}
+
+fn collect_broadcast_targets() -> (Vec<Ipv4Addr>, usize) {
+    match if_addrs::get_if_addrs() {
+        Ok(ifaces) => broadcast_targets_from(&ifaces),
+        Err(e) => {
+            warn!("couldn't enumerate network interfaces for WOL broadcast: {e}");
+            (vec![Ipv4Addr::BROADCAST], 0)
+        }
+    }
+}
+
+/// 枚举本机所有非回环、非点对点活跃 IPv4 网卡的定向广播地址并追加 `255.255.255.255`（去重）。
+#[cfg(test)]
+pub fn broadcast_targets() -> Vec<Ipv4Addr> {
+    collect_broadcast_targets().0
 }
 
 /// 向所有局域网广播目标的 UDP 9 / 7 端口发送 WOL 魔术包，返回成功发送的报文数量。
@@ -494,11 +582,30 @@ pub fn send(mac: &str) -> Result<usize, String> {
 }
 
 /// 按已解析的 6 字节 MAC 地址向所有局域网广播目标发送 WOL 魔术包，返回成功发送的报文数量。
+/// 同一 MAC 在冷却窗口内的重复触发会幂等合并并返回 `Ok(0)`。
 pub fn send_mac(bytes: [u8; 6]) -> Result<usize, String> {
     if !is_valid_unicast_mac(bytes) {
         return Err("MAC address must be a valid unicast physical address".into());
     }
     let normalized = format_mac(bytes);
+    let now = Instant::now();
+    {
+        let mut dedup = wol_dedup().lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(remaining) = dedup.try_acquire(bytes, now) {
+            debug!(
+                mac = %normalized,
+                remaining_ms = remaining.as_millis() as u64,
+                "coalesced duplicate Wake-on-LAN trigger within cooldown window"
+            );
+            return Ok(0);
+        }
+    }
+    let mut guard = WolDedupGuard {
+        mac: bytes,
+        token: now,
+        armed: true,
+    };
+
     let packet = magic_packet(bytes);
 
     let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
@@ -507,14 +614,24 @@ pub fn send_mac(bytes: [u8; 6]) -> Result<usize, String> {
         .set_broadcast(true)
         .map_err(|e| format!("failed to enable UDP broadcast for WOL: {e}"))?;
 
-    let targets = broadcast_targets();
+    let (targets, directed_targets) = collect_broadcast_targets();
     let mut sent = 0usize;
+    let mut directed_sent = 0usize;
+    let mut limited_sent = 0usize;
     let mut last_err = None;
     for ip in &targets {
+        let is_limited = *ip == Ipv4Addr::BROADCAST;
         for port in WOL_PORTS {
             let dest = SocketAddrV4::new(*ip, port);
             match socket.send_to(&packet, dest) {
-                Ok(_) => sent += 1,
+                Ok(_) => {
+                    sent += 1;
+                    if is_limited {
+                        limited_sent += 1;
+                    } else {
+                        directed_sent += 1;
+                    }
+                }
                 Err(e) => {
                     debug!(%dest, "WOL send failed: {e}");
                     last_err = Some(format!("{dest}: {e}"));
@@ -526,7 +643,24 @@ pub fn send_mac(bytes: [u8; 6]) -> Result<usize, String> {
     if sent == 0 {
         return Err(last_err.unwrap_or_else(|| "no WOL broadcast packets could be sent".into()));
     }
-    info!(mac = %normalized, sent, targets = targets.len(), "sent Wake-on-LAN magic packets");
+    guard.armed = false;
+    if directed_targets == 0 {
+        warn!(
+            mac = %normalized,
+            limited_sent,
+            "no eligible non-p2p IPv4 subnet found; sent WOL only to limited broadcast 255.255.255.255"
+        );
+    } else {
+        info!(
+            mac = %normalized,
+            sent,
+            directed_sent,
+            limited_sent,
+            directed_targets,
+            total_targets = targets.len(),
+            "sent Wake-on-LAN magic packets"
+        );
+    }
     Ok(sent)
 }
 
@@ -768,5 +902,122 @@ mod tests {
             );
             assert_eq!(normalize_mac(&mac), Ok(mac));
         }
+    }
+
+    #[test]
+    fn wol_dedup_coalesces_within_cooldown_and_keeps_macs_independent() {
+        let mut dedup = WolDedup::new(Duration::from_secs(3));
+        let t0 = Instant::now();
+        let mac_a = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01];
+        let mac_b = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02];
+
+        assert_eq!(dedup.try_acquire(mac_a, t0), Ok(()));
+        // Duplicate within cooldown returns remaining time
+        let rem = dedup
+            .try_acquire(mac_a, t0 + Duration::from_millis(1200))
+            .unwrap_err();
+        assert_eq!(rem, Duration::from_millis(1800));
+        // Still inside boundary (2999ms)
+        assert!(
+            dedup
+                .try_acquire(mac_a, t0 + Duration::from_millis(2999))
+                .is_err()
+        );
+        // Independent MAC is unaffected
+        assert_eq!(
+            dedup.try_acquire(mac_b, t0 + Duration::from_millis(100)),
+            Ok(())
+        );
+        // Exact cooldown expiry allows re-send for mac_a
+        assert_eq!(dedup.try_acquire(mac_a, t0 + Duration::from_secs(3)), Ok(()));
+        // mac_b is still inside its own cooldown until 3100ms
+        assert!(
+            dedup
+                .try_acquire(mac_b, t0 + Duration::from_millis(3050))
+                .is_err()
+        );
+        // Release after failed send unlocks immediate retry
+        let t_fail = t0 + Duration::from_secs(10);
+        assert_eq!(dedup.try_acquire(mac_a, t_fail), Ok(()));
+        dedup.release(mac_a, t_fail);
+        assert_eq!(dedup.try_acquire(mac_a, t_fail), Ok(()));
+        // Stale release token must not erase a newer reservation
+        let t_new = t_fail + Duration::from_millis(50);
+        dedup.release(mac_a, t_new);
+        assert!(dedup.try_acquire(mac_a, t_new).is_err());
+    }
+
+    #[test]
+    fn broadcast_targets_filters_loopback_p2p_and_down_interfaces() {
+        let mk = |name: &str, ip: Ipv4Addr, mask: Ipv4Addr, status: IfOperStatus, is_p2p: bool| {
+            Interface {
+                name: name.into(),
+                addr: IfAddr::V4(if_addrs::Ifv4Addr {
+                    ip,
+                    netmask: mask,
+                    prefixlen: u32::from(mask).count_ones() as u8,
+                    broadcast: None,
+                }),
+                index: None,
+                oper_status: status,
+                is_p2p,
+                #[cfg(windows)]
+                adapter_name: name.into(),
+            }
+        };
+        let ifaces = vec![
+            mk(
+                "lo0",
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::new(255, 0, 0, 0),
+                IfOperStatus::Up,
+                false,
+            ),
+            mk(
+                "utun5",
+                Ipv4Addr::new(10, 8, 0, 2),
+                Ipv4Addr::new(255, 255, 255, 0),
+                IfOperStatus::Up,
+                true,
+            ),
+            mk(
+                "en2",
+                Ipv4Addr::new(192, 168, 50, 10),
+                Ipv4Addr::new(255, 255, 255, 0),
+                IfOperStatus::Down,
+                false,
+            ),
+            mk(
+                "en0",
+                Ipv4Addr::new(192, 168, 1, 20),
+                Ipv4Addr::new(255, 255, 255, 0),
+                IfOperStatus::Up,
+                false,
+            ),
+            mk(
+                "en1",
+                Ipv4Addr::new(192, 168, 1, 21),
+                Ipv4Addr::new(255, 255, 255, 0),
+                IfOperStatus::Unknown,
+                false,
+            ),
+            mk(
+                "en3",
+                Ipv4Addr::new(10, 10, 0, 5),
+                Ipv4Addr::new(255, 255, 0, 0),
+                IfOperStatus::Unknown,
+                false,
+            ),
+        ];
+        let (targets, directed) = broadcast_targets_from(&ifaces);
+        assert_eq!(directed, 2);
+        assert_eq!(
+            targets,
+            vec![
+                Ipv4Addr::new(192, 168, 1, 255),
+                Ipv4Addr::new(10, 10, 255, 255),
+                Ipv4Addr::BROADCAST,
+            ]
+        );
     }
 }

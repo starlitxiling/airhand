@@ -66,7 +66,10 @@ fn decoder_limits() -> Limits {
 /// 校验并解码 PNG 为 8-bit RGBA（拦截超限像素与 16-bit 超大缓冲，兼容灰度/调色板/RGB/16-bit PNG）。
 pub fn decode_png_checked(png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if png.is_empty() || png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
-        return Err("PNG size out of bounds".into());
+        return Err(format!(
+            "PNG size out of bounds ({} bytes, max {MAX_CLIPBOARD_IMAGE_BYTES})",
+            png.len()
+        ));
     }
     let mut decoder = PngDecoder::new(Cursor::new(png)).map_err(|e| format!("invalid PNG: {e}"))?;
     let (w, h) = decoder.dimensions();
@@ -108,7 +111,10 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Bytes,
         .write_image(rgba, width, height, ExtendedColorType::Rgba8)
         .map_err(|e| format!("PNG encode failed: {e}"))?;
     if buf.is_empty() || buf.len() > MAX_CLIPBOARD_IMAGE_BYTES {
-        return Err("encoded PNG exceeds size limit".into());
+        return Err(format!(
+            "encoded PNG exceeds size limit ({} bytes, max {MAX_CLIPBOARD_IMAGE_BYTES})",
+            buf.len()
+        ));
     }
     Ok(Bytes::from(buf))
 }
@@ -333,9 +339,18 @@ mod platform {
                 .map(|d| unsafe { d.as_bytes_unchecked() }.to_vec())
         });
         if let Some(raw) = png_raw {
-            if raw.len() <= MAX_CLIPBOARD_IMAGE_BYTES
-                && let Ok((width, height, rgba)) = decode_png_checked(&raw)
-            {
+            if raw.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                tracing::warn!(
+                    bytes = raw.len(),
+                    limit = MAX_CLIPBOARD_IMAGE_BYTES,
+                    "ignoring oversized macOS pasteboard PNG"
+                );
+                return Err(format!(
+                    "pasteboard PNG exceeds size limit ({} bytes, max {MAX_CLIPBOARD_IMAGE_BYTES})",
+                    raw.len()
+                ));
+            }
+            if let Ok((width, height, rgba)) = decode_png_checked(&raw) {
                 let hash = hash_rgba_canonical(width, height, &rgba);
                 return Ok(Some(ClipboardImage {
                     png: Bytes::from(raw),
@@ -599,9 +614,18 @@ mod platform {
             && let Some(raw) = unsafe { read_format_bytes(png_fmt, MAX_CLIPBOARD_IMAGE_BYTES + 4096) }
         {
             let clean = trim_png_trailing(&raw);
-            if clean.len() <= MAX_CLIPBOARD_IMAGE_BYTES
-                && let Ok((width, height, rgba)) = decode_png_checked(clean)
-            {
+            if clean.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                tracing::warn!(
+                    bytes = clean.len(),
+                    limit = MAX_CLIPBOARD_IMAGE_BYTES,
+                    "ignoring oversized Windows clipboard PNG"
+                );
+                return Err(format!(
+                    "clipboard PNG exceeds size limit ({} bytes, max {MAX_CLIPBOARD_IMAGE_BYTES})",
+                    clean.len()
+                ));
+            }
+            if let Ok((width, height, rgba)) = decode_png_checked(clean) {
                 let hash = hash_rgba_canonical(width, height, &rgba);
                 return Ok(Some(ClipboardImage {
                     png: Bytes::copy_from_slice(clean),
