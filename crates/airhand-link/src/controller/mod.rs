@@ -108,7 +108,7 @@ use crate::{Problem, ServerState};
 pub use link::{Established, establish};
 pub(crate) use link::establish_with_paths;
 pub use receiver::{FromHost, HostReceiver};
-pub use session::{NoticeView, SessionEvent, SessionUi, UiClosed};
+pub use session::{HealthAction, NoticeView, SessionEvent, SessionHealth, SessionUi, UiClosed};
 
 /// 桌面版检查本机剪贴板变化的间隔
 pub const CLIPBOARD_POLL: Duration = Duration::from_millis(300);
@@ -820,6 +820,7 @@ impl ControllerService {
             }
             Frontend::Browser => (session::Mode::Browser, None),
         };
+        let primary_is_direct = link.paths.is_primary_direct();
         let io = session::SessionIo {
             control: link.control,
             bulk: (link.bulk.0, bulk_rx, link.bulk.1),
@@ -853,11 +854,15 @@ impl ControllerService {
             // 会话结束或者被中止时随之注销，并立即唤醒挂起的文件请求与端口转发连接
             let _keepalive = keepalive;
             let _registration = registration;
-            session::run(sid, io, tx2, rx).await;
+            let evict_lan = session::run(sid, io, tx2, rx).await;
             fs_cleanup.lock().unwrap().clear();
             status_cleanup.lock().unwrap().clear();
             tun_cleanup.close();
             inner.sessions.lock().unwrap().remove(&sid);
+            if primary_is_direct && evict_lan {
+                debug!(sid, "evicting stale LAN cache entry after direct session failure");
+                inner.lan.evict(&peer);
+            }
         });
         sessions.insert(
             sid,

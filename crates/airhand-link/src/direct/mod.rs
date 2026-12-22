@@ -71,7 +71,7 @@ pub(crate) async fn candidates(
 }
 
 /// 往 `to` 去时本机用哪个地址：UDP 的 connect 不发包，只是选好路由。没有路由、只有链路本地地址时为 `None`
-fn route_ip(to: SocketAddr) -> Option<IpAddr> {
+pub(super) fn route_ip(to: SocketAddr) -> Option<IpAddr> {
     let bind: SocketAddr = if to.is_ipv4() {
         (Ipv4Addr::UNSPECIFIED, 0).into()
     } else {

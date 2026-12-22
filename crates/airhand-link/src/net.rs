@@ -535,6 +535,70 @@ impl ServerCertVerifier for PinnedVerifier {
     }
 }
 
+/// 纯状态机：与服务器重连的指数退避与抖动计算（与时钟、随机数源和 `sleep` 解耦，供确定性模拟测试复用）。
+#[derive(Debug, Clone)]
+pub struct ReconnectBackoff {
+    delay: Duration,
+}
+
+impl Default for ReconnectBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReconnectBackoff {
+    pub const FIRST: Duration = Duration::from_millis(500);
+    pub const MAX: Duration = Duration::from_secs(10);
+    pub const STABLE: Duration = Duration::from_secs(20);
+    pub const FATAL: Duration = Duration::from_secs(60);
+
+    pub fn new() -> Self {
+        Self { delay: Self::FIRST }
+    }
+
+    pub fn reset(&mut self) {
+        self.delay = Self::FIRST;
+    }
+
+    pub fn current_delay(&self) -> Duration {
+        self.delay
+    }
+
+    /// 计算下一次重连等待时长。`jitter_sample` 由调用方注入（生产用 OS 随机数，DST 用 `Seed` 伪随机）。
+    pub fn next_wait(&mut self, uptime: Duration, is_fatal: bool, jitter_sample: u64) -> Duration {
+        if is_fatal {
+            return Self::FATAL;
+        }
+        if uptime > Self::STABLE {
+            self.delay = Self::FIRST;
+        }
+        let d = self.delay;
+        self.delay = d.saturating_mul(2).min(Self::MAX);
+        let max_jitter_ms = (d.as_millis() as u64) / 4;
+        let jitter_ms = if max_jitter_ms == 0 {
+            0
+        } else {
+            jitter_sample % (max_jitter_ms + 1)
+        };
+        d + Duration::from_millis(jitter_ms)
+    }
+}
+
+/// 检测系统休眠唤醒导致的时钟跃迁：
+/// - `CLOCK_BOOTTIME` / `mach_continuous_time` 下单调时钟在单次步进里显著超出 `expected_step + threshold`；
+/// - `CLOCK_MONOTONIC` / `mach_absolute_time` 下墙上时钟相对单调时钟显著向前跳变。
+pub(crate) fn is_clock_jump(
+    expected_step: Duration,
+    mono_elapsed: Duration,
+    wall_elapsed: Option<Duration>,
+    threshold: Duration,
+) -> bool {
+    let mono_jump = mono_elapsed > expected_step.saturating_add(threshold);
+    let wall_jump = wall_elapsed.is_some_and(|w| w > mono_elapsed.saturating_add(threshold));
+    mono_jump || wall_jump
+}
+
 /// 与服务器的断线重连（被控端、控制端共用）：
 ///
 /// ```ignore
@@ -550,20 +614,15 @@ impl ServerCertVerifier for PinnedVerifier {
 /// 版本不一致这类重试也没用的问题每分钟才重试一次。
 pub struct Reconnect {
     report: Report,
-    delay: Duration,
+    backoff: ReconnectBackoff,
     started: Instant,
 }
 
 impl Reconnect {
-    const FIRST: Duration = Duration::from_millis(500);
-    const MAX: Duration = Duration::from_secs(10);
-    const STABLE: Duration = Duration::from_secs(20);
-    const FATAL: Duration = Duration::from_secs(60);
-
     pub fn new(report: Report) -> Self {
         Self {
             report,
-            delay: Self::FIRST,
+            backoff: ReconnectBackoff::new(),
             started: Instant::now(),
         }
     }
@@ -579,21 +638,14 @@ impl Reconnect {
     /// [`connect_signal`] 的错误本身就是 [`Problem`]；其它（连上之后的）错误算作"连接断开"。
     pub async fn end(&mut self, role: &str, result: Result<()>) {
         let Err(err) = result else {
-            self.delay = Self::FIRST;
+            self.backoff.reset();
             return;
         };
         let reason = Problem::from_error(err, |detail| Problem::ServerLost { detail });
         warn!("{role} disconnected from the server: {reason}");
-        let wait = if reason.is_fatal() {
-            Self::FATAL
-        } else {
-            if self.started.elapsed() > Self::STABLE {
-                self.delay = Self::FIRST;
-            }
-            let d = self.delay;
-            self.delay = (d * 2).min(Self::MAX);
-            d + Duration::from_millis(rand::random_range(0..=d.as_millis() as u64 / 4))
-        };
+        let wait = self
+            .backoff
+            .next_wait(self.started.elapsed(), reason.is_fatal(), rand::random());
         (self.report)(ServerState::Disconnected { reason });
         tokio::time::sleep(wait).await;
     }

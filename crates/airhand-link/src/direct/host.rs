@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use airhand_proto::SessionLane;
 use airhand_proto::session::{DirectOffer, HostDatagram, HostMsg};
@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 
 use super::select::{Selector, Switch};
 use super::tls::{self, Cert};
-use super::{Punch, Via, candidates, usable};
+use super::{Punch, Via, candidates, canonical, route_ip, usable};
 use crate::clock::now_us;
 use crate::host::{Acks, Outbox, Request};
 use crate::lanes::{Feed, accept_direct, open_lane};
@@ -40,9 +40,73 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const PUNCH_EVERY: Duration = Duration::from_millis(100);
 const PUNCHES: usize = 30;
 /// 直连断了之后过这么久再来一轮
-const RETRY_AFTER_LOSS: Duration = Duration::from_secs(2);
-/// 打不通（例如对称 NAT）：再试几次，间隔越来越长，之后这个会话不再试
-const RETRY_AFTER_FAILURE: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(30)];
+pub const RETRY_AFTER_LOSS: Duration = Duration::from_secs(2);
+/// 打不通（例如对称 NAT）后的周期指数退避序列：10s → 30s → 60s → 120s 封顶。
+/// 绝不在会话生命期内永久放弃；网络路径或候选地址变化时重置回快速重试。
+pub const RETRY_AFTER_FAILURE: [Duration; 4] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+];
+/// 长等待期间每隔这么久检查一次本地出口路由与系统休眠跃迁，Wi-Fi 漫游或开盖唤醒后无需死等满 120 秒
+const RETRY_WAKE_SLICE: Duration = Duration::from_secs(15);
+const SLEEP_JUMP_THRESHOLD: Duration = Duration::from_secs(5);
+
+/// 纯状态机：被控端直连重试退避调度（与时钟、网络 IO 解耦）。
+/// 保证永不永久锁死，并在候选地址变更或显式网络变化信号到达时重置为快速重试。
+#[derive(Debug, Default, Clone)]
+pub struct RetrySchedule {
+    failures: usize,
+    last_addrs: Vec<SocketAddr>,
+}
+
+impl RetrySchedule {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn failures(&self) -> usize {
+        self.failures
+    }
+
+    /// 观察本轮候选地址集合；相比上一轮发生变化（如 Wi-Fi 切换、获取新 LAN IP）时重置退避并返回 `true`。
+    pub fn observe_addrs(&mut self, addrs: &[SocketAddr]) -> bool {
+        let mut normalized: Vec<SocketAddr> = addrs.iter().copied().map(canonical).collect();
+        normalized.sort_unstable();
+        normalized.dedup();
+        if self.last_addrs.is_empty() {
+            self.last_addrs = normalized;
+            return false;
+        }
+        if self.last_addrs != normalized {
+            self.last_addrs = normalized;
+            self.failures = 0;
+            return true;
+        }
+        false
+    }
+
+    /// 本轮直连曾成功建立并投入使用：清空连续失败计数，按 [`RETRY_AFTER_LOSS`] 快速重探。
+    pub fn on_used(&mut self) -> Duration {
+        self.failures = 0;
+        RETRY_AFTER_LOSS
+    }
+
+    /// 本轮打洞/建连失败：按 [`RETRY_AFTER_FAILURE`] 退避并在 `120s` 封顶，永不返回放弃。
+    pub fn on_failure(&mut self) -> Duration {
+        let idx = self.failures.min(RETRY_AFTER_FAILURE.len() - 1);
+        let wait = RETRY_AFTER_FAILURE[idx];
+        self.failures = self.failures.saturating_add(1);
+        wait
+    }
+
+    /// 检测到网络切换或休眠唤醒：重置退避并返回短防抖间隔。
+    pub fn on_network_change(&mut self) -> Duration {
+        self.failures = 0;
+        RETRY_AFTER_LOSS
+    }
+}
 
 #[derive(Default)]
 struct HubState {
@@ -188,11 +252,18 @@ pub(crate) struct Session {
 pub(crate) async fn run(mut s: Session) {
     s.started.notified().await;
     let mut round = 0;
-    let mut failures = 0;
+    let mut retry = RetrySchedule::new();
+    let relay_addr = super::canonical(s.link.hub.relay.remote_address());
     loop {
         round += 1;
         let hub = s.link.hub.clone();
         let ours = candidates(&hub.endpoint, &hub.relay, s.link.observed, round).await;
+        if retry.observe_addrs(&ours) {
+            debug!(
+                session_id = s.session_id,
+                round, "direct candidate addresses changed, resetting retry backoff"
+            );
+        }
         debug!(
             session_id = s.session_id,
             round,
@@ -223,25 +294,63 @@ pub(crate) async fn run(mut s: Session) {
             None => false,
         };
         if used {
-            failures = 0;
-            tokio::time::sleep(RETRY_AFTER_LOSS).await;
+            let wait = retry.on_used();
+            tokio::time::sleep(wait).await;
             continue;
         }
-        // 没连上，或者连上了却用不了：都算没打通，间隔越来越长（不能每轮都当成"通过又断了"，那样会一直重来）
-        let Some(wait) = RETRY_AFTER_FAILURE.get(failures) else {
+        // 没连上，或者连上了却用不了：周期退避并在 120s 封顶，永不永久放弃
+        let wait = retry.on_failure();
+        if retry.failures() == RETRY_AFTER_FAILURE.len() {
             info!(
                 session_id = s.session_id,
-                "no direct path (symmetric NAT or a firewall?), staying on the relay"
+                backoff_secs = wait.as_secs(),
+                "no direct path yet (symmetric NAT or firewall?), retrying periodically on the relay"
             );
-            return;
-        };
-        failures += 1;
-        debug!(
-            session_id = s.session_id,
-            round, "no direct path this round"
-        );
-        tokio::time::sleep(*wait).await;
+        } else {
+            debug!(
+                session_id = s.session_id,
+                round,
+                failures = retry.failures(),
+                backoff_secs = wait.as_secs(),
+                "no direct path this round"
+            );
+        }
+        if sleep_or_network_change(wait, relay_addr).await {
+            let debounce = retry.on_network_change();
+            debug!(
+                session_id = s.session_id,
+                "network change or wake detected, resetting direct retry backoff"
+            );
+            tokio::time::sleep(debounce).await;
+        }
     }
+}
+
+/// 分片等待直连重试间隔：期间若检测到本地默认出口 IP 变化（Wi-Fi 切换/漫游）或系统休眠时钟跃迁，
+/// 立即提前结束等待并返回 `true`，由调用方重置退避重新探测。
+async fn sleep_or_network_change(wait: Duration, relay_addr: SocketAddr) -> bool {
+    let mut remaining = wait;
+    let initial_route = route_ip(relay_addr);
+    let mut last_mono = Instant::now();
+    let mut last_wall = SystemTime::now();
+    while !remaining.is_zero() {
+        let slice = remaining.min(RETRY_WAKE_SLICE);
+        tokio::time::sleep(slice).await;
+        remaining = remaining.saturating_sub(slice);
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
+        let mono_elapsed = now_mono.saturating_duration_since(last_mono);
+        let wall_elapsed = now_wall.duration_since(last_wall).ok();
+        last_mono = now_mono;
+        last_wall = now_wall;
+        if crate::net::is_clock_jump(slice, mono_elapsed, wall_elapsed, SLEEP_JUMP_THRESHOLD) {
+            return true;
+        }
+        if !remaining.is_zero() && route_ip(relay_addr) != initial_route {
+            return true;
+        }
+    }
+    false
 }
 
 /// 等控制端回答这一轮、打洞、等它连过来。返回它用的那条连接和它在上面开的第一条流（见 [`chosen`]）
@@ -332,6 +441,7 @@ async fn serve(s: &mut Session, conn: Connection, first: RecvStream) -> bool {
             return false;
         }
     }
+    let started = Instant::now();
     let mut sel = Selector::default();
     // 往这条直连上写画面失败了（之前报告的都是别的直连的）
     let mut broken = s.paths.broken();
@@ -342,29 +452,32 @@ async fn serve(s: &mut Session, conn: Connection, first: RecvStream) -> bool {
         let switch = tokio::select! {
             _ = &mut next_probe => {
                 let now = Instant::now();
+                let t = now.saturating_duration_since(started);
                 // 两条路上各发一个探测，控制端从同一条路弹回来
                 let probe = HostDatagram::Probe { t: now_us() };
                 s.datagrams.send_on(Via::Relay, &probe);
                 s.datagrams.send_on(Via::Direct, &probe);
-                let sw = sel.decide(now);
-                next_probe.as_mut().reset(now + sel.next_probe_delay(now));
+                let sw = sel.decide(t);
+                next_probe.as_mut().reset(now + sel.next_probe_delay(t));
                 sw
             }
             e = s.echoes.recv() => {
-                let Some((via, t)) = e else { break };
+                let Some((via, ts)) = e else { break };
                 let now = Instant::now();
-                let rtt = now_us().saturating_sub(t) as f64 / 1000.0;
-                sel.sample(via, rtt, now);
+                let t = now.saturating_duration_since(started);
+                let rtt = now_us().saturating_sub(ts) as f64 / 1000.0;
+                sel.sample(via, rtt, t);
                 // 收到第 3 个直连回声立刻决策，无需再白等下一个 tick。
-                sel.decide(now)
+                sel.decide(t)
             }
             r = broken.changed() => {
                 if r.is_err() {
                     break;
                 }
                 let now = Instant::now();
-                let sw = sel.broken(now);
-                next_probe.as_mut().reset(now + sel.next_probe_delay(now));
+                let t = now.saturating_duration_since(started);
+                let sw = sel.broken(t);
+                next_probe.as_mut().reset(now + sel.next_probe_delay(t));
                 Some(sw)
             }
             e = conn.closed() => {

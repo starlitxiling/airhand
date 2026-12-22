@@ -83,3 +83,8 @@ serde_json = "1"
 name = "protocol"
 path = "tests/protocol.rs"
 required-features = ["client"]
+
+[[test]]
+name = "network_recovery_dst"
+path = "tests/network_recovery_dst.rs"
+required-features = ["client"]

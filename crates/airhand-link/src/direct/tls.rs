@@ -41,9 +41,11 @@ pub(crate) fn transport() -> TransportConfig {
 }
 
 /// LAN direct transport config (ephemeral TLS 1.3 + `LAN_ALPN`, 1 bidi bootstrap stream, 10ms initial RTT).
+/// Tightens idle timeout to 6s (matching `LAN_HOST_TIMEOUT`) so dead LAN links recover rapidly after Wi-Fi roaming or sleep.
 pub(crate) fn lan_transport() -> TransportConfig {
     let mut t = transport();
     t.max_concurrent_bidi_streams(VarInt::from_u32(1));
+    t.max_idle_timeout(Some(Duration::from_secs(6).try_into().unwrap()));
     t.initial_rtt(Duration::from_millis(10));
     t
 }

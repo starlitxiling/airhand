@@ -15,8 +15,6 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use tokio::time::Instant;
-
 use super::Via;
 
 /// 多久探测一次（常规态）
@@ -35,10 +33,16 @@ pub const SWITCH_AFTER: Duration = Duration::from_secs(2);
 pub const SWITCH_BACK_AFTER: Duration = Duration::from_secs(3);
 /// 直连出过问题之后这么久不换回去
 pub const HOLD_AFTER_LOSS: Duration = Duration::from_secs(5);
+/// 单个 RTT 样本用于计算 `dead_after` 时的安全上限（秒），防止异常/NaN/负值触发 panic
+const MAX_RTT_SAMPLE_SECS: f64 = 10.0;
 
 /// 一条路这么久没有回声就算断了：至少 1 秒，往返时延长的路按 4 个往返算
 pub fn dead_after(rtt_ms: Option<f64>) -> Duration {
-    let rtt = Duration::from_secs_f64(rtt_ms.unwrap_or(0.0) / 1000.0);
+    let secs = rtt_ms
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| (v / 1000.0).min(MAX_RTT_SAMPLE_SECS))
+        .unwrap_or(0.0);
+    let rtt = Duration::from_secs_f64(secs);
     (rtt * 4).max(Duration::from_secs(1))
 }
 
@@ -58,15 +62,17 @@ pub struct Switch {
 #[derive(Default)]
 struct Path {
     rtts: VecDeque<f64>,
-    last: Option<Instant>,
+    last: Option<Duration>,
 }
 
 impl Path {
-    fn sample(&mut self, rtt_ms: f64, now: Instant) {
-        if self.rtts.len() == SAMPLES {
-            self.rtts.pop_front();
+    fn sample(&mut self, rtt_ms: f64, now: Duration) {
+        if rtt_ms.is_finite() && rtt_ms >= 0.0 {
+            if self.rtts.len() == SAMPLES {
+                self.rtts.pop_front();
+            }
+            self.rtts.push_back(rtt_ms);
         }
-        self.rtts.push_back(rtt_ms);
         self.last = Some(now);
     }
 
@@ -79,21 +85,22 @@ impl Path {
     }
 
     /// 最近有回声
-    fn alive(&self, now: Instant) -> bool {
+    fn alive(&self, now: Duration) -> bool {
         self.last
-            .is_some_and(|t| now.saturating_duration_since(t) < dead_after(self.rtt()))
+            .is_some_and(|t| now.saturating_sub(t) < dead_after(self.rtt()))
     }
 }
 
-/// 一条直连从通了到断了，画面、声音走哪条路（见模块说明）
+/// 一条直连从通了到断了，画面、声音走哪条路（见模块说明）。
+/// 使用纯虚拟单调偏移 `Duration`（与 `Instant::now()` / Tokio 定时器解耦，可直接做确定性模拟测试）。
 pub struct Selector {
     relay: Path,
     direct: Path,
     media: Via,
     /// 另一条路从这时起一直比现在走的好
-    better_since: Option<Instant>,
+    better_since: Option<Duration>,
     /// 这之前不换到直连（它刚出过问题）
-    hold_until: Option<Instant>,
+    hold_until: Option<Duration>,
     /// 走过直连了（第一次换过去不用等）
     used_direct: bool,
 }
@@ -119,7 +126,7 @@ impl Selector {
 
     /// 距离下一次发探测的间隔：首连冷启动阶段按 [`FAST_PROBE_EVERY`]（30ms）脉冲采样，
     /// 集齐 [`MIN_SAMPLES`] 或进入防抖冷却后自动退回常规 [`PROBE_EVERY`]（250ms）。
-    pub fn next_probe_delay(&self, now: Instant) -> Duration {
+    pub fn next_probe_delay(&self, now: Duration) -> Duration {
         let held = self.hold_until.is_some_and(|t| now < t);
         if !self.used_direct && !held && self.direct.rtts.len() < MIN_SAMPLES {
             FAST_PROBE_EVERY
@@ -141,7 +148,7 @@ impl Selector {
     }
 
     /// `via` 上的探测弹回来了，用了 `rtt_ms`
-    pub fn sample(&mut self, via: Via, rtt_ms: f64, now: Instant) {
+    pub fn sample(&mut self, via: Via, rtt_ms: f64, now: Duration) {
         match via {
             Via::Relay => self.relay.sample(rtt_ms, now),
             Via::Direct => self.direct.sample(rtt_ms, now),
@@ -150,11 +157,11 @@ impl Selector {
 
     /// 往直连上写画面失败了，画面的写任务放弃了直连上的流（还没送到的帧随之丢了）：当它断了。
     /// 不管现在走的是哪条路都是一次"断了"：丢了的帧要靠关键帧补上，码率控制也不能再等它们的确认
-    pub fn broken(&mut self, now: Instant) -> Switch {
+    pub fn broken(&mut self, now: Duration) -> Switch {
         self.direct.last = None;
         self.media = Via::Relay;
         self.better_since = None;
-        self.hold_until = Some(now + HOLD_AFTER_LOSS);
+        self.hold_until = Some(now.saturating_add(HOLD_AFTER_LOSS));
         Switch {
             to: Via::Relay,
             lost: true,
@@ -162,7 +169,7 @@ impl Selector {
     }
 
     /// 每次探测之后看一看要不要换路
-    pub fn decide(&mut self, now: Instant) -> Option<Switch> {
+    pub fn decide(&mut self, now: Duration) -> Option<Switch> {
         let direct_alive = self.direct.alive(now);
         let (to, lost) = match self.media {
             Via::Direct if !direct_alive => (Via::Relay, true),
@@ -176,7 +183,7 @@ impl Selector {
                     return None;
                 }
                 let since = *self.better_since.get_or_insert(now);
-                if now.saturating_duration_since(since) < SWITCH_BACK_AFTER {
+                if now.saturating_sub(since) < SWITCH_BACK_AFTER {
                     return None;
                 }
                 (Via::Relay, false)
@@ -197,7 +204,7 @@ impl Selector {
                     return None;
                 }
                 let since = *self.better_since.get_or_insert(now);
-                if self.used_direct && now.saturating_duration_since(since) < SWITCH_AFTER {
+                if self.used_direct && now.saturating_sub(since) < SWITCH_AFTER {
                     return None;
                 }
                 self.used_direct = true;
@@ -207,7 +214,7 @@ impl Selector {
         self.media = to;
         self.better_since = None;
         if lost {
-            self.hold_until = Some(now + HOLD_AFTER_LOSS);
+            self.hold_until = Some(now.saturating_add(HOLD_AFTER_LOSS));
         }
         Some(Switch { to, lost })
     }
@@ -220,7 +227,7 @@ mod tests {
     /// 按 [`PROBE_EVERY`] 往前走，两条路各回一次声（`None`：没有回声），返回这期间的换路
     fn run(
         s: &mut Selector,
-        now: &mut Instant,
+        now: &mut Duration,
         ticks: usize,
         relay: Option<f64>,
         direct: Option<f64>,
@@ -247,7 +254,7 @@ mod tests {
     #[test]
     fn a_faster_direct_path_is_used_as_soon_as_it_is_measured() {
         let mut s = Selector::default();
-        let mut now = Instant::now();
+        let mut now = Duration::ZERO;
         // 量出来之前不换
         assert!(run(&mut s, &mut now, 2, Some(80.0), Some(20.0)).is_empty());
         assert_eq!(
@@ -264,7 +271,7 @@ mod tests {
     #[test]
     fn a_slower_direct_path_is_not_used() {
         let mut s = Selector::default();
-        let mut now = Instant::now();
+        let mut now = Duration::ZERO;
         assert!(run(&mut s, &mut now, 40, Some(30.0), Some(60.0)).is_empty());
         assert_eq!(s.media(), Via::Relay);
     }
@@ -273,7 +280,7 @@ mod tests {
     #[test]
     fn queueing_on_the_media_path_does_not_make_it_flap() {
         let mut s = Selector::default();
-        let mut now = Instant::now();
+        let mut now = Duration::ZERO;
         run(&mut s, &mut now, 3, Some(40.0), Some(25.0));
         assert_eq!(s.media(), Via::Direct);
         // 直连上大多数探测都排在画面后面（25 + 30 ms），偶尔有一个没排队
@@ -287,7 +294,7 @@ mod tests {
     #[test]
     fn switches_back_only_when_the_relay_is_clearly_faster_for_a_while() {
         let mut s = Selector::default();
-        let mut now = Instant::now();
+        let mut now = Duration::ZERO;
         run(&mut s, &mut now, 3, Some(50.0), Some(20.0));
         assert_eq!(s.media(), Via::Direct);
         // 只慢一点点（在 back_margin 之内）：不换
@@ -309,7 +316,7 @@ mod tests {
     #[test]
     fn a_dead_direct_path_fails_over_immediately() {
         let mut s = Selector::default();
-        let mut now = Instant::now();
+        let mut now = Duration::ZERO;
         run(&mut s, &mut now, 3, Some(50.0), Some(20.0));
         assert_eq!(s.media(), Via::Direct);
         let switches = run(&mut s, &mut now, 4, Some(50.0), None);
@@ -331,7 +338,7 @@ mod tests {
     #[test]
     fn a_silent_relay_does_not_block_the_direct_path() {
         let mut s = Selector::default();
-        let mut now = Instant::now();
+        let mut now = Duration::ZERO;
         let switches = run(&mut s, &mut now, 3, None, Some(20.0));
         assert_eq!(switches, [to(Via::Direct, false)]);
         // 直连上一直没有中转可比：不换回去
@@ -339,10 +346,14 @@ mod tests {
     }
 
     #[test]
-    fn timeouts_scale_with_the_path() {
+    fn timeouts_scale_with_the_path_and_never_panic_on_bad_rtt() {
         assert_eq!(dead_after(None), Duration::from_secs(1));
         assert_eq!(dead_after(Some(20.0)), Duration::from_secs(1));
         assert_eq!(dead_after(Some(500.0)), Duration::from_secs(2));
+        assert_eq!(dead_after(Some(-5.0)), Duration::from_secs(1));
+        assert_eq!(dead_after(Some(f64::NAN)), Duration::from_secs(1));
+        assert_eq!(dead_after(Some(f64::INFINITY)), Duration::from_secs(1));
+        assert_eq!(dead_after(Some(1_000_000.0)), Duration::from_secs(40));
         assert_eq!(back_margin(20.0), 5.0);
         assert_eq!(back_margin(300.0), 30.0);
     }
@@ -354,8 +365,7 @@ mod tests {
         // Part 1: Exact fast-probe convergence time (<100ms).
         {
             let mut s = Selector::default();
-            let start = Instant::now();
-            let mut now = start;
+            let mut now = Duration::ZERO;
             let mut switched_at = None;
             for i in 0..3 {
                 if i > 0 {
@@ -365,7 +375,7 @@ mod tests {
                 s.sample(Via::Direct, 1.5, now);
                 if let Some(sw) = s.decide(now) {
                     assert_eq!(sw, to(Via::Direct, false));
-                    switched_at = Some(now.duration_since(start));
+                    switched_at = Some(now);
                 }
             }
             let elapsed = switched_at.expect("must switch to direct on 3rd fast probe");
@@ -386,8 +396,8 @@ mod tests {
                 rng
             };
             let mut s = Selector::default();
-            let mut now = Instant::now();
-            let mut hold_until: Option<Instant> = None;
+            let mut now = Duration::ZERO;
+            let mut hold_until: Option<Duration> = None;
 
             for _ in 0..160 {
                 let dt = s.next_probe_delay(now);
@@ -402,7 +412,9 @@ mod tests {
                     1 | 2 => {
                         // Direct silent tick (packet drop / stall).
                         s.sample(Via::Relay, 25.0 + (next_u64() % 30) as f64, now);
-                        if let Some(sw) = s.decide(now) && sw.lost {
+                        if let Some(sw) = s.decide(now)
+                            && sw.lost
+                        {
                             hold_until = Some(now + HOLD_AFTER_LOSS);
                         }
                     }
@@ -425,7 +437,9 @@ mod tests {
                         }
                     }
                 }
-                if let Some(until) = hold_until && now < until {
+                if let Some(until) = hold_until
+                    && now < until
+                {
                     assert_eq!(
                         s.media(),
                         Via::Relay,

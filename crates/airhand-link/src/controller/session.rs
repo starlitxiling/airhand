@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::receiver::{FromHost, HostReceiver};
 use crate::audio::Bundler;
@@ -40,6 +40,102 @@ use airhand_proto::files::{FileEntry, FileError};
 /// 这么久没有收到被控端的任何消息（它每秒回 Pong），或者控制流这么久写不进去，才算失联。
 /// 网络卡一下不断开：卡住期间排着的输入由命令队列丢掉（见 [`super::queue`]）
 const HOST_TIMEOUT: Duration = Duration::from_secs(20);
+/// 免中转局域网直连（`LanHub`）的失联超时：LAN 正常 RTT 仅数毫秒且每秒 Pong，
+/// 连续失联 6 秒且错过至少 5 次探测即快速判定失效并驱逐过期 mDNS 缓存，以便立即重连并回退中转。
+const LAN_HOST_TIMEOUT: Duration = Duration::from_secs(6);
+/// 局域网直连判定失联至少要连续错过的探测 tick 数（防止单次调度抖动误断）。
+const LAN_MIN_MISSED_PROBES: u32 = 5;
+/// 系统休眠唤醒 / 时钟跃迁检测阈值。
+const SLEEP_JUMP_THRESHOLD: Duration = Duration::from_secs(5);
+/// 局域网直连在休眠唤醒 / 时钟跃迁后立即补发 Ping 的探活宽限期。
+const LAN_WAKE_GRACE: Duration = Duration::from_secs(3);
+
+/// [`SessionHealth::on_tick`] 返回的健康判定结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HealthAction {
+    Ok,
+    /// 检测到时钟跃迁（疑似休眠唤醒），建议立即发一次 Ping 探活而不立刻断开
+    ProbeNow,
+    /// 会话已失联（应结束会话；若是免中转 LAN 会话则立即驱逐过期缓存）
+    TimedOut,
+}
+
+/// 纯状态机：控制端会话活性与休眠唤醒时钟跃迁检测（与墙上时钟/定时器解耦，供 DST 复用）。
+#[derive(Debug, Clone)]
+pub struct SessionHealth {
+    is_lan: bool,
+    last_rx: Duration,
+    last_tick: Duration,
+    missed_probes: u32,
+    wake_grace_until: Option<Duration>,
+}
+
+impl SessionHealth {
+    pub const LAN_TIMEOUT: Duration = LAN_HOST_TIMEOUT;
+    pub const WAKE_GRACE: Duration = LAN_WAKE_GRACE;
+
+    pub fn new(is_lan: bool, start: Duration) -> Self {
+        Self {
+            is_lan,
+            last_rx: start,
+            last_tick: start,
+            missed_probes: 0,
+            wake_grace_until: None,
+        }
+    }
+
+    pub fn is_lan(&self) -> bool {
+        self.is_lan
+    }
+
+    pub fn on_rx(&mut self, at: Duration) {
+        self.last_rx = self.last_rx.max(at);
+        self.missed_probes = 0;
+        self.wake_grace_until = None;
+    }
+
+    pub fn on_tick(
+        &mut self,
+        now: Duration,
+        expected_step: Duration,
+        wall_elapsed: Option<Duration>,
+    ) -> HealthAction {
+        let mono_elapsed = now.saturating_sub(self.last_tick);
+        self.last_tick = self.last_tick.max(now);
+        let silent = now.saturating_sub(self.last_rx);
+        let jumped = crate::net::is_clock_jump(
+            expected_step,
+            mono_elapsed,
+            wall_elapsed,
+            SLEEP_JUMP_THRESHOLD,
+        );
+        if self.is_lan {
+            if jumped && self.wake_grace_until.is_none() {
+                self.wake_grace_until = Some(now.saturating_add(LAN_WAKE_GRACE));
+                return HealthAction::ProbeNow;
+            }
+            if let Some(deadline) = self.wake_grace_until {
+                return if now >= deadline {
+                    HealthAction::TimedOut
+                } else {
+                    HealthAction::Ok
+                };
+            }
+            if silent >= expected_step {
+                self.missed_probes = self.missed_probes.saturating_add(1);
+            }
+            if silent >= LAN_HOST_TIMEOUT && self.missed_probes >= LAN_MIN_MISSED_PROBES {
+                return HealthAction::TimedOut;
+            }
+            HealthAction::Ok
+        } else if silent > HOST_TIMEOUT {
+            HealthAction::TimedOut
+        } else {
+            HealthAction::Ok
+        }
+    }
+}
+
 /// 没有新的画面确认时，最近的一个隔这么久重发一次、一共重发这么多次（见 [`Feedback`]）
 const ACK_REPEAT: Duration = Duration::from_millis(30);
 const ACK_REPEATS: u8 = 3;
@@ -593,12 +689,13 @@ pub(super) enum Mode {
     Browser,
 }
 
+/// 返回 `true` 表示这是免中转 LAN 直连且因失联/传输错误异常结束，调用方应立即驱逐过期的 mDNS 缓存。
 pub(super) async fn run(
     sid: u32,
     io: SessionIo,
     tx: super::queue::Sender,
     rx: super::queue::Receiver,
-) {
+) -> bool {
     let SessionIo {
         control: (send, sealer),
         bulk: (bulk_send, bulk_rx, bulk_sealer),
@@ -647,6 +744,7 @@ pub(super) async fn run(
     // 控制通道：每一帧写进中转（完整的一份），直连通着的话也从直连发一份（见 crate::direct）。
     // 队列失败了（排满了不能丢的命令）写任务就结束
     let overflow = tx.clone();
+    let health_paths = paths.clone();
     let writer = async move {
         write_lane(send, rx, sealer, Some(paths)).await?;
         anyhow::ensure!(!overflow.failed(), "controller command queue overflow");
@@ -1064,18 +1162,28 @@ pub(super) async fn run(
     let out = ui.clone();
     let pinger = feedback.clone();
     let ticker = async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let step = Duration::from_secs(1);
+        let mut tick = tokio::time::interval(step);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last = Instant::now();
+        let started = Instant::now();
+        let mut last = started;
+        let mut last_wall = SystemTime::now();
+        let mut last_seen_msg = started;
+        let mut health = SessionHealth::new(stats_primary_direct, Duration::ZERO);
         loop {
             tick.tick().await;
-            let dt = last.elapsed().as_secs_f32().max(0.001);
-            last = Instant::now();
-            let event = {
+            let now = Instant::now();
+            let now_wall = SystemTime::now();
+            let dt = now.saturating_duration_since(last).as_secs_f32().max(0.001);
+            let wall_elapsed = now_wall.duration_since(last_wall).ok();
+            last = now;
+            last_wall = now_wall;
+            if stats_primary_direct && health_paths.is_primary_closed() {
+                return Err(Problem::HostUnresponsive.into());
+            }
+            let (event, rx_at) = {
                 let mut s = stats.lock().unwrap();
-                if s.last_msg.elapsed() > HOST_TIMEOUT {
-                    return Err(Problem::HostUnresponsive.into());
-                }
+                let rx_at = s.last_msg;
                 let e = SessionEvent::Stats {
                     fps: s.frames.iter().copied().max().unwrap_or(0) as f32 / dt,
                     kbps: s.bytes as f32 * 8.0 / 1000.0 / dt,
@@ -1087,8 +1195,22 @@ pub(super) async fn run(
                 };
                 s.frames = [0; MAX_STREAMS as usize];
                 s.bytes = 0;
-                e
+                (e, rx_at)
             };
+            if rx_at > last_seen_msg {
+                last_seen_msg = rx_at;
+                health.on_rx(rx_at.saturating_duration_since(started));
+            }
+            match health.on_tick(now.saturating_duration_since(started), step, wall_elapsed) {
+                HealthAction::TimedOut => return Err(Problem::HostUnresponsive.into()),
+                HealthAction::ProbeNow => {
+                    debug!(
+                        sid,
+                        "clock jump detected on LAN session; probing peer immediately"
+                    );
+                }
+                HealthAction::Ok => {}
+            }
             out.event(event).map_err(|_| ui_closed())?;
             // 也是保活：被控端很久收不到控制端的消息就会结束会话
             pinger.ping();
@@ -1200,21 +1322,44 @@ pub(super) async fn run(
     files.close();
     tunnels.close();
     fs_pending.lock().unwrap().clear();
+    let ui_gone = matches!(&result, Err(e) if e.downcast_ref::<UiClosedError>().is_some());
     let reason = match result {
         Ok(()) => Problem::SessionEnded,
-        Err(e) => Problem::from_error(e, Problem::failed),
+        Err(e) => {
+            if e.downcast_ref::<UiClosedError>().is_some() {
+                Problem::failed("the console was closed")
+            } else {
+                Problem::from_error(e, Problem::failed)
+            }
+        }
     };
     // 对方有意结束（断开所有控制端 / 更换控制码）时不自动重连
     let retry = !reason.is_final();
-    info!(sid, retry, "session ended: {reason}");
+    let evict_lan = stats_primary_direct
+        && !ui_gone
+        && !reason.is_final()
+        && !matches!(reason, Problem::SessionEnded);
+    info!(sid, retry, evict_lan, "session ended: {reason}");
     if ui.event(SessionEvent::Closed { reason, retry }).is_err() {
         warn!(sid, "couldn't tell the console that the session ended");
     }
+    evict_lan
 }
+
+#[derive(Debug)]
+struct UiClosedError;
+
+impl std::fmt::Display for UiClosedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the console was closed")
+    }
+}
+
+impl std::error::Error for UiClosedError {}
 
 /// 控制台已经关了（窗口关闭 / 浏览器断开），会话也就没必要继续了
 fn ui_closed() -> anyhow::Error {
-    anyhow::anyhow!("the console was closed")
+    UiClosedError.into()
 }
 
 /// 校验单窗口远程应用会话收到的 `HostMsg::Hello`：仅允许 Windows / macOS 被控端，

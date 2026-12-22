@@ -96,6 +96,11 @@ impl Paths {
         self.0.primary_is_direct
     }
 
+    /// True if the underlying primary connection has already closed.
+    pub(crate) fn is_primary_closed(&self) -> bool {
+        self.0.relay.close_reason().is_some()
+    }
+
     #[cfg(test)]
     pub(crate) fn is_media_direct(&self) -> bool {
         if self.0.primary_is_direct {
