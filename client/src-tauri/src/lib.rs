@@ -14,6 +14,7 @@
 #[macro_use]
 mod i18n;
 mod clipboard;
+mod clipboard_history;
 mod clipboard_img;
 mod clipfiles;
 mod config;
@@ -299,7 +300,6 @@ fn open_console(app: &AppHandle) {
             .min_inner_size(820.0, 560.0)
             .center()
             .incognito(true)
-            .disable_drag_drop_handler()
             .background_color(tauri::window::Color(9, 11, 16, 255))
             .theme(Some(tauri::Theme::Dark));
         // 无边框：标题栏就是控制台顶部的标签栏（拖动、双击最大化、窗口按钮都由界面处理）。
@@ -719,6 +719,82 @@ async fn console_url(app: AppHandle, state: tauri::State<'_, AppState>) -> Resul
 #[tauri::command]
 fn clipboard_text() -> Result<String, Problem> {
     clipboard::get_text().map_err(|_| Problem::NoClipboardText)
+}
+
+/// 列出内存中的多设备剪贴板历史摘要（不含完整正文，仅截断预览与元数据）
+#[tauri::command]
+fn clipboard_history_list() -> Vec<clipboard_history::ClipboardHistoryEntry> {
+    clipboard_history::list()
+}
+
+/// 将指定历史条目写入本机剪贴板并同步到活跃会话（置顶刷新顺序）
+#[tauri::command]
+async fn clipboard_history_apply(id: u64, sid: Option<u32>) -> Result<(), Problem> {
+    let text = clipboard_history::get_text(id)
+        .ok_or_else(|| Problem::failed("clipboard history entry not found"))?;
+    let write_text = text.clone();
+    tauri::async_runtime::spawn_blocking(move || clipboard::set_text_from_history(&write_text))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| Problem::failed(format!("failed to write clipboard: {e}")))?;
+    let _ = clipboard_history::bump(id);
+    if let Some(sid) = sid
+        && let Some(svc) = flow::active_service()
+        && svc.session_alive(sid)
+    {
+        let _ = svc.command(airhand_link::controller::Command::Clipboard { sid, text });
+    }
+    Ok(())
+}
+
+/// 置顶 / 取消置顶剪贴板历史条目
+#[tauri::command]
+fn clipboard_history_pin(id: u64, pinned: bool) -> bool {
+    clipboard_history::set_pinned(id, pinned)
+}
+
+/// 移除单条剪贴板历史条目
+#[tauri::command]
+fn clipboard_history_remove(id: u64) -> bool {
+    clipboard_history::remove(id)
+}
+
+/// 清空所有未置顶的剪贴板历史条目，返回移除条数
+#[tauri::command]
+fn clipboard_history_clear() -> usize {
+    clipboard_history::clear_unpinned()
+}
+
+/// 桌面端原生拖拽文件到会话画面时，将本地路径公告给对应远端桌面会话（由远端按需拉取）
+#[tauri::command]
+async fn session_offer_paths(sid: u32, paths: Vec<String>) -> Result<usize, Problem> {
+    let path_bufs: Vec<PathBuf> = paths
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if path_bufs.is_empty() {
+        return Err(Problem::failed("no file paths provided"));
+    }
+    let svc = flow::active_service().ok_or(Problem::NoSession)?;
+    if !svc.session_alive(sid) {
+        return Err(Problem::NoSession);
+    }
+    let (count, fs) = tauri::async_runtime::spawn_blocking(move || {
+        use airhand_link::files::Provider as _;
+        let existing: Vec<PathBuf> = path_bufs.into_iter().filter(|p| p.exists()).collect();
+        let fs = airhand_link::files::LocalFs::new(&existing);
+        let count = fs.items().len();
+        (count, fs)
+    })
+    .await
+    .map_err(Problem::failed)?;
+    if count == 0 || fs.is_empty() {
+        return Err(Problem::failed("no readable local files found"));
+    }
+    svc.offer_files(sid, Arc::new(fs))?;
+    Ok(count)
 }
 
 /// 控制台窗口进入 / 退出全屏（各系统要额外处理的地方见 [`fullscreen`]）
@@ -1690,6 +1766,12 @@ pub fn run() {
             console_url,
             set_language,
             clipboard_text,
+            clipboard_history_list,
+            clipboard_history_apply,
+            clipboard_history_pin,
+            clipboard_history_remove,
+            clipboard_history_clear,
+            session_offer_paths,
             set_fullscreen,
             window_fullscreen,
             popout_set_fullscreen,

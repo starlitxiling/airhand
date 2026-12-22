@@ -9,7 +9,8 @@ import {
   useSyncExternalStore,
 } from "react";
 import { closeTab, fmtCode, openSession, toggleFullscreen, wakeDeviceWithRelay } from "../lib/actions";
-import { api, MOUSE_MODES, type MouseMode, type Platform, type PowerAction } from "../lib/api";
+import { api, MOUSE_MODES, toProblem, type MouseMode, type Platform, type PowerAction } from "../lib/api";
+import { canAcceptFileDrop } from "../lib/file-drop";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { fmtBytes, fmtSpeed, LocalFiles } from "../lib/files";
 import { gamepads } from "../lib/gamepad";
@@ -60,6 +61,7 @@ import {
   IconWarn,
 } from "./Icons";
 import { ApplicationPicker, ApplicationStatus, DetachedApplication } from "./ApplicationPanel";
+import { ClipboardHistory } from "./ClipboardHistory";
 import { FileManagerModal } from "./FileManagerModal";
 import { MoreToolsMenu, type ToolDialogKind } from "./MoreToolsMenu";
 import { PhoneControlDeck } from "./PhoneControlDeck";
@@ -346,6 +348,26 @@ export function SessionView({
     const t = window.setTimeout(() => setToast(null), 2400);
     return () => clearTimeout(t);
   }, [toast]);
+
+  // 桌面版：监听 Tauri 原生文件拖放（仅活跃桌面会话且无全局弹窗遮挡时接收，避免拦截壁纸弹窗拖入）
+  useEffect(() => {
+    if (api.kind !== "desktop" || !api.sessionOfferPaths || !api.onNativeFileDrop) return;
+    const offerPaths = api.sessionOfferPaths.bind(api);
+    const hasBlockingModal = () =>
+      typeof document !== "undefined" && document.querySelector(".modal-backdrop") !== null;
+    return api.onNativeFileDrop({
+      canDrop: () => canAcceptFileDrop(s) && !hasBlockingModal(),
+      onHover: setDropping,
+      onDrop: (paths) => {
+        if (s.sid === null || hasBlockingModal() || !canAcceptFileDrop(s, paths)) return;
+        void offerPaths(s.sid, paths)
+          .then((count) => {
+            if (count > 0) setToast(t("session.filesOffered"));
+          })
+          .catch((err) => setToast(problemText(toProblem(err))));
+      },
+    });
+  }, [s]);
 
   // 沉浸全屏且无浮层时允许鼠标滑入自动聚焦
   useEffect(() => {
@@ -1146,7 +1168,7 @@ export function SessionView({
                 {s.clipboardSync && <span className="tb-dot" />}
               </button>
               {menu === "clipboard" && (
-                <Dropdown onClose={closeMenu}>
+                <Dropdown onClose={closeMenu} className={api.clipboardHistoryList ? "clipboard-menu" : undefined}>
                   <label className="dd-item toggle">
                     <span>
                       {t("session.clipSync")}
@@ -1176,6 +1198,12 @@ export function SessionView({
                       <span className="muted small block">{t("session.clipTypeHint")}</span>
                     </span>
                   </button>
+                  {api.clipboardHistoryList && (
+                    <>
+                      <div className="dd-sep" />
+                      <ClipboardHistory s={s} onFeedback={setToast} />
+                    </>
+                  )}
                 </Dropdown>
               )}
             </div>

@@ -16,6 +16,7 @@ import { tauriBackend } from "./backend/tauri";
 import { webBackend } from "./backend/web";
 import type { MediaView, ViewOutput } from "./console";
 import type { LocalFiles } from "./files";
+import type { NativeFileDropOptions } from "./file-drop";
 import type { Lang } from "./i18n";
 import type { VisibilityWindow } from "./visibility";
 
@@ -691,6 +692,18 @@ export type Command =
   | { cmd: "querySystemStatus"; sid: number; reqId?: number }
   | { cmd: "disconnect"; sid: number };
 
+/** 桌面版多设备剪贴板历史条目来源与摘要（不含完整正文，仅截断预览与元数据） */
+export type ClipboardHistorySource = "local" | "remote";
+
+export interface ClipboardHistoryEntry {
+  id: number;
+  preview: string;
+  charLen: number;
+  source: ClipboardHistorySource;
+  pinned: boolean;
+  updatedAtMs: number;
+}
+
 /** 桌面版的弹出窗口（Tauri 窗口，按 label 找到它，见 src-tauri/src/popout.rs） */
 export interface PopoutFrames {
   setFullscreen(label: string, on: boolean): Promise<void>;
@@ -748,6 +761,16 @@ export interface Backend {
   command(c: Command): Promise<void>;
   /** 读取本机剪贴板文本（用于"作为按键输入"） */
   localClipboardText(): Promise<string>;
+  /** 桌面版多设备剪贴板历史（内存有界环形列表，不含完整正文） */
+  clipboardHistoryList?(): Promise<ClipboardHistoryEntry[]>;
+  clipboardHistoryApply?(id: number, sid?: number): Promise<void>;
+  clipboardHistoryPin?(id: number, pinned: boolean): Promise<boolean>;
+  clipboardHistoryRemove?(id: number): Promise<boolean>;
+  clipboardHistoryClear?(): Promise<number>;
+  /** 桌面版原生拖拽本地文件路径到会话画面，公告给远端按需拉取 */
+  sessionOfferPaths?(sid: number, paths: string[]): Promise<number>;
+  /** 桌面版：为指定 Tauri 窗口（省略 label 时为主控制台窗口）订阅原生 OS 文件拖放事件 */
+  onNativeFileDrop?(opts: NativeFileDropOptions): () => void;
   /** 切换到被控端（只有桌面版） */
   switchToHost(): Promise<void>;
   /** 切换界面语言（桌面版同时作用于托盘菜单） */

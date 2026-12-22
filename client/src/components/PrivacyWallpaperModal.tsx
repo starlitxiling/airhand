@@ -30,6 +30,11 @@ export function PrivacyWallpaperModal({
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
+  const busyRef = useRef(busy);
+  const supportedRef = useRef(Boolean(gallery?.supported));
+  const selectRef = useRef<(path: string | null) => Promise<void>>(async () => {});
+  busyRef.current = busy;
+  supportedRef.current = Boolean(gallery?.supported);
 
   const applyGallery = useCallback(
     (next: PrivacyWallpaperGallery) => {
@@ -85,6 +90,21 @@ export function PrivacyWallpaperModal({
       setBusy(false);
     }
   };
+  selectRef.current = handleSelect;
+
+  // 桌面版启用了 Tauri 原生文件拖放，系统文件拖入弹窗时会绕过 HTML5 onDrop；在此接管原生路径选择。
+  useEffect(() => {
+    if (!api.onNativeFileDrop) return;
+    return api.onNativeFileDrop({
+      canDrop: () => !busyRef.current && supportedRef.current,
+      onHover: setDragging,
+      onDrop: (paths) => {
+        if (busyRef.current || !supportedRef.current) return;
+        const first = paths[0];
+        if (first) void selectRef.current(first).then(() => setHoveredPath(undefined));
+      },
+    });
+  }, []);
 
   const handleUploadFile = async (file: File) => {
     const check = validateWallpaperUploadFile(file);

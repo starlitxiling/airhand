@@ -844,4 +844,25 @@ export default {
   "privacyGallery.errTooLarge": "图片文件超过 32 MB 上限，请换一张较小的图片",
   "privacyGallery.errEmpty": "所选图片文件为空，请重新选择",
   "privacyGallery.errUnsupportedType": "仅支持常见图片格式（PNG / JPG / WebP / HEIC 等）",
+
+  // 多设备剪贴板历史
+  "clipHistory.title": "剪贴板历史",
+  "clipHistory.empty": "暂无文本记录",
+  "clipHistory.loading": "加载中…",
+  "clipHistory.local": "本地",
+  "clipHistory.remote": "远端",
+  "clipHistory.chars": "{n} 字",
+  "clipHistory.copied": "已复制",
+  "clipHistory.applyHint": "点击写入剪贴板并同步到当前会话",
+  "clipHistory.pin": "置顶",
+  "clipHistory.unpin": "取消置顶",
+  "clipHistory.remove": "删除",
+  "clipHistory.clear": "清空历史",
+  "clipHistory.clearHint": "清空未置顶的历史条目",
+
+  // 设备实时使用与锁屏状态
+  "presence.locked": "已锁屏",
+  "presence.uac": "系统确认 (UAC)",
+  "presence.active": "使用中",
+  "presence.idle": "空闲",
 } satisfies Record<string, Msg>;

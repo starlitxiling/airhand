@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SavedDevice } from "../src/lib/api.ts";
 import {
+  ACTIVE_IDLE_THRESHOLD_MS,
   MAX_DEVICES,
   autoSaveDeviceMac,
+  classifyDevicePresence,
   deviceTitle,
   forgetDevice,
   matchDevice,
@@ -36,6 +38,48 @@ test("连上就记下，最近的在前面，再连一次只是更新", () => {
   // 这次没有的（凭证、画质）沿用上次的
   assert.deepEqual(list[0].resume, [1, 2, 3]);
   assert.deepEqual(list[0].quality, q);
+});
+
+test("classifyDevicePresence: 区分 UAC/SAS、锁屏、使用中与空闲并安全回退", () => {
+  assert.equal(classifyDevicePresence(null), null);
+  assert.equal(classifyDevicePresence(undefined), null);
+  assert.equal(
+    classifyDevicePresence({ locked: false, uacPrompt: false, sasRequired: false }),
+    null,
+  );
+  // UAC / SAS 优先级高于 locked
+  assert.deepEqual(
+    classifyDevicePresence({ locked: true, uacPrompt: true, sasRequired: false, localIdleMs: 500 }),
+    { kind: "uac", tone: "amber" },
+  );
+  assert.deepEqual(
+    classifyDevicePresence({ locked: false, uacPrompt: false, sasRequired: true, localIdleMs: 500 }),
+    { kind: "uac", tone: "amber" },
+  );
+  // 已锁屏
+  assert.deepEqual(
+    classifyDevicePresence({ locked: true, uacPrompt: false, sasRequired: false, localIdleMs: 120_000 }),
+    { kind: "locked", tone: "amber" },
+  );
+  // 使用中 (< 60s) 与空闲 (>= 60s)
+  assert.deepEqual(
+    classifyDevicePresence({
+      locked: false,
+      uacPrompt: false,
+      sasRequired: false,
+      localIdleMs: ACTIVE_IDLE_THRESHOLD_MS - 1,
+    }),
+    { kind: "active", tone: "green", idleMs: ACTIVE_IDLE_THRESHOLD_MS - 1 },
+  );
+  assert.deepEqual(
+    classifyDevicePresence({
+      locked: false,
+      uacPrompt: false,
+      sasRequired: false,
+      localIdleMs: ACTIVE_IDLE_THRESHOLD_MS,
+    }),
+    { kind: "idle", tone: "muted", idleMs: ACTIVE_IDLE_THRESHOLD_MS },
+  );
 });
 
 test("鼠标模式按设备记住：连上时记下、换了就更新，这次没说就沿用上次的", () => {

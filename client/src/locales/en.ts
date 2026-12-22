@@ -823,6 +823,25 @@ const en: Record<MsgKey, Msg> = {
   "privacyGallery.errTooLarge": "Image exceeds the 32 MB limit; please choose a smaller file",
   "privacyGallery.errEmpty": "Selected image file is empty",
   "privacyGallery.errUnsupportedType": "Only common image formats (PNG, JPG, WebP, HEIC, etc.) are supported",
+
+  "clipHistory.title": "Clipboard History",
+  "clipHistory.empty": "No text history yet",
+  "clipHistory.loading": "Loading…",
+  "clipHistory.local": "Local",
+  "clipHistory.remote": "Remote",
+  "clipHistory.chars": ({ n }) => (n === 1 ? "1 char" : `${n} chars`),
+  "clipHistory.copied": "Copied",
+  "clipHistory.applyHint": "Click to copy to clipboard and sync to this session",
+  "clipHistory.pin": "Pin",
+  "clipHistory.unpin": "Unpin",
+  "clipHistory.remove": "Remove",
+  "clipHistory.clear": "Clear",
+  "clipHistory.clearHint": "Clear unpinned history entries",
+
+  "presence.locked": "Locked",
+  "presence.uac": "UAC Prompt",
+  "presence.active": "Active",
+  "presence.idle": "Idle",
 };
 
 export default en;

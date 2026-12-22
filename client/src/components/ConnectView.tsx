@@ -16,7 +16,7 @@ import {
   wakeDeviceWithRelay,
 } from "../lib/actions";
 import { parseWindowTitle } from "../lib/app-picker";
-import { deviceTitle, matchDevice, relativeTime, supportsRemoteAppOs } from "../lib/devices";
+import { classifyDevicePresence, deviceTitle, matchDevice, relativeTime, supportsRemoteAppOs } from "../lib/devices";
 import { findActivePrivacyWallpaper } from "../lib/privacy-wallpaper";
 import { getLang, useT } from "../lib/i18n";
 import { errorText, problemText, sessionStateText } from "../lib/messages";
@@ -766,6 +766,18 @@ function DeviceItem({
   const quickApps = !application && supportsRemoteAppOs(d.os) ? loadQuickApps(d.code).slice(0, 3) : [];
   // 打开着的可以随时切过去；其余的要等服务器连上、没有正在进行的连接
   const off = disabled && !session;
+  const presence = session && session.state === "live" ? classifyDevicePresence(session.systemStatus) : null;
+  const presenceLabel = presence
+    ? t(
+        presence.kind === "uac"
+          ? "presence.uac"
+          : presence.kind === "locked"
+            ? "presence.locked"
+            : presence.kind === "active"
+              ? "presence.active"
+              : "presence.idle",
+      )
+    : null;
   const status = session
     ? session.state === "live"
       ? t("devices.open")
@@ -856,7 +868,11 @@ function DeviceItem({
             <>
               {session && <span className={`dot ${session.state}`} />}
               {fmtCode(d.code)}
-              {status && ` · ${status}`}
+              {presence && presenceLabel ? (
+                <span className={`presence-badge ${presence.tone}`}>{presenceLabel}</span>
+              ) : (
+                status && ` · ${status}`
+              )}
               {!session && d.quality && ` · ${p ? presetName(p) : t("connect.customQuality")}`}
             </>
           )}

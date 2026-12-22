@@ -2547,7 +2547,7 @@ kbd {
   pointer-events: none;
   z-index: 5;
 }
-.popout-ui > :not(.lock-hint) {
+.popout-ui > :not(.lock-hint, .popout-drop-frame, .drop-hint) {
   pointer-events: auto;
 }
 .popout:not(.immersive):not(.application) .popout-ui .stage-overlay {
@@ -6140,4 +6140,198 @@ html.os-web .app:not(.immersive) {
 }
 .ipad-host-chip-del:hover {
   color: var(--danger);
+}
+
+/* ───────── 多设备剪贴板历史 ───────── */
+.clipboard-menu {
+  width: 340px;
+}
+.clip-hist {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 4px 4px;
+}
+.clip-hist-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px 2px;
+}
+.clip-hist-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.clip-hist-count {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--hover-2);
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.clip-hist-clear {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.clip-hist-clear:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+.clip-hist-clear:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.clip-hist-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 248px;
+  overflow-y: auto;
+}
+.clip-hist-empty {
+  padding: 12px 8px;
+  text-align: center;
+}
+.clip-hist-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  border-radius: 8px;
+  padding: 2px;
+  transition: background 0.12s ease;
+}
+.clip-hist-row:hover {
+  background: var(--hover);
+}
+.clip-hist-row.pinned {
+  background: rgba(91, 124, 255, 0.08);
+}
+.clip-hist-row.copied {
+  background: rgba(62, 207, 142, 0.14);
+}
+.clip-hist-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px 6px;
+  text-align: left;
+  color: var(--text);
+}
+.clip-hist-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+.clip-hist-src {
+  padding: 0 5px;
+  border-radius: 4px;
+  font-weight: 600;
+  line-height: 15px;
+}
+.clip-hist-src.local {
+  background: rgba(91, 124, 255, 0.16);
+  color: var(--accent);
+}
+.clip-hist-src.remote {
+  background: rgba(62, 207, 142, 0.16);
+  color: #4ade80;
+}
+.clip-hist-chars {
+  font-variant-numeric: tabular-nums;
+}
+.clip-hist-copied {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: #4ade80;
+  font-weight: 600;
+}
+.clip-hist-preview {
+  font-size: 12px;
+  line-height: 1.38;
+  color: var(--text-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.clip-hist-actions {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding: 4px 2px 0 0;
+  flex-shrink: 0;
+}
+.clip-hist-act {
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--text-3);
+}
+.clip-hist-act:hover {
+  background: var(--hover-2);
+  color: var(--text);
+}
+.clip-hist-act.on {
+  color: var(--accent);
+}
+.clip-hist-act.danger:hover {
+  color: var(--danger);
+}
+
+/* ───────── 弹出窗口原生文件拖放框 ───────── */
+.popout-drop-frame {
+  position: fixed;
+  inset: 8px;
+  border: 2px dashed var(--accent, #6aa8ff);
+  border-radius: 14px;
+  pointer-events: none;
+  z-index: 40;
+}
+.popout:not(.immersive):not(.application) .popout-drop-frame {
+  top: calc(var(--popout-bar-h) + 8px);
+}
+
+/* ───────── 设备实时使用/锁屏状态徽章 ───────── */
+.presence-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  height: 17px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  margin-left: 2px;
+}
+.presence-badge.amber {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+}
+.presence-badge.green {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+}
+.presence-badge.muted {
+  background: var(--hover-2);
+  color: var(--text-3);
 }

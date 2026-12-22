@@ -1,6 +1,6 @@
 // "我的设备"的列表操作（纯函数）。保存在 config.toml 的 [[device]] 里（见 Rust 端 devices.rs），
 // 每次变化都把整个列表交给 api.saveDevices（见 actions.ts）。
-import type { MouseMode, QualitySettings, ResumeToken, SavedDevice } from "./api";
+import type { MouseMode, QualitySettings, ResumeToken, SavedDevice, SystemStatusReply } from "./api";
 
 /** 最多保存多少台（与 Rust 端 devices::MAX 相同） */
 export const MAX_DEVICES = 50;
@@ -172,4 +172,36 @@ export function relativeTime(ms: number, now: number, locale: string): string {
   if (s < 86400) return rtf.format(-Math.floor(s / 3600), "hour");
   if (s < 86400 * 30) return rtf.format(-Math.floor(s / 86400), "day");
   return new Date(ms).toLocaleDateString(locale);
+}
+
+/** 判定活跃设备“使用中 / 空闲”的本机无输入阈值（毫秒） */
+export const ACTIVE_IDLE_THRESHOLD_MS = 60_000;
+
+export type DevicePresenceKind = "locked" | "uac" | "active" | "idle";
+
+export interface DevicePresence {
+  kind: DevicePresenceKind;
+  tone: "amber" | "green" | "muted";
+  idleMs?: number;
+}
+
+/** 从活跃会话的 `systemStatus` 推导设备实时使用/锁屏状态徽章（无可用遥测时返回 null，交由调用方回退）。 */
+export function classifyDevicePresence(
+  systemStatus: Pick<SystemStatusReply, "locked" | "uacPrompt" | "sasRequired" | "localIdleMs"> | null | undefined,
+): DevicePresence | null {
+  if (!systemStatus) return null;
+  if (systemStatus.uacPrompt || systemStatus.sasRequired) {
+    return { kind: "uac", tone: "amber" };
+  }
+  if (systemStatus.locked) {
+    return { kind: "locked", tone: "amber" };
+  }
+  if (typeof systemStatus.localIdleMs === "number" && Number.isFinite(systemStatus.localIdleMs)) {
+    const idleMs = Math.max(0, systemStatus.localIdleMs);
+    if (idleMs < ACTIVE_IDLE_THRESHOLD_MS) {
+      return { kind: "active", tone: "green", idleMs };
+    }
+    return { kind: "idle", tone: "muted", idleMs };
+  }
+  return null;
 }

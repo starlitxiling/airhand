@@ -189,6 +189,11 @@ pub fn attach_service(svc: Option<Arc<ControllerService>>) {
     }
 }
 
+/// Return the currently attached desktop `ControllerService` (if a console connection is live).
+pub(crate) fn active_service() -> Option<Arc<ControllerService>> {
+    lock_unpoison(&RUNTIME.service).clone()
+}
+
 /// Immediately release any active capture and uninstall background hooks (called on app exit).
 pub fn shutdown() {
     lock_unpoison(&RUNTIME.probe).reset();

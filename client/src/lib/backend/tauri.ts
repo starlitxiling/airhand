@@ -8,6 +8,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow, Window as TauriWindow } from "@tauri-apps/api/window";
 import type {
   Backend,
+  ClipboardHistoryEntry,
   DisplayArrangementInfo,
   FlowNeighbor,
   FlowStateEvent,
@@ -25,6 +26,7 @@ import type {
   WindowFrame,
 } from "../api";
 import { ConsoleLink } from "../console";
+import { handleDragDropPayload, type NativeFileDropOptions } from "../file-drop";
 import type { Lang } from "../i18n";
 
 /** 把异步注册的监听变成同步返回的取消函数 */
@@ -82,6 +84,64 @@ class DesktopConsole extends ConsoleLink implements Backend {
 
   localClipboardText() {
     return invoke<string>("clipboard_text");
+  }
+
+  clipboardHistoryList() {
+    return invoke<ClipboardHistoryEntry[]>("clipboard_history_list");
+  }
+
+  clipboardHistoryApply(id: number, sid?: number) {
+    return invoke<void>("clipboard_history_apply", { id, sid: sid ?? null });
+  }
+
+  clipboardHistoryPin(id: number, pinned: boolean) {
+    return invoke<boolean>("clipboard_history_pin", { id, pinned });
+  }
+
+  clipboardHistoryRemove(id: number) {
+    return invoke<boolean>("clipboard_history_remove", { id });
+  }
+
+  clipboardHistoryClear() {
+    return invoke<number>("clipboard_history_clear");
+  }
+
+  sessionOfferPaths(sid: number, paths: string[]) {
+    return invoke<number>("session_offer_paths", { sid, paths });
+  }
+
+  onNativeFileDrop(opts: NativeFileDropOptions): () => void {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      try {
+        const win = opts.label ? await TauriWindow.getByLabel(opts.label) : getCurrentWindow();
+        if (disposed || !win) return;
+        const stop = await win.onDragDropEvent((event) => {
+          if (disposed) return;
+          const p = event.payload;
+          if (p.type === "enter") {
+            handleDragDropPayload({ type: "enter", paths: p.paths }, opts);
+          } else if (p.type === "over") {
+            handleDragDropPayload({ type: "over" }, opts);
+          } else if (p.type === "drop") {
+            handleDragDropPayload({ type: "drop", paths: p.paths }, opts);
+          } else {
+            handleDragDropPayload({ type: "leave" }, opts);
+          }
+        });
+        if (disposed) stop();
+        else unlisten = stop;
+      } catch (err) {
+        console.warn("[file-drop] failed to attach native drag-drop listener:", err);
+      }
+    })();
+    return () => {
+      disposed = true;
+      opts.onHover(false);
+      unlisten?.();
+      unlisten = null;
+    };
   }
 
   loadDevices() {

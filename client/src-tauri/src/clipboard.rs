@@ -253,6 +253,14 @@ pub fn set_text(text: &str) -> Result<(), arboard::Error> {
     with_clipboard(|c| c.set_text(text))
 }
 
+/// 从剪贴板历史写入本机剪贴板，并在 `RecentWrites` 中以 `TRANSIENT_ORIGIN` 标记回声：
+/// 避免紧随其后的 `ClipSync::poll()` 重复向会话发包或将 `Remote` 历史条目误改写为 `Local`。
+pub fn set_text_from_history(text: &str) -> Result<(), arboard::Error> {
+    set_text(text)?;
+    record_written(sequence(), hash(text), TRANSIENT_ORIGIN);
+    Ok(())
+}
+
 pub fn clear() -> Result<(), arboard::Error> {
     with_clipboard(|c| c.clear())
 }
@@ -567,6 +575,13 @@ impl ClipboardWriter {
                         if let Some(seq) = write_txt(text) {
                             let h = hash(text);
                             record_written(seq, h, update.origin);
+                            // 仅在常规远端会话写入（非 TRANSIENT_ORIGIN）成功时记入历史，严格排除 MCP 瞬态凭据。
+                            if !update.transient {
+                                crate::clipboard_history::record(
+                                    text,
+                                    crate::clipboard_history::HistorySource::Remote,
+                                );
+                            }
                             // 仅当代际未被更新的写入/文件覆盖取代时更新 synced，避免在途写回覆盖 apply_files 重置后的状态。
                             if lock_unpoison(&self.0).latest_gen == update.write_gen {
                                 synced.store(h, Ordering::Release);
@@ -753,6 +768,9 @@ impl ClipSync {
         };
         if !emit {
             return None;
+        }
+        if let Clip::Text(text) = clip.as_ref() {
+            crate::clipboard_history::record(text, crate::clipboard_history::HistorySource::Local);
         }
         Some((*clip).clone())
     }
@@ -1128,6 +1146,12 @@ mod tests {
         assert!(recent.is_echo(1, h_remote, s1, t0 + Duration::from_millis(50)));
         assert!(recent.is_echo(u32::MAX.wrapping_add(1), h_remote, s1, t0));
         assert!(!recent.is_echo(2, h_remote, s1, t0 + Duration::from_millis(50)));
+
+        // TRANSIENT_ORIGIN (used by set_text_from_history & apply_transient_mcp) suppresses echo across all sessions
+        let h_hist = hash("from-history");
+        recent.record(42, h_hist, TRANSIENT_ORIGIN, t0);
+        assert!(recent.is_echo(42, h_hist, s1, t0 + Duration::from_millis(50)));
+        assert!(recent.is_echo(42, h_hist, s2, t0 + Duration::from_millis(50)));
     }
 
     #[test]

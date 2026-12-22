@@ -62,7 +62,6 @@ pub fn on_new_window(
         .title(if is_app { "" } else { "Airhand" })
         .min_inner_size(min_w, min_h)
         .visible(false)
-        .disable_drag_drop_handler()
         .background_color(Color(5, 6, 10, 255))
         .theme(Some(tauri::Theme::Dark))
         // 标题由界面写在网页的 <title> 里（哪台电脑的第几个显示器，跟着界面语言）
