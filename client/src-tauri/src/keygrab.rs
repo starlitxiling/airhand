@@ -95,12 +95,22 @@ pub struct NativeKeyEvent {
     pub modifier: Option<&'static str>,
 }
 
+/// 仅在线程内转发的拦截事件，携带事件捕获时刻原子快照的聚焦窗口 label，
+/// 防止快速切换 `popout-app-*` 与 `console` 时异步投递错路由快捷键。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoutedKeyEvent {
+    source_label: String,
+    bit: u16,
+    keycode: u16,
+    event: NativeKeyEvent,
+}
+
 struct SendPtr(*mut c_void);
 unsafe impl Send for SendPtr {}
 
 struct TapContext {
     port: AtomicPtr<c_void>,
-    tx: mpsc::Sender<NativeKeyEvent>,
+    tx: mpsc::Sender<RoutedKeyEvent>,
 }
 
 static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(false);
@@ -108,6 +118,8 @@ static FRONTEND_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TAP_RUNNING: AtomicBool = AtomicBool::new(false);
 /// 位掩码：0=ArrowLeft, 1=ArrowRight, 2=ArrowDown, 3=ArrowUp, 4=KeyW, 5=KeyQ, 6=KeyH, 7=KeyM, 8=Space
 static SWALLOWED: AtomicU16 = AtomicU16::new(0);
+/// 真正已向控制台前端派发过 KeyDown 的位掩码，确保焦点切换时不会丢 KeyUp 或发孤立 KeyUp
+static EMITTED_DOWN: AtomicU16 = AtomicU16::new(0);
 static FOCUSED_LABEL: Mutex<Option<String>> = Mutex::new(None);
 static RUN_LOOP: Mutex<Option<SendPtr>> = Mutex::new(None);
 
@@ -156,15 +168,15 @@ fn cmd_side(flags: u64) -> &'static str {
     }
 }
 
-/// 纯逻辑判定：给定键事件、当前拦截开关与已吞键位掩码，返回 `(是否吞掉本机事件, 要转发给远端的事件)`。
-fn decide_key(
+/// 纯逻辑判定：给定键事件、当前拦截开关与已吞键位掩码，返回 `(是否吞掉本机事件, (键位掩码, 要转发给远端的事件))`。
+fn decide_key_with_bit(
     keycode: u16,
     down: bool,
     repeat: bool,
     flags: u64,
     capture_enabled: bool,
     swallowed: &AtomicU16,
-) -> (bool, Option<NativeKeyEvent>) {
+) -> (bool, Option<(u16, NativeKeyEvent)>) {
     let Some((bit, code, required)) = classify_key(keycode) else {
         return (false, None);
     };
@@ -172,11 +184,14 @@ fn decide_key(
         if (swallowed.fetch_and(!bit, Ordering::AcqRel) & bit) != 0 {
             return (
                 true,
-                Some(NativeKeyEvent {
-                    code,
-                    down: false,
-                    modifier: None,
-                }),
+                Some((
+                    bit,
+                    NativeKeyEvent {
+                        code,
+                        down: false,
+                        modifier: None,
+                    },
+                )),
             );
         }
         return (false, None);
@@ -196,12 +211,57 @@ fn decide_key(
     }
     (
         true,
-        Some(NativeKeyEvent {
-            code,
-            down: true,
-            modifier: Some(modifier),
-        }),
+        Some((
+            bit,
+            NativeKeyEvent {
+                code,
+                down: true,
+                modifier: Some(modifier),
+            },
+        )),
     )
+}
+
+#[cfg(test)]
+fn decide_key(
+    keycode: u16,
+    down: bool,
+    repeat: bool,
+    flags: u64,
+    capture_enabled: bool,
+    swallowed: &AtomicU16,
+) -> (bool, Option<NativeKeyEvent>) {
+    let (swallow, ev) = decide_key_with_bit(keycode, down, repeat, flags, capture_enabled, swallowed);
+    (swallow, ev.map(|(_, e)| e))
+}
+
+/// 在真正向控制台派发前二次校验：KeyDown 必须仍聚焦于捕获时刻的同一窗口且该窗口允许捕获该键；
+/// KeyUp 仅在对应的 KeyDown 确实曾被派发时放行，避免焦点切换途中误派发或残留按键。
+fn should_emit_routed(
+    routed: &RoutedKeyEvent,
+    current_focused: Option<&str>,
+    frontend_active: bool,
+    emitted_down_mask: &AtomicU16,
+) -> bool {
+    if routed.event.down {
+        let same_focus =
+            frontend_active && current_focused == Some(routed.source_label.as_str());
+        if same_focus && captures_key(&routed.source_label, routed.keycode) {
+            emitted_down_mask.fetch_or(routed.bit, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
+    } else {
+        (emitted_down_mask.fetch_and(!routed.bit, Ordering::AcqRel) & routed.bit) != 0
+    }
+}
+
+fn current_focused_label() -> Option<String> {
+    FOCUSED_LABEL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 unsafe extern "C" fn tap_callback(
@@ -236,11 +296,17 @@ unsafe extern "C" fn tap_callback(
     let keycode = unsafe { CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_KEYCODE) } as u16;
     let repeat = unsafe { CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_AUTOREPEAT) } != 0;
     let flags = unsafe { CGEventGetFlags(event) };
-    let capture = !crate::flow::is_remote_captured()
+    let (source_label, capture) = if !crate::flow::is_remote_captured()
         && WINDOW_FOCUSED.load(Ordering::Acquire)
         && FRONTEND_ACTIVE.load(Ordering::Acquire)
-        && FOCUSED_LABEL.lock().unwrap().as_deref().is_some_and(|label| captures_key(label, keycode));
-    let (swallow, emit) = decide_key(
+    {
+        let focused = FOCUSED_LABEL.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = focused.as_deref().is_some_and(|label| captures_key(label, keycode));
+        (focused.clone(), enabled)
+    } else {
+        (None, false)
+    };
+    let (swallow, emit) = decide_key_with_bit(
         keycode,
         event_type == CG_EVENT_KEY_DOWN,
         repeat,
@@ -248,8 +314,20 @@ unsafe extern "C" fn tap_callback(
         capture,
         &SWALLOWED,
     );
-    if let Some(ev) = emit {
-        let _ = ctx.tx.send(ev);
+    if let Some((bit, ev)) = emit {
+        let target = if ev.down {
+            source_label
+        } else {
+            Some(source_label.unwrap_or_default())
+        };
+        if let Some(source_label) = target {
+            let _ = ctx.tx.send(RoutedKeyEvent {
+                source_label,
+                bit,
+                keycode,
+                event: ev,
+            });
+        }
     }
     if swallow {
         std::ptr::null_mut()
@@ -264,14 +342,19 @@ fn captures_key(label: &str, keycode: u16) -> bool {
 
 /// 控制台或弹出窗口焦点变化时调用。
 pub fn set_window_focused(label: &str, focused: bool) {
-    let mut current = FOCUSED_LABEL.lock().unwrap();
+    let mut current = FOCUSED_LABEL.lock().unwrap_or_else(|e| e.into_inner());
     if focused {
-        *current = Some(label.to_owned());
+        if current.as_deref() != Some(label) {
+            SWALLOWED.store(0, Ordering::Release);
+            EMITTED_DOWN.store(0, Ordering::Release);
+            *current = Some(label.to_owned());
+        }
         WINDOW_FOCUSED.store(true, Ordering::Release);
     } else if current.as_deref() == Some(label) {
         *current = None;
         WINDOW_FOCUSED.store(false, Ordering::Release);
         SWALLOWED.store(0, Ordering::Release);
+        EMITTED_DOWN.store(0, Ordering::Release);
     }
 }
 
@@ -282,6 +365,7 @@ pub fn set_frontend_active(app: &AppHandle, active: bool) {
         ensure_started(app);
     } else {
         SWALLOWED.store(0, Ordering::Release);
+        EMITTED_DOWN.store(0, Ordering::Release);
     }
 }
 
@@ -290,8 +374,9 @@ pub fn stop() {
     FRONTEND_ACTIVE.store(false, Ordering::Release);
     WINDOW_FOCUSED.store(false, Ordering::Release);
     SWALLOWED.store(0, Ordering::Release);
-    *FOCUSED_LABEL.lock().unwrap() = None;
-    if let Some(rl) = RUN_LOOP.lock().unwrap().as_ref() {
+    EMITTED_DOWN.store(0, Ordering::Release);
+    *FOCUSED_LABEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(rl) = RUN_LOOP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         unsafe { CFRunLoopStop(rl.0) };
     }
 }
@@ -304,15 +389,29 @@ fn ensure_started(app: &AppHandle) {
         return;
     }
     let handle = app.clone();
-    let (tx, rx) = mpsc::channel::<NativeKeyEvent>();
+    let (tx, rx) = mpsc::channel::<RoutedKeyEvent>();
 
     // 事件转发线程：在事件回调之外发 Tauri 事件，避免阻塞 CoreGraphics 事件流
     let emit_handle = handle.clone();
     if let Err(e) = std::thread::Builder::new()
         .name("airhand-mac-keyemit".into())
         .spawn(move || {
-            while let Ok(ev) = rx.recv() {
-                if let Err(err) = emit_handle.emit_to(CONSOLE, "mac-native-key", &ev) {
+            while let Ok(routed) = rx.recv() {
+                if !should_emit_routed(
+                    &routed,
+                    current_focused_label().as_deref(),
+                    FRONTEND_ACTIVE.load(Ordering::Acquire),
+                    &EMITTED_DOWN,
+                ) {
+                    tracing::debug!(
+                        source = %routed.source_label,
+                        code = routed.event.code,
+                        down = routed.event.down,
+                        "dropping intercepted macOS shortcut after focus change"
+                    );
+                    continue;
+                }
+                if let Err(err) = emit_handle.emit_to(CONSOLE, "mac-native-key", &routed.event) {
                     tracing::debug!("dropping intercepted macOS shortcut: {err}");
                 }
             }
@@ -332,7 +431,7 @@ fn ensure_started(app: &AppHandle) {
     }
 }
 
-fn run_tap(tx: mpsc::Sender<NativeKeyEvent>) {
+fn run_tap(tx: mpsc::Sender<RoutedKeyEvent>) {
     let mask = (1u64 << CG_EVENT_KEY_DOWN) | (1u64 << CG_EVENT_KEY_UP);
     let ctx = Box::into_raw(Box::new(TapContext {
         port: AtomicPtr::new(std::ptr::null_mut()),
@@ -387,7 +486,7 @@ fn run_tap(tx: mpsc::Sender<NativeKeyEvent>) {
         let rl = CFRunLoopGetCurrent();
         CFRetain(rl.cast());
         {
-            let mut guard = RUN_LOOP.lock().unwrap();
+            let mut guard = RUN_LOOP.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(SendPtr(rl));
         }
         CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
@@ -400,7 +499,7 @@ fn run_tap(tx: mpsc::Sender<NativeKeyEvent>) {
         }
 
         {
-            let mut guard = RUN_LOOP.lock().unwrap();
+            let mut guard = RUN_LOOP.lock().unwrap_or_else(|e| e.into_inner());
             if guard.as_ref().is_some_and(|p| p.0 == rl) {
                 *guard = None;
             }
@@ -427,6 +526,90 @@ mod tests {
         assert!(captures_key("popout-app-first", 0x31));
         assert!(captures_key("popout-first", 0x0d));
         assert!(captures_key("console", 0x31));
+    }
+
+    #[test]
+    fn routed_shortcuts_drop_on_focus_switch_and_preserve_matched_keyup() {
+        let emitted = AtomicU16::new(0);
+        let cmd_w_down = RoutedKeyEvent {
+            source_label: CONSOLE.to_owned(),
+            bit: 1 << 4,
+            keycode: 0x0D,
+            event: NativeKeyEvent {
+                code: "KeyW",
+                down: true,
+                modifier: Some("MetaLeft"),
+            },
+        };
+        let cmd_w_up = RoutedKeyEvent {
+            source_label: CONSOLE.to_owned(),
+            bit: 1 << 4,
+            keycode: 0x0D,
+            event: NativeKeyEvent {
+                code: "KeyW",
+                down: false,
+                modifier: None,
+            },
+        };
+
+        // Focus switched from console -> popout-app-1 before async emit: drop KeyDown and its KeyUp
+        assert!(!should_emit_routed(&cmd_w_down, Some("popout-app-1"), true, &emitted));
+        assert!(!should_emit_routed(&cmd_w_up, Some("popout-app-1"), true, &emitted));
+
+        // Inactive frontend drops KeyDown
+        assert!(!should_emit_routed(&cmd_w_down, Some(CONSOLE), false, &emitted));
+
+        // Stale event tagged with popout-app-1 for Cmd+W is rejected even when focused
+        let app_cmd_w = RoutedKeyEvent {
+            source_label: "popout-app-1".to_owned(),
+            ..cmd_w_down.clone()
+        };
+        assert!(!should_emit_routed(&app_cmd_w, Some("popout-app-1"), true, &emitted));
+
+        // Valid KeyDown on console is emitted; matching KeyUp still emits even after focus moves
+        assert!(should_emit_routed(&cmd_w_down, Some(CONSOLE), true, &emitted));
+        assert!(should_emit_routed(&cmd_w_up, Some("popout-app-1"), true, &emitted));
+        // Duplicate KeyUp is dropped
+        assert!(!should_emit_routed(&cmd_w_up, Some("popout-app-1"), true, &emitted));
+
+        // Ctrl+Space captured on popout-app-1 emits while focused there, drops if switched to console
+        let app_ctrl_space = RoutedKeyEvent {
+            source_label: "popout-app-1".to_owned(),
+            bit: 1 << 8,
+            keycode: 0x31,
+            event: NativeKeyEvent {
+                code: "Space",
+                down: true,
+                modifier: Some("ControlLeft"),
+            },
+        };
+        assert!(!should_emit_routed(&app_ctrl_space, Some(CONSOLE), true, &emitted));
+        assert!(should_emit_routed(&app_ctrl_space, Some("popout-app-1"), true, &emitted));
+    }
+
+    #[test]
+    fn switching_focus_label_directly_clears_swallowed_and_emitted_keys() {
+        // Reset global focus state deterministically for this assertion
+        set_window_focused(CONSOLE, true);
+        SWALLOWED.store(1 << 4, Ordering::Release);
+        EMITTED_DOWN.store(1 << 4, Ordering::Release);
+        set_window_focused("popout-app-focus-test", true);
+        assert_eq!(current_focused_label().as_deref(), Some("popout-app-focus-test"));
+        assert_eq!(SWALLOWED.load(Ordering::Acquire), 0);
+        assert_eq!(EMITTED_DOWN.load(Ordering::Acquire), 0);
+        // Stale blur for old window must not clear new focused window or its key masks
+        SWALLOWED.store(1 << 8, Ordering::Release);
+        EMITTED_DOWN.store(1 << 8, Ordering::Release);
+        set_window_focused(CONSOLE, false);
+        assert_eq!(current_focused_label().as_deref(), Some("popout-app-focus-test"));
+        assert_eq!(SWALLOWED.load(Ordering::Acquire), 1 << 8);
+        assert_eq!(EMITTED_DOWN.load(Ordering::Acquire), 1 << 8);
+        // Matching blur clears state and both key masks
+        set_window_focused("popout-app-focus-test", false);
+        assert_eq!(current_focused_label(), None);
+        assert!(!WINDOW_FOCUSED.load(Ordering::Acquire));
+        assert_eq!(SWALLOWED.load(Ordering::Acquire), 0);
+        assert_eq!(EMITTED_DOWN.load(Ordering::Acquire), 0);
     }
 
     #[test]

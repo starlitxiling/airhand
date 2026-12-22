@@ -74,6 +74,7 @@ pub(crate) fn matches_query(role: &str, name: &str, value: Option<&str>, query: 
 }
 
 /// 将屏幕全局物理像素矩形匹配到归属显示器并转换为显示器相对物理像素坐标。
+#[cfg(any(windows, test))]
 pub(crate) fn map_global_rect_to_display(
     displays: &[DisplayInfo],
     left: i32,
@@ -150,7 +151,6 @@ mod platform {
     };
     use objc2_app_kit::NSWorkspace;
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_core_graphics::CGDisplayBounds;
 
     use super::{
         MAX_TOTAL_BYTES, MAX_VISITED, approx_node_bytes, error_reply, is_interactive_role,

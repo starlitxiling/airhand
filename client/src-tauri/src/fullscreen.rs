@@ -154,7 +154,10 @@ mod mac {
         LazyLock::new(|| Mutex::new(HashSet::new()));
 
     pub fn is_window_active(label: &str) -> bool {
-        ACTIVE_LABELS.lock().unwrap().contains(label)
+        ACTIVE_LABELS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(label)
     }
 
     /// 进入全屏之前的样子（支持主控制台窗口与副屏弹出窗口同时无动画铺满全屏，彻底消除 macOS 系统新建 Space 的黑屏过渡动画）
@@ -177,7 +180,7 @@ mod mac {
     }
 
     fn sync_active_flags(list: &[Saved]) {
-        let mut labels = ACTIVE_LABELS.lock().unwrap();
+        let mut labels = ACTIVE_LABELS.lock().unwrap_or_else(|e| e.into_inner());
         labels.clear();
         let mut main_on = false;
         for s in list {

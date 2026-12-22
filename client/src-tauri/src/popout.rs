@@ -28,6 +28,8 @@ const PHONE_PREFIX: &str = "popout-phone-";
 pub(crate) const APP_PREFIX: &str = "popout-app-";
 /// 新窗口占它所在显示器可用区域的多少
 const SHARE: f64 = 0.8;
+/// 远程单应用独立窗口最小短边（逻辑 pt）：按远端宽高比等比计算最小宽高，避免极端窄高或超宽窗口触发黑边
+const APP_MIN_SHORT_EDGE: f64 = 120.0;
 
 /// Accept only the two internal popout routes.
 pub fn on_new_window(
@@ -49,7 +51,7 @@ pub fn on_new_window(
     let (min_w, min_h) = if is_phone {
         (260.0, 240.0)
     } else if is_app {
-        (260.0, 160.0)
+        (APP_MIN_SHORT_EDGE, APP_MIN_SHORT_EDGE)
     } else {
         (480.0, 300.0)
     };
@@ -222,6 +224,11 @@ fn place(app: &AppHandle, window: &WebviewWindow, size: Option<LogicalSize<f64>>
     let y = area.position.y + ((area.size.height.saturating_sub(h)) / 2) as i32;
     // 先挪过去再改大小：两个显示器的缩放不一样时，挪过去之后系统会按新的缩放改一次大小
     let _ = window.set_position(PhysicalPosition::new(x, y));
+    #[cfg(target_os = "macos")]
+    if window.label().starts_with(APP_PREFIX) && size.is_some() && w > 0 && h > 0 {
+        let (min_w, min_h) = app_min_size(w, h, target.scale_factor());
+        let _ = window.set_min_size(Some(PhysicalSize::new(min_w, min_h)));
+    }
     let _ = window.set_size(PhysicalSize::new(w, h));
 }
 
@@ -288,15 +295,42 @@ pub fn set_always_on_top(app: &AppHandle, label: &str, on: bool) -> Result<(), P
 }
 
 #[cfg(target_os = "macos")]
+fn app_logical_min_size(ratio: f64) -> (f64, f64) {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return (APP_MIN_SHORT_EDGE, APP_MIN_SHORT_EDGE);
+    }
+    if ratio >= 1.0 {
+        (APP_MIN_SHORT_EDGE * ratio, APP_MIN_SHORT_EDGE)
+    } else {
+        (APP_MIN_SHORT_EDGE, APP_MIN_SHORT_EDGE / ratio)
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub(super) fn app_min_size(w: u32, h: u32, scale: f64) -> (u32, u32) {
-    (w.min((260. * scale).round() as u32), h.min((160. * scale).round() as u32))
+    let w_f = f64::from(w.max(1));
+    let h_f = f64::from(h.max(1));
+    let short = w_f.min(h_f);
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let target_short = (APP_MIN_SHORT_EDGE * safe_scale).min(short);
+    let factor = target_short / short;
+    (
+        (w_f * factor).round().clamp(1.0, w_f) as u32,
+        (h_f * factor).round().clamp(1.0, h_f) as u32,
+    )
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn app_size(current: u32, width: u32, height: u32, scale: f64, ratio: f64) -> (u32, u32) {
-    let min_width = scale * 260_f64.max(160. * ratio);
-    let target = f64::from(current).max(min_width).min(width.into()).min(f64::from(height) * ratio);
-    (target.round().max(1.) as u32, (target / ratio).round().max(1.) as u32)
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let safe_ratio = if ratio.is_finite() && ratio > 0.0 { ratio } else { 1.0 };
+    let (min_w_logical, _) = app_logical_min_size(safe_ratio);
+    let min_width = safe_scale * min_w_logical;
+    let target = f64::from(current)
+        .max(min_width)
+        .min(f64::from(width))
+        .min(f64::from(height) * safe_ratio);
+    (target.round().max(1.) as u32, (target / safe_ratio).round().max(1.) as u32)
 }
 
 #[cfg(test)]
@@ -326,12 +360,43 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn application_size_respects_work_area_and_minimum_content_size() {
-        assert_eq!(app_size(400, 1920, 1080, 1., 4.), (640, 160));
+        assert_eq!(app_size(400, 1920, 1080, 1., 4.), (480, 120));
         assert_eq!(app_size(1200, 1920, 1080, 1., 0.5), (540, 1080));
-        assert_eq!(app_size(800, 2560, 1600, 2., 4.), (1280, 320));
+        assert_eq!(app_size(800, 2560, 1600, 2., 4.), (960, 240));
         assert_eq!(app_size(1200, 1000, 700, 1., 2.), (1000, 500));
-        assert_eq!(app_min_size(1440, 144, 1.), (260, 144));
-        assert_eq!(app_min_size(180, 1800, 2.), (180, 320));
+        assert_eq!(app_min_size(1440, 144, 1.), (1200, 120));
+        assert_eq!(app_min_size(180, 1800, 2.), (180, 1800));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn application_min_size_preserves_standard_tall_and_ultrawide_aspect_ratios() {
+        let cases = [
+            // (name, target_w, target_h, scale, expected_min_w, expected_min_h)
+            ("16:10 @1x", 1280u32, 800u32, 1.0, 192u32, 120u32),
+            ("16:10 @2x", 2560, 1600, 2.0, 384, 240),
+            ("1:3 tall @1x", 360, 1080, 1.0, 120, 360),
+            ("1:3 tall @2x capped", 180, 540, 2.0, 180, 540),
+            ("8:1 ultrawide @1x", 1600, 200, 1.0, 960, 120),
+            ("8:1 ultrawide @1x small work area", 800, 100, 1.0, 800, 100),
+            ("8:1 ultrawide @2x", 3200, 400, 2.0, 1920, 240),
+        ];
+        for (name, w, h, scale, exp_w, exp_h) in cases {
+            let (min_w, min_h) = app_min_size(w, h, scale);
+            assert_eq!((min_w, min_h), (exp_w, exp_h), "{name}");
+            assert!(min_w <= w && min_h <= h, "{name}: min exceeds window");
+            let expected_ratio = f64::from(w) / f64::from(h);
+            let actual_ratio = f64::from(min_w) / f64::from(min_h);
+            assert!(
+                (actual_ratio - expected_ratio).abs() < 1e-6,
+                "{name}: ratio drift {actual_ratio} vs {expected_ratio}"
+            );
+        }
+
+        // app_size respects the proportional minimum for 1:3 and 8:1 without inflating above work area
+        assert_eq!(app_size(80, 1920, 1080, 1.0, 1.0 / 3.0), (120, 360));
+        assert_eq!(app_size(400, 1920, 1080, 1.0, 8.0), (960, 120));
+        assert_eq!(app_size(1200, 800, 600, 1.0, 8.0), (800, 100));
     }
 
     #[cfg(target_os = "macos")]

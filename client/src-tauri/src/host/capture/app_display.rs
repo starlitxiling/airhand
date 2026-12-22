@@ -52,6 +52,23 @@ fn move_window(window: Window, position: LogicalRect) -> Result<()> {
     Ok(())
 }
 
+fn wait_for_window_on_display(
+    polls: usize,
+    interval: Duration,
+    mut cancelled: impl FnMut() -> bool,
+    mut on_display: impl FnMut() -> bool,
+) -> Result<()> {
+    for _ in 0..polls {
+        ensure!(!cancelled(), "application mount cancelled");
+        std::thread::sleep(interval);
+        ensure!(!cancelled(), "application mount cancelled");
+        if on_display() {
+            return Ok(());
+        }
+    }
+    bail!("selected window did not move to the dedicated display")
+}
+
 impl AppDisplay {
     pub(in crate::host) fn reserve() -> Option<Reservation> {
         BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -64,8 +81,10 @@ impl AppDisplay {
         session: u64,
         window: Window,
         lifetime: &airhand_link::host::session::SessionLifetime,
+        cancel: &AtomicBool,
     ) -> Result<Self> {
-        ensure!(!lifetime.ended(), "application session ended");
+        let is_cancelled = || cancel.load(Ordering::Acquire) || lifetime.ended();
+        ensure!(!is_cancelled(), "application mount cancelled");
         let info = cg_window_info(window.window_id).context("selected window disappeared")?;
         ensure!(
             info.pid == window.pid && info.on_screen && info.layer == 0 && desktop::user_desktop(),
@@ -81,15 +100,19 @@ impl AppDisplay {
             keep_warm: None,
             placement: None,
         };
+        ensure!(!is_cancelled(), "application mount cancelled");
         let (screen, index) =
             VirtualScreen::create_screen(session, &req, true).map_err(anyhow::Error::msg)?;
         ensure!(index.is_some(), "dedicated display did not become active");
+        // Wrap screen and reservation immediately so any subsequent error or cancellation
+        // runs Drop to restore the window position, destroy the virtual display, and release BUSY.
         let display = Self {
             window,
             original,
             screen,
             _reservation: reservation,
         };
+        ensure!(!is_cancelled(), "application mount cancelled");
         let bounds = display
             .bounds()
             .context("dedicated display is unavailable")?;
@@ -97,18 +120,17 @@ impl AppDisplay {
             .centered_on(bounds)
             .context("window does not fit the dedicated display")?;
         ensure!(
-            !lifetime.ended() && desktop::user_desktop(),
-            "session ended or locked during mount"
+            !is_cancelled() && desktop::user_desktop(),
+            "session ended, cancelled, or locked during mount"
         );
         move_window(window, placed)?;
-        for _ in 0..20 {
-            ensure!(!lifetime.ended(), "application session ended");
-            std::thread::sleep(Duration::from_millis(40));
-            if display.contains_window() {
-                return Ok(display);
-            }
-        }
-        bail!("selected window did not move to the dedicated display")
+        wait_for_window_on_display(
+            20,
+            Duration::from_millis(40),
+            is_cancelled,
+            || display.contains_window(),
+        )?;
+        Ok(display)
     }
 
     fn bounds(&self) -> Option<LogicalRect> {
@@ -144,6 +166,51 @@ mod tests {
         let second = AppDisplay::reserve().unwrap();
         assert!(AppDisplay::reserve().is_none());
         drop(second);
+    }
+
+    #[test]
+    fn mount_poll_exits_promptly_on_cancel_and_on_arrival() {
+        let checks = std::cell::Cell::new(0usize);
+        let err = wait_for_window_on_display(
+            20,
+            Duration::from_millis(1),
+            || {
+                let n = checks.get();
+                checks.set(n + 1);
+                n >= 2
+            },
+            || false,
+        );
+        assert!(err.is_err());
+        assert_eq!(checks.get(), 3);
+
+        // Pre-cancelled returns before sleeping or checking on_display.
+        let mut probed = false;
+        let err = wait_for_window_on_display(
+            20,
+            Duration::from_secs(1),
+            || true,
+            || {
+                probed = true;
+                true
+            },
+        );
+        assert!(err.is_err());
+        assert!(!probed);
+
+        // Arrival on poll 2 returns Ok early.
+        let mut polls = 0usize;
+        let ok = wait_for_window_on_display(
+            20,
+            Duration::from_millis(1),
+            || false,
+            || {
+                polls += 1;
+                polls == 2
+            },
+        );
+        assert!(ok.is_ok());
+        assert_eq!(polls, 2);
     }
 }
 

@@ -35,6 +35,7 @@ pub struct Injector {
 }
 
 impl Injector {
+    #[cfg(all(test, any(windows, target_os = "linux")))]
     pub fn new() -> Self {
         Self::with_cancel_epoch(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)))
     }

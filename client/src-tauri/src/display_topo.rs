@@ -7,7 +7,7 @@
 //! * **无缝边缘键鼠直控（Edge KVM）**：当远端电脑自己亮着屏幕摆在旁边时，监测系统光标滑到本机屏幕指定边缘
 //!   （左/右/上/下），自动聚焦控制台并锚定系统光标，持续采集相对位移与点击滚轮键盘转发给远端；反向滑出边缘时自动放回本机。
 
-use std::sync::Mutex;
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 use airhand_link::Problem;

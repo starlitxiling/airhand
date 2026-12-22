@@ -3,6 +3,8 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use airhand_link::host::{Acks, Admitted, Flows, Platform, Request, Senders, Start};
@@ -38,6 +40,31 @@ async fn wait_for_active(mut check: impl FnMut() -> State) -> State {
         state = check();
     }
     state
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_active_blocking(
+    mut check: impl FnMut() -> State,
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<State> {
+    if cancelled() {
+        return None;
+    }
+    let mut state = check();
+    for _ in 0..ACTIVATE_SETTLE_POLLS {
+        if !matches!(state, State::Inactive | State::Minimized) {
+            break;
+        }
+        if cancelled() {
+            return None;
+        }
+        std::thread::sleep(ACTIVATE_SETTLE_INTERVAL);
+        if cancelled() {
+            return None;
+        }
+        state = check();
+    }
+    Some(state)
 }
 
 /// 锁屏原位解锁期间仅放行键盘、文本与释放事件，拦截鼠标、滚轮、触控及桌面级控制事件。
@@ -84,6 +111,31 @@ struct Selected {
     display: Option<window::AppDisplay>,
 }
 
+#[cfg(target_os = "macos")]
+pub(super) enum MountOutcome {
+    Mounted {
+        display: window::AppDisplay,
+        state: State,
+    },
+    List(State),
+    Failed,
+    Cancelled,
+}
+
+#[cfg(target_os = "macos")]
+struct PendingMount {
+    target: Arc<Target>,
+    info: AppWindow,
+    cancel: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<MountOutcome>,
+}
+
+pub(super) enum AppEvent {
+    Tick,
+    #[cfg(target_os = "macos")]
+    MountFinished(MountOutcome),
+}
+
 pub(super) struct Application {
     session_id: u64,
     #[cfg(target_os = "macos")]
@@ -99,6 +151,8 @@ pub(super) struct Application {
     next_id: u32,
     choices: Vec<(Window, AppWindow)>,
     selected: Option<Selected>,
+    #[cfg(target_os = "macos")]
+    pending_mount: Option<PendingMount>,
     /// 锁屏态原位解锁专用的临时键盘注入线程；桌面一旦解锁或会话结束立即取消并释放全部按键。
     lock_input: Option<InjectorThread>,
     initial_list: bool,
@@ -134,6 +188,8 @@ impl Application {
             next_id: 0,
             choices: Vec::new(),
             selected: None,
+            #[cfg(target_os = "macos")]
+            pending_mount: None,
             lock_input: None,
             initial_list: true,
             locked: false,
@@ -195,16 +251,39 @@ impl Application {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    async fn drop_display_blocking(display: window::AppDisplay) {
+        if let Err(error) = tokio::task::spawn_blocking(move || drop(display)).await {
+            tracing::warn!(%error, "application display cleanup failed");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn cancel_pending_mount(&mut self) {
+        if let Some(pending) = self.pending_mount.take() {
+            pending.cancel.store(true, Ordering::Release);
+            match pending.task.await {
+                Ok(MountOutcome::Mounted { display, .. }) => {
+                    Self::drop_display_blocking(display).await;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "pending dedicated display mount task failed during cancel");
+                }
+            }
+        }
+    }
+
     async fn clear(&mut self) {
         self.clear_lock_input();
+        #[cfg(target_os = "macos")]
+        self.cancel_pending_mount().await;
         if let Some(mut s) = self.selected.take() {
             s.input.cancel();
             Pipeline::suspend(&mut s.pipeline).await;
             #[cfg(target_os = "macos")]
-            if let Some(display) = s.display.take()
-                && let Err(error) = tokio::task::spawn_blocking(move || drop(display)).await
-            {
-                tracing::warn!(%error, "application display cleanup failed");
+            if let Some(display) = s.display.take() {
+                Self::drop_display_blocking(display).await;
             }
         }
         self.limit = 0;
@@ -258,6 +337,15 @@ impl Application {
             let _ = wait_for_active(|| target.state()).await;
             return self.refresh().await;
         }
+        #[cfg(target_os = "macos")]
+        if dedicated
+            && self
+                .pending_mount
+                .as_ref()
+                .is_some_and(|p| p.target.id == id)
+        {
+            return Ok(());
+        }
         let Some((window, info)) = self.choices.iter().find(|(_, info)| info.id == id).cloned()
         else {
             return self.list(State::Closed).await;
@@ -267,13 +355,6 @@ impl Application {
             return self.list(State::Failed).await;
         }
         #[cfg(target_os = "macos")]
-        let reservation = if dedicated {
-            let Some(lease) = window::AppDisplay::reserve() else {
-                return self.list(State::Failed).await;
-            };
-            Some(lease)
-        } else { None };
-        #[cfg(target_os = "macos")]
         {
             if self.lifetime.ended() {
                 return Ok(());
@@ -281,6 +362,64 @@ impl Application {
             self._awake = Some(desktop::DisplayWakeGuard::with_display(!dedicated));
         }
         let target = Target::new(window, id);
+        #[cfg(target_os = "macos")]
+        if dedicated {
+            let Some(reservation) = window::AppDisplay::reserve() else {
+                return self.list(State::Failed).await;
+            };
+            let session = self.session_id;
+            let lifetime = self.lifetime.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let task_cancel = cancel.clone();
+            let task_target = target.clone();
+            // Run activation, settle polling, virtual display bring-up, and window placement off
+            // the session request path so EOF/kick/stop and newer requests stay immediately responsive.
+            let task = tokio::task::spawn_blocking(move || {
+                let is_cancelled = || task_cancel.load(Ordering::Acquire) || lifetime.ended();
+                if is_cancelled() {
+                    return MountOutcome::Cancelled;
+                }
+                task_target.activate();
+                let Some(state) = wait_for_active_blocking(|| task_target.state(), is_cancelled)
+                else {
+                    return MountOutcome::Cancelled;
+                };
+                if !matches!(state, State::Active | State::Inactive | State::Minimized) {
+                    return MountOutcome::List(state);
+                }
+                match window::AppDisplay::mount(
+                    reservation,
+                    session,
+                    window,
+                    &lifetime,
+                    &task_cancel,
+                ) {
+                    Ok(display) => {
+                        if is_cancelled() {
+                            drop(display);
+                            MountOutcome::Cancelled
+                        } else {
+                            MountOutcome::Mounted { display, state }
+                        }
+                    }
+                    Err(error) => {
+                        if is_cancelled() {
+                            MountOutcome::Cancelled
+                        } else {
+                            tracing::warn!(%error, "dedicated application display unavailable");
+                            MountOutcome::Failed
+                        }
+                    }
+                }
+            });
+            self.pending_mount = Some(PendingMount {
+                target,
+                info,
+                cancel,
+                task,
+            });
+            return Ok(());
+        }
         let activate_target = target.clone();
         tokio::task::spawn_blocking(move || activate_target.activate()).await?;
         let state = wait_for_active(|| target.state()).await;
@@ -288,26 +427,12 @@ impl Application {
             return self.list(state).await;
         }
         #[cfg(target_os = "macos")]
-        let display = if let Some(reservation) = reservation {
-            let session = self.session_id;
-            let lifetime = self.lifetime.clone();
-            match tokio::task::spawn_blocking(move || {
-                window::AppDisplay::mount(reservation, session, window, &lifetime)
-            }).await? {
-                Ok(display) => Some(display),
-                Err(error) => {
-                    tracing::warn!(%error, "dedicated application display unavailable");
-                    return self.list(State::Failed).await;
-                }
-            }
-        } else { None };
-        #[cfg(target_os = "macos")]
         if self.lifetime.ended() {
             return Ok(());
         }
         self.selected = Some(Selected {
             #[cfg(target_os = "macos")]
-            display,
+            display: None,
             input: InjectorThread::window(target.clone()),
             target,
             pipeline: None,
@@ -318,6 +443,41 @@ impl Application {
         });
         self.sync_video().await;
         self.report()
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn finish_mount(&mut self, outcome: MountOutcome) -> Result<()> {
+        let Some(pending) = self.pending_mount.take() else {
+            if let MountOutcome::Mounted { display, .. } = outcome {
+                Self::drop_display_blocking(display).await;
+            }
+            return Ok(());
+        };
+        if self.lifetime.ended() || pending.cancel.load(Ordering::Acquire) {
+            if let MountOutcome::Mounted { display, .. } = outcome {
+                Self::drop_display_blocking(display).await;
+            }
+            return Ok(());
+        }
+        match outcome {
+            MountOutcome::Cancelled => Ok(()),
+            MountOutcome::Failed => self.list(State::Failed).await,
+            MountOutcome::List(state) => self.list(state).await,
+            MountOutcome::Mounted { display, state } => {
+                self.selected = Some(Selected {
+                    display: Some(display),
+                    input: InjectorThread::window(pending.target.clone()),
+                    target: pending.target,
+                    pipeline: None,
+                    info: pending.info,
+                    state,
+                    first_seq: self.flows.get(0).unwrap().next_seq(),
+                    started: Instant::now(),
+                });
+                self.sync_video().await;
+                self.report()
+            }
+        }
     }
 
     /// 暂停不取消选定的窗口；锁屏、目标关闭等仍由 refresh 处理。
@@ -344,6 +504,13 @@ impl Application {
 
     async fn refresh(&mut self) -> Result<()> {
         self.sync_permissions(false)?;
+        #[cfg(target_os = "macos")]
+        if self.pending_mount.is_some() {
+            if !desktop::user_desktop() {
+                return self.list(State::Locked).await;
+            }
+            return Ok(());
+        }
         let Some(s) = &mut self.selected else {
             let locked = !desktop::user_desktop();
             if !locked {
@@ -398,12 +565,16 @@ fn dedicated_supported() -> bool {
 
 impl Drop for Application {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(pending) = &self.pending_mount {
+            pending.cancel.store(true, Ordering::Release);
+        }
         self.gate.session_ended(self.session_id);
     }
 }
 
 impl Platform for Application {
-    type Event = ();
+    type Event = AppEvent;
 
     fn acks(&self) -> Arc<dyn Acks> {
         self.flows.clone()
@@ -526,13 +697,35 @@ impl Platform for Application {
         Ok(())
     }
 
-    async fn next_event(&mut self) {
+    async fn next_event(&mut self) -> AppEvent {
+        #[cfg(target_os = "macos")]
+        if let Some(pending) = &mut self.pending_mount {
+            return tokio::select! {
+                _ = self.tick.tick() => AppEvent::Tick,
+                res = &mut pending.task => match res {
+                    Ok(outcome) => AppEvent::MountFinished(outcome),
+                    Err(error) => {
+                        tracing::warn!(%error, "dedicated display mount task panicked");
+                        AppEvent::MountFinished(MountOutcome::Failed)
+                    }
+                },
+            };
+        }
         self.tick.tick().await;
+        AppEvent::Tick
     }
 
-    async fn event(&mut self, (): ()) -> Result<()> {
-        if self.identity.is_none() {
-            self.refresh().await?;
+    async fn event(&mut self, event: AppEvent) -> Result<()> {
+        match event {
+            AppEvent::Tick => {
+                if self.identity.is_none() {
+                    self.refresh().await?;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            AppEvent::MountFinished(outcome) => {
+                self.finish_mount(outcome).await?;
+            }
         }
         Ok(())
     }
@@ -599,6 +792,39 @@ mod tests {
                 1 + ACTIVATE_SETTLE_POLLS
             );
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wait_for_active_blocking_exits_promptly_on_cancel() {
+        let polls = AtomicUsize::new(0);
+        let cancelled = AtomicBool::new(false);
+        let res = wait_for_active_blocking(
+            || {
+                let n = polls.fetch_add(1, Ordering::Relaxed);
+                if n == 1 {
+                    cancelled.store(true, Ordering::Release);
+                }
+                State::Inactive
+            },
+            || cancelled.load(Ordering::Acquire),
+        );
+        assert_eq!(res, None);
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
+
+        // Pre-cancelled never calls check().
+        let mut called = false;
+        assert_eq!(
+            wait_for_active_blocking(
+                || {
+                    called = true;
+                    State::Active
+                },
+                || true,
+            ),
+            None
+        );
+        assert!(!called);
     }
 
     #[test]

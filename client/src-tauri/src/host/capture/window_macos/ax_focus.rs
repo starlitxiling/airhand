@@ -1,0 +1,259 @@
+//! macOS Accessibility (`AXUIElement`) 窗口匹配、活跃确认与激活/还原辅助。
+
+use std::ffi::c_void;
+
+use objc2_core_foundation::{CFBoolean, CFRetained, CFString, CGPoint, CGSize};
+
+use super::Window;
+use super::geometry::{CgWindowInfo, LogicalRect};
+
+pub(super) const K_AX_ERROR_SUCCESS: i32 = 0;
+pub(super) const K_AX_VALUE_CGPOINT: u32 = 1;
+const K_AX_VALUE_CGSIZE: u32 = 2;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const c_void);
+    pub(super) fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(boolean: *const c_void) -> u8;
+    fn CFStringGetTypeID() -> usize;
+    pub(super) fn CFArrayGetTypeID() -> usize;
+    fn CFArrayGetCount(arr: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(arr: *const c_void, idx: isize) -> *const c_void;
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+    pub(super) fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
+    pub(super) fn AXUIElementSetMessagingTimeout(
+        element: *const c_void,
+        timeout_in_seconds: f32,
+    ) -> i32;
+    fn AXUIElementCopyAttributeValue(
+        element: *const c_void,
+        attribute: *const c_void,
+        value: *mut *const c_void,
+    ) -> i32;
+    pub(super) fn AXUIElementSetAttributeValue(
+        element: *const c_void,
+        attribute: *const c_void,
+        value: *const c_void,
+    ) -> i32;
+    fn AXUIElementPerformAction(element: *const c_void, action: *const c_void) -> i32;
+    fn AXValueGetValue(value: *const c_void, value_type: u32, value_ptr: *mut c_void) -> bool;
+    fn _AXUIElementGetWindow(element: *const c_void, wid: *mut u32) -> i32;
+}
+
+pub(super) struct CfOwned(pub(super) *const c_void);
+
+impl Drop for CfOwned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+pub(super) fn ax_copy_attr(elem: *const c_void, attr: &'static str) -> Option<CfOwned> {
+    let key = CFString::from_static_str(attr);
+    let mut out: *const c_void = std::ptr::null();
+    let err = unsafe {
+        AXUIElementCopyAttributeValue(elem, CFRetained::as_ptr(&key).as_ptr().cast(), &mut out)
+    };
+    (err == K_AX_ERROR_SUCCESS && !out.is_null()).then_some(CfOwned(out))
+}
+
+fn ax_attr_bool(elem: *const c_void, attr: &'static str) -> Option<bool> {
+    let val = ax_copy_attr(elem, attr)?;
+    if unsafe { CFGetTypeID(val.0) == CFBooleanGetTypeID() } {
+        Some(unsafe { CFBooleanGetValue(val.0) != 0 })
+    } else {
+        None
+    }
+}
+
+fn ax_attr_string(elem: *const c_void, attr: &'static str) -> Option<String> {
+    let val = ax_copy_attr(elem, attr)?;
+    if unsafe { CFGetTypeID(val.0) == CFStringGetTypeID() } {
+        Some(unsafe { (&*(val.0 as *const CFString)).to_string() })
+    } else {
+        None
+    }
+}
+
+fn ax_attr_rect(elem: *const c_void) -> Option<LogicalRect> {
+    let pos_v = ax_copy_attr(elem, "AXPosition")?;
+    let sz_v = ax_copy_attr(elem, "AXSize")?;
+    let mut pt = CGPoint::new(0.0, 0.0);
+    let mut sz = CGSize::new(0.0, 0.0);
+    let ok_p = unsafe { AXValueGetValue(pos_v.0, K_AX_VALUE_CGPOINT, (&raw mut pt).cast()) };
+    let ok_s = unsafe { AXValueGetValue(sz_v.0, K_AX_VALUE_CGSIZE, (&raw mut sz).cast()) };
+    (ok_p && ok_s && sz.width > 0.0 && sz.height > 0.0).then_some(LogicalRect {
+        x: pt.x,
+        y: pt.y,
+        w: sz.width,
+        h: sz.height,
+    })
+}
+
+fn ax_set_bool(elem: *const c_void, attr: &'static str, value: bool) -> bool {
+    let key = CFString::from_static_str(attr);
+    let val = CFBoolean::new(value);
+    let err = unsafe {
+        AXUIElementSetAttributeValue(
+            elem,
+            CFRetained::as_ptr(&key).as_ptr().cast(),
+            (val as *const CFBoolean).cast(),
+        )
+    };
+    err == K_AX_ERROR_SUCCESS
+}
+
+fn ax_rect_matches(a: LogicalRect, b: LogicalRect) -> bool {
+    (a.x - b.x).abs() <= 2.0
+        && (a.y - b.y).abs() <= 2.0
+        && (a.w - b.w).abs() <= 2.0
+        && (a.h - b.h).abs() <= 2.0
+}
+
+fn ax_element_matches_window(
+    win_ax: *const c_void,
+    window: Window,
+    cg_hint: Option<&CgWindowInfo>,
+) -> bool {
+    let mut got_wid = 0u32;
+    if unsafe { _AXUIElementGetWindow(win_ax, &mut got_wid) } == K_AX_ERROR_SUCCESS && got_wid != 0
+    {
+        return got_wid == window.window_id;
+    }
+    let Some(hint) = cg_hint else {
+        return false;
+    };
+    if let Some(r) = ax_attr_rect(win_ax) {
+        return ax_rect_matches(r, hint.bounds);
+    }
+    !hint.name.trim().is_empty()
+        && ax_attr_string(win_ax, "AXTitle").is_some_and(|t| t.trim() == hint.name.trim())
+}
+
+pub(super) fn ax_find_window_in_array(
+    arr: &CfOwned,
+    window: Window,
+    cg_hint: Option<&CgWindowInfo>,
+) -> Option<*const c_void> {
+    let count = unsafe { CFArrayGetCount(arr.0) };
+    let mut fallback: Option<*const c_void> = None;
+
+    for i in 0..count {
+        let item = unsafe { CFArrayGetValueAtIndex(arr.0, i) };
+        if item.is_null() {
+            continue;
+        }
+        let mut got_wid = 0u32;
+        if unsafe { _AXUIElementGetWindow(item, &mut got_wid) } == K_AX_ERROR_SUCCESS
+            && got_wid != 0
+        {
+            if got_wid == window.window_id {
+                return Some(item);
+            }
+            continue;
+        }
+        if fallback.is_none() && ax_element_matches_window(item, window, cg_hint) {
+            fallback = Some(item);
+        }
+    }
+    fallback
+}
+
+/// 经 Accessibility 核验 `window` 是否正是当前前台应用的 `AXFocusedWindow` / `AXMainWindow`
+///（或目标 AX 窗口自身标记为 `AXFocused` / `AXMain`）。
+pub(super) fn ax_is_target_active_window(window: Window, cg_info: &CgWindowInfo) -> Option<bool> {
+    if unsafe { AXIsProcessTrusted() } == 0 {
+        return None;
+    }
+    let app_ax = CfOwned(unsafe { AXUIElementCreateApplication(window.pid as i32) });
+    if app_ax.0.is_null() {
+        return None;
+    }
+    unsafe { AXUIElementSetMessagingTimeout(app_ax.0, 0.15) };
+
+    for attr in ["AXFocusedWindow", "AXMainWindow"] {
+        if let Some(win_ax) = ax_copy_attr(app_ax.0, attr) {
+            return Some(ax_element_matches_window(win_ax.0, window, Some(cg_info)));
+        }
+    }
+    let arr = ax_copy_attr(app_ax.0, "AXWindows")?;
+    if unsafe { CFGetTypeID(arr.0) != CFArrayGetTypeID() } {
+        return None;
+    }
+    let win_ax = ax_find_window_in_array(&arr, window, Some(cg_info))?;
+    ax_attr_bool(win_ax, "AXFocused").or_else(|| ax_attr_bool(win_ax, "AXMain"))
+}
+
+/// 经 Accessibility 检查指定窗口的 `AXSubrole` 是否为 `AXStandardWindow`。
+/// 未授予辅助功能或无法定位窗口时返回 `None`。
+pub(super) fn ax_is_standard_window(cg_info: &CgWindowInfo) -> Option<bool> {
+    if unsafe { AXIsProcessTrusted() } == 0 {
+        return None;
+    }
+    let app_ax = CfOwned(unsafe { AXUIElementCreateApplication(cg_info.pid as i32) });
+    if app_ax.0.is_null() {
+        return None;
+    }
+    unsafe { AXUIElementSetMessagingTimeout(app_ax.0, 0.1) };
+    let arr = ax_copy_attr(app_ax.0, "AXWindows")?;
+    if unsafe { CFGetTypeID(arr.0) != CFArrayGetTypeID() } {
+        return None;
+    }
+    let window = Window {
+        window_id: cg_info.window_id,
+        pid: cg_info.pid,
+    };
+    let win_ax = ax_find_window_in_array(&arr, window, Some(cg_info))?;
+    let subrole = ax_attr_string(win_ax, "AXSubrole")?;
+    Some(subrole == "AXStandardWindow")
+}
+
+/// 经 Accessibility 定位具体窗口：取消最小化、设置应用 `AXFrontmost = true`、将目标置为 `AXMain`/`AXFocused` 并执行 `AXRaise`。
+/// 返回是否精确定位并操作到了目标窗口。
+pub(super) fn ax_raise_and_unminimize(window: Window, cg_hint: Option<&CgWindowInfo>) -> bool {
+    if unsafe { AXIsProcessTrusted() } == 0 {
+        return false;
+    }
+    let app_ax = CfOwned(unsafe { AXUIElementCreateApplication(window.pid as i32) });
+    if app_ax.0.is_null() {
+        return false;
+    }
+    unsafe { AXUIElementSetMessagingTimeout(app_ax.0, 0.35) };
+
+    let Some(arr) = ax_copy_attr(app_ax.0, "AXWindows") else {
+        let _ = ax_set_bool(app_ax.0, "AXFrontmost", true);
+        return false;
+    };
+    if unsafe { CFGetTypeID(arr.0) != CFArrayGetTypeID() } {
+        let _ = ax_set_bool(app_ax.0, "AXFrontmost", true);
+        return false;
+    }
+
+    let Some(win_ax) = ax_find_window_in_array(&arr, window, cg_hint) else {
+        let _ = ax_set_bool(app_ax.0, "AXFrontmost", true);
+        return false;
+    };
+
+    if ax_attr_bool(win_ax, "AXMinimized") == Some(true) {
+        let _ = ax_set_bool(win_ax, "AXMinimized", false);
+    }
+
+    // macOS 14–27 下后台托盘宿主需要通过 Accessibility 设置 AXFrontmost 才能稳定前置目标应用。
+    let _ = ax_set_bool(app_ax.0, "AXFrontmost", true);
+    let _ = ax_set_bool(win_ax, "AXMain", true);
+    let _ = ax_set_bool(win_ax, "AXFocused", true);
+
+    let raise_action = CFString::from_static_str("AXRaise");
+    let _ = unsafe {
+        AXUIElementPerformAction(win_ax, CFRetained::as_ptr(&raise_action).as_ptr().cast())
+    };
+    true
+}

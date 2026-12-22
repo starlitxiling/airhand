@@ -1,0 +1,412 @@
+//! macOS 窗口采集几何计算、Retina 缩放选择、坐标换算与标题格式化。
+
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+use crate::host::macos::{self, Display};
+
+/// 标题最长字符数（与 Windows 160 UTF-16 码元上限对齐）
+const MAX_TITLE_CHARS: usize = 160;
+/// 过滤掉过小的辅助/工具窗口（逻辑点）
+pub(super) const MIN_WINDOW_WIDTH: f64 = 64.0;
+pub(super) const MIN_WINDOW_HEIGHT: f64 = 48.0;
+/// 同进程辅助/浮层/工具条窗口的最小独立窗口尺寸阈值（逻辑点）。
+pub(super) const MIN_SIBLING_WINDOW_WIDTH: f64 = 160.0;
+pub(super) const MIN_SIBLING_WINDOW_HEIGHT: f64 = 100.0;
+
+/// 逻辑坐标系矩形（点，主显示器左上角为原点，副屏坐标可为负值）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LogicalRect {
+    pub(super) x: f64,
+    pub(super) y: f64,
+    pub(super) w: f64,
+    pub(super) h: f64,
+}
+
+impl LogicalRect {
+    pub(super) fn centered_on(self, display: Self) -> Option<Self> {
+        let placed = Self {
+            x: display.x + ((display.w - self.w) / 2.).floor(),
+            y: display.y + ((display.h - self.h) / 2.).floor(),
+            ..self
+        };
+        placed.local_crop(display).map(|_| placed)
+    }
+
+    pub(super) fn matches_crop(self, monitor: Self, crop: CGRect) -> bool {
+        self.local_crop(monitor) == Some(crop)
+    }
+
+    pub(super) fn local_crop(self, display: Self) -> Option<CGRect> {
+        let x = self.x - display.x;
+        let y = self.y - display.y;
+        (x >= 0.
+            && y >= 0.
+            && self.w > 0.
+            && self.h > 0.
+            && x + self.w <= display.w
+            && y + self.h <= display.h)
+            .then_some(CGRect {
+                origin: CGPoint { x, y },
+                size: CGSize {
+                    width: self.w,
+                    height: self.h,
+                },
+            })
+    }
+
+    pub(super) fn contains(self, pt: CGPoint) -> bool {
+        self.w > 0.0
+            && self.h > 0.0
+            && pt.x >= self.x
+            && pt.x < self.x + self.w
+            && pt.y >= self.y
+            && pt.y < self.y + self.h
+    }
+
+    pub(super) fn intersection_area(self, other: Self) -> f64 {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.w).min(other.x + other.w);
+        let y1 = (self.y + self.h).min(other.y + other.h);
+        if x1 > x0 && y1 > y0 {
+            (x1 - x0) * (y1 - y0)
+        } else {
+            0.0
+        }
+    }
+
+    pub(super) fn center(self) -> CGPoint {
+        CGPoint::new(self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DisplayRect {
+    pub(super) bounds: LogicalRect,
+    pub(super) scale: f64,
+    pub(super) primary: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CgWindowInfo {
+    pub(super) window_id: u32,
+    pub(super) pid: u32,
+    pub(super) layer: i64,
+    pub(super) owner: String,
+    pub(super) name: String,
+    pub(super) bounds: LogicalRect,
+    pub(super) alpha: f64,
+    pub(super) on_screen: bool,
+}
+
+pub(super) fn display_rects() -> Vec<DisplayRect> {
+    display_rects_from(&macos::displays())
+}
+
+pub(super) fn display_rects_from(displays: &[Display]) -> Vec<DisplayRect> {
+    displays
+        .iter()
+        .map(|d| DisplayRect {
+            bounds: LogicalRect {
+                x: d.x,
+                y: d.y,
+                w: d.points_w,
+                h: d.points_h,
+            },
+            scale: d.scale().clamp(1.0, 4.0),
+            primary: d.primary,
+        })
+        .collect()
+}
+
+/// 按与窗口相交面积最大的显示器取 Retina 像素缩放系数（兼容跨屏与负坐标副屏）。
+pub(super) fn scale_for_rect(rect: LogicalRect, displays: &[DisplayRect]) -> f64 {
+    if displays.is_empty() {
+        return 1.0;
+    }
+    let mut best: Option<(f64, f64)> = None;
+    for d in displays {
+        let area = rect.intersection_area(d.bounds);
+        if area > 0.0 && best.is_none_or(|(best_area, _)| area > best_area) {
+            best = Some((area, d.scale));
+        }
+    }
+    if let Some((_, scale)) = best {
+        return scale;
+    }
+    let center = rect.center();
+    if let Some(d) = displays.iter().find(|d| d.bounds.contains(center)) {
+        return d.scale;
+    }
+    displays
+        .iter()
+        .find(|d| d.primary)
+        .or_else(|| displays.first())
+        .map_or(1.0, |d| d.scale)
+}
+
+/// 逻辑点尺寸乘以 Retina 缩放系数，并取偶数物理像素（`>= 2` 且不超过 8K 像素预算）。
+pub(super) fn even_physical_size(logical_w: f64, logical_h: f64, scale: f64) -> Option<(u32, u32)> {
+    if !logical_w.is_finite()
+        || !logical_h.is_finite()
+        || !scale.is_finite()
+        || logical_w <= 0.0
+        || logical_h <= 0.0
+    {
+        return None;
+    }
+    let s = scale.clamp(1.0, 4.0);
+    let round_even = |v: f64| -> u32 {
+        let px = (v * s).round().clamp(2.0, 16384.0) as u32;
+        (px & !1).max(2)
+    };
+    let (w, h) = (round_even(logical_w), round_even(logical_h));
+    if u64::from(w) * u64::from(h) > 8192 * 4320 {
+        return None;
+    }
+    Some((w, h))
+}
+
+fn title_starts_with_owner(title: &str, owner: &str) -> bool {
+    if title == owner {
+        return true;
+    }
+    title
+        .strip_prefix(owner)
+        .is_some_and(|rest| rest.starts_with(|c: char| !c.is_alphanumeric()))
+}
+
+/// 智能标题格式化：
+/// * 有非空窗口标题且不以应用名开头时格式化为 `"{owner} — {title}"`；
+/// * 已以应用名开头或相同则直接保留 `title`；
+/// * 标题为空（未授权屏幕录制或无标题窗口）时回退为 `owner`。
+pub(super) fn format_window_title(owner: &str, raw_title: &str) -> Option<String> {
+    let owner = owner.trim();
+    let title = raw_title.trim();
+    let combined = match (owner.is_empty(), title.is_empty()) {
+        (true, true) => return None,
+        (false, true) => owner.to_owned(),
+        (true, false) => title.to_owned(),
+        (false, false) => {
+            if title_starts_with_owner(title, owner) {
+                title.to_owned()
+            } else {
+                format!("{owner} — {title}")
+            }
+        }
+    };
+    let truncated: String = combined.chars().take(MAX_TITLE_CHARS).collect();
+    let trimmed = truncated.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// 将目标窗口内归一化坐标 `[0.0, 1.0]` 映射为全局逻辑点坐标（兼容负坐标副屏）。
+pub(super) fn map_normalized_point(bounds: LogicalRect, norm_x: f32, norm_y: f32) -> Option<CGPoint> {
+    if !norm_x.is_finite()
+        || !norm_y.is_finite()
+        || !bounds.x.is_finite()
+        || !bounds.y.is_finite()
+        || !bounds.w.is_finite()
+        || !bounds.h.is_finite()
+        || bounds.w <= 0.0
+        || bounds.h <= 0.0
+    {
+        return None;
+    }
+    let eps = 0.5_f64.min(bounds.w * 0.5).min(bounds.h * 0.5);
+    let x = bounds.x + f64::from(norm_x.clamp(0.0, 1.0)) * (bounds.w - eps).max(0.0);
+    let y = bounds.y + f64::from(norm_y.clamp(0.0, 1.0)) * (bounds.h - eps).max(0.0);
+    Some(CGPoint::new(x, y))
+}
+
+/// 将 CoreGraphics 全局逻辑点（主显示器左上角为原点，+Y 向下）转换为 Cocoa 屏幕坐标
+/// （主显示器左下角为原点，+Y 向上）。该换算对主屏及上下左右任意排布的副屏（含负坐标）均严格成立。
+pub(super) fn cg_to_cocoa_point(pt: CGPoint, primary_display_height: f64) -> Option<CGPoint> {
+    if !pt.x.is_finite()
+        || !pt.y.is_finite()
+        || !primary_display_height.is_finite()
+        || primary_display_height <= 0.0
+    {
+        return None;
+    }
+    Some(CGPoint::new(pt.x, primary_display_height - pt.y))
+}
+
+pub(super) fn primary_display_height() -> f64 {
+    objc2_core_graphics::CGDisplayBounds(objc2_core_graphics::CGMainDisplayID())
+        .size
+        .height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedicated_screen_keeps_the_entire_window_on_its_own_display() {
+        let screen = LogicalRect {
+            x: -1600.,
+            y: 100.,
+            w: 1600.,
+            h: 1000.,
+        };
+        let window = LogicalRect {
+            x: 231.,
+            y: 97.,
+            w: 1433.,
+            h: 859.,
+        };
+        let placed = window.centered_on(screen).unwrap();
+        assert!(placed.local_crop(screen).is_some());
+        assert_eq!((placed.w, placed.h), (window.w, window.h));
+        assert!(LogicalRect { w: 1800., ..window }.centered_on(screen).is_none());
+    }
+
+    #[test]
+    fn child_capture_is_display_local_and_never_clips_straddling_windows() {
+        let monitor = LogicalRect {
+            x: -1440.,
+            y: 50.,
+            w: 1440.,
+            h: 900.,
+        };
+        let window = LogicalRect {
+            x: -1400.,
+            y: 110.,
+            w: 800.,
+            h: 600.,
+        };
+        let crop = window.local_crop(monitor).unwrap();
+        assert_eq!((crop.origin.x, crop.origin.y), (40., 60.));
+        assert_eq!((crop.size.width, crop.size.height), (800., 600.));
+        assert!(window.matches_crop(monitor, crop));
+        assert!(!LogicalRect { x: -1390., ..window }.matches_crop(monitor, crop));
+        assert!(LogicalRect { x: -790., ..window }.local_crop(monitor).is_none());
+        assert!(LogicalRect { y: 40., ..window }.local_crop(monitor).is_none());
+    }
+
+    #[test]
+    fn title_formatting_handles_owner_prefix_and_empty_titles() {
+        assert_eq!(
+            format_window_title("Safari", "Apple").as_deref(),
+            Some("Safari — Apple")
+        );
+        assert_eq!(
+            format_window_title("Safari", "Safari — Apple").as_deref(),
+            Some("Safari — Apple")
+        );
+        assert_eq!(
+            format_window_title("Safari", "Safari").as_deref(),
+            Some("Safari")
+        );
+        assert_eq!(
+            format_window_title("Terminal", "").as_deref(),
+            Some("Terminal")
+        );
+        assert_eq!(
+            format_window_title("Terminal", "   ").as_deref(),
+            Some("Terminal")
+        );
+        assert_eq!(
+            format_window_title("Mail", "Mailbox").as_deref(),
+            Some("Mail — Mailbox")
+        );
+        assert_eq!(
+            format_window_title("", "Untitled").as_deref(),
+            Some("Untitled")
+        );
+        assert_eq!(format_window_title("   ", ""), None);
+    }
+
+    #[test]
+    fn retina_even_physical_dimensions_and_display_scale_selection() {
+        assert_eq!(even_physical_size(800.0, 600.0, 2.0), Some((1600, 1200)));
+        assert_eq!(even_physical_size(801.0, 603.0, 1.0), Some((800, 602)));
+        assert_eq!(even_physical_size(801.0, 603.0, 2.0), Some((1602, 1206)));
+        assert_eq!(even_physical_size(1.0, 1.0, 1.0), Some((2, 2)));
+        assert_eq!(even_physical_size(0.0, 600.0, 2.0), None);
+        assert_eq!(even_physical_size(-10.0, 600.0, 2.0), None);
+        assert_eq!(even_physical_size(f64::NAN, 600.0, 2.0), None);
+
+        let displays = vec![
+            DisplayRect {
+                bounds: LogicalRect {
+                    x: -1920.0,
+                    y: 0.0,
+                    w: 1920.0,
+                    h: 1080.0,
+                },
+                scale: 1.0,
+                primary: false,
+            },
+            DisplayRect {
+                bounds: LogicalRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1512.0,
+                    h: 982.0,
+                },
+                scale: 2.0,
+                primary: true,
+            },
+        ];
+        // Predominantly on the negative-origin 1x external monitor
+        assert_eq!(
+            scale_for_rect(
+                LogicalRect {
+                    x: -1000.0,
+                    y: 100.0,
+                    w: 900.0,
+                    h: 600.0
+                },
+                &displays
+            ),
+            1.0
+        );
+        // Straddling boundary, mostly on 2x Retina main display
+        assert_eq!(
+            scale_for_rect(
+                LogicalRect {
+                    x: -100.0,
+                    y: 100.0,
+                    w: 800.0,
+                    h: 600.0
+                },
+                &displays
+            ),
+            2.0
+        );
+    }
+
+    #[test]
+    fn cg_to_cocoa_point_converts_primary_and_multidisplay_coordinates() {
+        let h_main = 956.0;
+        assert_eq!(
+            cg_to_cocoa_point(CGPoint::new(0.0, 0.0), h_main),
+            Some(CGPoint::new(0.0, 956.0))
+        );
+        assert_eq!(
+            cg_to_cocoa_point(CGPoint::new(735.0, 500.0), h_main),
+            Some(CGPoint::new(735.0, 456.0))
+        );
+        assert_eq!(
+            cg_to_cocoa_point(CGPoint::new(1470.0, 956.0), h_main),
+            Some(CGPoint::new(1470.0, 0.0))
+        );
+        assert_eq!(
+            cg_to_cocoa_point(CGPoint::new(300.0, -400.0), h_main),
+            Some(CGPoint::new(300.0, 1356.0))
+        );
+        assert_eq!(
+            cg_to_cocoa_point(CGPoint::new(300.0, 1200.0), h_main),
+            Some(CGPoint::new(300.0, -244.0))
+        );
+        assert_eq!(
+            cg_to_cocoa_point(CGPoint::new(-1200.0, 100.0), h_main),
+            Some(CGPoint::new(-1200.0, 856.0))
+        );
+        assert_eq!(cg_to_cocoa_point(CGPoint::new(f64::NAN, 10.0), h_main), None);
+        assert_eq!(cg_to_cocoa_point(CGPoint::new(10.0, 10.0), 0.0), None);
+        assert_eq!(cg_to_cocoa_point(CGPoint::new(10.0, 10.0), -100.0), None);
+    }
+}
