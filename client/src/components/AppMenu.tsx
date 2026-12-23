@@ -8,8 +8,9 @@ import { api, type MacMicDriverStatus } from "../lib/api";
 import { focusActive, requestToHost } from "../lib/actions";
 import { setLang, useLang, useT, type Lang } from "../lib/i18n";
 import { problemText } from "../lib/messages";
-import { serverStatus, useStore } from "../lib/store";
-import { IconCheck, IconChevron, IconCopy, IconKeyboard, IconServer, IconSettings, IconSwap, IconWarn } from "./Icons";
+import { findActivePrivacyWallpaper } from "../lib/privacy-wallpaper";
+import { serverStatus, store, useStore } from "../lib/store";
+import { IconCheck, IconChevron, IconCopy, IconEyeOff, IconKeyboard, IconServer, IconSettings, IconSwap, IconWarn } from "./Icons";
 import { Logo } from "./Logo";
 import { Popover } from "./Popover";
 
@@ -48,8 +49,44 @@ export function SettingsButton() {
 function AppMenu({ onClose }: { onClose: () => void }) {
   const t = useT();
   const app = useStore((s) => s.app);
+  const privacyGallery = useStore((s) => s.privacyGallery);
   const web = api.kind === "web";
+  const hasPrivacyEntry = !web && typeof api.getPrivacyWallpapers === "function" && privacyGallery?.supported !== false;
+  const activeWallpaper = findActivePrivacyWallpaper(privacyGallery);
+  const privacySubtitle = privacyGallery
+    ? activeWallpaper
+      ? t("privacyGallery.entryActiveWallpaper", { name: activeWallpaper.name })
+      : t("privacyGallery.entryPureBlack")
+    : null;
   const [keys, setKeys] = useState(false);
+
+  // 打开设置菜单时同步一次最新隐私屏壁纸状态（避免与系统托盘切换结果不一致）
+  useEffect(() => {
+    if (web || typeof api.getPrivacyWallpapers !== "function") return;
+    let alive = true;
+    void api
+      .getPrivacyWallpapers()
+      .then((g) => {
+        if (alive) store.setPrivacyGallery(g);
+      })
+      .catch((err) => {
+        console.warn("[privacy-wallpaper] failed to refresh gallery:", err);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [web]);
+
+  const openPrivacyModal = () => {
+    onClose();
+    void api
+      .getPrivacyWallpapers()
+      .then((g) => store.setPrivacyGallery(g))
+      .catch((err) => {
+        console.warn("[privacy-wallpaper] failed to refresh gallery:", err);
+      });
+    store.setPrivacyModalOpen(true);
+  };
 
   return (
     <Popover className="app-menu" onClose={onClose}>
@@ -89,6 +126,17 @@ function AppMenu({ onClose }: { onClose: () => void }) {
       {/* 网页版没有被控端模式，浏览器也会拦下这些快捷键 */}
       {!web && (
         <div className="am-actions">
+          {hasPrivacyEntry && (
+            <button type="button" className="am-item" onClick={openPrivacyModal}>
+              <span className="am-item-icon">
+                <IconEyeOff size={16} />
+              </span>
+              <span className="am-item-text">
+                {t("privacyGallery.entryTitle")}
+                {privacySubtitle && <span className="muted small block ellipsis">{privacySubtitle}</span>}
+              </span>
+            </button>
+          )}
           <button
             className="am-item"
             onClick={() => {

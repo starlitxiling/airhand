@@ -204,3 +204,18 @@ test("tauri backend invokes exact privacy wallpaper commands and event contract"
     assert.ok(tauriSrc.includes(cmd), `tauri.ts must reference ${cmd}`);
   }
 });
+
+test("privacy wallpaper entry is removed from ConnectView and relocated to AppMenu", () => {
+  const connectSrc = fs.readFileSync(new URL("../src/components/ConnectView.tsx", import.meta.url), "utf8");
+  const appMenuSrc = fs.readFileSync(new URL("../src/components/AppMenu.tsx", import.meta.url), "utf8");
+  const cssSrc = fs.readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+
+  assert.equal(connectSrc.includes("nt-privacy-"), false, "ConnectView must not render .nt-privacy-* entry");
+  assert.equal(connectSrc.includes("getPrivacyWallpapers"), false, "ConnectView must not fetch privacy wallpapers");
+  assert.equal(connectSrc.includes("findActivePrivacyWallpaper"), false, "ConnectView must not import unused helper");
+  assert.equal(cssSrc.includes(".nt-privacy-"), false, "styles.css must not keep dead .nt-privacy-* rules");
+
+  assert.ok(appMenuSrc.includes('t("privacyGallery.entryTitle")'), "AppMenu must render privacy wallpaper entry");
+  assert.match(appMenuSrc, /api\s*\.getPrivacyWallpapers\(\)/, "AppMenu must refresh privacy wallpaper gallery");
+  assert.ok(appMenuSrc.includes("store.setPrivacyModalOpen(true)"), "AppMenu must open privacy wallpaper modal");
+});
