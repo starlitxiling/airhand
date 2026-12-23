@@ -523,6 +523,57 @@ impl Stream {
         })
     }
 
+    fn build_window_filter(
+        parent: (u32, u32),
+        extras: &[(u32, u32)],
+        crop: Option<(u32, objc2_core_foundation::CGRect)>,
+        config: Option<&SCStreamConfiguration>,
+    ) -> Result<Retained<SCContentFilter>> {
+        let content = shareable_content(false)?;
+        let windows = unsafe { content.windows() };
+        let find = |(id, pid): (u32, u32)| {
+            (0..windows.count())
+                .map(|i| windows.objectAtIndex(i))
+                .find(|w| unsafe {
+                    w.windowID() == id
+                        && w.owningApplication().is_some_and(|owner| {
+                            let actual: i32 = msg_send![&*owner, processID];
+                            actual as u32 == pid
+                        })
+                })
+        };
+        let window = find(parent).ok_or_else(|| anyhow!("selected window is unavailable"))?;
+        // Child windows are supported only by display-bound filters. Never capture the desktop.
+        let filter = if let Some((id, rect)) = crop {
+            let mut included = vec![window];
+            for &key in extras {
+                included.push(find(key).ok_or_else(|| anyhow!("popup window is unavailable"))?);
+            }
+            let displays = unsafe { content.displays() };
+            let display = (0..displays.count())
+                .map(|i| displays.objectAtIndex(i))
+                .find(|d| unsafe { d.displayID() } == id)
+                .ok_or_else(|| anyhow!("window display {id} disappeared"))?;
+            unsafe {
+                if let Some(config) = config {
+                    config.setSourceRect(rect);
+                    config.setIgnoreShadowsDisplay(true);
+                    config.setIncludeChildWindows(true);
+                }
+                SCContentFilter::initWithDisplay_includingWindows(
+                    SCContentFilter::alloc(),
+                    &display,
+                    &NSArray::from_retained_slice(&included),
+                )
+            }
+        } else {
+            unsafe {
+                SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
+            }
+        };
+        Ok(filter)
+    }
+
     /// 采集单个独立窗口（遮挡安全，不纳入全屏隐私屏排除过滤器更新列表）。
     /// 使用 `on_screen_only = false` 查找，兼容被完全遮挡或最小化的目标窗口。
     pub fn start_window_video(
@@ -534,38 +585,7 @@ impl Stream {
         on_sample: impl Fn(&CMSampleBuffer, SCStreamOutputType) + Send + Sync + 'static,
         on_stop: impl Fn(String) + Send + Sync + 'static,
     ) -> Result<Self> {
-        let content = shareable_content(false)?;
-        let windows = unsafe { content.windows() };
-        let find = |(id, pid): (u32, u32)| {
-            (0..windows.count()).map(|i| windows.objectAtIndex(i)).find(|w| unsafe {
-                w.windowID() == id && w.owningApplication().is_some_and(|owner| {
-                    let actual: i32 = msg_send![&*owner, processID];
-                    actual as u32 == pid
-                })
-            })
-        };
-        let window = find(parent).ok_or_else(|| anyhow!("selected window is unavailable"))?;
-        // Child windows are supported only by display-bound filters. Never capture the desktop.
-        let filter = if let Some((id, rect)) = crop {
-            let mut included = vec![window];
-            for &key in extras {
-                included.push(find(key).ok_or_else(|| anyhow!("popup window is unavailable"))?);
-            }
-            let displays = unsafe { content.displays() };
-            let display = (0..displays.count()).map(|i| displays.objectAtIndex(i))
-                .find(|d| unsafe { d.displayID() } == id)
-                .ok_or_else(|| anyhow!("window display {id} disappeared"))?;
-            unsafe {
-                config.setSourceRect(rect);
-                config.setIgnoreShadowsDisplay(true);
-                config.setIncludeChildWindows(true);
-                SCContentFilter::initWithDisplay_includingWindows(
-                    SCContentFilter::alloc(), &display, &NSArray::from_retained_slice(&included),
-                )
-            }
-        } else {
-            unsafe { SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window) }
-        };
+        let filter = Self::build_window_filter(parent, extras, crop, Some(config))?;
         Self::start_with_filter(
             &filter,
             config,
@@ -575,6 +595,21 @@ impl Stream {
             on_sample,
             on_stop,
         )
+    }
+
+    /// 原地更新单窗口采集流的 `SCContentFilter`（弹窗/IME 变化时避免撕裂重建 `SCStream`）。
+    pub fn update_window_filter(
+        &self,
+        parent: (u32, u32),
+        extras: &[(u32, u32)],
+        crop: Option<(u32, objc2_core_foundation::CGRect)>,
+    ) -> Result<()> {
+        let filter = Self::build_window_filter(parent, extras, crop, None)?;
+        wait(|done| unsafe {
+            self.stream
+                .updateContentFilter_completionHandler(&filter, Some(done))
+        })
+        .map_err(|e| anyhow!("SCStream updateContentFilter failed ({e})"))
     }
 
     /// 修改配置（例如帧率），不中断采集。

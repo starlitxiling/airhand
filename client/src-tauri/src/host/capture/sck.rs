@@ -339,13 +339,13 @@ impl Capturer for SckCapturer {
 
 /// 定期读取系统当前的光标形状，变化时才返回。
 #[derive(Default)]
-struct CursorReader {
+pub(super) struct CursorReader {
     checked: Option<Instant>,
     last: u64,
 }
 
 impl CursorReader {
-    fn poll(&mut self, scale: f64) -> Option<CursorShape> {
+    pub(super) fn poll(&mut self, scale: f64) -> Option<CursorShape> {
         if self.checked.is_some_and(|t| t.elapsed() < CURSOR_POLL) {
             return None;
         }

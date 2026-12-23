@@ -66,11 +66,11 @@ fn is_excluded_owner(owner: &str) -> bool {
         .any(|&ex| trimmed.eq_ignore_ascii_case(ex))
 }
 
-fn is_tiny_window(w: &CgWindowInfo) -> bool {
+pub(super) fn is_tiny_window(w: &CgWindowInfo) -> bool {
     w.bounds.w < MIN_WINDOW_WIDTH || w.bounds.h < MIN_WINDOW_HEIGHT
 }
 
-fn is_auxiliary_same_pid_window(w: &CgWindowInfo) -> bool {
+pub(super) fn is_auxiliary_same_pid_window(w: &CgWindowInfo) -> bool {
     w.bounds.w < MIN_SIBLING_WINDOW_WIDTH
         || w.bounds.h < MIN_SIBLING_WINDOW_HEIGHT
         || w.name.trim().is_empty()
@@ -86,7 +86,7 @@ pub(super) fn is_listable_window(w: &CgWindowInfo, self_pid: u32) -> bool {
         && !is_excluded_owner(&w.owner)
 }
 
-fn is_non_interactive_system_overlay(w: &CgWindowInfo) -> bool {
+pub(super) fn is_non_interactive_system_overlay(w: &CgWindowInfo) -> bool {
     let trimmed = w.owner.trim();
     if PASSIVE_OVERLAY_OWNERS
         .iter()

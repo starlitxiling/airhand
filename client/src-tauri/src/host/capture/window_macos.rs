@@ -30,8 +30,8 @@ use objc2_screen_capture_kit::{
     SCCaptureResolutionType, SCFrameStatus, SCStreamConfiguration, SCStreamOutputType,
 };
 
-use super::sck::GpuFrame;
-use super::{CaptureUpdate, Capturer, Frame, FramePool};
+use super::sck::{CursorReader, GpuFrame};
+use super::{CaptureUpdate, Capturer, CursorVisibility, Frame, FramePool};
 use crate::host::desktop;
 use crate::host::macos;
 use crate::host::sck::{self, Sample};
@@ -40,6 +40,8 @@ use crate::host::sck::{self, Sample};
 mod app_display;
 #[path = "window_macos/ax_focus.rs"]
 mod ax_focus;
+#[path = "window_macos/cache.rs"]
+mod cache;
 #[path = "window_macos/geometry.rs"]
 mod geometry;
 #[path = "window_macos/hit_test.rs"]
@@ -51,6 +53,7 @@ pub(in crate::host) use app_display::AppDisplay;
 pub(crate) use geometry::LogicalRect;
 
 use ax_focus::*;
+use cache::*;
 use geometry::*;
 use hit_test::*;
 use popup_scope::*;
@@ -61,6 +64,8 @@ const MAX_WINDOWS: usize = 96;
 const QUEUE_DEPTH: isize = 7;
 /// 检查窗口尺寸变化与屏幕缩放变化的间隔
 const RESIZE_CHECK: Duration = Duration::from_millis(150);
+/// 远程应用活跃态轮询系统光标形状的间隔
+const CURSOR_POLL: Duration = Duration::from_millis(50);
 
 const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
 const K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW: u32 = 1 << 3;
@@ -99,8 +104,7 @@ impl Window {
         Self { window_id, pid }
     }
 
-    pub(crate) fn describe(self, id: u32) -> Option<AppWindow> {
-        let info = cg_window_info(self.window_id)?;
+    fn describe_info(self, id: u32, info: &CgWindowInfo) -> Option<AppWindow> {
         if info.pid != self.pid || info.layer != 0 {
             return None;
         }
@@ -123,8 +127,7 @@ impl Window {
         })
     }
 
-    fn capture_geometry(self) -> Option<((u32, u32), Option<(u32, CGRect)>)> {
-        let info = cg_window_info(self.window_id)?;
+    fn capture_geometry_info(self, info: &CgWindowInfo) -> Option<((u32, u32), Option<(u32, CGRect)>, f64)> {
         if info.pid != self.pid || info.layer != 0 || info.bounds.w <= 0.0 || info.bounds.h <= 0.0 {
             return None;
         }
@@ -141,7 +144,12 @@ impl Window {
         } else {
             None
         };
-        Some((size, crop))
+        Some((size, crop, scale))
+    }
+
+    fn capture_geometry(self) -> Option<((u32, u32), Option<(u32, CGRect)>, f64)> {
+        let info = cg_window_info(self.window_id)?;
+        self.capture_geometry_info(&info)
     }
 }
 
@@ -466,6 +474,7 @@ pub(crate) struct Target {
     ready: AtomicBool,
     popups: Mutex<PopupScope>,
     presented: Mutex<Presented>,
+    cache: Arc<Mutex<TargetCache>>,
     closed: AtomicBool,
     failed: AtomicBool,
 }
@@ -479,13 +488,23 @@ impl Target {
             ready: false.into(),
             popups: Mutex::new(PopupScope::default()),
             presented: Mutex::new(Presented::default()),
+            cache: Arc::new(Mutex::new(TargetCache::default())),
             closed: false.into(),
             failed: false.into(),
         })
     }
 
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, TargetCache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn invalidate_cache(&self) {
+        self.lock_cache().invalidate();
+    }
+
     pub(super) fn fail(&self) {
         self.failed.store(true, Ordering::Release);
+        self.invalidate_cache();
     }
 
     pub(crate) fn ready(&self) -> bool {
@@ -514,36 +533,62 @@ impl Target {
             .map(|w| w.window_id)
             .collect();
         scope.arm(Instant::now(), anchor);
+        drop(scope);
+        self.invalidate_cache();
     }
 
-    pub(crate) fn state(&self) -> ApplicationState {
+    fn sample_snapshot(&self, force_ax: bool) -> CachedSnapshot {
+        let sampled_at = Instant::now();
+        let empty = Arc::from(Vec::<CgWindowInfo>::new());
+        let make = |state, target_info, on_screen_windows, frontmost_pid| {
+            let snap = CachedSnapshot {
+                captured_at: sampled_at,
+                state,
+                target_info,
+                on_screen_windows,
+                frontmost_pid,
+            };
+            self.lock_cache().store_snapshot(snap.clone());
+            snap
+        };
         if !desktop::user_desktop() {
-            return ApplicationState::Locked;
+            return make(ApplicationState::Locked, None, empty, None);
         }
         if self.closed.load(Ordering::Acquire) {
-            return ApplicationState::Closed;
+            return make(ApplicationState::Closed, None, empty, None);
         }
         let Some(info) = cg_window_info(self.window.window_id) else {
-            return ApplicationState::Closed;
+            return make(ApplicationState::Closed, None, empty, None);
         };
         if info.pid != self.window.pid || info.layer != 0 {
-            return ApplicationState::Closed;
+            return make(ApplicationState::Closed, Some(info), empty, None);
         }
         if self.failed.load(Ordering::Acquire) {
-            return ApplicationState::Failed;
+            return make(ApplicationState::Failed, Some(info), empty, None);
         }
         // macOS 上被其他应用遮挡的同空间窗口仍保持 kCGWindowIsOnscreen == true；
         // 最小化到 Dock、应用隐藏（Cmd+H）或位于其他空间时为 false。
         if !info.on_screen {
-            return ApplicationState::Minimized;
+            return make(ApplicationState::Minimized, Some(info), empty, None);
         }
-        let sampled_at = Instant::now();
         let on_screen = cg_on_screen_windows();
         let front_pid = frontmost_app_pid();
-        let focus = if front_pid == Some(self.window.pid) {
-            ax_is_target_active_window(self.window, &info)
-        } else {
-            Some(false)
+        let topo_fp = same_pid_window_topology_fingerprint(&on_screen, self.window.pid);
+        let focus = match self.lock_cache().lookup_ax_memo(
+            sampled_at,
+            front_pid,
+            self.window.pid,
+            topo_fp,
+            force_ax,
+        ) {
+            Some(memoized) => memoized,
+            None => {
+                // Never hold the cache mutex across a cross-process AX IPC.
+                let queried = ax_is_target_active_window(self.window, &info);
+                self.lock_cache()
+                    .store_ax_memo(sampled_at, front_pid, topo_fp, queried);
+                queried
+            }
         };
         let ax_active = focus == Some(true);
         {
@@ -572,7 +617,7 @@ impl Target {
                 }
             }
         }
-        classify_active_state(
+        let state = classify_active_state(
             &on_screen,
             self.window.window_id,
             self.window.pid,
@@ -580,11 +625,53 @@ impl Target {
             std::process::id(),
             front_pid,
             ax_active,
-        )
+        );
+        make(state, Some(info), Arc::from(on_screen), front_pid)
+    }
+
+    pub(crate) fn state(&self) -> ApplicationState {
+        self.sample_snapshot(true).state
+    }
+
+    fn snapshot_cached(&self) -> CachedSnapshot {
+        if self.closed.load(Ordering::Acquire) {
+            return CachedSnapshot {
+                captured_at: Instant::now(),
+                state: ApplicationState::Closed,
+                target_info: None,
+                on_screen_windows: Arc::from(Vec::new()),
+                frontmost_pid: None,
+            };
+        }
+        if self.failed.load(Ordering::Acquire) {
+            return CachedSnapshot {
+                captured_at: Instant::now(),
+                state: ApplicationState::Failed,
+                target_info: None,
+                on_screen_windows: Arc::from(Vec::new()),
+                frontmost_pid: None,
+            };
+        }
+        let now = Instant::now();
+        if let Some(snap) = self.lock_cache().fresh_snapshot(now) {
+            return snap;
+        }
+        self.sample_snapshot(false)
+    }
+
+    pub(crate) fn state_cached(&self) -> ApplicationState {
+        self.snapshot_cached().state
+    }
+
+    pub(crate) fn describe_cached(&self) -> Option<AppWindow> {
+        let snap = self.snapshot_cached();
+        let info = snap.target_info.as_ref()?;
+        self.window.describe_info(self.id, info)
     }
 
     /// 仅在用户明确选择、还原或点击激活时尝试，不持续抢占前台。
     pub(crate) fn activate(&self) {
+        self.invalidate_cache();
         if !desktop::user_desktop() {
             return;
         }
@@ -626,6 +713,121 @@ impl Target {
             #[allow(deprecated)]
             let _ = app.activateWithOptions(opts);
         });
+        self.invalidate_cache();
+    }
+
+    /// 拖拽期间（`held_buttons != 0`）直接按按下时捕获并校验过的窗口矩形换算坐标（0 主线程派发、0 AX IPC）。
+    pub(crate) fn drag_point(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        drag_origin: Option<LogicalRect>,
+    ) -> Option<(CGPoint, LogicalRect)> {
+        let origin = drag_origin
+            .or_else(|| self.snapshot_cached().target_info.map(|info| info.bounds))?;
+        let pt = map_normalized_point(origin, norm_x, norm_y)?;
+        Some((pt, origin))
+    }
+
+    /// 悬停 `MouseMove` / `Wheel` 快速坐标校验：
+    /// * 复用共享 `100ms` 快照；
+    /// * 目标在前台且无非排除上层重叠窗时直接放行（0 主线程派发）；
+    /// * 存在上层重叠窗（如全屏透明水印）时按 `24×24 pt` 网格 + `120ms` TTL 缓存 AppKit 命中结果。
+    pub(crate) fn point_fast(&self, norm_x: f32, norm_y: f32) -> Option<(CGPoint, LogicalRect)> {
+        if !norm_x.is_finite() || !norm_y.is_finite() {
+            return None;
+        }
+        let snap = self.snapshot_cached();
+        let target_win = snap
+            .on_screen_windows
+            .iter()
+            .find(|w| w.window_id == self.window.window_id && w.pid == self.window.pid)?;
+        let origin = target_win.bounds;
+        let pt = map_normalized_point(origin, norm_x, norm_y)?;
+        let now = Instant::now();
+        let decision = {
+            let frame = self.presented.lock().unwrap();
+            if frame.parent.is_some_and(|b| b != target_win.bounds) {
+                return None;
+            }
+            let visible = self.popups.lock().unwrap().visible.clone();
+            frame.classify_point(
+                pt,
+                now,
+                &visible,
+                self.window.pid,
+                snap.frontmost_pid,
+                &snap.on_screen_windows,
+            )
+        };
+        let self_pid = std::process::id();
+        match decision {
+            PopupHitDecision::BlockStale => None,
+            PopupHitDecision::HitPopup(popup) => {
+                let fp = upper_overlay_fingerprint(
+                    &snap.on_screen_windows,
+                    popup.id,
+                    popup.pid,
+                    popup.bounds,
+                    self_pid,
+                );
+                if let Some(allowed) = self.lock_cache().lookup_hit(now, pt, popup.id, fp) {
+                    return allowed.then_some((pt, origin));
+                }
+                let cocoa = cg_to_cocoa_point(pt, primary_display_height())?;
+                let overlays: Vec<_> = snap
+                    .on_screen_windows
+                    .iter()
+                    .filter(|w| is_airhand_overlay_window(w, self_pid))
+                    .map(|w| w.window_id)
+                    .collect();
+                let top = run_on_main_for_hit_test(move |mtm| {
+                    step_appkit_hit_test(&overlays, |below| {
+                        NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(cocoa, below, mtm)
+                    })
+                })?;
+                let allowed = top == AppKitHit::Window(popup.id);
+                self.lock_cache().store_hit(now, pt, popup.id, fp, allowed);
+                allowed.then_some((pt, origin))
+            }
+            PopupHitDecision::FallbackToMain => {
+                if snap.frontmost_pid == Some(self.window.pid)
+                    && !has_overlapping_upper_blocker(
+                        &snap.on_screen_windows,
+                        self.window.window_id,
+                        self.window.pid,
+                        self_pid,
+                        pt,
+                    )
+                {
+                    return Some((pt, origin));
+                }
+                let fp = upper_overlay_fingerprint(
+                    &snap.on_screen_windows,
+                    self.window.window_id,
+                    self.window.pid,
+                    target_win.bounds,
+                    self_pid,
+                );
+                if let Some(allowed) =
+                    self.lock_cache()
+                        .lookup_hit(now, pt, self.window.window_id, fp)
+                {
+                    return allowed.then_some((pt, origin));
+                }
+                let allowed = appkit_hit_test(
+                    &snap.on_screen_windows,
+                    self.window.window_id,
+                    self.window.pid,
+                    target_win.bounds,
+                    self_pid,
+                    pt,
+                );
+                self.lock_cache()
+                    .store_hit(now, pt, self.window.window_id, fp, allowed);
+                allowed.then_some((pt, origin))
+            }
+        }
     }
 
     /// 在注入线程上实时换算目标窗口逻辑坐标并执行真实 WindowServer / AppKit 命中校验。
@@ -762,6 +964,9 @@ struct WindowCapture {
     included: Vec<Popup>,
     retry_at: Option<Instant>,
     size_checked: Instant,
+    cursor: CursorReader,
+    cursor_scale: f64,
+    cursor_shown: bool,
 }
 
 impl WindowCapture {
@@ -782,7 +987,8 @@ impl WindowCapture {
         } else {
             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         };
-        let (raw_size, crop) = target.window.capture_geometry().unwrap_or(((64, 64), None));
+        let (raw_size, crop, cursor_scale) =
+            target.window.capture_geometry().unwrap_or(((64, 64), None, 1.0));
         let output_size = crate::host::encoder::target_size(raw_size.0, raw_size.1, max_short);
         let config = make_stream_config(output_size, fps, pixel_format, chroma_444);
         let (stream, inbox) = match Self::start_stream(target.window, &[], crop, &config) {
@@ -820,6 +1026,9 @@ impl WindowCapture {
             included: Vec::new(),
             retry_at: None,
             size_checked: Instant::now(),
+            cursor: CursorReader::default(),
+            cursor_scale,
+            cursor_shown: false,
         })
     }
 
@@ -856,13 +1065,13 @@ impl WindowCapture {
         Ok((stream, inbox))
     }
 
-    fn reopen_stream(&mut self) -> Result<()> {
+    fn reopen_stream(&mut self, info: Option<&CgWindowInfo>) -> Result<()> {
         self.stream = None;
-        let (raw_size, crop) = self
-            .target
-            .window
-            .capture_geometry()
-            .unwrap_or((self.output_size, None));
+        let geom = info
+            .and_then(|i| self.target.window.capture_geometry_info(i))
+            .or_else(|| self.target.window.capture_geometry());
+        let (raw_size, crop, scale) = geom.unwrap_or((self.output_size, None, self.cursor_scale));
+        self.cursor_scale = scale;
         let output_size =
             crate::host::encoder::target_size(raw_size.0, raw_size.1, self.max_short);
         self.config =
@@ -879,11 +1088,15 @@ impl WindowCapture {
         Ok(())
     }
 
-    fn sync_popups(&mut self) -> Result<()> {
+    fn sync_popups(&mut self, info: Option<&CgWindowInfo>, active: bool) -> Result<()> {
         let Some((display, parent_crop)) = self.crop else {
             return Ok(());
         };
-        let wanted = self.target.popups.lock().unwrap().visible.clone();
+        let wanted = if active {
+            self.target.popups.lock().unwrap().visible.clone()
+        } else {
+            Vec::new()
+        };
         if self.included == wanted {
             self.retry_at = None;
             return Ok(());
@@ -892,9 +1105,32 @@ impl WindowCapture {
             return Ok(());
         }
         let keys: Vec<_> = wanted.iter().map(|p| (p.id, p.pid)).collect();
+        // 优先在当前 SCStream 上原地 updateContentFilter，避免弹窗/IME 开关时撕裂重建采集流。
+        if let Some(stream) = &self.stream {
+            match stream.update_window_filter(
+                (self.target.window.window_id, self.target.window.pid),
+                &keys,
+                Some((display, parent_crop)),
+            ) {
+                Ok(()) => {
+                    if let Ok(mut st) = self.inbox.st.lock() {
+                        st.sample = None;
+                    }
+                    self.included = wanted;
+                    self.retry_at = None;
+                    tracing::debug!(count = keys.len(), "updated application window group in-place");
+                    return Ok(());
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        count = keys.len(),
+                        "in-place SCStream filter update failed, falling back to stream restart: {e:#}"
+                    );
+                }
+            }
+        }
         let config =
             make_stream_config(self.output_size, self.fps, self.pixel_format, self.chroma_444);
-        // Separate inboxes prevent a late callback from publishing the previous filter's frame.
         match Self::start_stream(
             self.target.window,
             &keys,
@@ -911,7 +1147,7 @@ impl WindowCapture {
             }
             Err(e) => {
                 if !self.included.is_empty() {
-                    self.reopen_stream()?;
+                    self.reopen_stream(info)?;
                 }
                 tracing::warn!("unable to include application popup: {e:#}");
                 self.retry_at = Some(Instant::now() + Duration::from_secs(1));
@@ -920,17 +1156,21 @@ impl WindowCapture {
         Ok(())
     }
 
-    fn sync_window_size(&mut self) -> Result<()> {
+    fn sync_window_size(&mut self, info: Option<&CgWindowInfo>) -> Result<()> {
         if self.size_checked.elapsed() < RESIZE_CHECK {
             return Ok(());
         }
         self.size_checked = Instant::now();
-        let Some(((phys_w, phys_h), crop)) = self.target.window.capture_geometry() else {
+        let Some(((phys_w, phys_h), crop, scale)) = info
+            .and_then(|i| self.target.window.capture_geometry_info(i))
+            .or_else(|| self.target.window.capture_geometry())
+        else {
             return Ok(());
         };
+        self.cursor_scale = scale;
         // A new stream gives the new geometry its own inbox, including during a move.
         if self.crop != crop {
-            return self.reopen_stream();
+            return self.reopen_stream(info);
         }
         let next_size = crate::host::encoder::target_size(phys_w, phys_h, self.max_short);
         if next_size == self.output_size {
@@ -956,7 +1196,7 @@ impl WindowCapture {
                 wid = self.target.window.window_id,
                 "SCStream window resize update failed, reopening stream: {e:#}"
             );
-            self.reopen_stream()?;
+            self.reopen_stream(info)?;
         }
         Ok(())
     }
@@ -989,7 +1229,24 @@ impl Capturer for WindowCapture {
         _pool: &mut FramePool,
         _draw: bool,
     ) -> Result<CaptureUpdate> {
-        let state = self.target.state();
+        let snap = self.target.snapshot_cached();
+        let state = snap.state;
+        let mut update = CaptureUpdate::default();
+        if state == ApplicationState::Active
+            && snap.frontmost_pid == Some(self.target.window.pid)
+        {
+            if !self.cursor_shown {
+                update.cursor_visibility = Some(CursorVisibility::Shown);
+                self.cursor_shown = true;
+            }
+            if let Some(shape) = self.cursor.poll(self.cursor_scale) {
+                update.cursor_shape = Some(shape);
+            }
+        } else if self.cursor_shown {
+            update.cursor_visibility = Some(CursorVisibility::Hidden);
+            self.cursor_shown = false;
+        }
+
         if state == ApplicationState::Minimized {
             let stopped = self
                 .inbox
@@ -1000,31 +1257,39 @@ impl Capturer for WindowCapture {
             if stopped {
                 self.stream = None;
             }
-            std::thread::sleep(timeout.min(Duration::from_millis(50)));
-            return Ok(CaptureUpdate::default());
+            std::thread::sleep(timeout.min(Duration::from_millis(100)));
+            return Ok(update);
         }
         ensure!(
             matches!(state, ApplicationState::Active | ApplicationState::Inactive),
             "window is unavailable"
         );
         if self.stream.is_none() {
-            self.reopen_stream()?;
+            self.reopen_stream(snap.target_info.as_ref())?;
         }
-        self.sync_window_size()?;
-        self.sync_popups()?;
+        self.sync_window_size(snap.target_info.as_ref())?;
+        self.sync_popups(snap.target_info.as_ref(), state == ApplicationState::Active)?;
 
+        let wait_timeout = if state == ApplicationState::Active {
+            timeout.min(CURSOR_POLL * 2)
+        } else {
+            timeout
+        };
         let sample = {
             let st = self.inbox.st.lock().unwrap();
             let (mut st, _) = self
                 .inbox
                 .cv
-                .wait_timeout_while(st, timeout, |s| s.sample.is_none() && s.stopped.is_none())
+                .wait_timeout_while(st, wait_timeout, |s| {
+                    s.sample.is_none() && s.stopped.is_none()
+                })
                 .unwrap();
             if let Some(e) = st.stopped.take() {
                 drop(st);
+                self.target.invalidate_cache();
                 if self.target.state() == ApplicationState::Minimized {
                     self.stream = None;
-                    return Ok(CaptureUpdate::default());
+                    return Ok(update);
                 }
                 bail!("the system stopped the window capture ({e})");
             }
@@ -1040,11 +1305,11 @@ impl Capturer for WindowCapture {
                     w: display.size.width,
                     h: display.size.height,
                 };
-                let Some(info) = cg_window_info(self.target.window.window_id) else {
-                    return Ok(CaptureUpdate::default());
+                let Some(info) = snap.target_info.as_ref() else {
+                    return Ok(update);
                 };
                 if info.pid != self.target.window.pid || !info.bounds.matches_crop(monitor, crop) {
-                    return Ok(CaptureUpdate::default());
+                    return Ok(update);
                 }
                 Some(info.bounds)
             } else {
@@ -1052,26 +1317,24 @@ impl Capturer for WindowCapture {
             };
             let frame = self.frame(&s.0).context("reading the window frame")?;
             if frame.width < 2 || frame.height < 2 {
-                return Ok(CaptureUpdate::default());
+                return Ok(update);
             }
             if !self.included.is_empty()
-                && (self.target.state() != ApplicationState::Active
+                && (state != ApplicationState::Active
                     || self.target.popups.lock().unwrap().visible != self.included)
             {
-                self.reopen_stream()?;
-                return Ok(CaptureUpdate::default());
+                self.sync_popups(snap.target_info.as_ref(), state == ApplicationState::Active)?;
+                return Ok(update);
             }
             let mut presented = self.target.presented.lock().unwrap();
             presented.parent = bounds;
             presented.publish(Instant::now(), &self.included);
             drop(presented);
             self.target.mark_ready();
-            return Ok(CaptureUpdate {
-                frame: Some(frame),
-                ..Default::default()
-            });
+            update.frame = Some(frame);
+            return Ok(update);
         }
-        Ok(CaptureUpdate::default())
+        Ok(update)
     }
 
     fn set_fps(&mut self, fps: u8) {
@@ -1092,6 +1355,23 @@ impl Capturer for WindowCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_point_uses_cached_origin_without_querying_window_server() {
+        let target = Target::new(Window::from_parts(999_999, 999_999), 1);
+        let origin = LogicalRect {
+            x: 100.0,
+            y: 200.0,
+            w: 800.0,
+            h: 600.0,
+        };
+        let (pt, used_origin) = target.drag_point(0.5, 0.25, Some(origin)).unwrap();
+        assert_eq!(used_origin, origin);
+        assert!((pt.x - 499.75).abs() < 0.01);
+        assert!((pt.y - 349.875).abs() < 0.01);
+        assert!(target.drag_point(f32::NAN, 0.5, Some(origin)).is_none());
+        assert!(target.drag_point(0.5, f32::INFINITY, Some(origin)).is_none());
+    }
 
     #[test]
     fn macos_host_support_and_window_listing_smoke() {
