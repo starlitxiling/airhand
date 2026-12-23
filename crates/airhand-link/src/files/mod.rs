@@ -149,12 +149,27 @@ impl Files {
         serve::withdraw(&self.0);
     }
 
-    /// 本机最新的公告对方还没放好时等它放好（最多 `wait`）。返回 `true`：没有在等的，或者等到了
+    /// 本机最新的公告对方还没放好时等它放好（最多 `wait`）。返回 `true`：没有在等的，或者等到了；
+    /// 超时仍未收到 `Ready` 时清除本次挂起等待标记（底层公告仍可继续拉取），避免后续输入每批重复卡满 `wait`。
     pub async fn await_ready(&self, wait: Duration) -> bool {
         let mut rx = self.0.pending.subscribe();
-        tokio::time::timeout(wait, rx.wait_for(Option::is_none))
+        let Some(waited_clip) = *rx.borrow() else {
+            return true;
+        };
+        if tokio::time::timeout(wait, rx.wait_for(Option::is_none))
             .await
             .is_ok()
+        {
+            return true;
+        }
+        self.0.pending.send_if_modified(|p| {
+            let stale = *p == Some(waited_clip);
+            if stale {
+                *p = None;
+            }
+            stale
+        });
+        false
     }
 
     /// 本机最新的公告对方还没放好

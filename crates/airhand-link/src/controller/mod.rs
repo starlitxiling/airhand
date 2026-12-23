@@ -982,6 +982,9 @@ impl ControllerService {
                 if let Some(c) = &s.clipboard {
                     c.store(enabled, Ordering::Relaxed);
                 }
+                if !enabled {
+                    s.files.withdraw();
+                }
                 return Ok(());
             }
             Command::ClipboardCleared { sid } => {

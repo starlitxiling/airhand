@@ -411,3 +411,24 @@ async fn clipboard_image_offer_streams_over_quic_without_blocking_ready_and_evic
         Err(FileError::Expired)
     );
 }
+
+#[tokio::test]
+async fn await_ready_timeout_clears_stale_pending_without_expiring_stream() {
+    let t = Temp::new("ready-timeout");
+    std::fs::write(t.0.join("a.txt"), b"hello").unwrap();
+    let mut pair = pair(None).await;
+
+    pair.giver.offer(Arc::new(LocalFs::new(&[t.0.join("a.txt")])));
+    assert!(pair.giver.awaiting_ready());
+    let offer = next_offer(&mut pair).await;
+
+    // Recipient never sent Ready: first wait times out and clears pending so later inputs never stall again.
+    assert!(!pair.giver.await_ready(Duration::from_millis(25)).await);
+    assert!(!pair.giver.awaiting_ready());
+    assert!(pair.giver.await_ready(Duration::from_secs(1)).await);
+
+    // Underlying file stream remains readable if recipient later pulls bytes.
+    let item = &offer.items()[0];
+    let mut f = offer.open(item.path.clone(), item.size, item.mtime);
+    assert_eq!(read_all(&mut f).await.unwrap(), b"hello");
+}

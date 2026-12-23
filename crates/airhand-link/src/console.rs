@@ -875,11 +875,11 @@ impl Console {
                     return;
                 }
                 let frontend = match self.clipboard {
-                    Some(new) if !opts.application => Frontend::Desktop {
+                    Some(new) => Frontend::Desktop {
                         clipboard: new(),
                         sync: clipboard,
                     },
-                    _ => Frontend::Browser,
+                    None => Frontend::Browser,
                 };
                 let (svc, out) = (self.svc.clone(), self.out.clone());
                 self.tasks.spawn(async move {
@@ -1243,6 +1243,69 @@ mod tests {
             r#"{"id":2,"cmd":"checkApplicationLock","sid":7,"code":"123456","platform":"mac"}"#,
         ).unwrap();
         assert!(matches!(req.call, Call::CheckApplicationLock { sid: 7, .. }));
+    }
+
+    #[tokio::test]
+    async fn desktop_clipboard_frontend_is_enabled_for_both_desktop_and_application_sessions() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CLIPBOARD_INITS: AtomicUsize = AtomicUsize::new(0);
+
+        struct NoopClip;
+        impl ClipboardSync for NoopClip {
+            fn poll(&mut self) -> Option<crate::controller::Clip> {
+                None
+            }
+            fn apply(&self, _: String) {}
+            fn apply_files(&self, offer: crate::files::RemoteOffer) {
+                offer.ready();
+            }
+            fn apply_image(&self, _: crate::files::RemoteOffer) {}
+        }
+        fn make_clip() -> Box<dyn ClipboardSync> {
+            CLIPBOARD_INITS.fetch_add(1, Ordering::SeqCst);
+            Box::new(NoopClip)
+        }
+
+        CLIPBOARD_INITS.store(0, Ordering::SeqCst);
+        let (to_console, mut from_service) = mpsc::unbounded_channel();
+        let (to_service, from_console) = mpsc::unbounded_channel();
+        let pipe = Pipe {
+            rx: from_console,
+            tx: to_console,
+        };
+        let mut setup = test_setup();
+        setup.clipboard = Some(make_clip);
+        let served = tokio::spawn(serve(pipe, setup));
+
+        for msg in [
+            r#"{"id":1,"cmd":"connect","code":"invalid","ch":1,"clipboard":true,"application":false}"#,
+            r#"{"id":2,"cmd":"connect","code":"invalid","ch":2,"clipboard":true,"application":true}"#,
+        ] {
+            to_service.send(WsMessage::Text(msg.into())).unwrap();
+        }
+
+        let mut replies = Vec::new();
+        while replies.len() < 2 {
+            if let WsMessage::Text(t) = from_service.recv().await.unwrap() {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "reply" {
+                    replies.push(v);
+                }
+            }
+        }
+        assert_eq!(replies[0]["id"], json!(1));
+        assert_eq!(replies[0]["err"]["kind"], json!("invalidCode"));
+        assert_eq!(replies[1]["id"], json!(2));
+        assert_eq!(replies[1]["err"]["kind"], json!("invalidCode"));
+        assert_eq!(
+            CLIPBOARD_INITS.load(Ordering::SeqCst),
+            2,
+            "Call::Connect must wire Frontend::Desktop clipboard sync for both desktop and application sessions"
+        );
+
+        to_service.send(WsMessage::Close).unwrap();
+        served.await.unwrap().unwrap();
     }
 
     #[test]

@@ -736,6 +736,11 @@ pub(super) async fn run(
     let stats_primary_direct = paths.is_primary_direct();
     // 画面最近是从直连来的：麦克风的声音也走直连（被控端按两条路的时延选的，见 crate::direct）
     let video_direct = Arc::new(AtomicBool::new(false));
+    // 单应用会话仅在已选定具体应用窗口（Active / Inactive / Minimized）期间启用双向剪贴板同步，
+    // 停留在应用选窗器（Choose / Locked / Closed / Failed）时不推送也不应用剪贴板
+    let app_window_active = Arc::new(AtomicBool::new(!application));
+    let app_window_in = app_window_active.clone();
+    let app_window_clip = app_window_active;
     info!(sid, "session started");
     let local_clip = match mode {
         Mode::Desktop { clip, enabled } => Some((clip, enabled)),
@@ -938,13 +943,24 @@ pub(super) async fn run(
                     first_seq,
                     supports_dedicated,
                 } => {
+                    let known_state = if state.is_known() {
+                        state
+                    } else {
+                        ApplicationState::Failed
+                    };
+                    let has_selected_window = matches!(
+                        known_state,
+                        ApplicationState::Active
+                            | ApplicationState::Inactive
+                            | ApplicationState::Minimized
+                    );
+                    let was_active = app_window_in.swap(has_selected_window, Ordering::Relaxed);
+                    if was_active && !has_selected_window {
+                        files_in.withdraw();
+                    }
                     let _ = out.event(SessionEvent::Applications {
                         supports_dedicated: supports_dedicated.unwrap_or(false),
-                        state: if state.is_known() {
-                            state
-                        } else {
-                            ApplicationState::Failed
-                        },
+                        state: known_state,
                         windows,
                         first_seq,
                     });
@@ -957,6 +973,9 @@ pub(super) async fn run(
                 HostMsg::Clipboard { text } => {
                     // 文字取代被控端之前公告的文件
                     files_in.remote_cleared();
+                    if !app_window_in.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     match &clip_in {
                         Some((clip, enabled)) => {
                             if enabled.load(Ordering::Relaxed) {
@@ -970,6 +989,12 @@ pub(super) async fn run(
                 }
                 HostMsg::Files(Some(m)) => {
                     if let Some(offer) = files_in.handle(m) {
+                        if !app_window_in.load(Ordering::Relaxed) {
+                            if !offer.is_image() {
+                                offer.ready();
+                            }
+                            continue;
+                        }
                         if offer.is_image() {
                             if let Some((clip, enabled)) = &clip_in
                                 && enabled.load(Ordering::Relaxed)
@@ -1244,6 +1269,9 @@ pub(super) async fn run(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
+            if !app_window_clip.load(Ordering::Relaxed) {
+                continue;
+            }
             // poll 只取后台读任务已完成的结果，锁内不执行或等待剪贴板 IO。
             let got = clip.lock().unwrap().poll();
             // 关闭同步或处于观看模式时也要消费变化，否则重新打开时会把旧内容发过去

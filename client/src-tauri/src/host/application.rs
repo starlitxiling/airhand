@@ -998,13 +998,13 @@ impl Platform for Application {
                 }
             }
             Request::Clipboard(text) => {
-                if self.identity.is_none() && !self.locked {
+                if self.identity.is_none() && !self.locked && self.selected.is_some() {
                     self.clip.apply(text);
                 }
                 self.flush_paste_barrier();
             }
             Request::ClipboardFiles(offer) => {
-                if self.identity.is_none() && !self.locked {
+                if self.identity.is_none() && !self.locked && self.selected.is_some() {
                     self.clip.apply_files(offer);
                 } else {
                     offer.ready();
@@ -1012,15 +1012,15 @@ impl Platform for Application {
                 self.flush_paste_barrier();
             }
             Request::ClipboardImage(offer) => {
-                if self.identity.is_none() && !self.locked {
+                if self.identity.is_none() && !self.locked && self.selected.is_some() {
                     self.clip.apply_image(offer);
                 }
                 self.flush_paste_barrier();
             }
-            Request::ClipSyncBegin(seq) => {
-                if self.identity.is_none() && !self.locked {
-                    self.paste_barrier.arm(seq, tokio::time::Instant::now());
-                }
+            Request::ClipSyncBegin(seq)
+                if self.identity.is_none() && !self.locked && self.selected.is_some() =>
+            {
+                self.paste_barrier.arm(seq, tokio::time::Instant::now());
             }
             _ => {}
         }
