@@ -1,5 +1,5 @@
-//! 单窗口会话。与桌面会话共用编码、拥塞控制和输入队列，但没有显示器采集、全局剪贴板、
-//! 系统混音或虚拟外设。换窗口、锁屏、断线都先撤掉旧的输入目标。
+//! 单窗口会话。与桌面会话共用编码、拥塞控制、输入队列与剪贴板（文字/图片/文件）同步，
+//! 但没有显示器采集、系统混音或虚拟外设。换窗口、锁屏、断线都先撤掉旧的输入目标。
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use airhand_link::controller::Clip;
 use airhand_link::host::{Acks, Admitted, Flows, Platform, Request, Senders, Start};
 use airhand_proto::session::{
     AppWindow, ApplicationState as State, HostHello, HostMsg, InputEvent, Notice, QualitySettings,
@@ -23,6 +24,64 @@ use super::gate::DesktopGate;
 use super::input::InjectorThread;
 use super::pipeline::{self, Pipeline};
 use super::{desktop, session};
+use crate::clipboard::{self, ClipSync};
+
+const PASTE_BARRIER_TIMEOUT: Duration = Duration::from_millis(250);
+const PASTE_BARRIER_MAX_DEFERRED: usize = 64;
+
+#[derive(Default)]
+struct PasteBarrier {
+    active: Option<(u64, tokio::time::Instant)>,
+    deferred: std::collections::VecDeque<InputEvent>,
+}
+
+impl PasteBarrier {
+    fn arm(&mut self, seq: u64, now: tokio::time::Instant) {
+        self.active = Some((seq, now + PASTE_BARRIER_TIMEOUT));
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.active.map(|(_, d)| d)
+    }
+
+    fn filter(&mut self, events: Vec<InputEvent>) -> Vec<InputEvent> {
+        if self.active.is_none() {
+            return events;
+        }
+        let mut immediate = Vec::with_capacity(events.len());
+        for ev in events {
+            if matches!(
+                ev,
+                InputEvent::Key { .. } | InputEvent::MouseButton { .. } | InputEvent::Text { .. }
+            ) {
+                self.deferred.push_back(ev);
+                if self.deferred.len() > PASTE_BARRIER_MAX_DEFERRED {
+                    immediate.extend(self.flush());
+                }
+            } else {
+                immediate.push(ev);
+            }
+        }
+        immediate
+    }
+
+    fn flush(&mut self) -> Vec<InputEvent> {
+        self.active = None;
+        self.deferred.drain(..).collect()
+    }
+
+    fn clear(&mut self) {
+        self.active = None;
+        self.deferred.clear();
+    }
+}
+
+async fn wait_paste_barrier(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
 
 /// 重新激活目标窗口时的异步生效轮询上限（8 × 25ms = 200ms，首次命中 Active 立即返回）。
 const ACTIVATE_SETTLE_POLLS: usize = 8;
@@ -191,6 +250,8 @@ struct PendingMount {
 
 pub(super) enum AppEvent {
     Tick,
+    Clipboard,
+    PasteBarrierTimeout,
     #[cfg(target_os = "macos")]
     MountFinished(MountOutcome),
 }
@@ -201,6 +262,10 @@ pub(super) struct Application {
     lifetime: airhand_link::host::session::SessionLifetime,
     gate: Arc<DesktopGate>,
     senders: Senders,
+    clip: ClipSync,
+    clip_tick: Interval,
+    files: Option<airhand_link::files::Files>,
+    paste_barrier: PasteBarrier,
     identity: Option<(IpAddr, Admitted)>,
     flows: Arc<Flows>,
     settings: QualitySettings,
@@ -228,16 +293,23 @@ impl Application {
         gate: Arc<DesktopGate>,
         ip: IpAddr,
         admitted: Admitted,
-        senders: Senders,
+        mut senders: Senders,
     ) -> Self {
         let mut tick = tokio::time::interval(Duration::from_millis(300));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut clip_tick = tokio::time::interval(clipboard::POLL);
+        clip_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let files = senders.files.take();
         Self {
             session_id,
             #[cfg(target_os = "macos")]
             lifetime,
             gate,
             senders,
+            clip: ClipSync::new(),
+            clip_tick,
+            files,
+            paste_barrier: PasteBarrier::default(),
             identity: Some((ip, admitted)),
             flows: Arc::default(),
             settings: QualitySettings::default(),
@@ -254,6 +326,28 @@ impl Application {
             locked: false,
             missing: (false, false),
             permission_checked: None,
+        }
+    }
+
+    fn dispatch_selected_input(&mut self, events: Vec<InputEvent>) {
+        if let Some(s) = &mut self.selected {
+            if events.iter().any(|e| {
+                !matches!(
+                    e,
+                    InputEvent::ReleaseAll | InputEvent::GamepadRemoved { .. }
+                )
+            }) {
+                self.gate.record_remote_input(self.session_id);
+            }
+            // 队列按显示器区分路；应用的注入器不使用这里的坐标，而在注入时取实时窗口位置。
+            s.input.handle(events, &[session::fallback_display()]);
+        }
+    }
+
+    fn flush_paste_barrier(&mut self) {
+        let pending = self.paste_barrier.flush();
+        if !pending.is_empty() {
+            self.dispatch_selected_input(pending);
         }
     }
 
@@ -468,6 +562,7 @@ impl Application {
 
     async fn clear(&mut self) {
         self.clear_lock_input();
+        self.paste_barrier.clear();
         #[cfg(target_os = "macos")]
         self.cancel_pending_mount().await;
         if let Some(mut s) = self.selected.take() {
@@ -718,6 +813,9 @@ impl Application {
             }
             return Ok(());
         };
+        #[cfg(target_os = "macos")]
+        let state = s.target.state_cached();
+        #[cfg(not(target_os = "macos"))]
         let state = s.target.state();
         #[cfg(target_os = "macos")]
         if matches!(state, State::Active | State::Inactive)
@@ -733,6 +831,11 @@ impl Application {
         } else if !s.target.ready() && s.started.elapsed() > Duration::from_secs(8) {
             return self.list(State::Failed).await;
         }
+        #[cfg(target_os = "macos")]
+        let Some(mut info) = super::dpi_aware(|| s.target.describe_cached()) else {
+            return self.list(State::Closed).await;
+        };
+        #[cfg(not(target_os = "macos"))]
         let Some(mut info) = super::dpi_aware(|| s.target.window.describe(s.target.id)) else {
             return self.list(State::Closed).await;
         };
@@ -742,7 +845,8 @@ impl Application {
             info.height = s.info.height;
         }
         if s.state != state || s.info != info {
-            if state != State::Active {
+            // 仅在进入非交互终态时清空输入状态，避免瞬时 Inactive 抖动打断 Cmd+V 等组合键。
+            if matches!(state, State::Minimized | State::Closed | State::Locked) {
                 s.input.release_all();
             }
             s.state = state;
@@ -827,17 +931,11 @@ impl Platform for Application {
                 None => self.list(State::Choose).await?,
             },
             Request::Input(events) => {
-                if let Some(s) = &mut self.selected {
-                    if events.iter().any(|e| {
-                        !matches!(
-                            e,
-                            InputEvent::ReleaseAll | InputEvent::GamepadRemoved { .. }
-                        )
-                    }) {
-                        self.gate.record_remote_input(self.session_id);
+                if self.selected.is_some() {
+                    let ready = self.paste_barrier.filter(events);
+                    if !ready.is_empty() {
+                        self.dispatch_selected_input(ready);
                     }
-                    // 队列按显示器区分路；应用的注入器不使用这里的坐标，而在注入时取实时窗口位置。
-                    s.input.handle(events, &[session::fallback_display()]);
                 } else if self.identity.is_none() && self.locked {
                     let unlock_events = filter_lock_screen_unlock_events(events);
                     if !unlock_events.is_empty() {
@@ -899,7 +997,31 @@ impl Platform for Application {
                     p.request_keyframe(req.map(|(_, after)| after));
                 }
             }
-            Request::ClipboardFiles(offer) => offer.ready(),
+            Request::Clipboard(text) => {
+                if self.identity.is_none() && !self.locked {
+                    self.clip.apply(text);
+                }
+                self.flush_paste_barrier();
+            }
+            Request::ClipboardFiles(offer) => {
+                if self.identity.is_none() && !self.locked {
+                    self.clip.apply_files(offer);
+                } else {
+                    offer.ready();
+                }
+                self.flush_paste_barrier();
+            }
+            Request::ClipboardImage(offer) => {
+                if self.identity.is_none() && !self.locked {
+                    self.clip.apply_image(offer);
+                }
+                self.flush_paste_barrier();
+            }
+            Request::ClipSyncBegin(seq) => {
+                if self.identity.is_none() && !self.locked {
+                    self.paste_barrier.arm(seq, tokio::time::Instant::now());
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -910,6 +1032,8 @@ impl Platform for Application {
         if let Some(pending) = &mut self.pending_mount {
             return tokio::select! {
                 _ = self.tick.tick() => AppEvent::Tick,
+                _ = self.clip_tick.tick() => AppEvent::Clipboard,
+                () = wait_paste_barrier(self.paste_barrier.deadline()) => AppEvent::PasteBarrierTimeout,
                 res = &mut pending.task => match res {
                     Ok(outcome) => AppEvent::MountFinished(outcome),
                     Err(error) => {
@@ -919,8 +1043,11 @@ impl Platform for Application {
                 },
             };
         }
-        self.tick.tick().await;
-        AppEvent::Tick
+        tokio::select! {
+            _ = self.tick.tick() => AppEvent::Tick,
+            _ = self.clip_tick.tick() => AppEvent::Clipboard,
+            () = wait_paste_barrier(self.paste_barrier.deadline()) => AppEvent::PasteBarrierTimeout,
+        }
     }
 
     async fn event(&mut self, event: AppEvent) -> Result<()> {
@@ -929,6 +1056,41 @@ impl Platform for Application {
                 if self.identity.is_none() {
                     self.refresh().await?;
                 }
+            }
+            AppEvent::Clipboard => {
+                if self.identity.is_none() && !self.locked && self.selected.is_some() {
+                    match self.clip.poll() {
+                        Some(Clip::Text(text)) => {
+                            if let Some(f) = &self.files {
+                                f.withdraw();
+                            }
+                            if let Err(e) = self.senders.out.send(&HostMsg::Clipboard { text }) {
+                                tracing::warn!(
+                                    session_id = self.session_id,
+                                    "dropped an application clipboard update: {e:#}"
+                                );
+                            }
+                        }
+                        Some(Clip::Files(paths)) => {
+                            if let Some(f) = self.files.clone()
+                                && let Some(provider) = super::clip_provider(paths).await
+                            {
+                                f.offer(provider);
+                            }
+                        }
+                        Some(Clip::Image {
+                            png, width, height, ..
+                        }) => {
+                            if let Some(f) = &self.files {
+                                f.offer_image(png, width, height);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            AppEvent::PasteBarrierTimeout => {
+                self.flush_paste_barrier();
             }
             #[cfg(target_os = "macos")]
             AppEvent::MountFinished(outcome) => {

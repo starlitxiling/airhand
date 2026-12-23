@@ -94,7 +94,7 @@ const en: Record<MsgKey, Msg> = {
   "apps.openDesktopUnlock": "Open desktop to unlock",
   "apps.oneClickUnlock": "One-click unlock",
   "apps.recheck": "Check again",
-  "apps.hint": "Only the chosen window is streamed. System audio and clipboard sync are off. The remote computer’s mouse and keyboard are shared.",
+  "apps.hint": "Only the chosen window is streamed (text and image clipboard sync is supported; system audio is off). The remote computer’s mouse and keyboard are shared.",
   "apps.search": "Search window titles",
   "apps.clearSearch": "Clear search",
   "apps.refresh": "Refresh",
@@ -793,10 +793,8 @@ const en: Record<MsgKey, Msg> = {
   "micDriver.stopMicFirst": "Stop active remote mic forwarding before installing or removing the driver",
   "micDriver.unsignedHint": "System audio driver installation requires a signed Airhand.app release bundle",
 
-  "privacyGallery.entryTitle": "Privacy Screen Wallpaper",
-  "privacyGallery.entryPureBlack": "Current: Pure Black (screen-off look)",
-  "privacyGallery.entryPureBlackCount": ({ n }) =>
-    n === 1 ? "Current: Pure Black · 1 saved" : `Current: Pure Black · ${n} saved`,
+  "privacyGallery.entryTitle": "Privacy screen wallpaper…",
+  "privacyGallery.entryPureBlack": "Current: Pure Black",
   "privacyGallery.entryActiveWallpaper": "Current: {name}",
   "privacyGallery.modalTitle": "Privacy Screen Wallpaper",
   "privacyGallery.privacyActiveBadge": "Privacy Active",

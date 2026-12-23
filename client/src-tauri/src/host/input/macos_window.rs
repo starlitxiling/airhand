@@ -166,6 +166,35 @@ fn settle_after_activate(
     is_settled()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InactiveAction {
+    /// 目标处于 Active：直接处理事件。
+    Proceed,
+    /// 目标处于 Inactive，且当前为键按下或非空文本输入：暂不释放已按下的修饰键，
+    /// 先尝试激活目标窗口；仅当激活失败时再释放控制项并丢弃该事件。
+    ActivateKeepingHeld,
+    /// 目标处于 Inactive，其余事件按既有策略先释放已按下的键鼠控制项。
+    ReleaseThenProceed,
+    /// 目标处于非交互终态（Minimized / Locked / Closed / Failed）：释放全部状态并丢弃。
+    ReleaseAllAndDrop,
+}
+
+fn classify_inactive_action(state: State, event: &InputEvent) -> InactiveAction {
+    if !matches!(state, State::Active | State::Inactive) {
+        return InactiveAction::ReleaseAllAndDrop;
+    }
+    if state == State::Active {
+        return InactiveAction::Proceed;
+    }
+    match event {
+        InputEvent::Key { down: true, .. } => InactiveAction::ActivateKeepingHeld,
+        InputEvent::Text { text } if !text.is_empty() => InactiveAction::ActivateKeepingHeld,
+        // 瞬时 Inactive 期间的触控板微动或滚轮不应清空已按下的修饰键，避免打断 Cmd+V 等组合键。
+        InputEvent::MouseMove { .. } | InputEvent::Wheel { .. } => InactiveAction::Proceed,
+        _ => InactiveAction::ReleaseThenProceed,
+    }
+}
+
 /// 键盘/文本事件到达时的窗口激活策略：
 /// * 已处于 `Active` 直接放行（不重复触发 `activate`）；
 /// * 处于 `Inactive` 且允许激活（有效键按下或非空文本）时尝试激活并等待目标变为 `Active`；
@@ -280,9 +309,17 @@ impl WindowInput {
     }
 
     /// 校验当前归一化坐标是否落在未被遮挡的目标窗口内，并将光标移至该点（按住鼠标键时发送 Dragged）。
-    fn move_to_target(&mut self, dragging: bool) -> Option<(CGPoint, LogicalRect)> {
+    /// * `live == true`：强制走实时未缓存 AppKit 命中测试（仅用于实际点击按下）；
+    /// * 拖拽中（`dragging == true`）：直接按按下时捕获的 `drag_origin` 换算坐标（0 主线程派发、0 AX IPC）。
+    fn move_to_target(&mut self, dragging: bool, live: bool) -> Option<(CGPoint, LogicalRect)> {
         let (x, y) = self.position?;
-        let (pt, origin) = self.target.point(x, y, if dragging { self.drag_origin } else { None })?;
+        let (pt, origin) = if dragging {
+            self.target.drag_point(x, y, self.drag_origin)?
+        } else if live {
+            self.target.point(x, y, None)?
+        } else {
+            self.target.point_fast(x, y)?
+        };
         let prev = self.cursor_point();
         self.last_point = Some(pt);
         let (dx, dy) = (
@@ -504,20 +541,33 @@ impl WindowInput {
             self.release_all();
             return;
         }
-        let state = self.target.state();
-        if !matches!(state, State::Active | State::Inactive) {
-            self.release_all();
-            return;
-        }
-        if state != State::Active {
-            // 焦点离开目标窗口时先释放全部按住的键鼠，防止 Command/Shift 粘键。
-            self.release_controls();
+        let is_button_down = matches!(
+            event,
+            InputEvent::MouseButton { button, down: true } if button.is_known()
+        );
+        let state = if is_button_down {
+            // 每次实际点击按下都必须失效快照并执行实时未缓存检查，确保防点穿安全。
+            self.target.invalidate_cache();
+            self.target.state()
+        } else {
+            self.target.state_cached()
+        };
+        match classify_inactive_action(state, event) {
+            InactiveAction::ReleaseAllAndDrop => {
+                self.release_all();
+                return;
+            }
+            InactiveAction::ReleaseThenProceed => {
+                self.release_controls();
+            }
+            InactiveAction::ActivateKeepingHeld | InactiveAction::Proceed => {}
         }
         match event {
             InputEvent::MouseMove { stream: 0, x, y } => {
                 self.position = Some((*x, *y));
                 if state == State::Active {
-                    let _ = self.move_to_target(self.held.any_button().is_some());
+                    let dragging = self.held.any_button().is_some();
+                    let _ = self.move_to_target(dragging, false);
                 }
             }
             InputEvent::MouseButton { button, down } if button.is_known() => {
@@ -525,7 +575,7 @@ impl WindowInput {
                     if state == State::Inactive {
                         self.activate_and_settle();
                     }
-                    let Some((pt, origin)) = self.move_to_target(false) else {
+                    let Some((pt, origin)) = self.move_to_target(false, true) else {
                         return;
                     };
                     self.drag_origin.get_or_insert(origin);
@@ -537,7 +587,11 @@ impl WindowInput {
                 } else if self.held.release(Control::Button(*button)) {
                     let pt = self
                         .position
-                        .and_then(|(x, y)| self.target.point(x, y, self.drag_origin).map(|p| p.0))
+                        .and_then(|(x, y)| {
+                            self.target
+                                .drag_point(x, y, self.drag_origin)
+                                .map(|p| p.0)
+                        })
                         .unwrap_or_else(|| self.cursor_point());
                     if self.held.any_button().is_none() {
                         self.drag_origin = None;
@@ -547,7 +601,7 @@ impl WindowInput {
                 }
             }
             InputEvent::Wheel { dx, dy } if allows_wheel_in_state(state) => {
-                if self.move_to_target(false).is_some() {
+                if self.move_to_target(false, false).is_some() {
                     self.post_wheel(*dx as f64, *dy as f64);
                 }
             }
@@ -561,6 +615,9 @@ impl WindowInput {
                 if !ensure_active_for_keyboard(state, *down, || {
                     self.activate_and_settle_for_keyboard()
                 }) {
+                    if state == State::Inactive && *down {
+                        self.release_controls();
+                    }
                     return;
                 }
                 if *down && (code.starts_with("Key") || code == "Space" || kc == VK_CAPS_LOCK) {
@@ -594,6 +651,9 @@ impl WindowInput {
                 if !ensure_active_for_keyboard(state, true, || {
                     self.activate_and_settle_for_keyboard()
                 }) {
+                    if state == State::Inactive {
+                        self.release_controls();
+                    }
                     return;
                 }
                 self.type_text(text);
@@ -810,5 +870,91 @@ mod tests {
             }));
         }
         assert_eq!(activate_calls, 2);
+    }
+
+    #[test]
+    fn cmd_v_chord_preserves_command_modifier_across_transient_inactive_state() {
+        let cmd_flag = {
+            let (m, right) = mackeys::modifier(VK_COMMAND_LEFT).unwrap();
+            modifier_flags(m, right)
+        };
+        let mut held = HeldControls::default();
+        // Step 1: MetaLeft down while Active -> Command modifier held.
+        assert!(held.press(Control::Key(VK_COMMAND_LEFT)));
+        assert_ne!(held.modifier_flags() & cmd_flag, 0);
+
+        // Intervening 1px trackpad MouseMove / Wheel jitter while Inactive MUST NOT release MetaLeft!
+        for jitter in [
+            InputEvent::MouseMove {
+                stream: 0,
+                x: 0.501,
+                y: 0.501,
+            },
+            InputEvent::Wheel { dx: 0, dy: 1 },
+        ] {
+            assert_eq!(
+                classify_inactive_action(State::Inactive, &jitter),
+                InactiveAction::Proceed
+            );
+        }
+        assert!(held.contains_key(VK_COMMAND_LEFT));
+
+        // Step 2: KeyV down arrives while target momentarily flickered to Inactive.
+        let key_v_down = InputEvent::Key {
+            code: "KeyV".into(),
+            down: true,
+        };
+        assert_eq!(
+            classify_inactive_action(State::Inactive, &key_v_down),
+            InactiveAction::ActivateKeepingHeld
+        );
+
+        // Non-empty Text also keeps modifiers pending activation; key-up & terminal states release.
+        assert_eq!(
+            classify_inactive_action(
+                State::Inactive,
+                &InputEvent::Text {
+                    text: "hi".into(),
+                }
+            ),
+            InactiveAction::ActivateKeepingHeld
+        );
+        assert_eq!(
+            classify_inactive_action(
+                State::Inactive,
+                &InputEvent::Key {
+                    code: "KeyV".into(),
+                    down: false,
+                }
+            ),
+            InactiveAction::ReleaseThenProceed
+        );
+        assert_eq!(
+            classify_inactive_action(State::Minimized, &key_v_down),
+            InactiveAction::ReleaseAllAndDrop
+        );
+
+        // Step 3: Activation settles to Active -> held MetaLeft was NOT drained, so KeyV keeps Command flag!
+        let mut released_on_failure = false;
+        let activated = ensure_active_for_keyboard(State::Inactive, true, || true);
+        if !activated {
+            released_on_failure = true;
+            let _ = held.drain_release_order();
+        }
+        assert!(activated);
+        assert!(!released_on_failure);
+        assert!(held.contains_key(VK_COMMAND_LEFT));
+        assert_ne!(
+            held.modifier_flags() & cmd_flag,
+            0,
+            "KeyV must carry Command modifier instead of typing literal 'v'"
+        );
+
+        // Step 4: If activation FAILS, held modifiers MUST be released immediately to avoid sticky keys.
+        let failed = ensure_active_for_keyboard(State::Inactive, true, || false);
+        assert!(!failed);
+        let drained = held.drain_release_order();
+        assert_eq!(drained, vec![Control::Key(VK_COMMAND_LEFT)]);
+        assert!(held.is_empty());
     }
 }

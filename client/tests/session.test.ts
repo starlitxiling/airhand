@@ -2095,3 +2095,148 @@ test("preferredApp defers across locked -> unlocked, auto-selects matching windo
   assert.equal(s.preferredAppMiss, "Figma");
   assert.equal(s.appWindow, null);
 });
+
+test("远程应用模式构造函数默认开启剪贴板同步，且保持跨平台 Ctrl/Command 互换规则一致", async () => {
+  const source = fs.readFileSync(new URL("../src/lib/session.ts", import.meta.url), "utf8")
+    .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "");
+  const js = stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\nglobalThis.RemoteSession = RemoteSession;";
+
+  const makeRemoteApp = (localOs: "mac" | "win") => {
+    const connectArgs: any[] = [];
+    const commands: any[] = [];
+    const noop = () => {};
+    const fakeEl = () => ({
+      className: "",
+      tabIndex: 0,
+      style: {},
+      addEventListener: noop,
+      removeEventListener: noop,
+      setAttribute: noop,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+      appendChild: noop,
+      remove: noop,
+    });
+    const sandbox: any = {
+      console,
+      performance,
+      clearTimeout,
+      setTimeout,
+      queueMicrotask,
+      AbortController,
+      ConnectionAttempt,
+      isUnicastMac,
+      normalizeMac,
+      downloadFiles,
+      fitSize,
+      stricter,
+      viewMaxShort,
+      renderPlan,
+      media,
+      applyMicCaptureCompleted,
+      decideStreamCanvasReplacement,
+      hitTest,
+      layoutTiles,
+      placeDisplays,
+      RemoteInput,
+      AudioOutput: class {
+        onClock = null;
+        onUnsupported = null;
+        enable() {}
+        disable() {}
+      },
+      MicCapture: class {
+        onEnded = null;
+        onLevel = null;
+        stop() {}
+      },
+      isIpadMode: () => false,
+      OS: localOs,
+      devicePixelRatio: 1,
+      document: { createElement: () => fakeEl(), querySelector: () => null },
+      window: { setTimeout: () => 1, addEventListener: noop, removeEventListener: noop },
+      buildAppDisplayInfo,
+      isStandaloneMacApp,
+      isValidApplicationHello,
+      resolveApplicationEvent,
+      resolveApplicationHandoff,
+      resolvePreferredAppAction,
+      recordQuickApp,
+      applyRecheckResult,
+      applyUnlockResult,
+      applyUnlockSecretCheck,
+      canRunManualUnlock,
+      classifyUnlockError,
+      extractUnlockError,
+      reconcileSystemStatus,
+      supportsUnlockPlatform,
+      t: (key: string) => key,
+      codecUsable,
+      bestCodec,
+      store: { get: () => ({ enhance: "off", decoders: ["h264"], chroma444Decoder: false, consoleHidden: false }) },
+      MAX_PADS: 4,
+      gamepads: { claim: noop, release: noop, resync: noop, rumble: noop },
+      toProblem: (e: any) => e,
+      ViewScroll: class {
+        sync() {}
+      },
+      api: {
+        kind: "desktop",
+        warpPointer: null,
+        view: () => ({ setSync: noop, setAudio: noop, setMic: noop, setLayout: noop, dispose: noop, audioClock: noop }),
+        connect: async (...args: any[]) => {
+          connectArgs.push(args);
+          return { sid: 21, resume: [], hostName: "Remote", hostOs: "Windows" };
+        },
+        command: async (c: any) => {
+          commands.push(c);
+        },
+      },
+    };
+    vm.runInNewContext(js, sandbox);
+    const s = new sandbox.RemoteSession(
+      "123456",
+      { fps: 30, bitrateKbps: 4000, maxShort: 1080, adaptive: true, codec: "h264" },
+      undefined,
+      null,
+      "desktop",
+      true,
+    );
+    return { s, connectArgs, commands };
+  };
+
+  // Mac 控制端
+  const macApp = makeRemoteApp("mac");
+  assert.equal(macApp.s.application, true);
+  assert.equal(macApp.s.clipboardSync, true, "远程应用模式默认开启剪贴板同步");
+  assert.equal(macApp.s.audioEnabled, false, "远程应用模式仍默认关闭音频");
+  assert.equal(macApp.s.gamepadEnabled, false, "远程应用模式仍默认关闭手柄");
+
+  await macApp.s.start();
+  assert.equal(macApp.connectArgs[0]?.[4], true, "connect 握手必须携带 clipboardSync = true");
+
+  // Mac -> Windows 自动互换 Ctrl <-> Command；Mac -> Mac 保留 Cmd+V
+  macApp.s.hostPlatform = "windows";
+  assert.equal(macApp.s.canSwapCtrlCommand, true);
+  assert.equal(macApp.s.swapCtrlCommand, true);
+  macApp.s.hostPlatform = "mac";
+  assert.equal(macApp.s.canSwapCtrlCommand, false);
+  assert.equal(macApp.s.swapCtrlCommand, false);
+
+  // 手动切换剪贴板同步会同步指令到被控端
+  macApp.s.setClipboardSync(false);
+  assert.equal(macApp.s.clipboardSync, false);
+  assert.deepEqual(
+    plain(macApp.commands.filter((c) => c.cmd === "clipboardSync")),
+    [{ cmd: "clipboardSync", sid: 21, enabled: false }],
+  );
+
+  // Windows 控制端：Win -> Mac 自动互换；Win -> Win 保留 Ctrl+V
+  const winApp = makeRemoteApp("win");
+  assert.equal(winApp.s.clipboardSync, true);
+  winApp.s.hostPlatform = "mac";
+  assert.equal(winApp.s.canSwapCtrlCommand, true);
+  assert.equal(winApp.s.swapCtrlCommand, true);
+  winApp.s.hostPlatform = "windows";
+  assert.equal(winApp.s.canSwapCtrlCommand, false);
+  assert.equal(winApp.s.swapCtrlCommand, false);
+});

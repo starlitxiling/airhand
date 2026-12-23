@@ -563,7 +563,6 @@ export class RemoteSession implements GamepadTarget {
     }
     if (application) {
       this.audioEnabled = false;
-      this.clipboardSync = false;
       this.gamepadEnabled = false;
     }
     if (saved) {

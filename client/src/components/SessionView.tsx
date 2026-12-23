@@ -1157,7 +1157,7 @@ export function SessionView({
             </button>
           )}
 
-          {!s.application && (
+          {(!s.application || !!s.appWindow) && (
             <div className="menu-anchor">
               <button
                 className={`tb-btn icon ${menu === "clipboard" ? "on" : ""}`}

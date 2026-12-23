@@ -98,7 +98,7 @@ export default {
   "apps.openDesktopUnlock": "打开远程桌面解锁",
   "apps.oneClickUnlock": "一键解锁",
   "apps.recheck": "重新检测",
-  "apps.hint": "只传所选窗口的画面，不同步系统声音和剪贴板。操作会影响对方正在使用的鼠标和键盘。",
+  "apps.hint": "仅传输所选窗口画面（支持剪贴板文字与图片同步，不同步系统声音）；操作会共享对方的鼠标和键盘。",
   "apps.search": "搜索窗口标题",
   "apps.clearSearch": "清空搜索",
   "apps.refresh": "刷新",
@@ -815,9 +815,8 @@ export default {
   "micDriver.unsignedHint": "仅支持从已签名的正式版 Airhand.app 安装系统级音频驱动",
 
   // 防窥隐私屏视觉壁纸画廊
-  "privacyGallery.entryTitle": "隐私屏背景",
-  "privacyGallery.entryPureBlack": "当前：纯黑息屏（像没开机）",
-  "privacyGallery.entryPureBlackCount": "当前：纯黑息屏（像没开机） · 已存 {n} 张壁纸",
+  "privacyGallery.entryTitle": "隐私屏背景…",
+  "privacyGallery.entryPureBlack": "当前：纯黑息屏",
   "privacyGallery.entryActiveWallpaper": "当前：{name}",
   "privacyGallery.modalTitle": "隐私屏背景",
   "privacyGallery.privacyActiveBadge": "隐私屏生效中",
