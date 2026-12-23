@@ -127,7 +127,7 @@ impl Window {
         })
     }
 
-    fn capture_geometry_info(self, info: &CgWindowInfo) -> Option<((u32, u32), Option<(u32, CGRect)>, f64)> {
+    fn capture_geometry_info(self, info: &CgWindowInfo) -> Option<CaptureGeometry> {
         if info.pid != self.pid || info.layer != 0 || info.bounds.w <= 0.0 || info.bounds.h <= 0.0 {
             return None;
         }
@@ -147,11 +147,13 @@ impl Window {
         Some((size, crop, scale))
     }
 
-    fn capture_geometry(self) -> Option<((u32, u32), Option<(u32, CGRect)>, f64)> {
+    fn capture_geometry(self) -> Option<CaptureGeometry> {
         let info = cg_window_info(self.window_id)?;
         self.capture_geometry_info(&info)
     }
 }
+
+type CaptureGeometry = ((u32, u32), Option<(u32, CGRect)>, f64);
 
 // ───────────────────────────── CoreGraphics 窗口查询 ─────────────────────────────
 
@@ -474,7 +476,7 @@ pub(crate) struct Target {
     ready: AtomicBool,
     popups: Mutex<PopupScope>,
     presented: Mutex<Presented>,
-    cache: Arc<Mutex<TargetCache>>,
+    cache: Mutex<TargetCache>,
     closed: AtomicBool,
     failed: AtomicBool,
 }
@@ -488,18 +490,45 @@ impl Target {
             ready: false.into(),
             popups: Mutex::new(PopupScope::default()),
             presented: Mutex::new(Presented::default()),
-            cache: Arc::new(Mutex::new(TargetCache::default())),
+            cache: Mutex::new(TargetCache::default()),
             closed: false.into(),
             failed: false.into(),
         })
     }
 
-    fn lock_cache(&self) -> std::sync::MutexGuard<'_, TargetCache> {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    /// 在作用域内访问 `TargetCache` 并立即释放锁，从结构上杜绝 `MutexGuard` 临时量跨 `match` 分支或跨进程 IPC 存活。
+    fn with_cache<R>(&self, f: impl FnOnce(&mut TargetCache) -> R) -> R {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
     }
 
     pub(crate) fn invalidate_cache(&self) {
-        self.lock_cache().invalidate();
+        self.with_cache(TargetCache::invalidate);
+    }
+
+    fn resolve_ax_focus_memo(
+        &self,
+        expected_gen: u64,
+        sampled_at: Instant,
+        front_pid: Option<u32>,
+        topo_fp: u64,
+        force_ax: bool,
+        query_ax: impl FnOnce() -> Option<bool>,
+    ) -> Option<bool> {
+        let cached = self.with_cache(|c| {
+            c.lookup_ax_memo(sampled_at, front_pid, self.window.pid, topo_fp, force_ax)
+        });
+        match cached {
+            Some(memoized) => memoized,
+            None => {
+                // Cache mutex is already dropped before invoking cross-process AX IPC.
+                let queried = query_ax();
+                self.with_cache(|c| {
+                    c.store_ax_memo(expected_gen, sampled_at, front_pid, topo_fp, queried);
+                });
+                queried
+            }
+        }
     }
 
     pub(super) fn fail(&self) {
@@ -538,6 +567,7 @@ impl Target {
     }
 
     fn sample_snapshot(&self, force_ax: bool) -> CachedSnapshot {
+        let cache_gen = self.with_cache(|c| c.generation());
         let sampled_at = Instant::now();
         let empty = Arc::from(Vec::<CgWindowInfo>::new());
         let make = |state, target_info, on_screen_windows, frontmost_pid| {
@@ -548,7 +578,7 @@ impl Target {
                 on_screen_windows,
                 frontmost_pid,
             };
-            self.lock_cache().store_snapshot(snap.clone());
+            self.with_cache(|c| c.store_snapshot(cache_gen, snap.clone()));
             snap
         };
         if !desktop::user_desktop() {
@@ -574,22 +604,14 @@ impl Target {
         let on_screen = cg_on_screen_windows();
         let front_pid = frontmost_app_pid();
         let topo_fp = same_pid_window_topology_fingerprint(&on_screen, self.window.pid);
-        let focus = match self.lock_cache().lookup_ax_memo(
+        let focus = self.resolve_ax_focus_memo(
+            cache_gen,
             sampled_at,
             front_pid,
-            self.window.pid,
             topo_fp,
             force_ax,
-        ) {
-            Some(memoized) => memoized,
-            None => {
-                // Never hold the cache mutex across a cross-process AX IPC.
-                let queried = ax_is_target_active_window(self.window, &info);
-                self.lock_cache()
-                    .store_ax_memo(sampled_at, front_pid, topo_fp, queried);
-                queried
-            }
-        };
+            || ax_is_target_active_window(self.window, &info),
+        );
         let ax_active = focus == Some(true);
         {
             let mut scope = self.popups.lock().unwrap();
@@ -653,7 +675,7 @@ impl Target {
             };
         }
         let now = Instant::now();
-        if let Some(snap) = self.lock_cache().fresh_snapshot(now) {
+        if let Some(snap) = self.with_cache(|c| c.fresh_snapshot(now)) {
             return snap;
         }
         self.sample_snapshot(false)
@@ -771,7 +793,7 @@ impl Target {
                     popup.bounds,
                     self_pid,
                 );
-                if let Some(allowed) = self.lock_cache().lookup_hit(now, pt, popup.id, fp) {
+                if let Some(allowed) = self.with_cache(|c| c.lookup_hit(now, pt, popup.id, fp)) {
                     return allowed.then_some((pt, origin));
                 }
                 let cocoa = cg_to_cocoa_point(pt, primary_display_height())?;
@@ -787,7 +809,7 @@ impl Target {
                     })
                 })?;
                 let allowed = top == AppKitHit::Window(popup.id);
-                self.lock_cache().store_hit(now, pt, popup.id, fp, allowed);
+                self.with_cache(|c| c.store_hit(now, pt, popup.id, fp, allowed));
                 allowed.then_some((pt, origin))
             }
             PopupHitDecision::FallbackToMain => {
@@ -810,8 +832,7 @@ impl Target {
                     self_pid,
                 );
                 if let Some(allowed) =
-                    self.lock_cache()
-                        .lookup_hit(now, pt, self.window.window_id, fp)
+                    self.with_cache(|c| c.lookup_hit(now, pt, self.window.window_id, fp))
                 {
                     return allowed.then_some((pt, origin));
                 }
@@ -823,8 +844,7 @@ impl Target {
                     self_pid,
                     pt,
                 );
-                self.lock_cache()
-                    .store_hit(now, pt, self.window.window_id, fp, allowed);
+                self.with_cache(|c| c.store_hit(now, pt, self.window.window_id, fp, allowed));
                 allowed.then_some((pt, origin))
             }
         }
@@ -967,6 +987,7 @@ struct WindowCapture {
     cursor: CursorReader,
     cursor_scale: f64,
     cursor_shown: bool,
+    cursor_active: bool,
 }
 
 impl WindowCapture {
@@ -1029,6 +1050,7 @@ impl WindowCapture {
             cursor: CursorReader::default(),
             cursor_scale,
             cursor_shown: false,
+            cursor_active: false,
         })
     }
 
@@ -1232,20 +1254,15 @@ impl Capturer for WindowCapture {
         let snap = self.target.snapshot_cached();
         let state = snap.state;
         let mut update = CaptureUpdate::default();
-        if state == ApplicationState::Active
-            && snap.frontmost_pid == Some(self.target.window.pid)
-        {
-            if !self.cursor_shown {
-                update.cursor_visibility = Some(CursorVisibility::Shown);
-                self.cursor_shown = true;
-            }
-            if let Some(shape) = self.cursor.poll(self.cursor_scale) {
-                update.cursor_shape = Some(shape);
-            }
-        } else if self.cursor_shown {
-            update.cursor_visibility = Some(CursorVisibility::Hidden);
-            self.cursor_shown = false;
-        }
+        let scale = self.cursor_scale;
+        Self::step_cursor_update(
+            state == ApplicationState::Active && snap.frontmost_pid == Some(self.target.window.pid),
+            &mut self.cursor_shown,
+            &mut self.cursor_active,
+            &mut self.cursor,
+            |r| r.poll(scale),
+            &mut update,
+        );
 
         if state == ApplicationState::Minimized {
             let stopped = self
@@ -1305,13 +1322,23 @@ impl Capturer for WindowCapture {
                     w: display.size.width,
                     h: display.size.height,
                 };
-                let Some(info) = snap.target_info.as_ref() else {
+                let matched = snap
+                    .target_info
+                    .as_ref()
+                    .filter(|i| {
+                        i.pid == self.target.window.pid && i.bounds.matches_crop(monitor, crop)
+                    })
+                    .map(|i| i.bounds)
+                    .or_else(|| {
+                        let live = cg_window_info(self.target.window.window_id)?;
+                        (live.pid == self.target.window.pid
+                            && live.bounds.matches_crop(monitor, crop))
+                        .then_some(live.bounds)
+                    });
+                let Some(bounds) = matched else {
                     return Ok(update);
                 };
-                if info.pid != self.target.window.pid || !info.bounds.matches_crop(monitor, crop) {
-                    return Ok(update);
-                }
-                Some(info.bounds)
+                Some(bounds)
             } else {
                 None
             };
@@ -1352,6 +1379,31 @@ impl Capturer for WindowCapture {
     }
 }
 
+impl WindowCapture {
+    fn step_cursor_update(
+        active_frontmost: bool,
+        cursor_shown: &mut bool,
+        cursor_active: &mut bool,
+        cursor: &mut CursorReader,
+        poll_cursor: impl FnOnce(&mut CursorReader) -> Option<super::CursorShape>,
+        update: &mut CaptureUpdate,
+    ) {
+        if !*cursor_shown {
+            update.cursor_visibility = Some(CursorVisibility::Shown);
+            *cursor_shown = true;
+        }
+        if active_frontmost {
+            *cursor_active = true;
+            if let Some(shape) = poll_cursor(cursor) {
+                update.cursor_shape = Some(shape);
+            }
+        } else if *cursor_active {
+            *cursor_active = false;
+            cursor.invalidate_throttle();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1371,6 +1423,174 @@ mod tests {
         assert!((pt.y - 349.875).abs() < 0.01);
         assert!(target.drag_point(f32::NAN, 0.5, Some(origin)).is_none());
         assert!(target.drag_point(0.5, f32::INFINITY, Some(origin)).is_none());
+    }
+
+    #[test]
+    fn sample_snapshot_ax_focus_miss_does_not_hold_cache_lock_or_deadlock() {
+        let target = Target::new(Window::from_parts(42, 777), 1);
+        let t0 = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_target = target.clone();
+        std::thread::spawn(move || {
+            let mut ax_queries = 0usize;
+            let gen0 = worker_target.with_cache(|c| c.generation());
+            let focus =
+                worker_target.resolve_ax_focus_memo(gen0, t0, Some(777), 0xABCD, true, || {
+                    ax_queries += 1;
+                    let unlocked = worker_target.cache.try_lock().is_ok();
+                    assert!(unlocked, "Target.cache mutex must NOT be held across AX query");
+                    Some(true)
+                });
+            let cached = worker_target.resolve_ax_focus_memo(
+                gen0,
+                t0 + Duration::from_millis(50),
+                Some(777),
+                0xABCD,
+                false,
+                || {
+                    ax_queries += 1;
+                    Some(false)
+                },
+            );
+
+            // Concurrent invalidate_cache() mid-AX-query must reject stale writeback.
+            let stale_gen = worker_target.with_cache(|c| c.generation());
+            let inflight = worker_target.resolve_ax_focus_memo(
+                stale_gen,
+                t0 + Duration::from_millis(60),
+                Some(777),
+                0xBEEF,
+                false,
+                || {
+                    ax_queries += 1;
+                    worker_target.invalidate_cache();
+                    Some(false)
+                },
+            );
+            let fresh_gen = worker_target.with_cache(|c| c.generation());
+            let post_invalidate = worker_target.resolve_ax_focus_memo(
+                fresh_gen,
+                t0 + Duration::from_millis(70),
+                Some(777),
+                0xBEEF,
+                false,
+                || {
+                    ax_queries += 1;
+                    Some(true)
+                },
+            );
+            let _ = tx.send((focus, cached, inflight, post_invalidate, ax_queries));
+        });
+        let (focus, cached, inflight, post_invalidate, ax_queries) = rx
+            .recv_timeout(Duration::from_millis(400))
+            .expect("resolve_ax_focus_memo deadlocked on Target.cache mutex");
+        assert_eq!(focus, Some(true));
+        assert_eq!(cached, Some(true));
+        assert_eq!(inflight, Some(false));
+        assert_eq!(
+            post_invalidate,
+            Some(true),
+            "stale in-flight AX result must not poison cache after concurrent invalidate_cache()"
+        );
+        assert_eq!(ax_queries, 3);
+    }
+
+    #[test]
+    fn inactive_application_window_never_emits_cursor_hidden() {
+        let make_shape = |byte: u8| crate::host::capture::CursorShape {
+            width: 2,
+            height: 2,
+            hot_x: 0,
+            hot_y: 0,
+            rgba: vec![byte; 16],
+        };
+        let t0 = Instant::now();
+        let mut shown = false;
+        let mut active = false;
+        let mut reader = CursorReader::default();
+        let mut fetch_calls = 0usize;
+
+        // 1. Active @ t0: first frame emits Shown and polls cursor shape immediately.
+        let mut u1 = CaptureUpdate::default();
+        WindowCapture::step_cursor_update(
+            true,
+            &mut shown,
+            &mut active,
+            &mut reader,
+            |r| {
+                r.poll_at_with(t0, || {
+                    fetch_calls += 1;
+                    Some(make_shape(0x11))
+                })
+            },
+            &mut u1,
+        );
+        assert_eq!(u1.cursor_visibility, Some(CursorVisibility::Shown));
+        assert_eq!(u1.cursor_shape.as_ref().map(|s| s.rgba[0]), Some(0x11));
+        assert_eq!(fetch_calls, 1);
+        assert!(shown && active);
+
+        // 2. Active @ t0+10ms (< CURSOR_POLL): throttled, no redundant cursor fetch.
+        let mut u2 = CaptureUpdate::default();
+        WindowCapture::step_cursor_update(
+            true,
+            &mut shown,
+            &mut active,
+            &mut reader,
+            |r| {
+                r.poll_at_with(t0 + Duration::from_millis(10), || {
+                    fetch_calls += 1;
+                    Some(make_shape(0x22))
+                })
+            },
+            &mut u2,
+        );
+        assert!(u2.cursor_visibility.is_none());
+        assert!(u2.cursor_shape.is_none());
+        assert_eq!(fetch_calls, 1);
+
+        // 3. Inactive @ t0+20ms: never emits Hidden (visibility stays None) and resets throttle.
+        let mut u3 = CaptureUpdate::default();
+        WindowCapture::step_cursor_update(
+            false,
+            &mut shown,
+            &mut active,
+            &mut reader,
+            |r| {
+                r.poll_at_with(t0 + Duration::from_millis(20), || {
+                    fetch_calls += 1;
+                    Some(make_shape(0x33))
+                })
+            },
+            &mut u3,
+        );
+        assert!(
+            u3.cursor_visibility.is_none(),
+            "remote application inactivity must not touch cursor_visibility or report Hidden"
+        );
+        assert!(u3.cursor_shape.is_none());
+        assert_eq!(fetch_calls, 1);
+        assert!(shown && !active);
+
+        // 4. Re-activated @ t0+30ms (still < 50ms from t0): immediately re-polls cursor because throttle was cleared on blur.
+        let mut u4 = CaptureUpdate::default();
+        WindowCapture::step_cursor_update(
+            true,
+            &mut shown,
+            &mut active,
+            &mut reader,
+            |r| {
+                r.poll_at_with(t0 + Duration::from_millis(30), || {
+                    fetch_calls += 1;
+                    Some(make_shape(0x44))
+                })
+            },
+            &mut u4,
+        );
+        assert!(u4.cursor_visibility.is_none());
+        assert_eq!(u4.cursor_shape.as_ref().map(|s| s.rgba[0]), Some(0x44));
+        assert_eq!(fetch_calls, 2);
+        assert!(shown && active);
     }
 
     #[test]

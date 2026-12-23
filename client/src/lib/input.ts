@@ -291,6 +291,7 @@ export class RemoteInput {
    * （那就等用户点一下画面）。会话刚建好时用记着的模式不算换，不通知（`notify` 为 false）
    */
   setMode(mode: MouseMode, notify = true) {
+    if (!this.allowGame && mode === "game") mode = this.lastMode;
     if (mode !== "game") this.lastMode = mode;
     if (mode === this._mode) {
       // 游戏模式里再选一次游戏模式：重新锁定（例如放开了鼠标之后）
@@ -320,6 +321,7 @@ export class RemoteInput {
 
   /** 鼠标现在发相对移动 */
   get relative(): boolean {
+    if (!this.allowGame) return false;
     switch (this._mode) {
       // 浏览器不能锁定指针时游戏模式也照样发相对移动（指针会停在屏幕边上）
       case "game": return this.locked || !this.canLock;
@@ -472,8 +474,8 @@ export class RemoteInput {
     if (this.remoteHidden === hidden) return;
     this.remoteHidden = hidden;
     this.hiddenMoveSince = null;
-    // 只有自动模式跟着对方的光标锁定、解除；别的模式只是记下来（换回自动模式时用）
-    if (this._mode === "auto") {
+    // 只有支持游戏相对移动的桌面会话在自动模式下跟着对方的光标锁定、解除；单应用会话永不锁定指针
+    if (this._mode === "auto" && this.allowGame) {
       if (hidden) {
         // 按着键时光标隐藏了（游戏按住右键转视角）：马上锁定，按下鼠标键的那一下还算用户操作
         if (this._interactive && this.buttons !== 0 && !this.userUnlocked) this.lock();
@@ -513,7 +515,7 @@ export class RemoteInput {
 
   private lock() {
     const c = this.canvas as unknown as Lockable;
-    if (!this._interactive || this.locked || this.lockPending || typeof c.requestPointerLock !== "function") return;
+    if (!this.allowGame || !this._interactive || this.locked || this.lockPending || typeof c.requestPointerLock !== "function") return;
     this.lockPending = true;
     const attempt = (raw: boolean): Promise<void> => {
       let r: Promise<void> | void;
@@ -697,7 +699,7 @@ export class RemoteInput {
       if (!this.locked) try { c.setPointerCapture(e.pointerId); } catch { /* 已经锁定 */ }
       // 点一下：Esc 之后暂停的自动锁定恢复；被控端光标隐藏着就锁定（这次按下就是用户操作）
       if (this.userUnlocked) { this.userUnlocked = false; this.onModeChange?.(); }
-      if (this._mode === "auto" && this.remoteHidden) this.lock();
+      if (this.allowGame && this._mode === "auto" && this.remoteHidden) this.lock();
       this.pointer(e, true);
     });
     on("pointerup", e => {

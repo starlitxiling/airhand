@@ -345,12 +345,7 @@ pub(super) struct CursorReader {
 }
 
 impl CursorReader {
-    pub(super) fn poll(&mut self, scale: f64) -> Option<CursorShape> {
-        if self.checked.is_some_and(|t| t.elapsed() < CURSOR_POLL) {
-            return None;
-        }
-        self.checked = Some(Instant::now());
-        let shape = autoreleasepool(|_| current_cursor(scale))?;
+    fn accept_shape(&mut self, shape: CursorShape) -> Option<CursorShape> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (
             shape.width,
@@ -365,6 +360,31 @@ impl CursorReader {
             self.last = h;
             shape
         })
+    }
+
+    pub(super) fn poll_at_with(
+        &mut self,
+        now: Instant,
+        fetch: impl FnOnce() -> Option<CursorShape>,
+    ) -> Option<CursorShape> {
+        if self
+            .checked
+            .is_some_and(|t| now.saturating_duration_since(t) < CURSOR_POLL)
+        {
+            return None;
+        }
+        self.checked = Some(now);
+        let shape = fetch()?;
+        self.accept_shape(shape)
+    }
+
+    pub(super) fn poll(&mut self, scale: f64) -> Option<CursorShape> {
+        self.poll_at_with(Instant::now(), || autoreleasepool(|_| current_cursor(scale)))
+    }
+
+    /// 远程应用退居后台后清空采样节流计时，以便重新回到前台首帧立即刷新光标形状。
+    pub(super) fn invalidate_throttle(&mut self) {
+        self.checked = None;
     }
 }
 

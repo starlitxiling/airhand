@@ -988,3 +988,59 @@ test("Mac → Windows 开启 Ctrl/Command 互换时，纯 Control+Space 豁免�
 
   input.dispose();
 });
+
+test("单应用会话（allowGame=false）收到远端光标隐藏时绝不切相对移动或请求指针锁定", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const cleanupDoc = fakeLockDocument(canvas);
+  let lockRequests = 0;
+  const origLock = canvas.requestPointerLock;
+  canvas.requestPointerLock = (...args: any[]) => {
+    lockRequests += 1;
+    return origLock(...args);
+  };
+  let now = 1000;
+  const origNow = performance.now;
+  performance.now = () => now;
+  try {
+    const sent: any[] = [];
+    const input = new RemoteInput(canvas, () => true, (events) => sent.push(...events));
+    input.allowGame = false;
+    input.interactive = true;
+
+    // 1. 尝试显式切游戏模式或按锁定快捷键（Ctrl+Alt+Shift+M）：必须拒绝进入 game 模式且 gamePaused 恒为 false
+    input.setMode("desktop");
+    input.setMode("game");
+    assert.equal(input.mode, "desktop");
+    assert.equal(input.gamePaused, false);
+    fire("keydown", LOCK_SHORTCUT);
+    fire("keyup", { code: "KeyM", repeat: false });
+    assert.equal(input.mode, "desktop");
+    assert.equal(input.gamePaused, false);
+    input.setMode("auto");
+
+    // 2. 按住鼠标键期间收到远端光标隐藏（applyRemoteHidden 按键态分支）：不得锁定
+    fire("pointerdown", { pointerType: "mouse", button: 0, buttons: 1, clientX: 10, clientY: 20 });
+    input.setRemoteCursorHidden(true);
+    assert.equal(input.relative, false, "application session must stay in absolute pointer mode");
+    assert.equal(lockRequests, 0);
+    fire("pointerup", { pointerType: "mouse", button: 0, buttons: 0, clientX: 10, clientY: 20 });
+
+    // 3. 光标保持隐藏时点击 + 持续超过 AUTO_LOCK_AFTER_MS (300ms) 的移动：绝不触发自动锁定，始终发送绝对 mouseMove
+    fire("pointerdown", { pointerType: "mouse", button: 0, buttons: 1, clientX: 25, clientY: 50 });
+    now += 200;
+    fire("pointermove", { pointerType: "mouse", buttons: 1, clientX: 40, clientY: 60, movementX: 15, movementY: 10 });
+    now += 250;
+    fire("pointermove", { pointerType: "mouse", buttons: 0, clientX: 55, clientY: 70, movementX: 15, movementY: 10 });
+    fire("pointerup", { pointerType: "mouse", button: 0, buttons: 0, clientX: 55, clientY: 70 });
+    await Promise.resolve();
+
+    assert.equal(lockRequests, 0, "application session must never invoke canvas.requestPointerLock");
+    assert.equal(input.locked, false);
+    assert.ok(sent.every((e) => e.type !== "mouseDelta"), "application session must never emit mouseDelta");
+    assert.ok(sent.some((e) => e.type === "mouseMove"), "application session must continue emitting absolute mouseMove");
+    input.dispose();
+  } finally {
+    performance.now = origNow;
+    cleanupDoc();
+  }
+});

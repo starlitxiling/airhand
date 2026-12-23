@@ -69,12 +69,17 @@ struct HitCacheEntry {
 
 #[derive(Default)]
 pub(super) struct TargetCache {
+    generation: u64,
     snapshot: Option<CachedSnapshot>,
     ax_memo: Option<AxFocusMemo>,
     hit_entries: Vec<HitCacheEntry>,
 }
 
 impl TargetCache {
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub(super) fn fresh_snapshot(&self, now: Instant) -> Option<CachedSnapshot> {
         self.snapshot
             .as_ref()
@@ -82,12 +87,23 @@ impl TargetCache {
             .cloned()
     }
 
-    pub(super) fn store_snapshot(&mut self, snap: CachedSnapshot) {
+    pub(super) fn store_snapshot(&mut self, expected_gen: u64, snap: CachedSnapshot) {
+        if self.generation != expected_gen {
+            return;
+        }
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|cur| snap.captured_at < cur.captured_at)
+        {
+            return;
+        }
         self.snapshot = Some(snap);
     }
 
     /// 清除快照、AX 记忆化与空间命中缓存（`activate()`、点击按下、弹窗作用域变更时调用）。
     pub(super) fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.snapshot = None;
         self.ax_memo = None;
         self.hit_entries.clear();
@@ -116,14 +132,21 @@ impl TargetCache {
         None
     }
 
-    /// 写入跨进程 AX 焦点查询结果（允许外部在无锁状态下执行 RPC 后再回写）。
+    /// 写入跨进程 AX 焦点查询结果（允许外部在无锁状态下执行 RPC 后按代数与单调时间回写）。
     pub(super) fn store_ax_memo(
         &mut self,
+        expected_gen: u64,
         now: Instant,
         frontmost_pid: Option<u32>,
         topology_fingerprint: u64,
         focus: Option<bool>,
     ) {
+        if self.generation != expected_gen {
+            return;
+        }
+        if self.ax_memo.is_some_and(|cur| now < cur.checked_at) {
+            return;
+        }
         self.ax_memo = Some(AxFocusMemo {
             checked_at: now,
             frontmost_pid,
@@ -148,8 +171,9 @@ impl TargetCache {
         {
             return hit;
         }
+        let expected_gen = self.generation;
         let focus = query_ax();
-        self.store_ax_memo(now, frontmost_pid, topology_fingerprint, focus);
+        self.store_ax_memo(expected_gen, now, frontmost_pid, topology_fingerprint, focus);
         focus
     }
 
@@ -349,20 +373,31 @@ mod tests {
         let base = Instant::now();
         let mut cache = TargetCache::default();
         let target = win(10, 200, 0, "Safari", "Docs", (0.0, 0.0, 800.0, 600.0));
-        cache.store_snapshot(snap(base, ApplicationState::Active, vec![target.clone()]));
+        let gen0 = cache.generation();
+        cache.store_snapshot(gen0, snap(base, ApplicationState::Active, vec![target.clone()]));
 
         assert!(cache.fresh_snapshot(base + Duration::from_millis(50)).is_some());
         assert!(cache.fresh_snapshot(base + Duration::from_millis(99)).is_some());
         assert!(cache.fresh_snapshot(base + Duration::from_millis(100)).is_none());
 
         // Idle state uses longer 250ms TTL.
-        cache.store_snapshot(snap(base, ApplicationState::Minimized, vec![target]));
+        cache.store_snapshot(gen0, snap(base, ApplicationState::Minimized, vec![target.clone()]));
         assert!(cache.fresh_snapshot(base + Duration::from_millis(200)).is_some());
         assert!(cache.fresh_snapshot(base + Duration::from_millis(250)).is_none());
 
-        // Explicit invalidation (activate / click / popup change) clears immediately.
+        // Explicit invalidation (activate / click / popup change) clears immediately and rejects stale generation writebacks.
         cache.invalidate();
+        assert_ne!(cache.generation(), gen0);
         assert!(cache.fresh_snapshot(base).is_none());
+        cache.store_snapshot(
+            gen0,
+            snap(
+                base + Duration::from_millis(10),
+                ApplicationState::Inactive,
+                vec![target],
+            ),
+        );
+        assert!(cache.fresh_snapshot(base + Duration::from_millis(20)).is_none());
     }
 
     #[test]
