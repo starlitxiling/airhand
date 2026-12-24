@@ -310,6 +310,7 @@ export interface SystemStatusReply {
   localIdleMs?: number;
   humanControllers?: number;
   remoteHumanIdleMs?: number;
+  displaySettling?: boolean;
 }
 
 /** 桌面端加密锁屏解锁结果 */

@@ -124,6 +124,8 @@ impl HostService {
     /// 启动被控端，状态写进 `hub` 的 [`AppStatus::host`](crate::status::AppStatus::host)。
     pub fn start(hub: StatusHub) -> Self {
         clock::init();
+        #[cfg(target_os = "macos")]
+        macos::install_display_observer();
         privacy::attach_hub(hub.clone());
         // 后台预热编码器能力探测（VideoToolbox / Media Foundation），消除首次连接时的冷启动耗时
         let _ = std::thread::Builder::new()

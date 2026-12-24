@@ -202,6 +202,8 @@ struct StatusSnapshot {
     uac: bool,
     sas: bool,
     caps: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    settling: bool,
     desktop: String,
 }
 
@@ -213,6 +215,7 @@ impl StatusSnapshot {
             uac: st.uac_prompt,
             sas: st.sas_required,
             caps: st.caps_lock,
+            settling: st.display_settling,
             desktop: st.desktop_name.clone(),
         }
     }
@@ -607,6 +610,125 @@ pub(crate) fn wake_curtain_steps(platform: Platform) -> &'static [(&'static str,
     }
 }
 
+pub(crate) const MAC_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const MAC_SETTLE_MAX_POLLS: usize = 26;
+pub(crate) const MAC_PRE_ENTER_SETTLE_MS: u64 = 180;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClearFieldStep {
+    Tap(&'static str, u64),
+    Chord(&'static [&'static str], u64),
+}
+
+/// 锁屏密码框清空与显隐唤醒键序（供 GUI 与 MCP 解锁共用）：
+/// * macOS `LWDefaultScreenLockUI` 在刚唤醒/重配后默认隐藏密码框（`ShiftLeft` 仅发 `FlagsChanged` 不会展开密码框），
+///   需先敲击无修饰 `Backspace` 触发 `showPasswordFieldMakingFirstResponder:` 并等待焦点与 `ABC` 安全输入源就绪，再全选清空残留圆点；
+/// * Windows 保持 `Ctrl+A` → `Backspace`。
+fn clear_field_steps(platform: Platform) -> &'static [ClearFieldStep] {
+    const WIN_STEPS: &[ClearFieldStep] = &[
+        ClearFieldStep::Chord(&["ControlLeft", "KeyA"], 40),
+        ClearFieldStep::Tap("Backspace", 80),
+    ];
+    const MAC_STEPS: &[ClearFieldStep] = &[
+        ClearFieldStep::Tap("Backspace", 180),
+        ClearFieldStep::Chord(&["MetaLeft", "KeyA"], 40),
+        ClearFieldStep::Tap("Backspace", 150),
+    ];
+    match platform {
+        Platform::Mac => MAC_STEPS,
+        _ => WIN_STEPS,
+    }
+}
+
+pub(crate) async fn run_clear_field_steps(
+    svc: &ControllerService,
+    sid: u32,
+    platform: Platform,
+) -> std::result::Result<(), (anyhow::Error, &'static str)> {
+    for step in clear_field_steps(platform) {
+        match *step {
+            ClearFieldStep::Tap(key, wait_ms) => {
+                send_key_tap(svc, sid, key)
+                    .await
+                    .map_err(|e| (e, "backspace_failed"))?;
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            }
+            ClearFieldStep::Chord(keys, wait_ms) => {
+                send_chord(svc, sid, keys)
+                    .await
+                    .map_err(|e| (e, "select_all_failed"))?;
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MacSettleDecision {
+    AlreadyUnlocked,
+    Abort(&'static str),
+    WaitMore,
+    Proceed,
+}
+
+pub(crate) fn eval_mac_settle_poll(
+    platform: Platform,
+    st: &SystemStatusReply,
+    timed_out: bool,
+) -> MacSettleDecision {
+    match eval_desktop_precheck(st.locked, st.user_logged_in, st.uac_prompt, st.sas_required) {
+        PrecheckOutcome::AlreadyUnlocked => MacSettleDecision::AlreadyUnlocked,
+        PrecheckOutcome::UacPrompt => MacSettleDecision::Abort("uac_prompt"),
+        PrecheckOutcome::SasRequired => MacSettleDecision::Abort("sas_required"),
+        PrecheckOutcome::NotLocked => MacSettleDecision::Abort("not_locked_unconfirmed"),
+        PrecheckOutcome::Proceed => {
+            if platform == Platform::Mac && (st.display_settling || !st.user_logged_in) {
+                if !timed_out {
+                    MacSettleDecision::WaitMore
+                } else if !st.user_logged_in {
+                    MacSettleDecision::Abort("off_console_timeout")
+                } else {
+                    MacSettleDecision::Proceed
+                }
+            } else {
+                MacSettleDecision::Proceed
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MacPostTypeDecision {
+    AlreadyUnlocked,
+    RetryClean,
+    AbortUnsubmitted(&'static str),
+    SubmitEnter,
+}
+
+pub(crate) fn eval_mac_post_type(
+    st: &SystemStatusReply,
+    can_retry: bool,
+) -> MacPostTypeDecision {
+    match eval_desktop_precheck(st.locked, st.user_logged_in, st.uac_prompt, st.sas_required) {
+        PrecheckOutcome::AlreadyUnlocked => MacPostTypeDecision::AlreadyUnlocked,
+        PrecheckOutcome::UacPrompt => MacPostTypeDecision::AbortUnsubmitted("uac_prompt"),
+        PrecheckOutcome::SasRequired => MacPostTypeDecision::AbortUnsubmitted("sas_required"),
+        PrecheckOutcome::NotLocked => MacPostTypeDecision::AbortUnsubmitted("not_locked_unconfirmed"),
+        PrecheckOutcome::Proceed => {
+            if st.display_settling || !st.user_logged_in {
+                if can_retry {
+                    MacPostTypeDecision::RetryClean
+                } else {
+                    MacPostTypeDecision::AbortUnsubmitted("display_reconfigured_during_typing")
+                }
+            } else {
+                MacPostTypeDecision::SubmitEnter
+            }
+        }
+    }
+}
+
 /// 桌面控制台解锁 Windows / macOS 锁屏（与 MCP 解锁逻辑完全一致，saved/manual 熔断互不干扰）
 pub async fn perform_desktop_unlock(
     svc: &ControllerService,
@@ -852,77 +974,15 @@ pub async fn perform_desktop_unlock(
         None,
     );
 
-    // 2. Re-check status (passwordless unlock, UAC switch, CapsLock state)
-    if let Err(e) = ensure_can_inject(svc, sid) {
-        log_unlock_event(
-            Some(sid),
-            code,
-            mode_str,
-            Some(platform),
-            "aborted",
-            Some(&st0),
-            None,
-            Some(false),
-            Some("cannot_inject_after_wake"),
-        );
-        return Err(e);
-    }
-    let st1 = match svc.query_system_status(sid, Duration::from_secs(5)).await {
-        Ok(st) => st,
-        Err(e) => {
-            log_unlock_event(
-                Some(sid),
-                code,
-                mode_str,
-                Some(platform),
-                "recheck_status",
-                Some(&st0),
-                None,
-                Some(false),
-                Some("query_timeout"),
-            );
-            return Err(anyhow!("failed to re-check lock state: {e}"));
-        }
+    // 2. Re-check status (passwordless unlock, UAC switch, CapsLock state, and macOS display wake/HPD settle)
+    let max_settle_polls = if platform == Platform::Mac {
+        MAC_SETTLE_MAX_POLLS
+    } else {
+        0
     };
-    log_unlock_event(
-        Some(sid),
-        code,
-        mode_str,
-        Some(platform),
-        "recheck_status",
-        Some(&st0),
-        Some(&st1),
-        Some(true),
-        None,
-    );
-    match eval_desktop_precheck(st1.locked, st1.user_logged_in, st1.uac_prompt, st1.sas_required) {
-        PrecheckOutcome::AlreadyUnlocked => {
-            coord.confirm_status(code, st1.locked, st1.user_logged_in, false);
-            log_unlock_event(
-                Some(sid),
-                code,
-                mode_str,
-                Some(platform),
-                "unlocked_curtain_dismiss",
-                Some(&st0),
-                Some(&st1),
-                Some(true),
-                None,
-            );
-            return Ok(json!({
-                "status": "unlocked",
-                "method": "curtain_dismiss",
-                "systemStatus": st1,
-            }));
-        }
-        PrecheckOutcome::NotLocked | PrecheckOutcome::UacPrompt | PrecheckOutcome::SasRequired => {
-            let reason = if st1.uac_prompt {
-                "uac_prompt"
-            } else if st1.sas_required {
-                "sas_required"
-            } else {
-                "not_locked_unconfirmed"
-            };
+    let mut st1 = None;
+    for poll_idx in 0..=max_settle_polls {
+        if let Err(e) = ensure_can_inject(svc, sid) {
             log_unlock_event(
                 Some(sid),
                 code,
@@ -930,14 +990,102 @@ pub async fn perform_desktop_unlock(
                 Some(platform),
                 "aborted",
                 Some(&st0),
-                Some(&st1),
+                None,
                 Some(false),
-                Some(reason),
+                Some("cannot_inject_after_wake"),
             );
-            bail!("remote desktop requires local confirmation; aborting unlock");
+            return Err(e);
         }
-        PrecheckOutcome::Proceed => {}
+        let st_cur = match svc.query_system_status(sid, Duration::from_secs(5)).await {
+            Ok(st) => st,
+            Err(e) => {
+                log_unlock_event(
+                    Some(sid),
+                    code,
+                    mode_str,
+                    Some(platform),
+                    "recheck_status",
+                    Some(&st0),
+                    None,
+                    Some(false),
+                    Some("query_timeout"),
+                );
+                return Err(anyhow!("failed to re-check lock state: {e}"));
+            }
+        };
+        if poll_idx == 0 {
+            log_unlock_event(
+                Some(sid),
+                code,
+                mode_str,
+                Some(platform),
+                "recheck_status",
+                Some(&st0),
+                Some(&st_cur),
+                Some(true),
+                None,
+            );
+        }
+        match eval_mac_settle_poll(platform, &st_cur, poll_idx >= max_settle_polls) {
+            MacSettleDecision::AlreadyUnlocked => {
+                coord.confirm_status(code, st_cur.locked, st_cur.user_logged_in, false);
+                log_unlock_event(
+                    Some(sid),
+                    code,
+                    mode_str,
+                    Some(platform),
+                    "unlocked_curtain_dismiss",
+                    Some(&st0),
+                    Some(&st_cur),
+                    Some(true),
+                    None,
+                );
+                return Ok(json!({
+                    "status": "unlocked",
+                    "method": "curtain_dismiss",
+                    "systemStatus": st_cur,
+                }));
+            }
+            MacSettleDecision::Abort(reason) => {
+                log_unlock_event(
+                    Some(sid),
+                    code,
+                    mode_str,
+                    Some(platform),
+                    "aborted",
+                    Some(&st0),
+                    Some(&st_cur),
+                    Some(false),
+                    Some(reason),
+                );
+                if reason == "off_console_timeout" {
+                    bail!("unlock_not_submitted");
+                }
+                bail!("remote desktop requires local confirmation; aborting unlock");
+            }
+            MacSettleDecision::WaitMore => {
+                tokio::time::sleep(MAC_SETTLE_POLL_INTERVAL).await;
+            }
+            MacSettleDecision::Proceed => {
+                if poll_idx > 0 {
+                    log_unlock_event(
+                        Some(sid),
+                        code,
+                        mode_str,
+                        Some(platform),
+                        "display_settled",
+                        Some(&st0),
+                        Some(&st_cur),
+                        Some(true),
+                        None,
+                    );
+                }
+                st1 = Some(st_cur);
+                break;
+            }
+        }
     }
+    let mut st1 = st1.expect("settle loop terminates on max_settle_polls");
     if st1.caps_lock {
         if let Err(e) = send_key_tap(svc, sid, "CapsLock").await {
             log_unlock_event(
@@ -967,88 +1115,162 @@ pub async fn perform_desktop_unlock(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // 3. Clear any existing characters in the focused PIN/password field
-    let mod_key = if platform == Platform::Mac {
-        "MetaLeft"
-    } else {
-        "ControlLeft"
-    };
-    if let Err(e) = send_chord(svc, sid, &[mod_key, "KeyA"]).await {
-        log_unlock_event(
-            Some(sid),
-            code,
-            mode_str,
-            Some(platform),
-            "clear_field",
-            Some(&st0),
-            Some(&st1),
-            Some(false),
-            Some("select_all_failed"),
-        );
-        return Err(e);
-    }
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    if let Err(e) = send_key_tap(svc, sid, "Backspace").await {
-        log_unlock_event(
-            Some(sid),
-            code,
-            mode_str,
-            Some(platform),
-            "clear_field",
-            Some(&st0),
-            Some(&st1),
-            Some(false),
-            Some("backspace_failed"),
-        );
-        return Err(e);
-    }
-    log_unlock_event(
-        Some(sid),
-        code,
-        mode_str,
-        Some(platform),
-        "clear_field",
-        Some(&st0),
-        Some(&st1),
-        Some(true),
-        None,
-    );
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    // 4. Inject hardware scancodes character-by-character (never log content, length, or hash)
-    if let Err(e) = ensure_can_inject(svc, sid) {
-        log_unlock_event(
-            Some(sid),
-            code,
-            mode_str,
-            Some(platform),
-            "type_credential",
-            Some(&st0),
-            Some(&st1),
-            Some(false),
-            Some("cannot_inject"),
-        );
-        return Err(e);
-    }
-    let type_res: Result<()> = if secret.is_ascii() {
-        human::type_ascii_scancodes(svc, sid, &secret).await
-    } else {
-        let mut r = Ok(());
-        for ch in secret.chars() {
-            if let Err(e) = ensure_can_inject(svc, sid) {
-                r = Err(e);
-                break;
+    // 3 & 4. Clear password field and inject full credential; on macOS, verify via post-type
+    // control-stream barrier that no mid-typing display HPD hotplug truncated the password before Enter.
+    let max_type_attempts = if platform == Platform::Mac { 2 } else { 1 };
+    for type_attempt in 0..max_type_attempts {
+        if type_attempt > 0 {
+            let mut settled = None;
+            for poll_idx in 0..=MAC_SETTLE_MAX_POLLS {
+                if let Err(e) = ensure_can_inject(svc, sid) {
+                    log_unlock_event(
+                        Some(sid),
+                        code,
+                        mode_str,
+                        Some(platform),
+                        "aborted",
+                        Some(&st0),
+                        Some(&st1),
+                        Some(false),
+                        Some("cannot_inject"),
+                    );
+                    return Err(e);
+                }
+                let st_cur = match svc.query_system_status(sid, Duration::from_secs(5)).await {
+                    Ok(st) => st,
+                    Err(_) => {
+                        log_unlock_event(
+                            Some(sid),
+                            code,
+                            mode_str,
+                            Some(platform),
+                            "aborted",
+                            Some(&st0),
+                            Some(&st1),
+                            Some(false),
+                            Some("query_timeout"),
+                        );
+                        bail!("unlock_not_submitted");
+                    }
+                };
+                match eval_mac_settle_poll(platform, &st_cur, poll_idx >= MAC_SETTLE_MAX_POLLS) {
+                    MacSettleDecision::AlreadyUnlocked => {
+                        coord.confirm_status(code, st_cur.locked, st_cur.user_logged_in, false);
+                        log_unlock_event(
+                            Some(sid),
+                            code,
+                            mode_str,
+                            Some(platform),
+                            "unlocked_curtain_dismiss",
+                            Some(&st0),
+                            Some(&st_cur),
+                            Some(true),
+                            None,
+                        );
+                        return Ok(json!({
+                            "status": "unlocked",
+                            "method": "curtain_dismiss",
+                            "systemStatus": st_cur,
+                        }));
+                    }
+                    MacSettleDecision::Abort(reason) => {
+                        log_unlock_event(
+                            Some(sid),
+                            code,
+                            mode_str,
+                            Some(platform),
+                            "aborted",
+                            Some(&st0),
+                            Some(&st_cur),
+                            Some(false),
+                            Some(reason),
+                        );
+                        bail!("unlock_not_submitted");
+                    }
+                    MacSettleDecision::WaitMore => {
+                        tokio::time::sleep(MAC_SETTLE_POLL_INTERVAL).await;
+                    }
+                    MacSettleDecision::Proceed => {
+                        settled = Some(st_cur);
+                        break;
+                    }
+                }
             }
-            let evs = keys::char_to_key_events(ch);
-            if let Err(e) = svc.command(Command::Input { sid, events: evs }) {
-                r = Err(anyhow!("{e}"));
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(55)).await;
+            st1 = settled.expect("retry settle loop terminates");
         }
-        r
-    };
-    if let Err(e) = type_res {
+
+        if let Err((e, reason)) = run_clear_field_steps(svc, sid, platform).await {
+            log_unlock_event(
+                Some(sid),
+                code,
+                mode_str,
+                Some(platform),
+                "clear_field",
+                Some(&st0),
+                Some(&st1),
+                Some(false),
+                Some(reason),
+            );
+            return Err(e);
+        }
+        log_unlock_event(
+            Some(sid),
+            code,
+            mode_str,
+            Some(platform),
+            "clear_field",
+            Some(&st0),
+            Some(&st1),
+            Some(true),
+            None,
+        );
+
+        if let Err(e) = ensure_can_inject(svc, sid) {
+            log_unlock_event(
+                Some(sid),
+                code,
+                mode_str,
+                Some(platform),
+                "type_credential",
+                Some(&st0),
+                Some(&st1),
+                Some(false),
+                Some("cannot_inject"),
+            );
+            return Err(e);
+        }
+        let type_res: Result<()> = if secret.is_ascii() {
+            human::type_ascii_scancodes(svc, sid, &secret).await
+        } else {
+            let mut r = Ok(());
+            for ch in secret.chars() {
+                if let Err(e) = ensure_can_inject(svc, sid) {
+                    r = Err(e);
+                    break;
+                }
+                let evs = keys::char_to_key_events(ch);
+                if let Err(e) = svc.command(Command::Input { sid, events: evs }) {
+                    r = Err(anyhow!("{e}"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(55)).await;
+            }
+            r
+        };
+        if let Err(e) = type_res {
+            log_unlock_event(
+                Some(sid),
+                code,
+                mode_str,
+                Some(platform),
+                "type_credential",
+                Some(&st0),
+                Some(&st1),
+                Some(false),
+                Some("input_failed"),
+            );
+            return Err(e);
+        }
         log_unlock_event(
             Some(sid),
             code,
@@ -1057,22 +1279,103 @@ pub async fn perform_desktop_unlock(
             "type_credential",
             Some(&st0),
             Some(&st1),
-            Some(false),
-            Some("input_failed"),
+            Some(true),
+            None,
         );
-        return Err(e);
+
+        if platform != Platform::Mac {
+            break;
+        }
+
+        tokio::time::sleep(Duration::from_millis(MAC_PRE_ENTER_SETTLE_MS)).await;
+        if ensure_can_inject(svc, sid).is_err() {
+            log_unlock_event(
+                Some(sid),
+                code,
+                mode_str,
+                Some(platform),
+                "pre_submit_verify",
+                Some(&st0),
+                Some(&st1),
+                Some(false),
+                Some("cannot_inject"),
+            );
+            bail!("unlock_not_submitted");
+        }
+        let st_post = match svc.query_system_status(sid, Duration::from_secs(5)).await {
+            Ok(st) => st,
+            Err(_) => {
+                log_unlock_event(
+                    Some(sid),
+                    code,
+                    mode_str,
+                    Some(platform),
+                    "pre_submit_verify",
+                    Some(&st0),
+                    Some(&st1),
+                    Some(false),
+                    Some("query_timeout"),
+                );
+                bail!("unlock_not_submitted");
+            }
+        };
+        match eval_mac_post_type(&st_post, type_attempt + 1 < max_type_attempts) {
+            MacPostTypeDecision::AlreadyUnlocked => {
+                coord.confirm_status(code, st_post.locked, st_post.user_logged_in, false);
+                log_unlock_event(
+                    Some(sid),
+                    code,
+                    mode_str,
+                    Some(platform),
+                    "unlocked_curtain_dismiss",
+                    Some(&st0),
+                    Some(&st_post),
+                    Some(true),
+                    None,
+                );
+                return Ok(json!({
+                    "status": "unlocked",
+                    "method": "curtain_dismiss",
+                    "systemStatus": st_post,
+                }));
+            }
+            MacPostTypeDecision::RetryClean => {
+                log_unlock_event(
+                    Some(sid),
+                    code,
+                    mode_str,
+                    Some(platform),
+                    "retype_after_display_reconfig",
+                    Some(&st0),
+                    Some(&st_post),
+                    Some(true),
+                    None,
+                );
+                st1 = st_post;
+            }
+            MacPostTypeDecision::AbortUnsubmitted(reason) => {
+                if st_post.locked && st_post.user_logged_in {
+                    let _ = run_clear_field_steps(svc, sid, platform).await;
+                }
+                log_unlock_event(
+                    Some(sid),
+                    code,
+                    mode_str,
+                    Some(platform),
+                    "aborted",
+                    Some(&st0),
+                    Some(&st_post),
+                    Some(false),
+                    Some(reason),
+                );
+                bail!("unlock_not_submitted");
+            }
+            MacPostTypeDecision::SubmitEnter => {
+                st1 = st_post;
+                break;
+            }
+        }
     }
-    log_unlock_event(
-        Some(sid),
-        code,
-        mode_str,
-        Some(platform),
-        "type_credential",
-        Some(&st0),
-        Some(&st1),
-        Some(true),
-        None,
-    );
 
     // Windows Hello may submit a PIN before the next status query.
     coord.record_submission(mode, code, &secret, platform, false);
@@ -1146,7 +1449,7 @@ pub async fn perform_desktop_unlock(
             );
             bail!("unlock_unconfirmed");
         }
-    } else {
+    } else if platform != Platform::Mac {
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
@@ -1663,6 +1966,7 @@ mod tests {
                 uac: false,
                 sas: false,
                 caps: false,
+                settling: false,
                 desktop: "loginwindow".to_string(),
             }),
             post: None,
@@ -1710,5 +2014,135 @@ mod tests {
         assert_eq!(win_steps.len(), 2);
         assert_eq!(win_steps[0].0, "Escape");
         assert_eq!(win_steps[1].0, "Space");
+    }
+
+    #[test]
+    fn macos_clear_field_unhides_password_box_before_select_all_and_settles() {
+        let mac_clear = clear_field_steps(Platform::Mac);
+        // Must start with an unmodified Backspace tap + >=150ms settle to unhide LWDefaultScreenLockUI
+        // and let SecureEventInput / ABC input source settle before Cmd+A + Backspace.
+        assert_eq!(mac_clear.len(), 3);
+        match mac_clear[0] {
+            ClearFieldStep::Tap(key, wait_ms) => {
+                assert_eq!(key, "Backspace");
+                assert!(wait_ms >= 150, "unhide settle too short: {wait_ms}ms");
+            }
+            other => panic!("expected leading Backspace tap, got {other:?}"),
+        }
+        assert_eq!(
+            mac_clear[1],
+            ClearFieldStep::Chord(&["MetaLeft", "KeyA"], 40)
+        );
+        match mac_clear[2] {
+            ClearFieldStep::Tap(key, wait_ms) => {
+                assert_eq!(key, "Backspace");
+                assert!(wait_ms >= 140, "post-clear settle too short: {wait_ms}ms");
+            }
+            other => panic!("expected final Backspace tap, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn macos_settle_and_post_type_guards_prevent_truncated_password_submission_dst() {
+        let mk_status = |locked: bool, on_console: bool, settling: bool, uac: bool| SystemStatusReply {
+            req_id: 1,
+            locked,
+            uac_prompt: uac,
+            user_logged_in: on_console,
+            desktop_name: if locked { "loginwindow".into() } else { "Aqua".into() },
+            caps_lock: false,
+            sas_required: false,
+            tray_ready: true,
+            local_idle_ms: 0,
+            human_controllers: 1,
+            remote_human_idle_ms: 0,
+            display_settling: settling,
+        };
+
+        // Direct 10:42 regression: while external monitor is settling or off-console, must wait;
+        // if off-console persists after timeout, must abort unsubmitted (never type or latch).
+        assert_eq!(
+            eval_mac_settle_poll(Platform::Mac, &mk_status(true, true, true, false), false),
+            MacSettleDecision::WaitMore
+        );
+        assert_eq!(
+            eval_mac_settle_poll(Platform::Mac, &mk_status(true, false, false, false), false),
+            MacSettleDecision::WaitMore
+        );
+        assert_eq!(
+            eval_mac_settle_poll(Platform::Mac, &mk_status(true, false, false, false), true),
+            MacSettleDecision::Abort("off_console_timeout")
+        );
+        assert_eq!(
+            eval_mac_settle_poll(Platform::Mac, &mk_status(true, true, true, false), true),
+            MacSettleDecision::Proceed
+        );
+        assert_eq!(
+            eval_mac_settle_poll(Platform::Mac, &mk_status(true, true, false, false), false),
+            MacSettleDecision::Proceed
+        );
+
+        // Post-type pre-Enter barrier: if HPD hotplug / off-console happened during typing,
+        // NEVER press Enter on a truncated password (retry once cleanly, then abort unsubmitted).
+        assert_eq!(
+            eval_mac_post_type(&mk_status(true, true, true, false), true),
+            MacPostTypeDecision::RetryClean
+        );
+        assert_eq!(
+            eval_mac_post_type(&mk_status(true, false, false, false), true),
+            MacPostTypeDecision::RetryClean
+        );
+        assert_eq!(
+            eval_mac_post_type(&mk_status(true, true, true, false), false),
+            MacPostTypeDecision::AbortUnsubmitted("display_reconfigured_during_typing")
+        );
+        assert_eq!(
+            eval_mac_post_type(&mk_status(false, true, false, false), true),
+            MacPostTypeDecision::AlreadyUnlocked
+        );
+        assert_eq!(
+            eval_mac_post_type(&mk_status(true, true, false, false), false),
+            MacPostTypeDecision::SubmitEnter
+        );
+
+        // Seed-driven DST coupling Mac post-type barrier with UnlockCoordinator 1-strike circuit breaker:
+        // Invariant: a mid-typing display reconfiguration NEVER latches the 1-strike circuit breaker
+        // and NEVER submits Enter until a clean settled typing pass succeeds!
+        for seed in 1..=64u64 {
+            let coord = UnlockCoordinator::new();
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1);
+            let mut next = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+
+            let secret = "FullLengthPass12!";
+            let dev = "620 796";
+            for step in 0..80 {
+                let locked = (next() % 5) != 0;
+                let on_console = (next() % 3) != 0;
+                let settling = (next() % 2) == 0;
+                let uac = (next() % 11) == 0;
+                let can_retry = (next() % 2) == 0;
+                let st = mk_status(locked, on_console, settling, uac);
+                let decision = eval_mac_post_type(&st, can_retry);
+
+                if decision == MacPostTypeDecision::SubmitEnter {
+                    assert!(
+                        st.locked && st.user_logged_in && !st.display_settling && !st.uac_prompt,
+                        "seed={seed} step={step} submitted Enter in unsafe state {st:?}"
+                    );
+                } else {
+                    // Without SubmitEnter, Mac never queues Enter, so 1-strike latch stays false!
+                    coord.record_submission(UnlockMode::Saved, dev, secret, Platform::Mac, false);
+                    assert!(
+                        !coord.is_latched(dev, secret),
+                        "seed={seed} step={step} unsubmitted Mac attempt must never latch"
+                    );
+                }
+            }
+        }
     }
 }

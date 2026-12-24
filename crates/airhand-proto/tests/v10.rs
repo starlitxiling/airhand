@@ -501,8 +501,9 @@ fn mcp_v2_co_control_messages_roundtrip_and_preserve_038_compat() {
     assert_eq!(decoded_new.local_idle_ms, 0);
     assert_eq!(decoded_new.human_controllers, 0);
     assert_eq!(decoded_new.remote_human_idle_ms, 0);
+    assert!(!decoded_new.display_settling);
 
-    // 0.3.9 -> 0.3.8 forward compatibility (trailing elements ignored by 0.3.8)
+    // 0.3.9+ -> 0.3.8 forward compatibility (trailing elements ignored by 0.3.8)
     let full = SystemStatusReply {
         req_id: 9,
         locked: true,
@@ -515,6 +516,7 @@ fn mcp_v2_co_control_messages_roundtrip_and_preserve_038_compat() {
         local_idle_ms: 360_000,
         human_controllers: 1,
         remote_human_idle_ms: 4_200,
+        display_settling: true,
     };
     let full_bytes = minicbor::to_vec(&full).unwrap();
     let decoded_old: LegacyStatus038 = minicbor::decode(&full_bytes).unwrap();

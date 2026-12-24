@@ -453,11 +453,9 @@ impl Application {
             if decision == DisplayWakeDecision::KeepCurrent {
                 return;
             }
-            // 合盖无任何在线显示器时，已持有断言后再次收到按键仅补发脉冲，避免每次按键重复等待 450ms。
-            if decision == DisplayWakeDecision::PulseAndWait
-                && self.lock_input.is_some()
-                && !super::macos::has_any_online_display()
-            {
+            // 已经在接收锁屏解锁按键流（`lock_input.is_some()`）时不再同步等待点亮，仅非阻塞补发唤醒脉冲，
+            // 避免热插拔短暂息屏卡住会话请求循环并触发 InputClock 过时丢键。
+            if decision == DisplayWakeDecision::PulseAndWait && self.lock_input.is_some() {
                 if let Some(guard) = self._awake.as_mut() {
                     guard.pulse();
                 }
@@ -959,6 +957,10 @@ impl Platform for Application {
                 }
             }
             Request::QuerySystemStatus(req_id) => {
+                #[cfg(target_os = "macos")]
+                if self.identity.is_none() && !desktop::user_desktop() {
+                    self.request_lock_screen_display_wake();
+                }
                 let (human_controllers, remote_human_idle_ms) =
                     self.gate.co_control_snapshot(self.session_id);
                 let out = self.senders.out.clone();
@@ -970,6 +972,7 @@ impl Platform for Application {
                     )
                 })
                 .await?;
+                #[cfg(not(target_os = "macos"))]
                 if self.identity.is_none() && status.locked {
                     self.request_lock_screen_display_wake();
                 }

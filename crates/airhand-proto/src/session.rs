@@ -1467,6 +1467,10 @@ pub struct SystemStatusReply {
     #[cbor(n(10), default)]
     #[serde(default)]
     pub remote_human_idle_ms: u64,
+    /// 锁屏显示与控制台拓扑是否处于唤醒或热插拔重配稳定窗口中（旧版被控端省略时解码为 `false`）
+    #[cbor(n(11), default)]
+    #[serde(default)]
+    pub display_settling: bool,
 }
 
 #[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

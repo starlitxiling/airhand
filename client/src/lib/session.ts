@@ -637,6 +637,7 @@ export class RemoteSession implements GamepadTarget {
       screen,
       () => this.sid !== null && !this.disposed && !this.viewOnly,
       (events) => {
+        if (this.unlockBusy) return;
         // 换画布时新首帧可能还没到，但必须让对方松开旧窗口里按着的键。
         if (this.application && !this.appInteractive) {
           if (!events.some((e) => e.type === "releaseAll")) return;
@@ -706,8 +707,13 @@ export class RemoteSession implements GamepadTarget {
   getVersion = () => this.version;
 
   private emit() {
-    // 弹出窗口里的画面：连着且未开观看模式的时候就能操作（主窗口的由 CanvasHost 管，见 setInteractive）
-    const live = this.state === "live" && !this.disposed && !this.viewOnly && (!this.application || this.appInteractive);
+    // 弹出窗口里的画面：连着且未开观看模式、未在自动/一键解锁期间就能操作（主窗口的由 CanvasHost 管，见 setInteractive）
+    const live =
+      this.state === "live" &&
+      !this.disposed &&
+      !this.viewOnly &&
+      !this.unlockBusy &&
+      (!this.application || this.appInteractive);
     for (const d of this.popouts.values()) {
       if (d.input.interactive !== live) {
         d.input.interactive = live;
@@ -3513,7 +3519,7 @@ export class RemoteSession implements GamepadTarget {
     this.input.releaseAll();
   }
   private enqueue(events: InputEvent[], urgent: boolean) {
-    if (!this.viewOnly) this.input.enqueue(events, urgent);
+    if (!this.viewOnly && !this.unlockBusy) this.input.enqueue(events, urgent);
   }
 
   // ───────────────────────── 0.4.0 观看模式、按需虚拟屏、副屏借用、边缘 KVM 与免亮屏终端 ─────────────────────────

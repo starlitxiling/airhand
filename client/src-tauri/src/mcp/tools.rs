@@ -546,43 +546,111 @@ async fn perform_unlock(
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     }
 
-    // 2. Re-check status: curtain lift alone may unlock passwordless screens, and verify CapsLock
-    let st1 = mgr.query_system_status(sess).await?;
-    if !st1.locked {
-        return Ok(json!({
-            "status": "unlocked",
-            "method": "curtain_dismiss",
-            "system_status": st1,
-        }));
+    // 2. Re-check status: curtain lift alone may unlock passwordless screens, verify CapsLock,
+    //    and wait for macOS display wake / external monitor HPD reconfiguration to settle.
+    let max_settle_polls = if platform == Platform::Mac {
+        crate::unlock::MAC_SETTLE_MAX_POLLS
+    } else {
+        0
+    };
+    let mut st1 = None;
+    for poll_idx in 0..=max_settle_polls {
+        let st_cur = mgr.query_system_status(sess).await?;
+        match crate::unlock::eval_mac_settle_poll(platform, &st_cur, poll_idx >= max_settle_polls) {
+            crate::unlock::MacSettleDecision::AlreadyUnlocked => {
+                return Ok(json!({
+                    "status": "unlocked",
+                    "method": "curtain_dismiss",
+                    "system_status": st_cur,
+                }));
+            }
+            crate::unlock::MacSettleDecision::Abort(reason) => {
+                bail!("remote desktop cannot accept unlock credentials right now ({reason}); aborting without latching");
+            }
+            crate::unlock::MacSettleDecision::WaitMore => {
+                tokio::time::sleep(crate::unlock::MAC_SETTLE_POLL_INTERVAL).await;
+            }
+            crate::unlock::MacSettleDecision::Proceed => {
+                st1 = Some(st_cur);
+                break;
+            }
+        }
     }
-    if st1.uac_prompt {
-        bail!("remote desktop switched to UAC prompt; aborting unlock");
-    }
+    let st1 = st1.expect("settle loop terminates");
     if st1.caps_lock {
         send_key_tap(svc, sid, "CapsLock").await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // 3. Clear any existing characters in the focused PIN/password field
-    let mod_key = if platform == Platform::Mac {
-        "MetaLeft"
-    } else {
-        "ControlLeft"
-    };
-    send_chord(svc, sid, &[mod_key.to_string(), "KeyA".to_string()]).await?;
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    send_key_tap(svc, sid, "Backspace").await?;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // 3 & 4. Unhide/clear password field and inject hardware scancodes character-by-character;
+    // on macOS verify via post-type status barrier that no mid-typing display hotplug truncated the password.
+    let max_type_attempts = if platform == Platform::Mac { 2 } else { 1 };
+    for type_attempt in 0..max_type_attempts {
+        if type_attempt > 0 {
+            for poll_idx in 0..=crate::unlock::MAC_SETTLE_MAX_POLLS {
+                let st_cur = mgr.query_system_status(sess).await?;
+                match crate::unlock::eval_mac_settle_poll(
+                    platform,
+                    &st_cur,
+                    poll_idx >= crate::unlock::MAC_SETTLE_MAX_POLLS,
+                ) {
+                    crate::unlock::MacSettleDecision::AlreadyUnlocked => {
+                        return Ok(json!({
+                            "status": "unlocked",
+                            "method": "curtain_dismiss",
+                            "system_status": st_cur,
+                        }));
+                    }
+                    crate::unlock::MacSettleDecision::Abort(reason) => {
+                        bail!("remote desktop cannot accept unlock credentials after display change ({reason}); aborting without latching");
+                    }
+                    crate::unlock::MacSettleDecision::WaitMore => {
+                        tokio::time::sleep(crate::unlock::MAC_SETTLE_POLL_INTERVAL).await;
+                    }
+                    crate::unlock::MacSettleDecision::Proceed => break,
+                }
+            }
+        }
 
-    // 4. Inject hardware scancodes character-by-character with natural hold & inter-key flight
-    if secret.is_ascii() {
-        human::type_ascii_scancodes(svc, sid, &secret).await?;
-    } else {
-        for ch in secret.chars() {
-            let evs = keys::char_to_key_events(ch);
-            svc.command(Command::Input { sid, events: evs })
-                .map_err(|e| anyhow!("{e}"))?;
-            tokio::time::sleep(Duration::from_millis(55)).await;
+        crate::unlock::run_clear_field_steps(svc, sid, platform)
+            .await
+            .map_err(|(e, _)| e)?;
+
+        if secret.is_ascii() {
+            human::type_ascii_scancodes(svc, sid, &secret).await?;
+        } else {
+            for ch in secret.chars() {
+                let evs = keys::char_to_key_events(ch);
+                svc.command(Command::Input { sid, events: evs })
+                    .map_err(|e| anyhow!("{e}"))?;
+                tokio::time::sleep(Duration::from_millis(55)).await;
+            }
+        }
+
+        if platform != Platform::Mac {
+            break;
+        }
+
+        tokio::time::sleep(Duration::from_millis(crate::unlock::MAC_PRE_ENTER_SETTLE_MS)).await;
+        let st_post = mgr.query_system_status(sess).await?;
+        match crate::unlock::eval_mac_post_type(&st_post, type_attempt + 1 < max_type_attempts) {
+            crate::unlock::MacPostTypeDecision::AlreadyUnlocked => {
+                return Ok(json!({
+                    "status": "unlocked",
+                    "method": "curtain_dismiss",
+                    "system_status": st_post,
+                }));
+            }
+            crate::unlock::MacPostTypeDecision::RetryClean => {}
+            crate::unlock::MacPostTypeDecision::AbortUnsubmitted(reason) => {
+                if st_post.locked && st_post.user_logged_in {
+                    let _ = crate::unlock::run_clear_field_steps(svc, sid, platform).await;
+                }
+                bail!(
+                    "remote macOS display reconfigured while typing unlock credential ({reason}); aborted before pressing Enter so 1-strike circuit breaker was not latched"
+                );
+            }
+            crate::unlock::MacPostTypeDecision::SubmitEnter => break,
         }
     }
 
@@ -597,7 +665,7 @@ async fn perform_unlock(
                 "system_status": st2,
             }));
         }
-    } else {
+    } else if platform != Platform::Mac {
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 

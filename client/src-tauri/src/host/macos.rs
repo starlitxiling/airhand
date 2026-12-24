@@ -5,7 +5,7 @@
 //! 没有授权时托盘菜单里会一直提示，并且可以直接打开对应的设置页面。
 
 use std::ffi::c_void;
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
 use airhand_proto::session::DisplayInfo;
@@ -28,7 +28,16 @@ unsafe extern "C" {
         online_displays: *mut CGDirectDisplayID,
         display_count: *mut u32,
     ) -> i32;
+    fn CGDisplayRegisterReconfigurationCallback(
+        callback: CGDisplayReconfigurationCallBack,
+        user_info: *mut c_void,
+    ) -> i32;
 }
+
+type CGDisplayReconfigurationCallBack =
+    unsafe extern "C" fn(display: CGDirectDisplayID, flags: u32, user_info: *mut c_void);
+
+const K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG: u32 = 1 << 0;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -68,6 +77,215 @@ const IOPM_USER_ACTIVE_LOCAL: u32 = 0;
 const WAKE_DISPLAY_TIMEOUT: Duration = Duration::from_secs(3);
 const WAKE_HEADLESS_TIMEOUT: Duration = Duration::from_millis(450);
 const WAKE_DISPLAY_POLL: Duration = Duration::from_millis(50);
+const POST_SLEEP_WAKE_SETTLE: Duration = Duration::from_millis(2600);
+const POST_RECONFIG_SETTLE: Duration = Duration::from_millis(1100);
+const ACTIVE_RECONFIG_CAP: Duration = Duration::from_millis(4000);
+const SLEEP_WAKE_PENDING_CAP: Duration = Duration::from_millis(5500);
+
+/// 纯逻辑状态机（与系统时钟/CoreGraphics IO 解耦，供锁屏唤醒稳定判定与 DST 共用）：
+/// 追踪息屏唤醒后的 DP/HDMI 外接屏 HPD 重训窗口、CoreGraphics 显示重配事务及控制台离席恢复期。
+#[derive(Debug, Default)]
+struct DisplayWakeStability {
+    pending_sleep_wake_since: Option<Instant>,
+    sleep_woke_at: Option<Instant>,
+    active_reconfigs: Vec<(u32, Instant)>,
+    last_reconfig_end_at: Option<Instant>,
+    last_off_console_at: Option<Instant>,
+}
+
+impl DisplayWakeStability {
+    const fn new() -> Self {
+        Self {
+            pending_sleep_wake_since: None,
+            sleep_woke_at: None,
+            active_reconfigs: Vec::new(),
+            last_reconfig_end_at: None,
+            last_off_console_at: None,
+        }
+    }
+
+    fn prune_expired_at(&mut self, now: Instant) {
+        for &(_, started) in &self.active_reconfigs {
+            if now.saturating_duration_since(started) >= ACTIVE_RECONFIG_CAP {
+                let expired_at = started + ACTIVE_RECONFIG_CAP;
+                self.last_reconfig_end_at =
+                    Some(self.last_reconfig_end_at.map_or(expired_at, |p| p.max(expired_at)));
+            }
+        }
+        self.active_reconfigs
+            .retain(|&(_, started)| now.saturating_duration_since(started) < ACTIVE_RECONFIG_CAP);
+    }
+
+    fn observe_displays_at(&mut self, now: Instant, has_active: bool, has_online: bool) {
+        if let Some(since) = self.pending_sleep_wake_since {
+            if !has_online || now.saturating_duration_since(since) >= SLEEP_WAKE_PENDING_CAP {
+                self.pending_sleep_wake_since = None;
+            } else if has_active {
+                self.pending_sleep_wake_since = None;
+                self.sleep_woke_at = Some(self.sleep_woke_at.map_or(now, |p| p.max(now)));
+            }
+        }
+    }
+
+    fn note_sleep_wake_requested_at(
+        &mut self,
+        now: Instant,
+        has_active: bool,
+        has_online: bool,
+    ) {
+        if !has_active && has_online {
+            if let Some(since) = self.pending_sleep_wake_since
+                && now.saturating_duration_since(since) >= SLEEP_WAKE_PENDING_CAP
+            {
+                self.pending_sleep_wake_since = None;
+            }
+            self.pending_sleep_wake_since.get_or_insert(now);
+        }
+    }
+
+    fn note_reconfig_begin_at(&mut self, display_id: u32, now: Instant) {
+        self.prune_expired_at(now);
+        if let Some(entry) = self
+            .active_reconfigs
+            .iter_mut()
+            .find(|(id, _)| *id == display_id)
+        {
+            entry.1 = now;
+        } else {
+            if self.active_reconfigs.len() >= 32 {
+                self.active_reconfigs.remove(0);
+            }
+            self.active_reconfigs.push((display_id, now));
+        }
+    }
+
+    fn note_reconfig_end_at(&mut self, display_id: u32, now: Instant) {
+        self.prune_expired_at(now);
+        self.active_reconfigs.retain(|(id, _)| *id != display_id);
+        self.last_reconfig_end_at =
+            Some(self.last_reconfig_end_at.map_or(now, |p| p.max(now)));
+    }
+
+    fn note_topology_change_at(&mut self, now: Instant) {
+        self.prune_expired_at(now);
+        self.last_reconfig_end_at =
+            Some(self.last_reconfig_end_at.map_or(now, |p| p.max(now)));
+    }
+
+    fn settle_remaining_at(
+        &mut self,
+        now: Instant,
+        on_console: bool,
+        has_active: bool,
+        has_online: bool,
+    ) -> Duration {
+        self.prune_expired_at(now);
+        self.observe_displays_at(now, has_active, has_online);
+        if !on_console {
+            self.last_off_console_at =
+                Some(self.last_off_console_at.map_or(now, |p| p.max(now)));
+            return POST_RECONFIG_SETTLE;
+        }
+        let mut rem = Duration::ZERO;
+        if let Some(since) = self.pending_sleep_wake_since {
+            rem = rem.max(SLEEP_WAKE_PENDING_CAP.saturating_sub(now.saturating_duration_since(since)));
+        }
+        if !self.active_reconfigs.is_empty() {
+            rem = rem.max(POST_RECONFIG_SETTLE);
+        }
+        if has_online
+            && let Some(woke) = self.sleep_woke_at
+        {
+            rem = rem.max(POST_SLEEP_WAKE_SETTLE.saturating_sub(now.saturating_duration_since(woke)));
+        }
+        if let Some(end) = self.last_reconfig_end_at {
+            rem = rem.max(POST_RECONFIG_SETTLE.saturating_sub(now.saturating_duration_since(end)));
+        }
+        if let Some(off) = self.last_off_console_at {
+            rem = rem.max(POST_RECONFIG_SETTLE.saturating_sub(now.saturating_duration_since(off)));
+        }
+        rem
+    }
+
+    fn is_settling_at(
+        &mut self,
+        now: Instant,
+        on_console: bool,
+        has_active: bool,
+        has_online: bool,
+    ) -> bool {
+        !self
+            .settle_remaining_at(now, on_console, has_active, has_online)
+            .is_zero()
+    }
+}
+
+static DISPLAY_STABILITY: Mutex<DisplayWakeStability> = Mutex::new(DisplayWakeStability::new());
+
+fn lock_stability() -> std::sync::MutexGuard<'static, DisplayWakeStability> {
+    DISPLAY_STABILITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+unsafe extern "C" fn on_display_reconfiguration(
+    display: CGDirectDisplayID,
+    flags: u32,
+    _user_info: *mut c_void,
+) {
+    let now = Instant::now();
+    let mut st = lock_stability();
+    if (flags & K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG) != 0 {
+        st.note_reconfig_begin_at(display, now);
+    } else {
+        st.note_reconfig_end_at(display, now);
+    }
+}
+
+/// 注册一次 CoreGraphics 显示重配回调，实时捕捉外接屏唤醒后的 DP/HDMI 热插拔重训事务。
+pub(crate) fn install_display_observer() {
+    static RECONFIG_ONCE: Once = Once::new();
+    RECONFIG_ONCE.call_once(|| {
+        let rc = unsafe {
+            CGDisplayRegisterReconfigurationCallback(
+                on_display_reconfiguration,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            tracing::debug!(rc, "CGDisplayRegisterReconfigurationCallback returned error");
+        }
+    });
+}
+
+fn note_sleep_wake_if_asleep() {
+    install_display_observer();
+    let has_active = has_active_displays();
+    if !has_active && has_any_online_display() {
+        lock_stability().note_sleep_wake_requested_at(Instant::now(), false, true);
+    }
+}
+
+fn note_display_became_active() {
+    lock_stability().observe_displays_at(Instant::now(), true, true);
+}
+
+pub(crate) fn note_display_topology_changed() {
+    install_display_observer();
+    lock_stability().note_topology_change_at(Instant::now());
+}
+
+/// 查询锁屏态下显示器与控制台拓扑是否仍处于唤醒/重配过渡窗口中。
+pub(crate) fn is_lock_screen_display_settling(on_console: bool) -> bool {
+    install_display_observer();
+    let has_active = has_active_displays();
+    let has_online = if has_active {
+        true
+    } else {
+        has_any_online_display()
+    };
+    lock_stability().is_settling_at(Instant::now(), on_console, has_active, has_online)
+}
 
 /// 检测当前是否存在任何在线（含息屏休眠中）的物理或虚拟显示器，用于合盖拔线无外接屏时快速退出唤醒等待。
 pub fn has_any_online_display() -> bool {
@@ -93,6 +311,7 @@ pub fn has_active_displays() -> bool {
 
 /// 独立触发一次用户活动唤醒声明并立即释放句柄，用于合盖锁屏 DarkWake 下挂载 `CGVirtualDisplay` 后促使 WindowServer 立即渲染锁屏画面。
 pub fn pulse_user_activity_once() {
+    note_sleep_wake_if_asleep();
     let _synth = crate::host::automation::idle::begin_synthetic();
     let reason = CFString::from_static_str("Airhand virtual display wake");
     let mut id = 0u32;
@@ -123,6 +342,9 @@ impl DisplayWakeGuard {
     }
 
     pub(super) fn with_display(keep_display: bool) -> Self {
+        if keep_display {
+            note_sleep_wake_if_asleep();
+        }
         let mut prevent_sleep_id = 0u32;
         let assertion_type = CFString::from_static_str("PreventUserIdleDisplaySleep");
         let reason = CFString::from_static_str("Airhand remote session");
@@ -182,6 +404,7 @@ impl DisplayWakeGuard {
 
     /// 触发一次用户活动声明以点亮息屏中的显示器（复用同一个 assertion_id 避免泄漏）。
     pub fn pulse(&mut self) {
+        note_sleep_wake_if_asleep();
         let _synth = crate::host::automation::idle::begin_synthetic();
         let reason = CFString::from_static_str("Airhand remote session wake");
         let kr = unsafe {
@@ -242,6 +465,7 @@ pub fn wait_for_displays(guard: &mut DisplayWakeGuard) -> Vec<DisplayInfo> {
         std::thread::sleep(WAKE_DISPLAY_POLL);
         let list = display_infos();
         if !list.is_empty() {
+            note_display_became_active();
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 displays = list.len(),
@@ -285,6 +509,7 @@ pub fn wait_for_awake_displays(guard: &mut DisplayWakeGuard) -> bool {
     while started.elapsed() < timeout {
         std::thread::sleep(WAKE_DISPLAY_POLL);
         if has_active_displays() {
+            note_display_became_active();
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "macOS display woke from sleep"
@@ -654,5 +879,122 @@ mod tests {
     fn screen_lock_query_does_not_panic() {
         let locked = is_screen_locked();
         println!("macOS screen locked: {locked}");
+    }
+
+    #[test]
+    fn display_wake_stability_covers_external_monitor_hpd_bounce_and_fast_paths() {
+        let t0 = Instant::now();
+        let ms = |d: u64| t0 + Duration::from_millis(d);
+
+        // 1. Already-awake display: zero extra wait
+        let mut awake = DisplayWakeStability::new();
+        awake.note_sleep_wake_requested_at(t0, true, true);
+        assert!(!awake.is_settling_at(t0, true, true, true));
+
+        // 2. True headless closed-clamshell (no online display): zero sleep-wake wait,
+        //    settles POST_RECONFIG_SETTLE after virtual display mount finishes.
+        let mut headless = DisplayWakeStability::new();
+        headless.note_sleep_wake_requested_at(t0, false, false);
+        assert!(!headless.is_settling_at(t0, true, false, false));
+        headless.note_reconfig_begin_at(77, ms(100));
+        assert!(headless.is_settling_at(ms(200), true, false, true));
+        headless.note_reconfig_end_at(77, ms(300));
+        assert!(headless.is_settling_at(ms(1399), true, true, true));
+        assert!(!headless.is_settling_at(ms(1400), true, true, true));
+
+        // 3. Exact mac-xiling 10:41:24.987 external 4K 144Hz wake + +1.86s HPD link-training drop:
+        //    - t=0ms: sleeping external monitor woken (!has_active, has_online)
+        //    - t=138ms: cached Mode 84 lights briefly (has_active=true)
+        //    - t=1200ms & 1800ms: controller precheck/recheck must STILL see settling=true
+        //    - t=1861ms: Display 3 hot plug 0 (BeginConfiguration + off-console VirtualDisplay 0x79)
+        //    - t=4080ms: Display 3 hot plug 1 completes & MovedOnConsoleInternal (on_console=true)
+        //    - t=4656ms: loginwindow LUI2MultiWindowController showWindow:makeKey: (must still settle)
+        //    - t=5180ms (4080 + 1100): settled and ready for full password injection!
+        let mut xiling = DisplayWakeStability::new();
+        xiling.note_sleep_wake_requested_at(t0, false, true);
+        assert!(xiling.is_settling_at(ms(50), true, false, true));
+        assert!(xiling.is_settling_at(ms(138), true, true, true));
+        assert!(xiling.is_settling_at(ms(1200), true, true, true));
+        assert!(xiling.is_settling_at(ms(1800), true, true, true));
+        xiling.note_reconfig_begin_at(3, ms(1861));
+        assert!(xiling.is_settling_at(ms(2500), false, false, true));
+        assert!(xiling.is_settling_at(ms(3500), false, true, true));
+        xiling.note_reconfig_end_at(3, ms(4080));
+        assert!(xiling.is_settling_at(ms(4080), true, true, true));
+        assert!(xiling.is_settling_at(ms(4656), true, true, true));
+        assert!(xiling.is_settling_at(ms(5179), true, true, true));
+        assert!(!xiling.is_settling_at(ms(5180), true, true, true));
+    }
+
+    #[test]
+    fn display_wake_stability_dst_invariants_and_bounded_convergence() {
+        let base = Instant::now();
+        for seed in 1..=128u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1);
+            let mut next = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+
+            let mut tracker = DisplayWakeStability::new();
+            let mut now = base;
+            let mut on_console = true;
+            let mut has_online = true;
+            let mut has_active = true;
+
+            for step in 0..160 {
+                now += Duration::from_millis((next() % 450) + 1);
+                match next() % 8 {
+                    0 => {
+                        has_online = (next() % 4) != 0;
+                        has_active = has_online && (next() % 3 == 0);
+                        tracker.note_sleep_wake_requested_at(now, has_active, has_online);
+                    }
+                    1 => {
+                        let id = ((next() % 4) + 1) as u32;
+                        tracker.note_reconfig_begin_at(id, now);
+                    }
+                    2 => {
+                        let id = ((next() % 4) + 1) as u32;
+                        tracker.note_reconfig_end_at(id, now);
+                    }
+                    3 => {
+                        tracker.note_topology_change_at(now);
+                    }
+                    4 => {
+                        on_console = (next() % 3) != 0;
+                    }
+                    5 => {
+                        has_active = has_online && ((next() % 2) == 0);
+                    }
+                    _ => {}
+                }
+
+                let rem = tracker.settle_remaining_at(now, on_console, has_active, has_online);
+                // Invariant 1: off-console session is NEVER reported settled
+                if !on_console {
+                    assert!(
+                        !rem.is_zero(),
+                        "seed={seed} step={step} off-console must remain settling"
+                    );
+                }
+                // Invariant 2: remaining wait never exceeds SLEEP_WAKE_PENDING_CAP
+                assert!(
+                    rem <= SLEEP_WAKE_PENDING_CAP,
+                    "seed={seed} step={step} unbounded settle {rem:?}"
+                );
+            }
+
+            // Invariant 3 (Bounded Liveness): once on_console=true and no new events arrive,
+            // tracker MUST converge to settled within SLEEP_WAKE_PENDING_CAP + POST_RECONFIG_SETTLE,
+            // even if a BeginConfiguration callback was dropped or an HDMI monitor stays powered off!
+            let settled_at = now + SLEEP_WAKE_PENDING_CAP + POST_RECONFIG_SETTLE + Duration::from_millis(1);
+            assert!(
+                !tracker.is_settling_at(settled_at, true, has_active, has_online),
+                "seed={seed} failed bounded liveness convergence"
+            );
+        }
     }
 }

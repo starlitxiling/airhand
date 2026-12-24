@@ -1393,6 +1393,7 @@ impl McpManager {
                 local_idle_ms: 0,
                 human_controllers: 0,
                 remote_human_idle_ms: u64::MAX,
+                display_settling: false,
             });
         }
         let (svc, _, _) = self.ensure_service().await?;

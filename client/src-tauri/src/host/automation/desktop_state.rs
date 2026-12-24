@@ -26,6 +26,7 @@ pub fn query(req_id: u32, human_controllers: u16, remote_human_idle_ms: u64) -> 
             local_idle_ms,
             human_controllers,
             remote_human_idle_ms,
+            display_settling: false,
         }
     }
 }
@@ -197,6 +198,7 @@ fn query_windows(
         local_idle_ms,
         human_controllers,
         remote_human_idle_ms,
+        display_settling: false,
     }
 }
 
@@ -247,6 +249,8 @@ fn query_macos(
 
     let flags = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
     let caps_lock = flags.contains(CGEventFlags::MaskAlphaShift);
+    let display_settling =
+        locked && crate::host::macos::is_lock_screen_display_settling(user_logged_in);
 
     SystemStatusReply {
         req_id,
@@ -264,5 +268,6 @@ fn query_macos(
         local_idle_ms,
         human_controllers,
         remote_human_idle_ms,
+        display_settling,
     }
 }

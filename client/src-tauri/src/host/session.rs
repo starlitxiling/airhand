@@ -1495,7 +1495,7 @@ impl Platform for Desktop {
                             self.displays = now;
                             self.apply_view(next).await;
                             self.out.send(&self.displays_msg())?;
-                            let _ = tokio::task::spawn_blocking(privacy::sync_displays).await;
+                            privacy::sync_displays_async();
                         }
                     }
                 }
@@ -1632,6 +1632,8 @@ impl Platform for Desktop {
                     )
                 });
                 if !now.is_empty() && now != self.displays {
+                    #[cfg(target_os = "macos")]
+                    super::macos::note_display_topology_changed();
                     let next = follow_view(&self.displays, &self.view, &now);
                     self.displays = now;
                     self.apply_view(next).await;
@@ -1640,7 +1642,7 @@ impl Platform for Desktop {
                         lease.refresh_displays();
                     }
                     self.out.send(&self.displays_msg())?;
-                    let _ = tokio::task::spawn_blocking(privacy::sync_displays).await;
+                    privacy::sync_displays_async();
                 }
                 self.out.send(&HostMsg::VirtualDisplay(reply))?;
             }
@@ -1858,6 +1860,8 @@ impl Platform for Desktop {
                 }
                 // 列不出来（例如切换显示模式的瞬间）时保留原来的列表
                 if !now.is_empty() && now != self.displays {
+                    #[cfg(target_os = "macos")]
+                    super::macos::note_display_topology_changed();
                     let next = follow_view(&self.displays, &self.view, &now);
                     info!(session_id, ?now, view = ?next, "displays changed");
                     self.displays = now;
@@ -1869,7 +1873,7 @@ impl Platform for Desktop {
                     }
                     // 只留最新的一个（见 airhand_link::host::queue）
                     self.out.send(&self.displays_msg())?;
-                    let _ = tokio::task::spawn_blocking(privacy::sync_displays).await;
+                    privacy::sync_displays_async();
                 }
             }
             Tick::Mic(status) => self.send_mic(status)?,

@@ -486,8 +486,8 @@ impl SyncCoalescer {
     }
 }
 
-/// 在后台线程触发 `crate::host::privacy::sync_displays()`，绝不在主线程通知回调里争抢 `OP_LOCK`。
-fn trigger_async_display_sync() {
+/// 在后台线程触发 `crate::host::privacy::sync_displays()`，绝不在主线程通知回调或会话循环里争抢 `OP_LOCK`。
+pub(super) fn trigger_async_display_sync() {
     if !SCREEN_SYNC.mark_and_try_acquire() {
         return;
     }

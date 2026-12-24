@@ -4,6 +4,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 import vm from "node:vm";
 import { ConnectionAttempt } from "../src/lib/connection-attempt.ts";
+import { RemoteInput } from "../src/lib/input.ts";
 import {
   buildAppDisplayInfo,
   isStandaloneMacApp,
@@ -68,6 +69,8 @@ function createSessionUnlockHarness() {
     queueMicrotask,
     AbortController,
     ConnectionAttempt,
+    RemoteInput,
+    isIpadMode: () => false,
     OS: "mac",
     store: { get: () => ({ enhance: "off", decoders: ["h264"], chroma444Decoder: false }) },
     api,
@@ -312,4 +315,59 @@ test("desktop onSystemStatus fires zero checkApplicationLock RPCs and clears lat
   // Direct recheckApplicationLock() call on desktop is also a strict no-op.
   await s.recheckApplicationLock();
   assert.equal(recheckCalls, 0);
+});
+
+test("canvas blur ReleaseAll and session input helpers are suppressed while unlockBusy is active", async () => {
+  const h = createSessionUnlockHarness();
+  const s = h.session;
+  const listeners = new Map<string, ((ev?: any) => void)[]>();
+  const fakeScreen: any = {
+    ownerDocument: null,
+    addEventListener(type: string, fn: (ev?: any) => void) {
+      const list = listeners.get(type) ?? [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    removeEventListener() {},
+    focus() {},
+  };
+  s.screen = fakeScreen;
+  s.hoverFocusMain = false;
+  s.view = { noteInputActivity() {} };
+  s.command = (c: any) => {
+    h.calls.push(`cmd:${c.cmd}`);
+  };
+  s.noteLocalPointerActivity = () => {};
+  s.applyCursor = () => {};
+  s.gamepadClaimed = false;
+  s.hostStylus = false;
+  s.swapCtrlCommandPref = false;
+  s.invertScrollPref = false;
+  s.mousePhoneShortcuts = false;
+  s.popouts = new Map();
+
+  const input = s.newInput(fakeScreen, () => ({ x: 0.5, y: 0.5, stream: 0 }));
+  s.input = input;
+
+  // While unlockBusy is true, neither canvas blur -> input.releaseAll() nor sendCombo/sendRawInput
+  // may leak Command::Input frames that could release Shift or defocus macOS loginwindow mid-password!
+  s.unlockBusy = true;
+  for (const fn of listeners.get("blur") ?? []) fn({});
+  s.sendCombo(["MetaLeft", "KeyA"]);
+  s.sendRawInput([{ type: "key", code: "Enter", down: true }]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(
+    h.calls.filter((c) => c === "cmd:input"),
+    [],
+  );
+
+  // Once unlockBusy finishes, normal blur ReleaseAll resumes immediately.
+  s.unlockBusy = false;
+  for (const fn of listeners.get("blur") ?? []) fn({});
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(
+    h.calls.filter((c) => c === "cmd:input"),
+    ["cmd:input"],
+  );
+  input.dispose();
 });

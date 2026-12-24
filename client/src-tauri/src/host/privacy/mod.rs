@@ -825,12 +825,53 @@ pub fn disable_all_local() {
     }
 }
 
-/// 显示器列表/分辨率变化时同步调整黑屏窗口尺寸（阻塞操作，应在 `spawn_blocking` 中调用）
+/// 显示器列表/分辨率变化时同步调整黑屏窗口尺寸（阻塞操作，应在后台线程中调用）
 pub fn sync_displays() {
     let _op = lock_unpoison(&OP_LOCK);
     let active = lock_unpoison(&STATE).active;
     if active {
         platform_sync_displays();
+    }
+}
+
+/// 非阻塞合并触发显示器黑屏同步：绝不阻塞会话主循环（避免热插拔重建隐私屏期间卡住键鼠输入队列）。
+pub(crate) fn sync_displays_async() {
+    if !lock_unpoison(&STATE).active {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    macos::trigger_async_display_sync();
+    #[cfg(windows)]
+    {
+        static WIN_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
+        static WIN_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
+        WIN_SYNC_PENDING.store(true, Ordering::SeqCst);
+        if WIN_SYNC_RUNNING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+            && std::thread::Builder::new()
+                .name("airhand-privacy-display-sync".into())
+                .spawn(|| {
+                    loop {
+                        WIN_SYNC_PENDING.store(false, Ordering::SeqCst);
+                        sync_displays();
+                        if WIN_SYNC_PENDING.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        WIN_SYNC_RUNNING.store(false, Ordering::SeqCst);
+                        if !WIN_SYNC_PENDING.load(Ordering::SeqCst)
+                            || WIN_SYNC_RUNNING
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .is_err()
+        {
+            WIN_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        }
     }
 }
 
