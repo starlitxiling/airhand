@@ -2,11 +2,6 @@ use super::*;
 use crate::host::vdisplay::macos::VirtualScreen;
 use airhand_proto::tools::VirtualDisplayReq;
 
-#[link(name = "ApplicationServices", kind = "framework")]
-unsafe extern "C" {
-    fn AXValueCreate(kind: u32, value: *const c_void) -> *const c_void;
-}
-
 // A window must have only one owner responsible for restoring its position.
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -26,31 +21,8 @@ pub(in crate::host) struct AppDisplay {
     _reservation: Reservation,
 }
 
-fn move_window(window: Window, position: LogicalRect) -> Result<()> {
-    let app = CfOwned(unsafe { AXUIElementCreateApplication(window.pid as i32) });
-    ensure!(!app.0.is_null(), "application is unavailable");
-    unsafe { AXUIElementSetMessagingTimeout(app.0, 0.35) };
-    let windows =
-        ax_copy_attr(app.0, "AXWindows").context("cannot enumerate application windows")?;
-    ensure!(
-        unsafe { CFGetTypeID(windows.0) == CFArrayGetTypeID() },
-        "invalid AXWindows"
-    );
-    let element =
-        ax_find_window_in_array(&windows, window, None).context("window identity changed")?;
-    let point = CGPoint::new(position.x, position.y);
-    let value =
-        CfOwned(unsafe { AXValueCreate(K_AX_VALUE_CGPOINT, (&point as *const CGPoint).cast()) });
-    ensure!(!value.0.is_null(), "cannot encode window position");
-    let key = CFString::from_static_str("AXPosition");
-    let rc = unsafe {
-        AXUIElementSetAttributeValue(element, CFRetained::as_ptr(&key).as_ptr().cast(), value.0)
-    };
-    ensure!(
-        rc == K_AX_ERROR_SUCCESS,
-        "moving the application window failed: {rc}"
-    );
-    Ok(())
+fn move_window(window: Window, position: LogicalRect, hint: Option<&CgWindowInfo>) -> Result<()> {
+    ax_set_window_position(window, CGPoint::new(position.x, position.y), hint)
 }
 
 fn wait_for_window_on_display(
@@ -70,11 +42,52 @@ fn wait_for_window_on_display(
     bail!("selected window did not move to the dedicated display")
 }
 
+/// Compute target coordinates inside `virtual_screen` for a newly spawned child or popover window
+/// that opened on a physical monitor instead of `virtual_screen`:
+/// * Standard child windows (`>= 160×100`, e.g. `图片查看器` / `预览` / settings) center cleanly on
+///   `virtual_screen` (clamping top-left if larger than `virtual_screen`);
+/// * Floating popovers / sticker panels (`layer > 0` or small `layer == 0` popups) clamp inside
+///   `virtual_screen` (preferring alignment near `root_on_virtual` when available).
+fn compute_virtual_display_placement(
+    win_bounds: LogicalRect,
+    layer: i64,
+    virtual_screen: LogicalRect,
+    root_on_virtual: Option<LogicalRect>,
+) -> Option<LogicalRect> {
+    if layer == 0
+        && win_bounds.w >= MIN_SIBLING_WINDOW_WIDTH
+        && win_bounds.h >= MIN_SIBLING_WINDOW_HEIGHT
+    {
+        return win_bounds.centered_on_or_clamped(virtual_screen);
+    }
+    if let Some(root_rect) = root_on_virtual {
+        let candidate = LogicalRect {
+            x: root_rect.x + ((root_rect.w - win_bounds.w) * 0.5).floor(),
+            y: root_rect.y + ((root_rect.h - win_bounds.h) * 0.5).floor(),
+            w: win_bounds.w,
+            h: win_bounds.h,
+        };
+        if let Some(pt) = candidate.fit_to_display(virtual_screen, 0.0) {
+            return Some(LogicalRect {
+                x: pt.x,
+                y: pt.y,
+                ..candidate
+            });
+        }
+        return Some(candidate);
+    }
+    win_bounds.centered_on_or_clamped(virtual_screen)
+}
+
 impl AppDisplay {
     pub(in crate::host) fn reserve() -> Option<Reservation> {
         BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
             .map(|_| Reservation)
+    }
+
+    pub(in crate::host) fn display_id(&self) -> u32 {
+        self.screen._display_id
     }
 
     pub(in crate::host) fn mount(
@@ -119,13 +132,13 @@ impl AppDisplay {
             .bounds()
             .context("dedicated display is unavailable")?;
         let placed = original
-            .centered_on(bounds)
+            .centered_on_or_clamped(bounds)
             .context("window does not fit the dedicated display")?;
         ensure!(
             !is_cancelled() && desktop::user_desktop(),
             "session ended, cancelled, or locked during mount"
         );
-        move_window(window, placed)?;
+        move_window(window, placed, Some(&info))?;
         wait_for_window_on_display(
             20,
             Duration::from_millis(40),
@@ -148,43 +161,77 @@ impl AppDisplay {
     }
 
     pub(in crate::host) fn contains_window(&self) -> bool {
-        let Some(screen) = self.bounds() else {
+        let screens = macos::displays();
+        let displays = display_rects_from(&screens);
+        let Some(vdisp) = displays
+            .iter()
+            .copied()
+            .find(|d| d.id == self.screen._display_id)
+        else {
             return false;
         };
-        cg_window_info(self.window.window_id)
-            .is_some_and(|w| w.pid == self.window.pid && w.bounds.local_crop(screen).is_some())
+        cg_window_info(self.window.window_id).is_some_and(|w| {
+            w.pid == self.window.pid
+                && (!w.on_screen
+                    || (w.bounds.intersection_area(vdisp.bounds) >= 4.0
+                        && best_display_for_rect(w.bounds, &displays)
+                            .is_some_and(|best| best.id == vdisp.id)))
+        })
     }
 
-    /// Relocate a newly adopted top-level child/viewer window (such as QQ `图片查看器` or WeChat
-    /// `预览` spawned on the physical main screen) onto the dedicated virtual display when it fits.
-    pub(in crate::host) fn sync_active_window(&mut self, active: Window) {
+    /// Relocate ALL newly opened same-app / same-bundle child windows and popovers (such as QQ
+    /// `图片查看器`, WeChat `预览`, or Electron sticker/dialog windows that spawned on the physical
+    /// screen) onto the dedicated virtual display so they composite together with `root`!
+    pub(in crate::host) fn sync_group_windows(&mut self, target: &Target) {
         self.moved_children.retain(|(w, _)| {
-            cg_window_info(w.window_id).is_some_and(|info| info.pid == w.pid && info.layer == 0)
+            cg_window_info(w.window_id).is_some_and(|info| info.pid == w.pid)
         });
-        if active == self.window {
-            return;
-        }
         let Some(screen) = self.bounds() else {
             return;
         };
-        let Some(info) = cg_window_info(active.window_id) else {
-            return;
-        };
-        if info.pid != active.pid
-            || !info.on_screen
-            || info.layer != 0
-            || info.bounds.local_crop(screen).is_some()
-        {
+        let candidates = target.off_display_relocatable_windows(screen);
+        if candidates.is_empty() {
             return;
         }
-        let Some(placed) = info.bounds.centered_on(screen) else {
-            return;
-        };
-        if !self.moved_children.iter().any(|(w, _)| *w == active) {
-            self.moved_children.push((active, info.bounds));
+        let root_on_virtual = cg_window_info(self.window.window_id)
+            .filter(|w| w.pid == self.window.pid && w.bounds.intersection_area(screen) >= 4.0)
+            .map(|w| w.bounds);
+        let mut moved_any = false;
+        for info in candidates {
+            let win = Window {
+                window_id: info.window_id,
+                pid: info.pid,
+            };
+            if win == self.window {
+                continue;
+            }
+            let Some(placed) = compute_virtual_display_placement(
+                info.bounds,
+                info.layer,
+                screen,
+                root_on_virtual,
+            ) else {
+                continue;
+            };
+            if info.layer == 0 && !self.moved_children.iter().any(|(w, _)| *w == win) {
+                self.moved_children.push((win, info.bounds));
+            }
+            match move_window(win, placed, Some(&info)) {
+                Ok(()) => {
+                    moved_any = true;
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        wid = win.window_id,
+                        layer = info.layer,
+                        %error,
+                        "could not move app window to dedicated display"
+                    );
+                }
+            }
         }
-        if let Err(error) = move_window(active, placed) {
-            tracing::debug!(wid = active.window_id, %error, "could not move child window to dedicated display");
+        if moved_any {
+            target.invalidate_cache();
         }
     }
 }
@@ -196,14 +243,14 @@ impl Drop for AppDisplay {
             for &(child, original) in &self.moved_children {
                 if cg_window_info(child.window_id).is_some_and(|w| {
                     w.pid == child.pid && screen.intersection_area(w.bounds) > 0.
-                }) && let Err(error) = move_window(child, original)
+                }) && let Err(error) = move_window(child, original, None)
                 {
                     tracing::debug!(wid = child.window_id, %error, "could not restore child window position");
                 }
             }
             if cg_window_info(self.window.window_id).is_some_and(|w| {
                 w.pid == self.window.pid && screen.intersection_area(w.bounds) > 0.
-            }) && let Err(error) = move_window(self.window, self.original)
+            }) && let Err(error) = move_window(self.window, self.original, None)
             {
                 tracing::warn!(%error, "could not restore application window position");
             }
@@ -226,6 +273,44 @@ mod tests {
     }
 
     #[test]
+    fn virtual_display_placement_relocates_standard_children_and_popovers() {
+        let vscreen = LogicalRect {
+            x: -1600.,
+            y: 0.,
+            w: 1600.,
+            h: 1000.,
+        };
+        let root_on_vscreen = LogicalRect {
+            x: -1516.,
+            y: 70.,
+            w: 1433.,
+            h: 859.,
+        };
+        // Child viewer spawned on physical main screen (423, 187, 1074, 680) centers onto virtual display.
+        let viewer = LogicalRect {
+            x: 423.,
+            y: 187.,
+            w: 1074.,
+            h: 680.,
+        };
+        let placed_viewer =
+            compute_virtual_display_placement(viewer, 0, vscreen, Some(root_on_vscreen)).unwrap();
+        assert!(placed_viewer.local_crop(vscreen).is_some());
+        assert_eq!((placed_viewer.w, placed_viewer.h), (1074., 680.));
+
+        // Popover spawned on physical main screen relocates inside virtual display over root.
+        let popover = LogicalRect {
+            x: 300.,
+            y: 250.,
+            w: 420.,
+            h: 360.,
+        };
+        let placed_popover =
+            compute_virtual_display_placement(popover, 8, vscreen, Some(root_on_vscreen)).unwrap();
+        assert!(placed_popover.local_crop(vscreen).is_some());
+    }
+
+    #[test]
     fn mount_poll_exits_promptly_on_cancel_and_on_arrival() {
         let checks = std::cell::Cell::new(0usize);
         let err = wait_for_window_on_display(
@@ -241,7 +326,6 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(checks.get(), 3);
 
-        // Pre-cancelled returns before sleeping or checking on_display.
         let mut probed = false;
         let err = wait_for_window_on_display(
             20,
@@ -255,7 +339,6 @@ mod tests {
         assert!(err.is_err());
         assert!(!probed);
 
-        // Arrival on poll 2 returns Ok early.
         let mut polls = 0usize;
         let ok = wait_for_window_on_display(
             20,

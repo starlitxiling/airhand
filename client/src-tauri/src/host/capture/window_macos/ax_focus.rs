@@ -2,10 +2,12 @@
 
 use std::ffi::c_void;
 
+use anyhow::{Context, Result, ensure};
 use objc2_core_foundation::{CFBoolean, CFRetained, CFString, CGPoint, CGSize};
 
 use super::Window;
 use super::geometry::{CgWindowInfo, LogicalRect};
+use super::popup_scope::GroupWindow;
 
 pub(super) const K_AX_ERROR_SUCCESS: i32 = 0;
 pub(super) const K_AX_VALUE_CGPOINT: u32 = 1;
@@ -42,6 +44,7 @@ unsafe extern "C" {
         value: *const c_void,
     ) -> i32;
     fn AXUIElementPerformAction(element: *const c_void, action: *const c_void) -> i32;
+    fn AXValueCreate(kind: u32, value: *const c_void) -> *const c_void;
     fn AXValueGetValue(value: *const c_void, value_type: u32, value_ptr: *mut c_void) -> bool;
     fn _AXUIElementGetWindow(element: *const c_void, wid: *mut u32) -> i32;
 }
@@ -167,13 +170,17 @@ pub(super) fn ax_find_window_in_array(
     fallback
 }
 
-/// 经 Accessibility 核验 `window` 是否正是当前前台应用的 `AXFocusedWindow` / `AXMainWindow`
-///（或目标 AX 窗口自身标记为 `AXFocused` / `AXMain`）。
-pub(super) fn ax_is_target_active_window(window: Window, cg_info: &CgWindowInfo) -> Option<bool> {
+/// 经 Accessibility 核验当前前台应用的焦点/主窗口是否属于合成窗口组 `group`（含 `root`、子窗口或如微信/QQ 表情搜索框等浮动面板），
+/// 而非未被纳入该组的其他独立同进程标准窗口。
+pub(super) fn ax_is_group_active(
+    active_pid: u32,
+    group: &[GroupWindow],
+    on_screen: &[CgWindowInfo],
+) -> Option<bool> {
     if unsafe { AXIsProcessTrusted() } == 0 {
         return None;
     }
-    let app_ax = CfOwned(unsafe { AXUIElementCreateApplication(window.pid as i32) });
+    let app_ax = CfOwned(unsafe { AXUIElementCreateApplication(active_pid as i32) });
     if app_ax.0.is_null() {
         return None;
     }
@@ -181,15 +188,88 @@ pub(super) fn ax_is_target_active_window(window: Window, cg_info: &CgWindowInfo)
 
     for attr in ["AXFocusedWindow", "AXMainWindow"] {
         if let Some(win_ax) = ax_copy_attr(app_ax.0, attr) {
-            return Some(ax_element_matches_window(win_ax.0, window, Some(cg_info)));
+            let mut got_wid = 0u32;
+            if unsafe { _AXUIElementGetWindow(win_ax.0, &mut got_wid) } == K_AX_ERROR_SUCCESS
+                && got_wid != 0
+            {
+                if group.iter().any(|g| g.id == got_wid) {
+                    return Some(true);
+                }
+                // If AXFocusedWindow points to a layer > 0 transient popover/sheet of this PID,
+                // keep the group active rather than treating it as an unrelated document sibling.
+                let is_unadopted_layer0_sibling = on_screen
+                    .iter()
+                    .any(|w| w.window_id == got_wid && w.pid == active_pid && w.layer == 0);
+                return Some(!is_unadopted_layer0_sibling);
+            }
+            if let Some(rect) = ax_attr_rect(win_ax.0) {
+                if group
+                    .iter()
+                    .any(|g| g.pid == active_pid && ax_rect_matches(rect, g.bounds))
+                {
+                    return Some(true);
+                }
+                let matches_unadopted_layer0 = on_screen.iter().any(|w| {
+                    w.pid == active_pid
+                        && w.layer == 0
+                        && !group.iter().any(|g| g.id == w.window_id)
+                        && ax_rect_matches(rect, w.bounds)
+                });
+                return Some(!matches_unadopted_layer0);
+            }
         }
     }
+
     let arr = ax_copy_attr(app_ax.0, "AXWindows")?;
     if unsafe { CFGetTypeID(arr.0) != CFArrayGetTypeID() } {
         return None;
     }
-    let win_ax = ax_find_window_in_array(&arr, window, Some(cg_info))?;
-    ax_attr_bool(win_ax, "AXFocused").or_else(|| ax_attr_bool(win_ax, "AXMain"))
+    for g in group.iter().filter(|g| g.pid == active_pid) {
+        let win = Window {
+            window_id: g.id,
+            pid: g.pid,
+        };
+        let hint = on_screen.iter().find(|w| w.window_id == g.id);
+        if let Some(win_ax) = ax_find_window_in_array(&arr, win, hint)
+            && (ax_attr_bool(win_ax, "AXFocused") == Some(true)
+                || ax_attr_bool(win_ax, "AXMain") == Some(true))
+        {
+            return Some(true);
+        }
+    }
+    None
+}
+
+/// Set a specific window's `AXPosition` via Accessibility (used for dedicated virtual display
+/// placement and for nudging overhanging windows back inside their display's visible frame).
+pub(super) fn ax_set_window_position(
+    window: Window,
+    point: CGPoint,
+    cg_hint: Option<&CgWindowInfo>,
+) -> Result<()> {
+    let app = CfOwned(unsafe { AXUIElementCreateApplication(window.pid as i32) });
+    ensure!(!app.0.is_null(), "application is unavailable");
+    unsafe { AXUIElementSetMessagingTimeout(app.0, 0.35) };
+    let windows =
+        ax_copy_attr(app.0, "AXWindows").context("cannot enumerate application windows")?;
+    ensure!(
+        unsafe { CFGetTypeID(windows.0) == CFArrayGetTypeID() },
+        "invalid AXWindows"
+    );
+    let element =
+        ax_find_window_in_array(&windows, window, cg_hint).context("window identity changed")?;
+    let value =
+        CfOwned(unsafe { AXValueCreate(K_AX_VALUE_CGPOINT, (&point as *const CGPoint).cast()) });
+    ensure!(!value.0.is_null(), "cannot encode window position");
+    let key = CFString::from_static_str("AXPosition");
+    let rc = unsafe {
+        AXUIElementSetAttributeValue(element, CFRetained::as_ptr(&key).as_ptr().cast(), value.0)
+    };
+    ensure!(
+        rc == K_AX_ERROR_SUCCESS,
+        "moving the application window failed: {rc}"
+    );
+    Ok(())
 }
 
 /// 经 Accessibility 检查指定窗口的 `AXSubrole` 是否为 `AXStandardWindow`。

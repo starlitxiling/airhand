@@ -754,6 +754,9 @@ impl Application {
             MountOutcome::Failed => self.list(State::Failed).await,
             MountOutcome::List(state) => self.list(state).await,
             MountOutcome::Mounted { display, state } => {
+                pending
+                    .target
+                    .set_dedicated_display(Some(display.display_id()));
                 self.selected = Some(Selected {
                     display: Some(display),
                     input: InjectorThread::window(pending.target.clone()),
@@ -819,9 +822,8 @@ impl Application {
         if matches!(state, State::Active | State::Inactive)
             && let Some(display) = s.display.as_mut()
         {
-            let active = s.target.active_window();
-            display.sync_active_window(active);
-            if active == s.target.window && !display.contains_window() {
+            display.sync_group_windows(&s.target);
+            if !display.contains_window() {
                 return self.list(State::Failed).await;
             }
         }

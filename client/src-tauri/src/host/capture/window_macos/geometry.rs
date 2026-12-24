@@ -23,6 +23,7 @@ pub(crate) struct LogicalRect {
 }
 
 impl LogicalRect {
+    #[cfg(test)]
     pub(super) fn centered_on(self, display: Self) -> Option<Self> {
         let placed = Self {
             x: display.x + ((display.w - self.w) / 2.).floor(),
@@ -32,10 +33,36 @@ impl LogicalRect {
         placed.local_crop(display).map(|_| placed)
     }
 
-    pub(super) fn matches_crop(self, monitor: Self, crop: CGRect) -> bool {
-        self.local_crop(monitor) == Some(crop)
+    /// Center `self` inside `display` when smaller than `display`, or clamp top-left to
+    /// `display`'s origin when wider/taller than `display`.
+    pub(super) fn centered_on_or_clamped(self, display: Self) -> Option<Self> {
+        if !self.w.is_finite()
+            || !self.h.is_finite()
+            || !display.x.is_finite()
+            || !display.y.is_finite()
+            || !display.w.is_finite()
+            || !display.h.is_finite()
+            || self.w <= 0.0
+            || self.h <= 0.0
+            || display.w < 2.0
+            || display.h < 2.0
+        {
+            return None;
+        }
+        let x = if self.w <= display.w {
+            display.x + ((display.w - self.w) * 0.5).floor()
+        } else {
+            display.x
+        };
+        let y = if self.h <= display.h {
+            display.y + ((display.h - self.h) * 0.5).floor()
+        } else {
+            display.y
+        };
+        Some(Self { x, y, ..self })
     }
 
+    #[cfg(test)]
     pub(super) fn local_crop(self, display: Self) -> Option<CGRect> {
         let x = self.x - display.x;
         let y = self.y - display.y;
@@ -52,6 +79,125 @@ impl LogicalRect {
                     height: self.h,
                 },
             })
+    }
+
+    pub(super) fn union(self, other: Self) -> Self {
+        if self.w <= 0.0 || self.h <= 0.0 {
+            return other;
+        }
+        if other.w <= 0.0 || other.h <= 0.0 {
+            return self;
+        }
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = (self.x + self.w).max(other.x + other.w);
+        let y1 = (self.y + self.h).max(other.y + other.h);
+        Self {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(0.0),
+            h: (y1 - y0).max(0.0),
+        }
+    }
+
+    pub(super) fn union_all(iter: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let mut iter = iter.into_iter().filter(|r| r.w > 0.0 && r.h > 0.0);
+        let first = iter.next()?;
+        Some(iter.fold(first, Self::union))
+    }
+
+    pub(super) fn intersect(self, other: Self) -> Option<Self> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.w).min(other.x + other.w);
+        let y1 = (self.y + self.h).min(other.y + other.h);
+        (x1 > x0 && y1 > y0 && (x1 - x0).is_finite() && (y1 - y0).is_finite()).then_some(Self {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        })
+    }
+
+    /// Intersect `self` (e.g. a multi-window union bounding box) with `display`, returning
+    /// `(global_clamped_rect, display_local_source_rect)` whenever the visible intersection is `>= 2×2` pt.
+    pub(super) fn clamped_local_crop(self, display: Self) -> Option<(Self, CGRect)> {
+        let clamped = self.intersect(display)?;
+        if clamped.w < 2.0 || clamped.h < 2.0 {
+            return None;
+        }
+        let local = CGRect {
+            origin: CGPoint {
+                x: clamped.x - display.x,
+                y: clamped.y - display.y,
+            },
+            size: CGSize {
+                width: clamped.w,
+                height: clamped.h,
+            },
+        };
+        Some((clamped, local))
+    }
+
+    /// Compute a nudged top-left position inside `display`'s visible frame (below `menubar_h`)
+    /// when `self` overhangs outside `display`. Returns `None` when `self` already fits inside.
+    pub(super) fn fit_to_display(self, display: Self, menubar_h: f64) -> Option<CGPoint> {
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.w.is_finite()
+            || !self.h.is_finite()
+            || !display.x.is_finite()
+            || !display.y.is_finite()
+            || !display.w.is_finite()
+            || !display.h.is_finite()
+            || self.w <= 0.0
+            || self.h <= 0.0
+            || display.w <= 0.0
+            || display.h <= 0.0
+        {
+            return None;
+        }
+        let safe_menubar = if menubar_h.is_finite() {
+            menubar_h.max(0.0).min(display.h)
+        } else {
+            0.0
+        };
+        let top_y = display.y + safe_menubar;
+        let avail_h = (display.h - safe_menubar).max(0.0);
+
+        let new_x = if self.w <= display.w {
+            self.x.min(display.x + display.w - self.w).max(display.x)
+        } else {
+            display.x
+        };
+        let new_y = if self.h <= avail_h {
+            self.y.min(display.y + display.h - self.h).max(top_y)
+        } else {
+            top_y
+        };
+        if (new_x - self.x).abs() > 0.5 || (new_y - self.y).abs() > 0.5 {
+            Some(CGPoint::new(new_x, new_y))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn within_margin(self, other: Self, margin: f64) -> bool {
+        self.w > 0.0
+            && self.h > 0.0
+            && other.w > 0.0
+            && other.h > 0.0
+            && self.x - margin <= other.x + other.w
+            && self.x + self.w + margin >= other.x
+            && self.y - margin <= other.y + other.h
+            && self.y + self.h + margin >= other.y
+    }
+
+    pub(super) fn nearly_equals(self, other: Self, tol: f64) -> bool {
+        (self.x - other.x).abs() <= tol
+            && (self.y - other.y).abs() <= tol
+            && (self.w - other.w).abs() <= tol
+            && (self.h - other.h).abs() <= tol
     }
 
     pub(super) fn contains(self, pt: CGPoint) -> bool {
@@ -80,8 +226,9 @@ impl LogicalRect {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct DisplayRect {
+    pub(super) id: u32,
     pub(super) bounds: LogicalRect,
     pub(super) scale: f64,
     pub(super) primary: bool,
@@ -107,6 +254,7 @@ pub(super) fn display_rects_from(displays: &[Display]) -> Vec<DisplayRect> {
     displays
         .iter()
         .map(|d| DisplayRect {
+            id: d.id,
             bounds: LogicalRect {
                 x: d.x,
                 y: d.y,
@@ -119,30 +267,79 @@ pub(super) fn display_rects_from(displays: &[Display]) -> Vec<DisplayRect> {
         .collect()
 }
 
-/// 按与窗口相交面积最大的显示器取 Retina 像素缩放系数（兼容跨屏与负坐标副屏）。
-pub(super) fn scale_for_rect(rect: LogicalRect, displays: &[DisplayRect]) -> f64 {
+/// Select the owning display for `rect` by maximum intersection area, falling back to center
+/// containment, nearest display center, or primary display.
+pub(super) fn best_display_for_rect(
+    rect: LogicalRect,
+    displays: &[DisplayRect],
+) -> Option<DisplayRect> {
     if displays.is_empty() {
-        return 1.0;
+        return None;
     }
-    let mut best: Option<(f64, f64)> = None;
-    for d in displays {
+    let mut best: Option<(f64, DisplayRect)> = None;
+    for &d in displays {
         let area = rect.intersection_area(d.bounds);
         if area > 0.0 && best.is_none_or(|(best_area, _)| area > best_area) {
-            best = Some((area, d.scale));
+            best = Some((area, d));
         }
     }
-    if let Some((_, scale)) = best {
-        return scale;
+    if let Some((_, d)) = best {
+        return Some(d);
     }
     let center = rect.center();
-    if let Some(d) = displays.iter().find(|d| d.bounds.contains(center)) {
-        return d.scale;
+    if let Some(&d) = displays.iter().find(|d| d.bounds.contains(center)) {
+        return Some(d);
     }
     displays
         .iter()
-        .find(|d| d.primary)
-        .or_else(|| displays.first())
-        .map_or(1.0, |d| d.scale)
+        .copied()
+        .min_by(|a, b| {
+            let ca = a.bounds.center();
+            let cb = b.bounds.center();
+            let da = (ca.x - center.x).powi(2) + (ca.y - center.y).powi(2);
+            let db = (cb.x - center.x).powi(2) + (cb.y - center.y).powi(2);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .or_else(|| displays.iter().copied().find(|d| d.primary))
+        .or_else(|| displays.first().copied())
+}
+
+/// Infer the active macOS menu bar height (in logical points) at the top of `display` from `on_screen`.
+pub(super) fn menubar_height_on_display(display: LogicalRect, on_screen: &[CgWindowInfo]) -> f64 {
+    on_screen
+        .iter()
+        .filter(|w| {
+            w.on_screen
+                && w.alpha > 0.0
+                && w.layer == 24
+                && w.name.eq_ignore_ascii_case("Menubar")
+                && (w.bounds.y - display.y).abs() <= 4.0
+                && w.bounds.h > 0.0
+                && w.bounds.h <= 64.0
+                && w.bounds.intersection_area(display) > 0.0
+        })
+        .map(|w| (w.bounds.y + w.bounds.h - display.y).clamp(0.0, 64.0))
+        .fold(0.0_f64, f64::max)
+}
+
+/// Returns `true` when `rect` lies wholly within the top menu bar strip of `display`
+/// (e.g. an `NSStatusItem` tray icon window at `layer == 25` or full-width `30pt` menubar bar).
+pub(super) fn is_inside_menubar_strip(
+    rect: LogicalRect,
+    display: LogicalRect,
+    menubar_h: f64,
+) -> bool {
+    let strip_h = menubar_h.max(36.0);
+    rect.h <= 44.0
+        && rect.y >= display.y - 2.0
+        && rect.y + rect.h <= display.y + strip_h + 2.0
+        && rect.x >= display.x - 4.0
+        && rect.x + rect.w <= display.x + display.w + 4.0
+}
+
+/// 按与窗口相交面积最大的显示器取 Retina 像素缩放系数（兼容跨屏与负坐标副屏）。
+pub(super) fn scale_for_rect(rect: LogicalRect, displays: &[DisplayRect]) -> f64 {
+    best_display_for_rect(rect, displays).map_or(1.0, |d| d.scale)
 }
 
 /// 逻辑点尺寸乘以 Retina 缩放系数，并取偶数物理像素（`>= 2` 且不超过 8K 像素预算）。
@@ -263,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn child_capture_is_display_local_and_never_clips_straddling_windows() {
+    fn child_capture_is_display_local_and_clamps_overhanging_or_union_windows() {
         let monitor = LogicalRect {
             x: -1440.,
             y: 50.,
@@ -279,10 +476,124 @@ mod tests {
         let crop = window.local_crop(monitor).unwrap();
         assert_eq!((crop.origin.x, crop.origin.y), (40., 60.));
         assert_eq!((crop.size.width, crop.size.height), (800., 600.));
-        assert!(window.matches_crop(monitor, crop));
-        assert!(!LogicalRect { x: -1390., ..window }.matches_crop(monitor, crop));
         assert!(LogicalRect { x: -790., ..window }.local_crop(monitor).is_none());
         assert!(LogicalRect { y: 40., ..window }.local_crop(monitor).is_none());
+
+        // mac-xiling ground truth: 1920x1080 display (menubar 30pt), QQ wid=37875 overhanging bottom (y=565, h=859 -> 1424 > 1080)
+        // and overhanging left (x=-126, y=98, w=1572, h=859).
+        let xiling = LogicalRect {
+            x: 0.,
+            y: 0.,
+            w: 1920.,
+            h: 1080.,
+        };
+        let qq_bottom = LogicalRect {
+            x: 234.,
+            y: 565.,
+            w: 1572.,
+            h: 859.,
+        };
+        assert_eq!(
+            qq_bottom.fit_to_display(xiling, 30.0),
+            Some(CGPoint::new(234., 221.))
+        );
+        let (clamped_bottom, crop_bottom) = qq_bottom.clamped_local_crop(xiling).unwrap();
+        assert_eq!(
+            clamped_bottom,
+            LogicalRect {
+                x: 234.,
+                y: 565.,
+                w: 1572.,
+                h: 515.,
+            }
+        );
+        assert_eq!((crop_bottom.origin.x, crop_bottom.origin.y), (234., 565.));
+        assert_eq!(
+            (crop_bottom.size.width, crop_bottom.size.height),
+            (1572., 515.)
+        );
+
+        let qq_left = LogicalRect {
+            x: -126.,
+            y: 98.,
+            w: 1572.,
+            h: 859.,
+        };
+        assert_eq!(
+            qq_left.fit_to_display(xiling, 30.0),
+            Some(CGPoint::new(0., 98.))
+        );
+        let (clamped_left, crop_left) = qq_left.clamped_local_crop(xiling).unwrap();
+        assert_eq!(
+            clamped_left,
+            LogicalRect {
+                x: 0.,
+                y: 98.,
+                w: 1446.,
+                h: 859.,
+            }
+        );
+        assert_eq!((crop_left.origin.x, crop_left.origin.y), (0., 98.));
+
+        // Already inside visible frame (WeChat on mac-xiling): no nudge required.
+        let wechat = LogicalRect {
+            x: 362.,
+            y: 79.,
+            w: 1433.,
+            h: 859.,
+        };
+        assert_eq!(wechat.fit_to_display(xiling, 30.0), None);
+
+        // Oversized window larger than display clamps top-left cleanly below menu bar without panicking.
+        let oversized = LogicalRect {
+            x: -200.,
+            y: 400.,
+            w: 2400.,
+            h: 1300.,
+        };
+        assert_eq!(
+            oversized.fit_to_display(xiling, 30.0),
+            Some(CGPoint::new(0., 30.))
+        );
+        let (clamped_over, _) = oversized.clamped_local_crop(xiling).unwrap();
+        assert_eq!(
+            clamped_over,
+            LogicalRect {
+                x: 0.,
+                y: 400.,
+                w: 1920.,
+                h: 680.,
+            }
+        );
+
+        // Union of overhanging QQ + centered image viewer clamps cleanly to display.
+        let viewer = LogicalRect {
+            x: 650.,
+            y: 115.,
+            w: 620.,
+            h: 823.,
+        };
+        let union = LogicalRect::union_all([qq_bottom, viewer]).unwrap();
+        assert_eq!(
+            union,
+            LogicalRect {
+                x: 234.,
+                y: 115.,
+                w: 1572.,
+                h: 1309.,
+            }
+        );
+        let (clamped_union, crop_union) = union.clamped_local_crop(xiling).unwrap();
+        assert_eq!(
+            clamped_union,
+            LogicalRect {
+                x: 234.,
+                y: 115.,
+                w: 1572.,
+                h: 965.,
+            }
+        );
+        assert_eq!((crop_union.size.width, crop_union.size.height), (1572., 965.));
     }
 
     #[test]
@@ -330,6 +641,7 @@ mod tests {
 
         let displays = vec![
             DisplayRect {
+                id: 2,
                 bounds: LogicalRect {
                     x: -1920.0,
                     y: 0.0,
@@ -340,6 +652,7 @@ mod tests {
                 primary: false,
             },
             DisplayRect {
+                id: 1,
                 bounds: LogicalRect {
                     x: 0.0,
                     y: 0.0,

@@ -12,6 +12,7 @@ use super::geometry::{
     CgWindowInfo, LogicalRect, MIN_SIBLING_WINDOW_HEIGHT, MIN_SIBLING_WINDOW_WIDTH,
     MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, cg_to_cocoa_point, primary_display_height,
 };
+use super::popup_scope::GroupWindow;
 
 const EXCLUDED_OWNERS: &[&str] = &[
     "Dock",
@@ -142,6 +143,169 @@ pub(super) fn step_appkit_hit_test(
     AppKitHit::None
 }
 
+fn resolve_group_appkit_hit_result(
+    hit: AppKitHit,
+    windows_front_to_back: &[CgWindowInfo],
+    expected: GroupWindow,
+    presented_group: &[GroupWindow],
+    self_pid: u32,
+    pt: CGPoint,
+) -> bool {
+    if !expected.bounds.contains(pt) {
+        return false;
+    }
+    match hit {
+        AppKitHit::Unavailable => z_order_group_hit_test(
+            windows_front_to_back,
+            expected,
+            presented_group,
+            self_pid,
+            pt,
+        ),
+        AppKitHit::None => false,
+        AppKitHit::Window(hit_wid) => {
+            if hit_wid == expected.id {
+                return true;
+            }
+            let Some(hit_win) = windows_front_to_back
+                .iter()
+                .find(|w| w.window_id == hit_wid)
+            else {
+                return false;
+            };
+            // Allow tiny (< MIN_WINDOW) internal sub-surfaces belonging to the exact same PID as `expected`
+            // (e.g. AppKit remote titlebar widget sub-views), while blocking any unpresented popup/child
+            // or foreign window so unseen surfaces cannot be clicked before they render in `Presented`.
+            hit_win.pid == expected.pid
+                && !presented_group.iter().any(|g| g.id == hit_wid)
+                && is_tiny_window(hit_win)
+                && expected.bounds.contains(pt)
+        }
+    }
+}
+
+pub(super) fn appkit_group_hit_test(
+    windows_front_to_back: &[CgWindowInfo],
+    expected: GroupWindow,
+    presented_group: &[GroupWindow],
+    self_pid: u32,
+    pt: CGPoint,
+) -> bool {
+    if !expected.bounds.contains(pt) {
+        return false;
+    }
+    let Some(cocoa_pt) = cg_to_cocoa_point(pt, primary_display_height()) else {
+        return z_order_group_hit_test(
+            windows_front_to_back,
+            expected,
+            presented_group,
+            self_pid,
+            pt,
+        );
+    };
+    let self_overlay_ids: Vec<u32> = windows_front_to_back
+        .iter()
+        .filter(|w| is_airhand_overlay_window(w, self_pid))
+        .map(|w| w.window_id)
+        .collect();
+    if let Some(hit) = run_on_main_for_hit_test(move |mtm| {
+        step_appkit_hit_test(&self_overlay_ids, |below| {
+            NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(cocoa_pt, below, mtm)
+        })
+    }) {
+        return resolve_group_appkit_hit_result(
+            hit,
+            windows_front_to_back,
+            expected,
+            presented_group,
+            self_pid,
+            pt,
+        );
+    }
+    z_order_group_hit_test(
+        windows_front_to_back,
+        expected,
+        presented_group,
+        self_pid,
+        pt,
+    )
+}
+
+pub(super) fn z_order_group_hit_test(
+    windows_front_to_back: &[CgWindowInfo],
+    expected: GroupWindow,
+    presented_group: &[GroupWindow],
+    self_pid: u32,
+    pt: CGPoint,
+) -> bool {
+    for w in windows_front_to_back {
+        if w.pid == self_pid || w.alpha <= 0.0 || w.layer < 0 {
+            continue;
+        }
+        if !w.bounds.contains(pt) {
+            continue;
+        }
+        if w.window_id == expected.id && w.pid == expected.pid {
+            return true;
+        }
+        if is_non_interactive_system_overlay(w) {
+            continue;
+        }
+        if is_tiny_window(w) && !presented_group.iter().any(|g| g.id == w.window_id) {
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+/// Group-aware active state classification for multi-window composition (`组合显示`):
+/// returns `ApplicationState::Active` when the frontmost application belongs to the app/bundle
+/// (`app_is_frontmost`) and no foreign standard window or unadopted sibling window occludes above
+/// the frontmost window of `group`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn classify_group_active_state(
+    on_screen_front_to_back: &[CgWindowInfo],
+    group: &[GroupWindow],
+    capture_rect: LogicalRect,
+    root_pid: u32,
+    self_pid: u32,
+    frontmost_pid: Option<u32>,
+    app_is_frontmost: bool,
+    ax_confirmed_active: bool,
+) -> ApplicationState {
+    if frontmost_pid.is_some() && !app_is_frontmost {
+        return ApplicationState::Inactive;
+    }
+    let is_group_member =
+        |w: &CgWindowInfo| group.iter().any(|g| g.id == w.window_id && g.pid == w.pid);
+    for w in on_screen_front_to_back {
+        if is_group_member(w) {
+            return ApplicationState::Active;
+        }
+        if w.pid == self_pid
+            || w.alpha <= 0.0
+            || w.layer != 0
+            || is_excluded_owner(&w.owner)
+            || is_tiny_window(w)
+        {
+            continue;
+        }
+        if app_is_frontmost && w.bounds.intersection_area(capture_rect) == 0.0 {
+            continue;
+        }
+        if w.pid != root_pid && !group.iter().any(|g| g.pid == w.pid) {
+            return ApplicationState::Inactive;
+        }
+        if app_is_frontmost && (ax_confirmed_active || is_auxiliary_same_pid_window(w)) {
+            continue;
+        }
+        return ApplicationState::Inactive;
+    }
+    ApplicationState::Inactive
+}
+
+#[cfg(test)]
 fn resolve_appkit_hit_result(
     hit: AppKitHit,
     windows_front_to_back: &[CgWindowInfo],
@@ -235,43 +399,6 @@ pub(super) fn run_on_main_for_hit_test<T: Send + 'static>(
     rx.recv_timeout(HIT_TEST_MAIN_THREAD_TIMEOUT).ok().flatten()
 }
 
-pub(super) fn appkit_hit_test(
-    windows_front_to_back: &[CgWindowInfo],
-    target_wid: u32,
-    target_pid: u32,
-    target_bounds: LogicalRect,
-    self_pid: u32,
-    pt: CGPoint,
-) -> bool {
-    if !target_bounds.contains(pt) {
-        return false;
-    }
-    let Some(cocoa_pt) = cg_to_cocoa_point(pt, primary_display_height()) else {
-        return z_order_hit_test(windows_front_to_back, target_wid, target_pid, self_pid, pt);
-    };
-    let self_overlay_ids: Vec<u32> = windows_front_to_back
-        .iter()
-        .filter(|w| is_airhand_overlay_window(w, self_pid))
-        .map(|w| w.window_id)
-        .collect();
-    if let Some(hit) = run_on_main_for_hit_test(move |mtm| {
-        step_appkit_hit_test(&self_overlay_ids, |below| {
-            NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(cocoa_pt, below, mtm)
-        })
-    }) {
-        return resolve_appkit_hit_result(
-            hit,
-            windows_front_to_back,
-            target_wid,
-            target_pid,
-            target_bounds,
-            self_pid,
-            pt,
-        );
-    }
-    z_order_hit_test(windows_front_to_back, target_wid, target_pid, self_pid, pt)
-}
-
 /// 判定列表中的无标题 `layer == 0` 候选窗口是否为非交互点击穿透覆盖层（如飞书 `WatermarkWidget`）：
 /// * 若 AppKit 在其内部采样点（中点或左上四分点）命中了该窗口本身，则确认其可交互并保留；
 /// * 若 AppKit 在两个采样点均穿透到 Z 序位于其**后方**的其他窗口，则确认为点击穿透浮层并过滤；
@@ -329,6 +456,7 @@ pub(super) fn is_non_interactive_untitled_overlay(
 /// * 若最顶层覆盖 `pt` 的是紧邻 `target_wid` 上方的同进程子面板/Sheet/Popover（`layer > 0`，或紧挨着目标且无独立标题的附属层）
 ///   且 `target_wid` 位于其下方并覆盖 `pt`，同样允许点击；
 /// * 若被其他进程窗口或同进程的独立命名兄弟窗口遮挡，返回 `false` 防止点穿。
+#[cfg(test)]
 pub(super) fn z_order_hit_test(
     windows_front_to_back: &[CgWindowInfo],
     target_wid: u32,
@@ -366,6 +494,7 @@ pub(super) fn z_order_hit_test(
 }
 
 /// 基于前到后可见窗口列表、目标矩形、前台应用 PID 与 Accessibility 焦点确认判定 `Active` / `Inactive`。
+#[cfg(test)]
 pub(super) fn classify_active_state(
     on_screen_front_to_back: &[CgWindowInfo],
     target_wid: u32,
@@ -1225,6 +1354,199 @@ mod tests {
             self_pid,
             Some((47655, 47655)),
             |_| None,
+        ));
+    }
+
+    #[test]
+    fn group_active_state_and_hit_test_support_multi_window_z_order_and_sticker_focus() {
+        let self_pid = 9999;
+        let wechat_pid = 48482;
+        let appex_pid = 86062;
+        let foreign_pid = 5555;
+
+        let root = win(10, wechat_pid, 0, "微信", "微信", (100.0, 150.0, 1100.0, 750.0));
+        let viewer = win(
+            11,
+            appex_pid,
+            0,
+            "微信",
+            "图片查看器",
+            (550.0, 100.0, 750.0, 680.0),
+        );
+        let sticker = win(
+            12,
+            wechat_pid,
+            8,
+            "微信",
+            "表情",
+            (180.0, 320.0, 480.0, 380.0),
+        );
+        let unadopted_sibling = win(
+            19,
+            wechat_pid,
+            0,
+            "微信",
+            "独立聊天窗",
+            (200.0, 200.0, 600.0, 500.0),
+        );
+        let foreign = win(
+            30,
+            foreign_pid,
+            0,
+            "Terminal",
+            "zsh",
+            (400.0, 200.0, 700.0, 500.0),
+        );
+        let feilian_wm = win(40, 1666, 25, "飞连助手", "", (0.0, 0.0, 1920.0, 1080.0));
+        let airhand_ov = win(41, self_pid, 25, "Airhand", "", (0.0, 0.0, 1920.0, 1080.0));
+
+        let g_sticker = GroupWindow {
+            id: 12,
+            pid: wechat_pid,
+            layer: 8,
+            bounds: sticker.bounds,
+        };
+        let g_viewer = GroupWindow {
+            id: 11,
+            pid: appex_pid,
+            layer: 0,
+            bounds: viewer.bounds,
+        };
+        let g_root = GroupWindow {
+            id: 10,
+            pid: wechat_pid,
+            layer: 0,
+            bounds: root.bounds,
+        };
+        let group = [g_sticker, g_viewer, g_root];
+        let capture_rect = LogicalRect {
+            x: 100.0,
+            y: 100.0,
+            w: 1200.0,
+            h: 800.0,
+        };
+
+        // 1. Sticker search box or bundled helper viewer focused -> group remains Active!
+        let stack_active = [
+            feilian_wm,
+            airhand_ov,
+            sticker.clone(),
+            viewer.clone(),
+            root.clone(),
+        ];
+        assert_eq!(
+            classify_group_active_state(
+                &stack_active,
+                &group,
+                capture_rect,
+                wechat_pid,
+                self_pid,
+                Some(wechat_pid),
+                true,
+                false,
+            ),
+            ApplicationState::Active
+        );
+        assert_eq!(
+            classify_group_active_state(
+                &stack_active,
+                &group,
+                capture_rect,
+                wechat_pid,
+                self_pid,
+                Some(appex_pid),
+                true,
+                true,
+            ),
+            ApplicationState::Active
+        );
+
+        // 2. Raising `root` above `viewer` (user clicked exposed chat area) also stays Active!
+        let stack_root_front = [root.clone(), viewer.clone()];
+        assert_eq!(
+            classify_group_active_state(
+                &stack_root_front,
+                &[g_root, g_viewer],
+                capture_rect,
+                wechat_pid,
+                self_pid,
+                Some(wechat_pid),
+                true,
+                true,
+            ),
+            ApplicationState::Active
+        );
+
+        // 3. Unadopted sibling or foreign window overlapping above all group windows -> Inactive.
+        assert_eq!(
+            classify_group_active_state(
+                &[unadopted_sibling, viewer.clone(), root.clone()],
+                &[g_viewer, g_root],
+                capture_rect,
+                wechat_pid,
+                self_pid,
+                Some(wechat_pid),
+                true,
+                false,
+            ),
+            ApplicationState::Inactive
+        );
+        assert_eq!(
+            classify_group_active_state(
+                &[foreign.clone(), viewer.clone(), root.clone()],
+                &[g_viewer, g_root],
+                capture_rect,
+                wechat_pid,
+                self_pid,
+                Some(foreign_pid),
+                false,
+                false,
+            ),
+            ApplicationState::Inactive
+        );
+
+        // 4. Group hit-test pierces 飞连助手 + Airhand overlays, routes each group member accurately,
+        // and blocks foreign occluders or unpresented popups.
+        assert!(resolve_group_appkit_hit_result(
+            AppKitHit::Window(12),
+            &stack_active,
+            g_sticker,
+            &group,
+            self_pid,
+            CGPoint::new(300.0, 450.0),
+        ));
+        assert!(resolve_group_appkit_hit_result(
+            AppKitHit::Window(11),
+            &stack_active,
+            g_viewer,
+            &group,
+            self_pid,
+            CGPoint::new(900.0, 300.0),
+        ));
+        assert!(resolve_group_appkit_hit_result(
+            AppKitHit::Window(10),
+            &stack_active,
+            g_root,
+            &group,
+            self_pid,
+            CGPoint::new(150.0, 800.0),
+        ));
+        // Foreign window blocking `g_viewer` at (600, 300) is rejected.
+        let occluded_stack = [foreign, viewer, root];
+        assert!(!resolve_group_appkit_hit_result(
+            AppKitHit::Window(30),
+            &occluded_stack,
+            g_viewer,
+            &group,
+            self_pid,
+            CGPoint::new(600.0, 300.0),
+        ));
+        assert!(!z_order_group_hit_test(
+            &occluded_stack,
+            g_viewer,
+            &group,
+            self_pid,
+            CGPoint::new(600.0, 300.0),
         ));
     }
 }

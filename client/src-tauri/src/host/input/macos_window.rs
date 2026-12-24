@@ -20,7 +20,7 @@ use super::mac_caps::{self, CapsTracker};
 use super::mackeys;
 use super::macos::{FLAG_CAPS, cg_button, modifier_flags};
 use super::thread::Inject;
-use crate::host::capture::window::{LogicalRect, Target};
+use crate::host::capture::window::{LogicalRect, ResolvedPoint, Target};
 use crate::host::macos;
 
 const UNITS_PER_PIXEL: f64 = 1.2;
@@ -358,26 +358,31 @@ impl WindowInput {
         })
     }
 
-    /// 校验当前归一化坐标是否落在未被遮挡的目标窗口内，并将光标移至该点（按住鼠标键时发送 Dragged）。
+    /// 校验当前归一化坐标是否落在未被遮挡的目标合成窗口组内，并将光标移至该点（按住鼠标键时发送 Dragged）。
     /// * `live == true`：强制走实时未缓存 AppKit 命中测试（仅用于实际点击按下）；
-    /// * 拖拽中（`dragging == true`）：直接按按下时捕获的 `drag_origin` 换算坐标（0 主线程派发、0 AX IPC）。
-    fn move_to_target(&mut self, dragging: bool, live: bool) -> Option<(CGPoint, LogicalRect)> {
+    /// * 拖拽中（`dragging == true`）：直接按按下时捕获的 `drag_origin`（`capture_rect`）换算坐标（0 主线程派发、0 AX IPC）。
+    fn move_to_target(&mut self, dragging: bool, live: bool) -> Option<ResolvedPoint> {
         let (x, y) = self.position?;
-        let (pt, origin) = if dragging {
-            self.target.drag_point(x, y, self.drag_origin)?
+        let resolved = if dragging {
+            let (point, capture_rect) = self.target.drag_point(x, y, self.drag_origin)?;
+            ResolvedPoint {
+                point,
+                capture_rect,
+                window: self.target.window,
+            }
         } else if live {
             self.target.point(x, y, None)?
         } else {
             self.target.point_fast(x, y)?
         };
         let prev = self.cursor_point();
-        self.last_point = Some(pt);
+        self.last_point = Some(resolved.point);
         let (dx, dy) = (
-            (pt.x - prev.x).round() as i64,
-            (pt.y - prev.y).round() as i64,
+            (resolved.point.x - prev.x).round() as i64,
+            (resolved.point.y - prev.y).round() as i64,
         );
-        self.post_move(pt, dx, dy);
-        Some((pt, origin))
+        self.post_move(resolved.point, dx, dy);
+        Some(resolved)
     }
 
     fn post_move(&mut self, p: CGPoint, dx: i64, dy: i64) {
@@ -400,10 +405,16 @@ impl WindowInput {
         self.post(&ev, flags);
     }
 
-    fn post_mouse_button(&mut self, b: MouseButton, down: bool, p: CGPoint) {
+    fn post_mouse_button(
+        &mut self,
+        b: MouseButton,
+        down: bool,
+        p: CGPoint,
+        clicked_wid: Option<u32>,
+    ) {
         let now = Instant::now();
         let wid = if down {
-            let active = self.target.active_window().id();
+            let active = clicked_wid.unwrap_or_else(|| self.target.window.id());
             self.pressed_window_id = Some(active);
             self.button_down_at.insert(b, now);
             active
@@ -414,7 +425,7 @@ impl WindowInput {
                 std::thread::sleep(dwell);
             }
             self.pressed_window_id
-                .unwrap_or_else(|| self.target.active_window().id())
+                .unwrap_or_else(|| self.target.window.id())
         };
         let count = if down {
             self.clicks.on_down(now, wid, b, p)
@@ -548,7 +559,7 @@ impl WindowInput {
         for control in to_release {
             match control {
                 Control::Key(kc) => self.post_key(kc, false, false),
-                Control::Button(b) => self.post_mouse_button(b, false, p),
+                Control::Button(b) => self.post_mouse_button(b, false, p, None),
             }
         }
     }
@@ -559,11 +570,11 @@ impl WindowInput {
             return;
         };
         // macOS 的 AXFrontmost + AXRaise + activate 经 WindowServer 异步生效，
-        // 轮询等待目标浮出到顶层且目标点可见（最多 12 × 20ms = 240ms，首次命中立即返回）。
+        // 传入当前点击坐标使点击 `图片查看器` 时聚焦 `图片查看器`、点击裸露主窗时聚焦主窗，不强行覆盖彼此 Z 序。
         let _ = settle_after_activate(
             ACTIVATE_SETTLE_ATTEMPTS,
             ACTIVATE_SETTLE_STEP,
-            || self.target.activate(),
+            || self.target.activate_at(Some((x, y))),
             || self.target.state() == State::Active && self.target.point(x, y, None).is_some(),
         );
     }
@@ -617,13 +628,19 @@ impl WindowInput {
                     if state == State::Inactive {
                         self.activate_and_settle();
                     }
-                    let Some((pt, origin)) = self.move_to_target(false, true) else {
+                    let Some(resolved) = self.move_to_target(false, true) else {
                         return;
                     };
-                    self.drag_origin.get_or_insert(origin);
-                    self.target.arm_pointer_interaction(pt);
+                    self.target.focus_clicked_window(resolved.window);
+                    self.drag_origin.get_or_insert(resolved.capture_rect);
+                    self.target.arm_pointer_interaction(resolved.point);
                     self.held.press(Control::Button(*button));
-                    self.post_mouse_button(*button, true, pt);
+                    self.post_mouse_button(
+                        *button,
+                        true,
+                        resolved.point,
+                        Some(resolved.window.id()),
+                    );
                 } else if self.held.release(Control::Button(*button)) {
                     let pt = self
                         .position
@@ -633,12 +650,13 @@ impl WindowInput {
                                 .map(|p| p.0)
                         })
                         .unwrap_or_else(|| self.cursor_point());
+                    let up_wid = self.pressed_window_id;
                     if self.held.any_button().is_none() {
                         self.drag_origin = None;
                         self.pressed_window_id = None;
                     }
                     self.last_point = Some(pt);
-                    self.post_mouse_button(*button, false, pt);
+                    self.post_mouse_button(*button, false, pt, up_wid);
                     self.target.extend_child_interaction();
                 }
             }

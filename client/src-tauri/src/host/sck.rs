@@ -524,8 +524,8 @@ impl Stream {
     }
 
     fn build_window_filter(
-        parent: (u32, u32),
-        extras: &[(u32, u32)],
+        root: (u32, u32),
+        group: &[(u32, u32)],
         crop: Option<(u32, objc2_core_foundation::CGRect)>,
         config: Option<&SCStreamConfiguration>,
     ) -> Result<Retained<SCContentFilter>> {
@@ -536,18 +536,32 @@ impl Stream {
                 .map(|i| windows.objectAtIndex(i))
                 .find(|w| unsafe {
                     w.windowID() == id
-                        && w.owningApplication().is_some_and(|owner| {
+                        && w.owningApplication().is_none_or(|owner| {
                             let actual: i32 = msg_send![&*owner, processID];
                             actual as u32 == pid
                         })
                 })
         };
-        let window = find(parent).ok_or_else(|| anyhow!("selected window is unavailable"))?;
-        // Child windows are supported only by display-bound filters. Never capture the desktop.
+        // Multi-window composition uses display-bound `includingWindows` filters cropped to the
+        // group's display-clamped union bounding box, never exposing the desktop or foreign apps.
         let filter = if let Some((id, rect)) = crop {
-            let mut included = vec![window];
-            for &key in extras {
-                included.push(find(key).ok_or_else(|| anyhow!("popup window is unavailable"))?);
+            let mut included = Vec::with_capacity(group.len().max(1));
+            let mut seen_ids = Vec::with_capacity(group.len().max(1));
+            for &key in group {
+                if !seen_ids.contains(&key.0)
+                    && let Some(w) = find(key)
+                {
+                    seen_ids.push(key.0);
+                    included.push(w);
+                }
+            }
+            if included.is_empty()
+                && let Some(w) = find(root)
+            {
+                included.push(w);
+            }
+            if included.is_empty() {
+                bail!("selected window group is unavailable");
             }
             let displays = unsafe { content.displays() };
             let display = (0..displays.count())
@@ -557,7 +571,7 @@ impl Stream {
             unsafe {
                 if let Some(config) = config {
                     config.setSourceRect(rect);
-                    config.setIgnoreShadowsDisplay(true);
+                    config.setIgnoreShadowsDisplay(included.len() <= 1);
                     config.setIncludeChildWindows(true);
                 }
                 SCContentFilter::initWithDisplay_includingWindows(
@@ -567,6 +581,7 @@ impl Stream {
                 )
             }
         } else {
+            let window = find(root).ok_or_else(|| anyhow!("selected window is unavailable"))?;
             unsafe {
                 SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
             }
@@ -574,18 +589,18 @@ impl Stream {
         Ok(filter)
     }
 
-    /// 采集单个独立窗口（遮挡安全，不纳入全屏隐私屏排除过滤器更新列表）。
+    /// 采集应用合成窗口组（遮挡安全，不纳入全屏隐私屏排除过滤器更新列表）。
     /// 使用 `on_screen_only = false` 查找，兼容被完全遮挡或最小化的目标窗口。
     pub fn start_window_video(
-        parent: (u32, u32),
-        extras: &[(u32, u32)],
+        root: (u32, u32),
+        group: &[(u32, u32)],
         crop: Option<(u32, objc2_core_foundation::CGRect)>,
         config: &SCStreamConfiguration,
         label: &str,
         on_sample: impl Fn(&CMSampleBuffer, SCStreamOutputType) + Send + Sync + 'static,
         on_stop: impl Fn(String) + Send + Sync + 'static,
     ) -> Result<Self> {
-        let filter = Self::build_window_filter(parent, extras, crop, Some(config))?;
+        let filter = Self::build_window_filter(root, group, crop, Some(config))?;
         Self::start_with_filter(
             &filter,
             config,
@@ -597,14 +612,14 @@ impl Stream {
         )
     }
 
-    /// 原地更新单窗口采集流的 `SCContentFilter`（弹窗/IME 变化时避免撕裂重建 `SCStream`）。
+    /// 原地更新应用合成窗口采集流的 `SCContentFilter`（子窗口/弹窗/表情面板/IME 增删时避免撕裂重建 `SCStream`）。
     pub fn update_window_filter(
         &self,
-        parent: (u32, u32),
-        extras: &[(u32, u32)],
+        root: (u32, u32),
+        group: &[(u32, u32)],
         crop: Option<(u32, objc2_core_foundation::CGRect)>,
     ) -> Result<()> {
-        let filter = Self::build_window_filter(parent, extras, crop, None)?;
+        let filter = Self::build_window_filter(root, group, crop, None)?;
         wait(|done| unsafe {
             self.stream
                 .updateContentFilter_completionHandler(&filter, Some(done))
