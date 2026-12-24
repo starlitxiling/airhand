@@ -460,22 +460,36 @@ fn open_inner() -> Result<Option<Box<dyn Output>>> {
 
     // Prefer the installed AirhandAudio.driver HAL plug-in ONLY when the running client process
     // is cryptographically eligible for HAL admission AND the driver is not confirmed Absent.
-    // Ad-hoc/unsigned/mismatched builds skip HAL directly so macOS 14.2+ falls back cleanly to
-    // CATap without masking genuine HAL errors (Busy / service interruption) on eligible builds.
+    // AirhandAudio.driver v1.0.0 rejects macOS HALS_IOEngine2 device-level StartIO(inClientID=0)
+    // with Core Audio 2003329396 ('what'); on macOS 14.2+, skip pre-1.0.1 loaded drivers directly
+    // and fall back cleanly to zero-install CATap if HAL open fails for any reason.
     #[cfg(target_os = "macos")]
-    if !cfg!(test) && hal_client_eligible() && !matches!(hal_load_state(), HalLoadState::Absent) {
-        let c_feed = CString::new(HAL_FEED_UID).unwrap();
-        let c_mic = CString::new(HAL_MIC_UID).unwrap();
-        let mut error = [0; 256];
-        let ptr = unsafe {
-            ah_mic_hal_open(c_feed.as_ptr(), c_mic.as_ptr(), error.as_mut_ptr(), error.len())
-        };
-        let handle = NonNull::new(ptr).ok_or_else(|| anyhow!(message(&error)))?;
-        tracing::info!("opened AirhandAudio.driver HAL virtual microphone (default-capable)");
-        return Ok(Some(Box::new(HalDevice {
-            handle,
-            scratch: Vec::new(),
-        })));
+    if !cfg!(test) && hal_client_eligible() {
+        let hal_state = hal_load_state();
+        let skip_legacy_v100 = objc2::available!(macos = 14.2)
+            && matches!(&hal_state, HalLoadState::Loaded(v) if v == "1.0.0");
+        if !matches!(hal_state, HalLoadState::Absent) && !skip_legacy_v100 {
+            let c_feed = CString::new(HAL_FEED_UID).unwrap();
+            let c_mic = CString::new(HAL_MIC_UID).unwrap();
+            let mut error = [0; 256];
+            let ptr = unsafe {
+                ah_mic_hal_open(c_feed.as_ptr(), c_mic.as_ptr(), error.as_mut_ptr(), error.len())
+            };
+            if let Some(handle) = NonNull::new(ptr) {
+                tracing::info!("opened AirhandAudio.driver HAL virtual microphone (default-capable)");
+                return Ok(Some(Box::new(HalDevice {
+                    handle,
+                    scratch: Vec::new(),
+                })));
+            }
+            let err = message(&error);
+            if !objc2::available!(macos = 14.2) {
+                bail!("{err}");
+            }
+            tracing::warn!(
+                "AirhandAudio.driver HAL open failed ({err}); falling back to macOS 14.2+ CATap virtual microphone"
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]

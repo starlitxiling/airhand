@@ -213,6 +213,27 @@ void ah_core_stop_feed_io(
     }
 }
 
+uint32_t ah_core_resolve_engine_feed_client(const AHCoreState *core) {
+    uint32_t active_id = atomic_load_explicit(&core->active_feed_client_id, memory_order_acquire);
+    if (active_id != 0u) {
+        for (uint32_t i = 0; i < AH_MAX_CLIENTS; ++i) {
+            if (core->feed_clients[i].used &&
+                core->feed_clients[i].client_id == active_id &&
+                core->feed_clients[i].authorized) {
+                return active_id;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < AH_MAX_CLIENTS; ++i) {
+        if (core->feed_clients[i].used &&
+            core->feed_clients[i].authorized &&
+            core->feed_clients[i].client_id != 0u) {
+            return core->feed_clients[i].client_id;
+        }
+    }
+    return 0u;
+}
+
 AHCoreStatus ah_core_start_mic_io(AHCoreState *core, uint64_t now_host_time) {
     if (!atomic_load_explicit(&core->mic_published, memory_order_acquire)) {
         return AH_ERR_NOT_FOUND;

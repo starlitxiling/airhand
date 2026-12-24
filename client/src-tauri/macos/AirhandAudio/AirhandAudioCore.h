@@ -122,6 +122,10 @@ void ah_core_stop_feed_io(
     bool *device_list_changed
 );
 
+// Resolves the effective authorized feed client ID when macOS HALS_IOEngine2 invokes
+// device-level StartIO / StopIO / WriteMix with inClientID == 0. Returns 0 if none is authorized.
+uint32_t ah_core_resolve_engine_feed_client(const AHCoreState *core);
+
 // Starts / stops IO on Mic device (shared clock anchor without resetting active timeline).
 AHCoreStatus ah_core_start_mic_io(AHCoreState *core, uint64_t now_host_time);
 void ah_core_stop_mic_io(AHCoreState *core);

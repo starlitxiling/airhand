@@ -1034,6 +1034,7 @@ mod tests {
             client_id: u32,
             device_list_changed: *mut bool,
         );
+        fn ah_core_resolve_engine_feed_client(core: *const AHCoreState) -> u32;
         fn ah_core_start_mic_io(core: *mut AHCoreState, now_host_time: u64) -> i32;
         fn ah_core_stop_mic_io(core: *mut AHCoreState);
         fn ah_core_get_device_list(
@@ -2032,6 +2033,56 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn hals_ioengine2_zero_client_id_resolves_authorized_client_and_blocks_rogue() {
+        let auth_bid = CString::new("app.airhand.client").unwrap();
+        let rogue_bid = CString::new("com.evil.snooper").unwrap();
+        let mut core = new_core();
+        let mut changed = false;
+
+        unsafe {
+            // Unauthorized client alone never resolves for engine-level inClientID == 0.
+            assert_eq!(
+                ah_core_add_feed_client(&mut *core, 30, 2002, rogue_bid.as_ptr(), false),
+                AH_OK
+            );
+            assert_eq!(ah_core_resolve_engine_feed_client(&*core), 0);
+            assert_eq!(
+                ah_core_start_feed_io(&mut *core, 0, 1_000_000, &mut changed),
+                AH_ERR_UNAUTHORIZED
+            );
+            assert!(!changed);
+
+            // Authorized Airhand client resolves deterministically for StartIO/WriteMix/StopIO(0).
+            assert_eq!(
+                ah_core_add_feed_client(&mut *core, 6320, 97243, auth_bid.as_ptr(), false),
+                AH_OK
+            );
+            let resolved = ah_core_resolve_engine_feed_client(&*core);
+            assert_eq!(resolved, 6320);
+            assert_eq!(
+                ah_core_start_feed_io(&mut *core, resolved, 1_000_000, &mut changed),
+                AH_OK
+            );
+            assert!(changed && ah_core_is_mic_published(&*core));
+
+            let pcm = [0.42f32; 256];
+            let active = core.active_feed_client_id.load(Ordering::Acquire);
+            assert_eq!(active, 6320);
+            ah_core_write_mix(&mut *core, active, pcm.as_ptr(), 256, 2_000_000);
+            assert_eq!(ah_core_start_mic_io(&mut *core, 2_000_000), AH_OK);
+
+            let mut out = [0.0f32; 256];
+            ah_core_read_input(&mut *core, out.as_mut_ptr(), 256, 2_500_000, 250_000_000);
+            assert_eq!(out.as_slice(), pcm.as_slice());
+
+            ah_core_stop_mic_io(&mut *core);
+            let mut unpub = false;
+            ah_core_stop_feed_io(&mut *core, active, &mut unpub);
+            assert!(unpub && !ah_core_is_mic_published(&*core));
         }
     }
 }

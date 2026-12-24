@@ -19,7 +19,7 @@
 #include <pthread.h>
 #include <string.h>
 
-#define AH_DRIVER_VERSION_STR "1.0.0"
+#define AH_DRIVER_VERSION_STR "1.0.1"
 #define AH_RING_PERIOD_FRAMES 512u
 #define AH_SAFETY_OFFSET      64u
 #define AH_PROP_DRIVER_VER    ((AudioObjectPropertySelector)'ahdv')
@@ -215,17 +215,20 @@ static OSStatus ah_add_device_client(
         memcpy(expected_cert, gDriverCertSha256, sizeof(expected_cert));
         pthread_mutex_unlock(&gControlLock);
 
-        const char *auth_id = (has_cert && ah_verify_pid_identity(
+        bool is_auth = has_cert && ah_verify_pid_identity(
             inClientInfo->mProcessID,
             AH_ALLOWED_BUNDLE_ID,
             expected_cert
-        )) ? AH_ALLOWED_BUNDLE_ID : "";
+        );
+        if (!is_auth) {
+            return kAudioHardwareIllegalOperationError;
+        }
         pthread_mutex_lock(&gControlLock);
         AHCoreStatus st = ah_core_add_feed_client(
             &gCore,
             inClientInfo->mClientID,
             (int32_t)inClientInfo->mProcessID,
-            auth_id,
+            AH_ALLOWED_BUNDLE_ID,
             false
         );
         pthread_mutex_unlock(&gControlLock);
@@ -915,7 +918,10 @@ static OSStatus ah_start_io(
     if (inDeviceObjectID == AH_OBJ_FEED_DEV) {
         bool changed = false;
         pthread_mutex_lock(&gControlLock);
-        AHCoreStatus st = ah_core_start_feed_io(&gCore, inClientID, now, &changed);
+        uint32_t effective_id = (inClientID != 0u)
+            ? inClientID
+            : ah_core_resolve_engine_feed_client(&gCore);
+        AHCoreStatus st = ah_core_start_feed_io(&gCore, effective_id, now, &changed);
         pthread_mutex_unlock(&gControlLock);
         if (st != AH_OK) {
             return kAudioHardwareIllegalOperationError;
@@ -943,7 +949,10 @@ static OSStatus ah_stop_io(
     if (inDeviceObjectID == AH_OBJ_FEED_DEV) {
         bool changed = false;
         pthread_mutex_lock(&gControlLock);
-        ah_core_stop_feed_io(&gCore, inClientID, &changed);
+        uint32_t effective_id = (inClientID != 0u)
+            ? inClientID
+            : atomic_load_explicit(&gCore.active_feed_client_id, memory_order_acquire);
+        ah_core_stop_feed_io(&gCore, effective_id, &changed);
         pthread_mutex_unlock(&gControlLock);
         if (changed) {
             notify_device_list_changed_async();
@@ -1057,7 +1066,10 @@ static OSStatus ah_do_io_operation(
     }
     uint64_t now = mach_absolute_time();
     if (inDeviceObjectID == AH_OBJ_FEED_DEV && inOperationID == kAudioServerPlugInIOOperationWriteMix) {
-        ah_core_write_mix(&gCore, inClientID, (const float *)ioMainBuffer, inIOBufferFrameSize, now);
+        uint32_t effective_id = (inClientID != 0u)
+            ? inClientID
+            : atomic_load_explicit(&gCore.active_feed_client_id, memory_order_acquire);
+        ah_core_write_mix(&gCore, effective_id, (const float *)ioMainBuffer, inIOBufferFrameSize, now);
     } else if (inDeviceObjectID == AH_OBJ_MIC_DEV && inOperationID == kAudioServerPlugInIOOperationReadInput) {
         ah_core_read_input(&gCore, (float *)ioMainBuffer, inIOBufferFrameSize, now, gMaxStaleHostTicks);
     }
