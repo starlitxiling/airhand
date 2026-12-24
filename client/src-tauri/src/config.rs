@@ -124,8 +124,10 @@ pub struct Settings {
     pub ipad_placement: Option<String>,
     /// Windows 多屏缩放比例自动对齐主屏（`match_primary_dpi`，默认 `true`）：解决 4K 大屏与 1080p 副屏 / iPad 虚拟屏混排时跨屏截图截不全与跨屏窗口缩放跳变
     pub match_primary_dpi: bool,
-    /// 启动 Airhand 时自动在后台开启 iPad 无线副屏局域网服务（`ipad_display_autostart`，默认 `false`），iPad 主屏幕图标随时一键直连免重新扫码
+    /// 启动 Airhand 时自动在后台开启 iPad 无线副屏局域网服务（`ipad_display_autostart`，默认未显式配置时在已有持久令牌后自动保持开启），iPad 主屏幕图标随时一键直连免重新扫码
     pub ipad_display_autostart: bool,
+    /// `config.toml` 中是否显式配置了 `ipad_display_autostart`（显式设为 `false` 时即使已有持久令牌也不自动启动）
+    ipad_display_autostart_explicit: bool,
     /// 服务器分配的控制码和加密过的密钥（`[code]`），用 [`Settings::code`] 解开
     saved_code: Option<(i64, String)>,
 }
@@ -146,6 +148,7 @@ impl Default for Settings {
             ipad_placement: None,
             match_primary_dpi: true,
             ipad_display_autostart: false,
+            ipad_display_autostart_explicit: false,
             saved_code: None,
         }
     }
@@ -343,6 +346,7 @@ fn parse(text: &str) -> Result<Settings> {
     }
     if let Some(v) = doc.get("ipad_display_autostart").and_then(|v| v.as_bool()) {
         s.ipad_display_autostart = v;
+        s.ipad_display_autostart_explicit = true;
     }
     if let Some(t) = doc.get("code").and_then(|v| v.as_table_like()) {
         let code = t.get("code").and_then(|v| v.as_integer());
@@ -706,8 +710,8 @@ fn regenerate(before: Option<&str>) -> Result<DocumentMut> {
     if old.get("match_primary_dpi").and_then(Item::as_bool) == Some(false) {
         put_match_primary_dpi(&mut doc, false);
     }
-    if old.get("ipad_display_autostart").and_then(Item::as_bool) == Some(true) {
-        put_ipad_display_autostart(&mut doc, true);
+    if let Some(on) = old.get("ipad_display_autostart").and_then(Item::as_bool) {
+        put_ipad_display_autostart(&mut doc, on);
     }
     if let (Some(from), Some(to)) = (
         old.get("code").and_then(Item::as_table_like),
@@ -1350,6 +1354,8 @@ static MATCH_PRIMARY_DPI_CACHE: std::sync::OnceLock<std::sync::atomic::AtomicBoo
     std::sync::OnceLock::new();
 static IPAD_AUTOSTART_CACHE: std::sync::OnceLock<std::sync::atomic::AtomicBool> =
     std::sync::OnceLock::new();
+static IPAD_AUTOSTART_EXPLICIT: std::sync::OnceLock<std::sync::atomic::AtomicBool> =
+    std::sync::OnceLock::new();
 
 pub fn is_match_primary_dpi_enabled() -> bool {
     MATCH_PRIMARY_DPI_CACHE
@@ -1363,15 +1369,43 @@ pub fn set_match_primary_dpi_cached(enabled: bool) {
         .store(enabled, std::sync::atomic::Ordering::Release);
 }
 
+fn resolve_effective_ipad_autostart(s: &Settings, has_saved_token: bool) -> bool {
+    if s.ipad_display_autostart_explicit {
+        s.ipad_display_autostart
+    } else {
+        has_saved_token
+    }
+}
+
+pub(crate) fn is_ipad_display_autostart_explicit() -> bool {
+    IPAD_AUTOSTART_EXPLICIT
+        .get_or_init(|| {
+            std::sync::atomic::AtomicBool::new(settings().ipad_display_autostart_explicit)
+        })
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub fn is_ipad_display_autostart_enabled() -> bool {
     IPAD_AUTOSTART_CACHE
-        .get_or_init(|| std::sync::atomic::AtomicBool::new(settings().ipad_display_autostart))
+        .get_or_init(|| {
+            let s = settings();
+            let enabled = resolve_effective_ipad_autostart(
+                s,
+                crate::ipad_display::has_saved_ipad_token(),
+            );
+            std::sync::atomic::AtomicBool::new(enabled)
+        })
         .load(std::sync::atomic::Ordering::Acquire)
 }
 
 pub fn set_ipad_display_autostart_cached(enabled: bool) {
+    IPAD_AUTOSTART_EXPLICIT
+        .get_or_init(|| {
+            std::sync::atomic::AtomicBool::new(settings().ipad_display_autostart_explicit)
+        })
+        .store(true, std::sync::atomic::Ordering::Release);
     IPAD_AUTOSTART_CACHE
-        .get_or_init(|| std::sync::atomic::AtomicBool::new(settings().ipad_display_autostart))
+        .get_or_init(|| std::sync::atomic::AtomicBool::new(enabled))
         .store(enabled, std::sync::atomic::Ordering::Release);
 }
 
@@ -1404,15 +1438,11 @@ fn match_primary_dpi_note() -> String {
     )
 }
 
-/// 保存随 Airhand 自动启动 iPad 无线副屏服务开关（默认 false，false 时移除配置项）
+/// 保存随 Airhand 自动启动 iPad 无线副屏服务开关（显式写入 `true` 或 `false`，避免手动关闭后因已有持久令牌再次自动拉起）
 pub fn save_ipad_display_autostart(enabled: bool) -> Result<()> {
     set_ipad_display_autostart_cached(enabled);
     edit(|doc| {
-        if enabled {
-            put_ipad_display_autostart(doc, true);
-        } else {
-            doc.remove("ipad_display_autostart");
-        }
+        put_ipad_display_autostart(doc, enabled);
         Ok(())
     })
 }
@@ -2703,5 +2733,52 @@ name = "mac-xiling (MCP)"
         let regen = regenerate(Some(&text)).unwrap().to_string();
         assert_eq!(load_vdisplay_profile_in(&regen, &id_a), Some(prof_a));
         assert_eq!(load_vdisplay_profile_in(&regen, &id_b), Some(prof_b));
+    }
+
+    #[test]
+    fn ipad_display_autostart_defaults_to_token_presence_and_preserves_explicit_false() {
+        let unset = parse("").unwrap();
+        assert!(!unset.ipad_display_autostart);
+        assert!(!unset.ipad_display_autostart_explicit);
+        assert!(!resolve_effective_ipad_autostart(&unset, false));
+        assert!(resolve_effective_ipad_autostart(&unset, true));
+
+        let explicit_true = parse("ipad_display_autostart = true\n").unwrap();
+        assert!(explicit_true.ipad_display_autostart);
+        assert!(explicit_true.ipad_display_autostart_explicit);
+        assert!(resolve_effective_ipad_autostart(&explicit_true, false));
+
+        let explicit_false = parse("ipad_display_autostart = false\n").unwrap();
+        assert!(!explicit_false.ipad_display_autostart);
+        assert!(explicit_false.ipad_display_autostart_explicit);
+        assert!(!resolve_effective_ipad_autostart(&explicit_false, true));
+
+        // Writing true and false persists `ipad_display_autostart = true/false` explicitly and survives regenerate().
+        let tpl = template();
+        let mut doc: DocumentMut = tpl.parse().unwrap();
+        put_ipad_display_autostart(&mut doc, true);
+        let saved_on = doc.to_string();
+        let note = ipad_display_autostart_note();
+        let note_line = note.lines().next().unwrap();
+        assert!(saved_on.contains(note_line));
+        assert!(saved_on.contains("ipad_display_autostart = true"));
+        let parsed_on = parse(&saved_on).unwrap();
+        assert!(parsed_on.ipad_display_autostart_explicit);
+        assert!(parsed_on.ipad_display_autostart);
+
+        put_ipad_display_autostart(&mut doc, false);
+        let saved_off = doc.to_string();
+        assert_eq!(saved_off.matches(note_line).count(), 1);
+        assert!(saved_off.contains("ipad_display_autostart = false"));
+        let parsed_off = parse(&saved_off).unwrap();
+        assert!(parsed_off.ipad_display_autostart_explicit);
+        assert!(!parsed_off.ipad_display_autostart);
+        assert!(!resolve_effective_ipad_autostart(&parsed_off, true));
+
+        let regen_off = regenerate(Some(&saved_off)).unwrap().to_string();
+        let parsed_regen_off = parse(&regen_off).unwrap();
+        assert!(parsed_regen_off.ipad_display_autostart_explicit);
+        assert!(!parsed_regen_off.ipad_display_autostart);
+        assert!(!resolve_effective_ipad_autostart(&parsed_regen_off, true));
     }
 }

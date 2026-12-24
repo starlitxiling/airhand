@@ -13,11 +13,11 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use airhand_link::Problem;
 use airhand_link::console::{self, MAX_MESSAGE, Setup, WsMessage};
@@ -26,6 +26,7 @@ use futures_util::{SinkExt, StreamExt, future};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -43,6 +44,7 @@ const MAX_HTTP_HEAD: usize = 16 * 1024;
 const MAX_PAIR_BODY: usize = 512;
 const MAX_SAN_ENTRIES: usize = 16;
 const MAX_PIN_ATTEMPTS: u8 = 5;
+const PAIR_COOLDOWN: Duration = Duration::from_secs(60);
 
 static LOCAL_IPAD_IDENTITY: LazyLock<Identity> = LazyLock::new(load_or_create_ipad_identity);
 static RUNNING: Mutex<Option<RunningServer>> = Mutex::new(None);
@@ -53,7 +55,9 @@ static PAIR_PIN: LazyLock<Arc<Mutex<PairPinState>>> =
 struct PairPinState {
     modal_open: bool,
     pin: Option<String>,
-    attempts: u8,
+    modal_attempts: u8,
+    host_attempts: u8,
+    host_cooldown_until: Option<Instant>,
 }
 
 impl PairPinState {
@@ -64,7 +68,7 @@ impl PairPinState {
 
     fn set_modal_open(&mut self, open: bool) {
         self.modal_open = open;
-        self.attempts = 0;
+        self.modal_attempts = 0;
         if open {
             if self.pin.is_none() {
                 self.pin = Some(Self::generate_pin());
@@ -82,26 +86,78 @@ impl PairPinState {
         }
     }
 
+    #[cfg(test)]
     fn verify(&mut self, submitted: &str) -> Result<(), &'static str> {
-        if !self.modal_open {
-            return Err("pairing_closed");
-        }
-        let Some(expected) = self.pin.as_deref() else {
-            return Err("pairing_closed");
-        };
+        self.verify_with_host_pairing(submitted, None, Instant::now())
+    }
+
+    fn verify_with_host_pairing(
+        &mut self,
+        submitted: &str,
+        host_pairing: Option<&str>,
+        now: Instant,
+    ) -> Result<(), &'static str> {
         let clean: String = submitted
             .chars()
             .filter(|c| c.is_ascii_digit())
             .collect();
-        if constant_time_eq(clean.as_bytes(), expected.as_bytes()) {
-            self.attempts = 0;
+
+        if self.modal_open
+            && let Some(expected) = self.pin.as_deref()
+            && clean.len() == 6
+            && constant_time_eq(clean.as_bytes(), expected.as_bytes())
+        {
+            self.modal_attempts = 0;
             return Ok(());
         }
-        self.attempts = self.attempts.saturating_add(1);
-        if self.attempts >= MAX_PIN_ATTEMPTS {
-            self.attempts = 0;
-            self.pin = Some(Self::generate_pin());
-            return Err("pin_rotated");
+
+        let host_in_cooldown = self
+            .host_cooldown_until
+            .is_some_and(|until| now < until);
+        if !host_in_cooldown && self.host_cooldown_until.is_some() {
+            self.host_cooldown_until = None;
+            self.host_attempts = 0;
+        }
+        let valid_host_pairing: Option<String> = host_pairing
+            .map(|p| p.chars().filter(|c| c.is_ascii_digit()).collect::<String>())
+            .filter(|p| p.len() == 6);
+
+        if !host_in_cooldown
+            && let Some(expected_host) = valid_host_pairing.as_deref()
+            && clean.len() == 6
+            && constant_time_eq(clean.as_bytes(), expected_host.as_bytes())
+        {
+            self.host_attempts = 0;
+            self.host_cooldown_until = None;
+            if self.modal_open {
+                self.modal_attempts = 0;
+            }
+            return Ok(());
+        }
+
+        if valid_host_pairing.is_some() && !host_in_cooldown {
+            self.host_attempts = self.host_attempts.saturating_add(1);
+            if self.host_attempts >= MAX_PIN_ATTEMPTS {
+                self.host_attempts = 0;
+                self.host_cooldown_until = Some(now + PAIR_COOLDOWN);
+            }
+        }
+
+        if self.modal_open {
+            self.modal_attempts = self.modal_attempts.saturating_add(1);
+            if self.modal_attempts >= MAX_PIN_ATTEMPTS {
+                self.modal_attempts = 0;
+                self.pin = Some(Self::generate_pin());
+                return Err("pin_rotated");
+            }
+            return Err("invalid_pin");
+        }
+
+        if host_in_cooldown || self.host_cooldown_until.is_some() {
+            return Err("rate_limited");
+        }
+        if valid_host_pairing.is_none() {
+            return Err("pairing_closed");
         }
         Err("invalid_pin")
     }
@@ -151,6 +207,8 @@ struct TargetLaunch {
     pairing: Option<String>,
     host_key: Option<String>,
     resume: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_id: Option<String>,
     #[serde(skip_serializing)]
     use_local_identity: bool,
 }
@@ -278,6 +336,19 @@ fn generate_hex_token() -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+fn has_valid_ipad_token_in(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("ipad-display-token.txt"))
+        .ok()
+        .is_some_and(|raw| {
+            let trimmed = raw.trim();
+            trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+pub(crate) fn has_saved_ipad_token() -> bool {
+    has_valid_ipad_token_in(&ipad_data_dir())
 }
 
 fn load_or_create_token() -> String {
@@ -436,25 +507,15 @@ fn build_endpoints(
 ) -> Vec<IpadEndpoint> {
     let mut out = Vec::new();
     let make_mdns = |host: &str| IpadEndpoint {
-        label: if cfg!(target_os = "macos") {
-            "本机局域网域名 (推荐 · 换 IP 免重扫)".into()
-        } else {
-            "本机域名 (.local)".into()
-        },
+        label: "本机局域网域名 (.local)".into(),
         ip: host.to_string(),
         https_url: format!("https://{host}:{port}/#{frag}"),
         short_http: format!("http://{host}:{port}"),
     };
 
-    // S4：macOS Bonjour 原生开箱即用，将 `.local` 置顶为默认二维码地址；
-    // Windows 公共 Wi-Fi 防火墙可能屏蔽 UDP 5353 mDNS，优先将物理局域网 IPv4 置顶，`.local` 紧随其后。
-    #[cfg(target_os = "macos")]
-    if let Some(host) = mdns {
-        out.push(make_mdns(host));
-    }
-
-    #[cfg_attr(target_os = "macos", allow(unused_mut))]
-    let mut inserted_mdns_win = false;
+    // macOS 与 Windows 统一将物理局域网首选 IPv4（`detect_lan_ipv4s` 中 tier 0 的 `192.168.x.x`）置顶为
+    // `endpoints[0]` 默认二维码与直连地址，`.local` mDNS 域名紧随其后作为 `endpoints[1]`。
+    let mut inserted_mdns = false;
     for (idx, (label, ip)) in lan_ips.iter().enumerate() {
         out.push(IpadEndpoint {
             label: label.clone(),
@@ -462,26 +523,20 @@ fn build_endpoints(
             https_url: format!("https://{ip}:{port}/#{frag}"),
             short_http: format!("http://{ip}:{port}"),
         });
-        #[cfg(not(target_os = "macos"))]
         if idx == 0
-            && !inserted_mdns_win
+            && !inserted_mdns
             && let Some(host) = mdns
         {
             out.push(make_mdns(host));
-            inserted_mdns_win = true;
+            inserted_mdns = true;
         }
-        #[cfg(target_os = "macos")]
-        let _ = idx;
     }
 
-    #[cfg(not(target_os = "macos"))]
-    if !inserted_mdns_win
+    if !inserted_mdns
         && let Some(host) = mdns
     {
         out.push(make_mdns(host));
     }
-    #[cfg(target_os = "macos")]
-    let _ = inserted_mdns_win;
 
     out
 }
@@ -662,6 +717,7 @@ fn resolve_local_target_launch(
         pairing: if already_paired { None } else { host_pairing },
         host_key,
         resume: None,
+        build_id: None,
         use_local_identity: true,
     })
 }
@@ -672,6 +728,7 @@ fn resolve_target(
     remote_platform: Option<String>,
     extend_display: bool,
 ) -> Result<TargetLaunch, Problem> {
+    let build_id = Some(resolve_web_build_id(app));
     let state = app.state::<AppState>();
     let host = state.hub.borrow().host.clone();
     let fallback_code = if host.code.is_none() {
@@ -695,7 +752,7 @@ fn resolve_target(
     if is_local {
         let already_paired =
             config::is_paired_controller(&secure::hex(LOCAL_IPAD_IDENTITY.public()));
-        return resolve_local_target_launch(
+        let mut launch = resolve_local_target_launch(
             host.code,
             fallback_code,
             host.host_key,
@@ -704,7 +761,9 @@ fn resolve_target(
             crate::app_info().hostname,
             cfg!(any(target_os = "macos", windows)),
             extend_display,
-        );
+        )?;
+        launch.build_id = build_id;
+        return Ok(launch);
     }
 
     let code = clean_req.unwrap();
@@ -726,6 +785,7 @@ fn resolve_target(
         pairing: None,
         host_key: saved.and_then(|d| d.host_key),
         resume: resume_json,
+        build_id,
         use_local_identity: false,
     })
 }
@@ -859,6 +919,16 @@ pub async fn ipad_display_start(
     let token_str = tauri::async_runtime::spawn_blocking(load_or_create_token)
         .await
         .map_err(Problem::failed)?;
+    if !config::is_ipad_display_autostart_explicit() {
+        config::set_ipad_display_autostart_cached(true);
+        let service_mode = app.state::<AppState>().service_mode;
+        if !service_mode {
+            let _ = tauri::async_runtime::spawn_blocking(|| {
+                config::save_ipad_display_autostart(true)
+            })
+            .await;
+        }
+    }
     let token = Arc::new(RwLock::new(token_str));
     let (token_gen_tx, token_gen_rx) = watch::channel(0u64);
     let target_spec = Arc::new(Mutex::new(spec));
@@ -1080,6 +1150,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+#[cfg(debug_assertions)]
 fn guess_mime(path: &str) -> &'static str {
     if path.ends_with(".html") {
         "text/html; charset=utf-8"
@@ -1121,20 +1192,55 @@ fn is_safe_relative_asset_path(rel: &str) -> bool {
 
 const IPAD_DISPLAY_META: &str = r#"<meta name="airhand-ipad-display" content="1" />"#;
 
-/// Marks HTML served by the embedded iPad wireless display server so direct visits to
-/// `https://<host>:18443/` (Safari autocomplete, manual URL entry, or PWA Home Screen launch
-/// with `start_url: "/"`) auto-enter iPad mode even when `#ipad=1` is stripped.
-fn inject_ipad_display_meta(bytes: Vec<u8>) -> Vec<u8> {
+fn compute_web_build_id(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn resolve_web_build_id(app: &AppHandle) -> String {
+    if let Some((bytes, _)) = load_embedded_asset(app, "index.html") {
+        compute_web_build_id(&bytes)
+    } else {
+        compute_web_build_id(env!("CARGO_PKG_VERSION").as_bytes())
+    }
+}
+
+fn html_or_asset_cache_control(path: &str, mime: &str) -> &'static str {
+    if path.starts_with("/assets/") || path.starts_with("/fonts/") {
+        "public, max-age=31536000, immutable"
+    } else if mime.starts_with("text/html") {
+        "no-store, no-cache, must-revalidate"
+    } else {
+        "no-cache"
+    }
+}
+
+/// Marks HTML served by the embedded iPad wireless display server with both
+/// `airhand-ipad-display` (auto-entering iPad mode on bare `https://<host>:18443/`)
+/// and `airhand-build-id` (enabling already-open Safari / Web Clip tabs to detect
+/// `Airhand.app` upgrades and reload automatically).
+fn inject_ipad_display_meta(bytes: Vec<u8>, build_id: &str) -> Vec<u8> {
+    let valid_build_id = !build_id.is_empty() && build_id.bytes().all(|b| b.is_ascii_hexdigit());
     match String::from_utf8(bytes) {
         Ok(html) => {
-            if html.contains(r#"name="airhand-ipad-display""#) {
+            let need_ipad = !html.contains(r#"name="airhand-ipad-display""#);
+            let need_build = valid_build_id && !html.contains(r#"name="airhand-build-id""#);
+            if !need_ipad && !need_build {
                 return html.into_bytes();
             }
             if let Some(pos) = html.find("</head>") {
-                let mut out = String::with_capacity(html.len() + IPAD_DISPLAY_META.len() + 1);
+                let mut out = String::with_capacity(html.len() + 144);
                 out.push_str(&html[..pos]);
-                out.push_str(IPAD_DISPLAY_META);
-                out.push('\n');
+                if need_ipad {
+                    out.push_str(IPAD_DISPLAY_META);
+                    out.push('\n');
+                }
+                if need_build {
+                    out.push_str(&format!(
+                        r#"<meta name="airhand-build-id" content="{build_id}" />"#
+                    ));
+                    out.push('\n');
+                }
                 out.push_str(&html[pos..]);
                 return out.into_bytes();
             }
@@ -1254,13 +1360,24 @@ async fn handle_conn(
         .split_once('?')
         .map_or((head.target.as_str(), ""), |(p, q)| (p, q));
 
+    if head.method.eq_ignore_ascii_case("GET") && path == "/api/web-build" {
+        let build_id = resolve_web_build_id(&app);
+        let body = serde_json::json!({ "buildId": build_id }).to_string();
+        write_json_response(&mut tls_stream, "200 OK", &body).await;
+        return;
+    }
+
     // 动态引导接口：凭持久令牌实时拉取最新本机控制码、配对凭证与扩展设置，彻底告别过期重扫
     if head.method.eq_ignore_ascii_case("GET") && path == "/api/ipad-launch" {
         let provided = query_param(query, "token").unwrap_or("");
         let current_tok = token.read().unwrap().clone();
         if !constant_time_eq(provided.as_bytes(), current_tok.as_bytes()) {
-            write_json_response(&mut tls_stream, "403 Forbidden", r#"{"error":"invalid_token"}"#)
-                .await;
+            let body = serde_json::json!({
+                "error": "invalid_token",
+                "buildId": resolve_web_build_id(&app),
+            })
+            .to_string();
+            write_json_response(&mut tls_stream, "403 Forbidden", &body).await;
             return;
         }
         let spec = target_spec.lock().unwrap().clone();
@@ -1276,18 +1393,18 @@ async fn handle_conn(
                 write_json_response(&mut tls_stream, "200 OK", &json).await;
             }
             Err(_) => {
-                write_json_response(
-                    &mut tls_stream,
-                    "503 Service Unavailable",
-                    r#"{"error":"host_not_ready"}"#,
-                )
-                .await;
+                let body = serde_json::json!({
+                    "error": "host_not_ready",
+                    "buildId": resolve_web_build_id(&app),
+                })
+                .to_string();
+                write_json_response(&mut tls_stream, "503 Service Unavailable", &body).await;
             }
         }
         return;
     }
 
-    // M1：手输 HTTPS 网址时凭电脑弹窗里显示的 6 位一次性配对码换取持久令牌（仅弹窗打开时开放，5 次失败自动轮换）
+    // M1：手输 HTTPS 网址时凭电脑弹窗里显示的 6 位一次性配对码（或本机未锁定的 6 位固定配对码）换取持久令牌
     if head.method.eq_ignore_ascii_case("POST") && path == "/api/ipad-pair" {
         let Some(body_bytes) = read_body_bytes(&mut tls_stream, &raw, &head, MAX_PAIR_BODY).await
         else {
@@ -1300,7 +1417,20 @@ async fn handle_conn(
                 .await;
             return;
         };
-        let verdict = PAIR_PIN.lock().unwrap().verify(&payload.pin);
+        let host_pairing = {
+            let st = app.state::<AppState>();
+            let host = &st.hub.borrow().host;
+            if host.pairing_locked {
+                None
+            } else {
+                host.pairing.clone()
+            }
+        };
+        let verdict = PAIR_PIN.lock().unwrap().verify_with_host_pairing(
+            &payload.pin,
+            host_pairing.as_deref(),
+            Instant::now(),
+        );
         match verdict {
             Ok(()) => {
                 let current_tok = token.read().unwrap().clone();
@@ -1388,13 +1518,10 @@ async fn handle_conn(
     match asset {
         Some((mut bytes, mime)) => {
             if mime.starts_with("text/html") {
-                bytes = inject_ipad_display_meta(bytes);
+                let build_id = resolve_web_build_id(&app);
+                bytes = inject_ipad_display_meta(bytes, &build_id);
             }
-            let cache = if path.starts_with("/assets/") || path.starts_with("/fonts/") {
-                "public, max-age=31536000, immutable"
-            } else {
-                "no-cache"
-            };
+            let cache = html_or_asset_cache_control(path, &mime);
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
                 bytes.len()
@@ -1526,17 +1653,112 @@ mod tests {
     }
 
     #[test]
-    fn injects_ipad_display_meta_into_index_html() {
+    fn injects_ipad_display_and_build_id_meta_into_index_html() {
         let src = b"<!doctype html><html><head><title>Airhand</title></head><body></body></html>"
             .to_vec();
-        let injected = inject_ipad_display_meta(src);
+        let bid = compute_web_build_id(&src);
+        assert_eq!(bid.len(), 16);
+        assert!(bid.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(bid, compute_web_build_id(&src));
+
+        let injected = inject_ipad_display_meta(src, &bid);
         let text = String::from_utf8(injected.clone()).unwrap();
         assert!(text.contains(IPAD_DISPLAY_META));
+        assert!(text.contains(&format!(
+            r#"<meta name="airhand-build-id" content="{bid}" />"#
+        )));
         assert!(text.contains("</head>"));
         // Idempotent if called again.
-        let again = inject_ipad_display_meta(injected);
+        let again = inject_ipad_display_meta(injected, "ffffffffffffffff");
         let text2 = String::from_utf8(again).unwrap();
         assert_eq!(text2.matches(r#"name="airhand-ipad-display""#).count(), 1);
+        assert_eq!(text2.matches(r#"name="airhand-build-id""#).count(), 1);
+        assert!(text2.contains(&bid));
+
+        // Cache-Control rules: HTML uses strict no-store, hashed assets remain immutable.
+        assert_eq!(
+            html_or_asset_cache_control("/", "text/html; charset=utf-8"),
+            "no-store, no-cache, must-revalidate"
+        );
+        assert_eq!(
+            html_or_asset_cache_control("/index.html", "text/html; charset=utf-8"),
+            "no-store, no-cache, must-revalidate"
+        );
+        assert_eq!(
+            html_or_asset_cache_control("/assets/index-abc123.js", "text/javascript; charset=utf-8"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            html_or_asset_cache_control("/manifest.webmanifest", "application/json; charset=utf-8"),
+            "no-cache"
+        );
+    }
+
+    #[test]
+    fn build_endpoints_prioritizes_primary_lan_ipv4_ahead_of_mdns_on_all_platforms() {
+        let lan = vec![
+            ("局域网 Wi-Fi / 有线".into(), Ipv4Addr::new(192, 168, 1, 224)),
+            ("组网 (utun4)".into(), Ipv4Addr::new(10, 144, 144, 2)),
+        ];
+        let eps = build_endpoints(
+            18443,
+            "ipad=1&token=deadbeef",
+            Some("starlitxilingMacBook-Air.local"),
+            &lan,
+        );
+        assert_eq!(eps.len(), 3);
+        assert_eq!(eps[0].ip, "192.168.1.224");
+        assert!(eps[0].https_url.starts_with("https://192.168.1.224:18443/#"));
+        assert_eq!(eps[1].ip, "starlitxilingMacBook-Air.local");
+        assert_eq!(eps[2].ip, "10.144.144.2");
+    }
+
+    #[test]
+    fn pair_pin_accepts_unlocked_host_pairing_when_modal_closed_with_cooldown() {
+        let mut st = PairPinState::default();
+        let t0 = Instant::now();
+
+        // Modal closed + host pairing locked/absent -> pairing_closed
+        assert_eq!(
+            st.verify_with_host_pairing("654321", None, t0),
+            Err("pairing_closed")
+        );
+
+        // Modal closed + unlocked host pairing -> accepts matching 6-digit code (including spaces)
+        assert_eq!(
+            st.verify_with_host_pairing("654 321", Some("654321"), t0),
+            Ok(())
+        );
+
+        // Wrong guesses against host pairing while modal is closed trigger 60s cooldown on 5th attempt
+        for _ in 0..(MAX_PIN_ATTEMPTS - 1) {
+            assert_eq!(
+                st.verify_with_host_pairing("000000", Some("654321"), t0),
+                Err("invalid_pin")
+            );
+        }
+        assert_eq!(
+            st.verify_with_host_pairing("000000", Some("654321"), t0),
+            Err("rate_limited")
+        );
+        // Even the real host pairing code is rejected during the 60s cooldown window
+        assert_eq!(
+            st.verify_with_host_pairing("654321", Some("654321"), t0 + Duration::from_secs(30)),
+            Err("rate_limited")
+        );
+        // Opening the local desktop modal still allows the physical user's modal PIN immediately
+        st.set_modal_open(true);
+        let modal_pin = st.current_pin().unwrap();
+        assert_eq!(
+            st.verify_with_host_pairing(&modal_pin, Some("654321"), t0 + Duration::from_secs(31)),
+            Ok(())
+        );
+        st.set_modal_open(false);
+        // Once the 60s cooldown elapses, host pairing is accepted again
+        assert_eq!(
+            st.verify_with_host_pairing("654321", Some("654321"), t0 + PAIR_COOLDOWN),
+            Ok(())
+        );
     }
 
     #[test]

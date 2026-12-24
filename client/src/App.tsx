@@ -23,11 +23,13 @@ import {
 import { api } from "./lib/api";
 import {
   bootstrapIpadMode,
+  checkWebBuildUpdate,
   detectIpadRefreshHz,
   doesActiveVirtualDisplayMatchViewport,
   enterIpadMode,
   exitIpadMode,
   fetchIpadLaunch,
+  getBootWebBuildId,
   getIpadToken,
   getLegacyIpadLaunchParams,
   IpadDisplaySizeSync,
@@ -39,10 +41,12 @@ import {
   isIpadModeExited,
   isIpadWebClient,
   isStandaloneDisplayMode,
+  isWebBuildReloading,
   loadIpadHosts,
   pairIpadPin,
   removeIpadHost,
   resolveImmersiveOnFullscreenChange,
+  resolveIpadConnectQuality,
   resolveIpadVirtualDisplayHiDpi,
   setIpadToken,
   shouldShowIpadFullscreenPill,
@@ -52,7 +56,6 @@ import {
   type IpadLaunchParams,
 } from "./lib/ipad-launch";
 import { bestCodec, supportedChroma444, supportedDecoders } from "./lib/codec";
-import { resolveIpadQuality } from "./lib/presets";
 import { setLang, t, useLang } from "./lib/i18n";
 import { markPlatform } from "./lib/platform";
 import type { RemoteSession } from "./lib/session";
@@ -101,6 +104,10 @@ function Console() {
   const privacyModalOpen = useStore((s) => s.privacyModalOpen);
 
   useEffect(() => {
+    if (api.kind === "web") {
+      getBootWebBuildId();
+      void checkWebBuildUpdate();
+    }
     const unVisibility = watchVisibility(document, store.setConsoleHidden, api.frame?.visibilityWindow());
     const unLang = api.onLangChanged(setLang);
     void api.appInfo().then((info) => {
@@ -111,7 +118,15 @@ function Console() {
     void loadDevices();
     void supportedDecoders().then(store.setDecoders);
     void supportedChroma444().then(store.setChroma444Decoder);
-    const unStatus = api.onServerStatus(store.setServer);
+    let prevServerState = store.get().server.state;
+    const unStatus = api.onServerStatus((next) => {
+      const becameConnected = next.state === "connected" && prevServerState !== "connected";
+      prevServerState = next.state;
+      store.setServer(next);
+      if (api.kind === "web" && becameConnected) {
+        void checkWebBuildUpdate({ force: true });
+      }
+    });
     const unOnline = api.onHostOnline(store.hostOnline);
     const unPrivacyModal = api.onOpenPrivacyWallpaperModal(() => store.setPrivacyModalOpen(true));
     if (api.kind === "desktop") {
@@ -135,11 +150,25 @@ function Console() {
       if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
     };
     window.addEventListener("contextmenu", noMenu);
-    // 网页版：关闭或刷新标签页会断开所有会话，先让浏览器确认一下
+    // 网页版：关闭或刷新标签页会断开所有会话，先让浏览器确认一下（服务端升级触发的自动热刷新除外）
     const confirmLeave = (e: BeforeUnloadEvent) => {
-      if (api.kind === "web" && store.get().sessions.length > 0) e.preventDefault();
+      if (api.kind === "web" && !isWebBuildReloading() && store.get().sessions.length > 0) {
+        e.preventDefault();
+      }
     };
     window.addEventListener("beforeunload", confirmLeave);
+    const onWebWake = () => {
+      if (api.kind === "web" && document.visibilityState === "visible") {
+        void checkWebBuildUpdate();
+      }
+    };
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (api.kind === "web" && e.persisted) {
+        void checkWebBuildUpdate({ force: true });
+      }
+    };
+    document.addEventListener("visibilitychange", onWebWake);
+    window.addEventListener("pageshow", onPageShow);
     // Sync fullscreen state across standard and Safari WebKit fullscreen events.
     const onFullscreenChange = () => {
       const fs = isWebFullscreen();
@@ -166,6 +195,8 @@ function Console() {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("contextmenu", noMenu);
       window.removeEventListener("beforeunload", confirmLeave);
+      document.removeEventListener("visibilitychange", onWebWake);
+      window.removeEventListener("pageshow", onPageShow);
       document.removeEventListener("fullscreenchange", onFullscreenChange);
       document.removeEventListener("webkitfullscreenchange", onFullscreenChange);
     };
@@ -506,7 +537,7 @@ function Console() {
       const codec = bestCodec(decs);
       void getIpadRefreshHz();
       const savedQuality = store.get().devices.find((d) => d.code === launch.code)?.quality ?? null;
-      await openSession(launch.code, resolveIpadQuality(savedQuality, decs, codec), {
+      await openSession(launch.code, resolveIpadConnectQuality(savedQuality, savedQuality, decs, codec), {
         pairing: launch.pairing,
         hostKey: launch.hostKey,
         resume: launch.resume,
@@ -848,7 +879,7 @@ function Console() {
               const key =
                 res.error === "pairing_closed"
                   ? "ipad.pinClosed"
-                  : res.error === "pin_rotated"
+                  : res.error === "pin_rotated" || res.error === "rate_limited"
                     ? "ipad.pinRotated"
                     : res.error === "offline"
                       ? "ipad.reconnectDisconnected"

@@ -2,6 +2,7 @@
 import { api, toProblem, type QualitySettings, type ResumeToken, type SavedDevice, type WolRelayPeer } from "./api";
 import { bestCodec, CODEC_PRIORITY } from "./codec";
 import * as devices from "./devices";
+import { checkWebBuildUpdate, isIpadMode, isIpadWebClient, resolveIpadConnectQuality } from "./ipad-launch";
 import { OS } from "./platform";
 import { DEFAULT_PRESET, presetSettings } from "./presets";
 import { RemoteSession } from "./session";
@@ -31,6 +32,9 @@ export interface OpenOptions {
  * 已经有这台电脑的桌面标签：切过去（断开了就重新连接）；远程应用允许同时开多个窗口。
  */
 export async function openSession(code: string, settings: QualitySettings, opts: OpenOptions = {}): Promise<void> {
+  if (api.kind === "web") {
+    void checkWebBuildUpdate();
+  }
   const st = store.get();
   const dup = !opts.application ? st.sessions.find((s) => !s.application && s.code === code) : undefined;
   if (dup) {
@@ -52,8 +56,12 @@ export async function openSession(code: string, settings: QualitySettings, opts:
     error: null,
   });
   const decoders = st.decoders ?? [];
+  const existing = st.devices.find((d) => d.code === code);
   let initialSettings = settings;
-  if (!settings.codecPinned && decoders.length > 0) {
+  if (api.kind === "web" && !opts.application && (isIpadMode() || isIpadWebClient())) {
+    const fallbackCodec = decoders.length > 0 ? bestCodec(decoders) : settings.codec;
+    initialSettings = resolveIpadConnectQuality(settings, existing?.quality, decoders, fallbackCodec);
+  } else if (!settings.codecPinned && decoders.length > 0) {
     const preferred = bestCodec(decoders);
     if (CODEC_PRIORITY.indexOf(preferred) < CODEC_PRIORITY.indexOf(settings.codec)) {
       initialSettings = { ...settings, codec: preferred };
@@ -63,7 +71,6 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   // 我的设备里有：带着上次的重连凭证连（对方不在线时等它上线，而不是报错），连上之前就显示它的名字；
   // 只认记着的对方公钥（带着配对码时认配对码，连上之后记下对方现在的公钥）；
   // 若调用方显式传入 opts.hostKey（如本机 iPad `/api/ipad-launch`），覆盖陈旧或为空的 saved.hostKey 以命中 LanHub 局域网直连。
-  const existing = st.devices.find((d) => d.code === code);
   const saved: SavedDevice | undefined = existing
     ? opts.hostKey || opts.resume || opts.name
       ? {

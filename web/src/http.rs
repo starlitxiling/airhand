@@ -5,7 +5,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,15 +14,16 @@ use axum::Router;
 use axum::extract::{ConnectInfo, Request};
 use axum::http::HeaderValue;
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
-    X_FRAME_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
@@ -52,8 +53,120 @@ const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsa
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+struct IndexState {
+    index_path: PathBuf,
+    fallback_build_id: String,
+    fallback_html: Vec<u8>,
+}
+
+impl IndexState {
+    fn from_root(root: &Path) -> Self {
+        let index_path = root.join("index.html");
+        match std::fs::read(&index_path) {
+            Ok(raw) => {
+                let build_id = compute_web_build_id(&raw);
+                let html = inject_build_id_meta(raw, &build_id);
+                Self {
+                    index_path,
+                    fallback_build_id: build_id,
+                    fallback_html: html,
+                }
+            }
+            Err(_) => {
+                let build_id = compute_web_build_id(env!("CARGO_PKG_VERSION").as_bytes());
+                Self {
+                    index_path,
+                    fallback_build_id: build_id,
+                    fallback_html: Vec::new(),
+                }
+            }
+        }
+    }
+
+    async fn load_live(&self) -> (String, Vec<u8>) {
+        match tokio::fs::read(&self.index_path).await {
+            Ok(raw) => {
+                let build_id = compute_web_build_id(&raw);
+                let html = inject_build_id_meta(raw, &build_id);
+                (build_id, html)
+            }
+            Err(_) => (self.fallback_build_id.clone(), self.fallback_html.clone()),
+        }
+    }
+}
+
+fn compute_web_build_id(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn inject_build_id_meta(bytes: Vec<u8>, build_id: &str) -> Vec<u8> {
+    if build_id.is_empty() || !build_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return bytes;
+    }
+    match String::from_utf8(bytes) {
+        Ok(html) => {
+            if html.contains(r#"name="airhand-build-id""#) {
+                return html.into_bytes();
+            }
+            if let Some(pos) = html.find("</head>") {
+                let tag = format!(r#"<meta name="airhand-build-id" content="{build_id}" />"#);
+                let mut out = String::with_capacity(html.len() + tag.len() + 1);
+                out.push_str(&html[..pos]);
+                out.push_str(&tag);
+                out.push('\n');
+                out.push_str(&html[pos..]);
+                return out.into_bytes();
+            }
+            html.into_bytes()
+        }
+        Err(e) => e.into_bytes(),
+    }
+}
+
+async fn serve_index(index: Arc<IndexState>) -> Response {
+    let (_, html) = index.load_live().await;
+    (
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (
+                CACHE_CONTROL,
+                HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+            ),
+        ],
+        html,
+    )
+        .into_response()
+}
+
+async fn web_build(index: Arc<IndexState>) -> Response {
+    let (build_id, _) = index.load_live().await;
+    let body = serde_json::json!({ "buildId": build_id }).to_string();
+    (
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            ),
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 pub fn router(app: Arc<App>, root: &Path) -> Router {
+    let index = Arc::new(IndexState::from_root(root));
+    let idx_root = index.clone();
+    let idx_html = index.clone();
+    let idx_build = index;
     Router::new()
+        .route("/", get(move || serve_index(idx_root.clone())))
+        .route("/index.html", get(move || serve_index(idx_html.clone())))
+        .route("/api/web-build", get(move || web_build(idx_build.clone())))
         .route("/ws", get(console::upgrade))
         .fallback_service(ServeDir::new(root))
         .layer(middleware::from_fn_with_state(app.clone(), auth::check))
@@ -62,22 +175,35 @@ pub fn router(app: Arc<App>, root: &Path) -> Router {
 }
 
 async fn headers(req: Request, next: Next) -> Response {
-    // Vite 输出的 assets/ 文件名里带内容哈希，可以一直缓存；其它（index.html）每次都检查
-    let immutable = req.uri().path().contains("/assets/");
+    // Vite 输出的 assets/ 与 fonts/ 带内容哈希或长效缓存；HTML 强制 no-store 防止升级后陈旧入口页残留
+    let path = req.uri().path();
+    let immutable = path.contains("/assets/") || path.contains("/fonts/");
+    let is_web_build = path == "/api/web-build";
+    let is_html_path = path == "/" || path.ends_with(".html");
     let mut res = next.run(req).await;
     let h = res.headers_mut();
+    let is_html_ct = h
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("text/html"));
     h.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
     h.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     h.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    h.insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static(if immutable {
-            "public, max-age=31536000, immutable"
-        } else {
-            "no-cache"
-        }),
-    );
+    if !h.contains_key(CACHE_CONTROL) {
+        h.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static(if is_web_build {
+                "no-store"
+            } else if immutable {
+                "public, max-age=31536000, immutable"
+            } else if is_html_path || is_html_ct {
+                "no-store, no-cache, must-revalidate"
+            } else {
+                "no-cache"
+            }),
+        );
+    }
     res
 }
 
@@ -141,5 +267,95 @@ where
         .with_upgrades();
     if let Err(e) = conn.await {
         debug!(%peer, "HTTP connection ended: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+
+    #[tokio::test]
+    async fn injects_build_id_meta_and_exposes_web_build_with_no_store_headers() {
+        let dir = std::env::temp_dir().join(format!(
+            "airhand-web-http-test-{:016x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64
+        ));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        let raw_html = b"<!doctype html><html><head><title>Airhand</title></head><body><script src=\"/assets/index-v1.js\"></script></body></html>";
+        std::fs::write(dir.join("index.html"), raw_html).unwrap();
+        std::fs::write(dir.join("assets/index-v1.js"), b"console.log(1);").unwrap();
+
+        let expected_id = compute_web_build_id(raw_html);
+        assert_eq!(expected_id.len(), 16);
+
+        let app = Arc::new(App {
+            link: Arc::new(
+                LinkConfig::new("127.0.0.1:4433", "", "Airhand Web", "test").unwrap(),
+            ),
+            auth: None,
+            identity: airhand_link::secure::Identity::generate(),
+        });
+        let r = router(app, &dir);
+
+        let res_html = r
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res_html.status(), 200);
+        assert_eq!(
+            res_html.headers().get(CACHE_CONTROL).unwrap(),
+            "no-store, no-cache, must-revalidate"
+        );
+        let html_body = String::from_utf8(
+            to_bytes(res_html.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html_body.contains(&format!(
+            r#"<meta name="airhand-build-id" content="{expected_id}" />"#
+        )));
+        assert!(!html_body.contains("airhand-ipad-display"));
+
+        let res_build = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/web-build")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_build.status(), 200);
+        assert_eq!(res_build.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+        let build_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(res_build.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(build_json["buildId"], expected_id);
+
+        let res_js = r
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/index-v1.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_js.status(), 200);
+        assert_eq!(
+            res_js.headers().get(CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

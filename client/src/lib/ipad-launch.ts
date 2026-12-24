@@ -1,7 +1,10 @@
 // iPad 无线扩展副屏零重扫引导与持久令牌管理（纯浏览器逻辑，无后端依赖）：
 // * 同步读取 `#ipad=1` 与 `#token=`（同时镜像写入 localStorage，并原样保留在 location.hash 中兼容 iOS Safari Web Clip）；
 // * 动态调用 `GET /api/ipad-launch?token=...` 获取最新控制码与配对凭证，以及 `POST /api/ipad-pair` 校验 6 位临时配对码。
-import type { ResumeToken } from "./api";
+import type { Codec, QualitySettings, ResumeToken } from "./api";
+import { DEFAULT_PRESET, matchPreset, resolveIpadQuality } from "./presets.ts";
+
+export { resolveIpadQuality };
 
 export interface IpadLaunchParams {
   code: string;
@@ -11,6 +14,7 @@ export interface IpadLaunchParams {
   resume: ResumeToken | null;
   extendDisplay: boolean;
   supportsVirtualDisplay?: boolean;
+  buildId?: string;
 }
 
 export type IpadLaunchFetchResult =
@@ -30,10 +34,131 @@ export interface IpadHostEntry {
 const IPAD_TOKEN_KEY = "airhand.ipad.token";
 const IPAD_HOSTS_KEY = "airhand.ipad.hosts";
 const IPAD_EXITED_KEY = "airhand.ipad.exited";
+const WEB_BUILD_RELOAD_KEY = "airhand.web.reload_build_id";
+const WEB_BUILD_CHECK_COOLDOWN_MS = 1500;
 const MAX_IPAD_HOSTS = 8;
 
 let cachedIpadToken: string | null = null;
 let cachedIpadExited = false;
+let bootWebBuildCache: { doc: unknown; id: string | null } | null = null;
+let webBuildReloading = false;
+let inFlightWebBuildCheck: Promise<boolean> | null = null;
+let lastWebBuildCheckAt = 0;
+
+function readMetaBuildId(
+  doc:
+    | {
+        querySelector?: (
+          sel: string,
+        ) => { content?: string; getAttribute?: (name: string) => string | null } | null;
+      }
+    | null
+    | undefined,
+): string | null {
+  if (!doc || typeof doc.querySelector !== "function") return null;
+  const el = doc.querySelector('meta[name="airhand-build-id"]');
+  if (!el) return null;
+  const raw = typeof el.content === "string" ? el.content : (el.getAttribute?.("content") ?? "");
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/** Reads (and pins per `Document` instance) the boot-time `<meta name="airhand-build-id">` marker. */
+export function getBootWebBuildId(): string | null {
+  const doc = typeof document !== "undefined" ? document : null;
+  if (bootWebBuildCache && bootWebBuildCache.doc === doc) {
+    return bootWebBuildCache.id;
+  }
+  const id = readMetaBuildId(doc as Parameters<typeof readMetaBuildId>[0]);
+  bootWebBuildCache = { doc, id };
+  webBuildReloading = false;
+  inFlightWebBuildCheck = null;
+  lastWebBuildCheckAt = 0;
+  return id;
+}
+
+/** Returns true while a programmatic build-upgrade `location.reload()` is in progress. */
+export function isWebBuildReloading(): boolean {
+  getBootWebBuildId();
+  return webBuildReloading;
+}
+
+/**
+ * Compares a live server `buildId` against the boot-time `<meta name="airhand-build-id">`.
+ * When both are non-empty and differ, guards against reverse-proxy cache loops with a per-buildId
+ * `sessionStorage` key and triggers `location.reload()` immediately.
+ */
+export function reconcileWebBuildId(
+  serverBuildId: string | null | undefined,
+  reload?: () => void,
+): boolean {
+  const boot = getBootWebBuildId();
+  const live = typeof serverBuildId === "string" ? serverBuildId.trim() : "";
+  if (!boot || !live) return false;
+  if (boot === live) {
+    webBuildReloading = false;
+    try {
+      if (typeof sessionStorage !== "undefined" && sessionStorage.getItem(WEB_BUILD_RELOAD_KEY)) {
+        sessionStorage.removeItem(WEB_BUILD_RELOAD_KEY);
+      }
+    } catch {
+      // Ignore restricted sessionStorage access.
+    }
+    return false;
+  }
+  try {
+    if (typeof sessionStorage === "undefined") return false;
+    if (sessionStorage.getItem(WEB_BUILD_RELOAD_KEY) === live) {
+      return false;
+    }
+    sessionStorage.setItem(WEB_BUILD_RELOAD_KEY, live);
+  } catch {
+    return false;
+  }
+  webBuildReloading = true;
+  if (reload) {
+    reload();
+  } else if (typeof location !== "undefined" && typeof location.reload === "function") {
+    location.reload();
+  }
+  return true;
+}
+
+/**
+ * Fetches `GET /api/web-build` (`Cache-Control: no-store`) and reloads the SPA if the live server
+ * bundle `buildId` changed across an `Airhand.app` or `airhand-web` upgrade.
+ */
+export function checkWebBuildUpdate(opts?: {
+  force?: boolean;
+  reload?: () => void;
+}): Promise<boolean> {
+  const boot = getBootWebBuildId();
+  if (!boot || webBuildReloading) return Promise.resolve(false);
+  if (inFlightWebBuildCheck) return inFlightWebBuildCheck;
+  const now = Date.now();
+  if (
+    !opts?.force &&
+    lastWebBuildCheckAt > 0 &&
+    now - lastWebBuildCheckAt < WEB_BUILD_CHECK_COOLDOWN_MS
+  ) {
+    return Promise.resolve(false);
+  }
+  const task = (async () => {
+    try {
+      const resp = await fetch("/api/web-build", { cache: "no-store" });
+      if (!resp.ok) return false;
+      const data = (await resp.json()) as { buildId?: string };
+      lastWebBuildCheckAt = Date.now();
+      return reconcileWebBuildId(data?.buildId, opts?.reload);
+    } catch {
+      return false;
+    } finally {
+      inFlightWebBuildCheck = null;
+    }
+  })();
+  inFlightWebBuildCheck = task;
+  return task;
+}
 
 function normalizeHostCode(raw: string): string {
   return raw.replace(/\D/g, "");
@@ -333,16 +458,7 @@ export async function fetchIpadLaunch(token: string): Promise<IpadLaunchFetchRes
     const resp = await fetch(`/api/ipad-launch?token=${encodeURIComponent(token)}`, {
       cache: "no-store",
     });
-    if (resp.status === 403 || resp.status === 401) {
-      return { ok: false, reason: "unauthorized" };
-    }
-    if (resp.status === 503) {
-      return { ok: false, reason: "not_ready" };
-    }
-    if (!resp.ok) {
-      return { ok: false, reason: "offline" };
-    }
-    const raw = (await resp.json()) as {
+    const raw = (await resp.json().catch(() => null)) as {
       code?: string;
       name?: string | null;
       pairing?: string | null;
@@ -350,7 +466,20 @@ export async function fetchIpadLaunch(token: string): Promise<IpadLaunchFetchRes
       resume?: string | null;
       extendDisplay?: boolean;
       supportsVirtualDisplay?: boolean;
-    };
+      buildId?: string | null;
+    } | null;
+    if (raw && typeof raw.buildId === "string") {
+      reconcileWebBuildId(raw.buildId);
+    }
+    if (resp.status === 403 || resp.status === 401) {
+      return { ok: false, reason: "unauthorized" };
+    }
+    if (resp.status === 503) {
+      return { ok: false, reason: "not_ready" };
+    }
+    if (!resp.ok || !raw) {
+      return { ok: false, reason: "offline" };
+    }
     const code = (raw.code ?? "").replace(/\D/g, "");
     if (code.length !== 6) {
       return { ok: false, reason: "not_ready" };
@@ -363,6 +492,7 @@ export async function fetchIpadLaunch(token: string): Promise<IpadLaunchFetchRes
         resume = null;
       }
     }
+    const buildId = typeof raw.buildId === "string" && raw.buildId.trim() ? raw.buildId.trim() : undefined;
     return {
       ok: true,
       launch: {
@@ -373,6 +503,7 @@ export async function fetchIpadLaunch(token: string): Promise<IpadLaunchFetchRes
         resume,
         extendDisplay: raw.extendDisplay ?? true,
         supportsVirtualDisplay: raw.supportsVirtualDisplay,
+        ...(buildId ? { buildId } : {}),
       },
     };
   } catch {
@@ -472,12 +603,19 @@ export function isStandaloneDisplayMode(): boolean {
   );
 }
 
+interface IpadWebClientEnv {
+  readonly anyCoarsePointer?: boolean;
+  readonly hasTouchEnd?: boolean;
+}
+
 /**
  * Detects whether the web client is running on an iPad:
  * - Classic iPad / mobile-website UA (`/\biPad\b/i`, including third-party iPadOS browsers).
  * - Modern iPadOS 13–26 desktop-class Safari / Home Screen Web App (`Macintosh` in `userAgent` or
- *   `platform === "MacIntel" | "MacARM"` combined with `maxTouchPoints > 1`; real Macs report
- *   `maxTouchPoints === 0`, iPhones report `iPhone` in UA, Windows touch PCs report `Windows`/`Win32`).
+ *   `platform === "MacIntel" | "MacARM"`), including iPadOS 17–26 Private Browsing / Advanced
+ *   Fingerprinting Protection (which spoofs `maxTouchPoints = 0` while still exposing
+ *   `matchMedia("(any-pointer: coarse)").matches === true` and `"ontouchend" in document === true`,
+ *   even with Magic Keyboard attached; both remain `false` on real macOS computers).
  */
 export function isIpadWebClient(
   nav:
@@ -488,15 +626,57 @@ export function isIpadWebClient(
       }
     | null
     | undefined = typeof navigator !== "undefined" ? navigator : null,
+  env?: IpadWebClientEnv | null,
 ): boolean {
   if (!nav) return false;
   const ua = nav.userAgent ?? "";
   if (/\biPad\b/i.test(ua)) return true;
   if (/\b(iPhone|iPod|Android|Windows)\b/i.test(ua)) return false;
   const platform = nav.platform ?? "";
+  if (/\b(iPhone|iPod|Android|Win)/i.test(platform)) return false;
   const isMacLike =
     /\bMacintosh\b/i.test(ua) || platform === "MacIntel" || platform === "MacARM";
-  return isMacLike && (nav.maxTouchPoints ?? 0) > 1;
+  if (!isMacLike) return false;
+  if ((nav.maxTouchPoints ?? 0) > 1) return true;
+  const anyCoarsePointer =
+    env?.anyCoarsePointer ??
+    Boolean(
+      typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(any-pointer: coarse)")?.matches,
+    );
+  if (anyCoarsePointer) return true;
+  const hasTouchEnd =
+    env?.hasTouchEnd ??
+    Boolean(typeof document !== "undefined" && document !== null && "ontouchend" in document);
+  return hasTouchEnd;
+}
+
+function isUncustomizedDefaultPreset(q: QualitySettings | null | undefined): boolean {
+  return Boolean(q && !q.codecPinned && !q.chroma444 && matchPreset(q) === DEFAULT_PRESET);
+}
+
+/**
+ * Resolves initial quality settings for an iPad desktop web session (`ConnectView`, `MyDevices`,
+ * or `:18443` launch):
+ * - Upgrades `ConnectView`'s untouched default `"balanced"` preset (`1080p` / `30fps` / `4Mbps`)
+ *   to crisp native Retina (`maxShort: 0`, `60fps`, `25Mbps`, best hardware decoder) unless an
+ *   explicitly customized non-default saved quality exists for that device.
+ * - Preserves any non-default preset explicitly chosen in `ConnectView` (`"saver"`, `"smooth"`,
+ *   `"hd"`, `"native"`), pinned codecs, and 4:4:4 chroma preferences.
+ */
+export function resolveIpadConnectQuality(
+  requested: QualitySettings | null | undefined,
+  savedQuality: QualitySettings | null | undefined,
+  decoders: Codec[],
+  fallbackCodec: Codec,
+): QualitySettings {
+  if (!requested || isUncustomizedDefaultPreset(requested)) {
+    const effectiveSaved =
+      savedQuality && !isUncustomizedDefaultPreset(savedQuality) ? savedQuality : null;
+    return resolveIpadQuality(effectiveSaved, decoders, fallbackCodec);
+  }
+  return resolveIpadQuality(requested, decoders, fallbackCodec);
 }
 
 /**

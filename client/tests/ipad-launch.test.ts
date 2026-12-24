@@ -5,13 +5,17 @@ import test from "node:test";
 import vm from "node:vm";
 import { bestCodec, CODEC_PRIORITY } from "../src/lib/codec.ts";
 import * as devices from "../src/lib/devices.ts";
+import { DEFAULT_PRESET, presetSettings } from "../src/lib/presets.ts";
 import {
   bootstrapIpadMode,
+  checkWebBuildUpdate,
   detectIpadRefreshHz,
   doesActiveVirtualDisplayMatchViewport,
   enterIpadMode,
   exitIpadMode,
+  fetchIpadLaunch,
   getActiveIpadHost,
+  getBootWebBuildId,
   getIpadToken,
   IpadDisplaySizeSync,
   IpadMountGuard,
@@ -21,9 +25,13 @@ import {
   isIpadMode,
   isIpadModeExited,
   isIpadWebClient,
+  isWebBuildReloading,
   loadIpadHosts,
+  reconcileWebBuildId,
   removeIpadHost,
   resolveImmersiveOnFullscreenChange,
+  resolveIpadConnectQuality,
+  resolveIpadQuality,
   resolveIpadVirtualDisplayHiDpi,
   setIpadToken,
   shouldShowIpadFullscreenPill,
@@ -46,14 +54,18 @@ test("Windows mount retains a rotation across slow driver creation and topology 
   assert.equal(sync.finishMount("tablet", landscape, portrait, "windows"), null);
 });
 
-function mockBrowser(initialHash: string, hasIpadServerMeta = false) {
+function mockBrowser(initialHash: string, hasIpadServerMeta = false, buildId?: string) {
   const storage = new Map<string, string>();
   const session = new Map<string, string>();
+  let reloads = 0;
   const loc = {
     pathname: "/",
     search: "",
     hash: initialHash,
     href: `https://mac-wujie.local:18443/${initialHash}`,
+    reload() {
+      reloads += 1;
+    },
   };
   const hist = {
     replaceState(_state: unknown, _title: string, url: string) {
@@ -81,17 +93,22 @@ function mockBrowser(initialHash: string, hasIpadServerMeta = false) {
     },
   };
   const doc = {
-    querySelector: (sel: string) =>
-      hasIpadServerMeta && sel === 'meta[name="airhand-ipad-display"][content="1"]'
-        ? { content: "1" }
-        : null,
+    querySelector: (sel: string) => {
+      if (hasIpadServerMeta && sel === 'meta[name="airhand-ipad-display"][content="1"]') {
+        return { content: "1" };
+      }
+      if (buildId !== undefined && sel === 'meta[name="airhand-build-id"]') {
+        return { content: buildId };
+      }
+      return null;
+    },
   };
   Object.defineProperty(globalThis, "location", { value: loc, configurable: true });
   Object.defineProperty(globalThis, "history", { value: hist, configurable: true });
   Object.defineProperty(globalThis, "localStorage", { value: ls, configurable: true });
   Object.defineProperty(globalThis, "sessionStorage", { value: ss, configurable: true });
   Object.defineProperty(globalThis, "document", { value: doc, configurable: true });
-  return { loc, storage, session };
+  return { loc, storage, session, getReloads: () => reloads };
 }
 
 test("iPad token stays in location.hash for iOS Web Clip and mirrors to localStorage", () => {
@@ -436,8 +453,12 @@ test("openSession honors explicit opts.hostKey over stale null saved.hostKey for
     Date,
     Promise,
     setTimeout,
-    api: { saveDevices: async () => {}, frame: null },
+    api: { kind: "desktop", saveDevices: async () => {}, frame: null },
     toProblem: (e: any) => e,
+    checkWebBuildUpdate: async () => false,
+    isIpadMode: () => false,
+    isIpadWebClient: () => false,
+    resolveIpadConnectQuality,
     devices,
     OS: "mac",
     RemoteSession: FakeSession,
@@ -516,10 +537,14 @@ test("openSession upgrades unpinned legacy h264 to h265 when decoder supports it
     Date,
     Promise,
     setTimeout,
-    api: { saveDevices: async (d: any) => { savedSnapshots.push(d); }, frame: null },
+    api: { kind: "desktop", saveDevices: async (d: any) => { savedSnapshots.push(d); }, frame: null },
     toProblem: (e: any) => e,
     bestCodec,
     CODEC_PRIORITY,
+    checkWebBuildUpdate: async () => false,
+    isIpadMode: () => false,
+    isIpadWebClient: () => false,
+    resolveIpadConnectQuality,
     devices,
     OS: "mac",
     RemoteSession: FakeSession,
@@ -673,66 +698,152 @@ test("isIpadWebClient detects classic iPad and iPadOS desktop-class Safari while
     true,
   );
 
-  // Real MacBook / Mac Studio (macOS Safari, Chrome, Tauri WKWebView): maxTouchPoints === 0
+  // Real MacBook / Mac Studio (macOS Safari, Chrome, Tauri WKWebView): maxTouchPoints === 0, no coarse pointer, no document.ontouchend
   assert.equal(
-    isIpadWebClient({
-      userAgent:
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
-      platform: "MacIntel",
-      maxTouchPoints: 0,
-    }),
+    isIpadWebClient(
+      {
+        userAgent:
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
+        platform: "MacIntel",
+        maxTouchPoints: 0,
+      },
+      { anyCoarsePointer: false, hasTouchEnd: false },
+    ),
     false,
   );
 
-  // Node.js on macOS (maxTouchPoints undefined) or single-point emulated pointer
+  // iPadOS 17-26 Safari Private Browsing / Advanced Fingerprinting Protection:
+  // spoofs Macintosh + MacIntel + maxTouchPoints === 0, while any-pointer: coarse and/or ontouchend remain true
   assert.equal(
-    isIpadWebClient({
-      userAgent: "Node.js/22",
-      platform: "MacIntel",
-    }),
+    isIpadWebClient(
+      {
+        userAgent:
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
+        platform: "MacIntel",
+        maxTouchPoints: 0,
+      },
+      { anyCoarsePointer: true, hasTouchEnd: false },
+    ),
+    true,
+  );
+  assert.equal(
+    isIpadWebClient(
+      {
+        userAgent:
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
+        platform: "MacIntel",
+        maxTouchPoints: 0,
+      },
+      { anyCoarsePointer: false, hasTouchEnd: true },
+    ),
+    true,
+  );
+  // iPadOS with Magic Keyboard attached (primary pointer fine, any-pointer: coarse true & ontouchend true)
+  assert.equal(
+    isIpadWebClient(
+      {
+        userAgent:
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        platform: "MacIntel",
+        maxTouchPoints: 0,
+      },
+      { anyCoarsePointer: true, hasTouchEnd: true },
+    ),
+    true,
+  );
+
+  // Node.js on macOS (maxTouchPoints undefined) or single-point emulated pointer without coarse/touchEnd
+  assert.equal(
+    isIpadWebClient(
+      {
+        userAgent: "Node.js/22",
+        platform: "MacIntel",
+      },
+      { anyCoarsePointer: false, hasTouchEnd: false },
+    ),
     false,
   );
   assert.equal(
-    isIpadWebClient({
-      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
-      platform: "MacIntel",
-      maxTouchPoints: 1,
-    }),
+    isIpadWebClient(
+      {
+        userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+        platform: "MacIntel",
+        maxTouchPoints: 1,
+      },
+      { anyCoarsePointer: false, hasTouchEnd: false },
+    ),
     false,
   );
 
-  // iPhone (iOS Safari)
+  // iPhone (iOS Safari) — must remain false even though anyCoarsePointer & hasTouchEnd are true
   assert.equal(
-    isIpadWebClient({
-      userAgent:
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1",
-      platform: "iPhone",
-      maxTouchPoints: 5,
-    }),
+    isIpadWebClient(
+      {
+        userAgent:
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1",
+        platform: "iPhone",
+        maxTouchPoints: 5,
+      },
+      { anyCoarsePointer: true, hasTouchEnd: true },
+    ),
     false,
   );
 
-  // Windows touch laptop / Surface
+  // Windows touch laptop / Surface — must remain false even with 10 touch points & coarse pointer
   assert.equal(
-    isIpadWebClient({
-      userAgent:
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
-      platform: "Win32",
-      maxTouchPoints: 10,
-    }),
+    isIpadWebClient(
+      {
+        userAgent:
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        platform: "Win32",
+        maxTouchPoints: 10,
+      },
+      { anyCoarsePointer: true, hasTouchEnd: true },
+    ),
     false,
   );
 
-  // Android tablet
+  // Android tablet — must remain false even with coarse pointer & touchEnd
   assert.equal(
-    isIpadWebClient({
-      userAgent:
-        "Mozilla/5.0 (Linux; Android 14; Pixel Tablet) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
-      platform: "Linux armv8l",
-      maxTouchPoints: 5,
-    }),
+    isIpadWebClient(
+      {
+        userAgent:
+          "Mozilla/5.0 (Linux; Android 14; Pixel Tablet) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        platform: "Linux armv8l",
+        maxTouchPoints: 5,
+      },
+      { anyCoarsePointer: true, hasTouchEnd: true },
+    ),
     false,
   );
+
+  // Default DOM/matchMedia fallback when `env` argument is omitted in browser globals
+  const prevWin = (globalThis as any).window;
+  const prevDoc = (globalThis as any).document;
+  try {
+    Object.defineProperty(globalThis, "window", {
+      value: {
+        matchMedia: (q: string) => ({ matches: q === "(any-pointer: coarse)" }),
+      },
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, "document", {
+      value: { ontouchend: null },
+      configurable: true,
+    });
+    assert.equal(
+      isIpadWebClient({
+        userAgent:
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
+        platform: "MacIntel",
+        maxTouchPoints: 0,
+      }),
+      true,
+    );
+  } finally {
+    Object.defineProperty(globalThis, "window", { value: prevWin, configurable: true });
+    Object.defineProperty(globalThis, "document", { value: prevDoc, configurable: true });
+  }
 
   assert.equal(isIpadWebClient(null), false);
 });
@@ -1009,4 +1120,229 @@ test("IpadDisplaySizeSync isolates multiple concurrent airhand-web session tabs 
   sync.retainSessions(new Set(["tab-1"]));
   assert.equal(sync.getLastSent("tab-2"), null);
   assert.deepEqual(sync.getLastSent("tab-1"), { w: 834, h: 1194 });
+});
+
+test("reconcileWebBuildId, checkWebBuildUpdate, and fetchIpadLaunch reload stale SPA once per target buildId with anti-loop guard", async () => {
+  const prevFetch = globalThis.fetch;
+  try {
+    // 1. No boot buildId meta tag (e.g. desktop dev) -> never reloads or fetches /api/web-build
+    const noMeta = mockBrowser("", false);
+    assert.equal(getBootWebBuildId(), null);
+    assert.equal(reconcileWebBuildId("1111222233334444"), false);
+    assert.equal(noMeta.getReloads(), 0);
+
+    // 2. Same buildId -> no reload, clears any prior reload guard
+    const same = mockBrowser("#ipad=1", true, "aaaa1111bbbb2222");
+    same.session.set("airhand.web.reload_build_id", "aaaa1111bbbb2222");
+    assert.equal(getBootWebBuildId(), "aaaa1111bbbb2222");
+    assert.equal(reconcileWebBuildId("aaaa1111bbbb2222"), false);
+    assert.equal(same.getReloads(), 0);
+    assert.equal(same.session.get("airhand.web.reload_build_id"), undefined);
+
+    // 3. Upgraded server buildId via /api/ipad-launch -> triggers location.reload() and sets isWebBuildReloading()
+    const staleTab = mockBrowser("#ipad=1&token=abcd", true, "aaaa1111bbbb2222");
+    globalThis.fetch = (async () =>
+      ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          code: "654321",
+          name: "mac-xiling",
+          extendDisplay: true,
+          buildId: "cccc3333dddd4444",
+        }),
+      }) as Response) as typeof fetch;
+    const launchRes = await fetchIpadLaunch("abcd");
+    assert.equal(launchRes.ok, true);
+    if (launchRes.ok) {
+      assert.equal(launchRes.launch.buildId, "cccc3333dddd4444");
+    }
+    assert.equal(staleTab.getReloads(), 1);
+    assert.equal(isWebBuildReloading(), true);
+    assert.equal(staleTab.session.get("airhand.web.reload_build_id"), "cccc3333dddd4444");
+
+    // 4. Anti-loop guard: if a misconfigured proxy serves stale "aaaa1111bbbb2222" HTML again after reload,
+    //    preserving sessionStorage prevents a second reload for the same "cccc3333dddd4444" buildId!
+    const afterProxyStaleReload = mockBrowser("#ipad=1&token=abcd", true, "aaaa1111bbbb2222");
+    afterProxyStaleReload.session.set("airhand.web.reload_build_id", "cccc3333dddd4444");
+    assert.equal(isWebBuildReloading(), false);
+    assert.equal(reconcileWebBuildId("cccc3333dddd4444"), false);
+    assert.equal(afterProxyStaleReload.getReloads(), 0);
+    // A newer third deployment ("eeee5555ffff6666") still gets one reload attempt
+    assert.equal(reconcileWebBuildId("eeee5555ffff6666"), true);
+    assert.equal(afterProxyStaleReload.getReloads(), 1);
+
+    // 5. checkWebBuildUpdate queries GET /api/web-build with cache: "no-store" and reloads on mismatch
+    const webTab = mockBrowser("", false, "1111222233334444");
+    let fetchCalls = 0;
+    let seenCache: RequestCache | undefined;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      fetchCalls += 1;
+      seenCache = init?.cache;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ buildId: "9999888877776666" }),
+      } as Response;
+    }) as typeof fetch;
+    const reloaded = await checkWebBuildUpdate({ force: true });
+    assert.equal(reloaded, true);
+    assert.equal(fetchCalls, 1);
+    assert.equal(seenCache, "no-store");
+    assert.equal(webTab.getReloads(), 1);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("resolveIpadConnectQuality and openSession upgrade ConnectView default balanced preset to native Retina 60fps on iPad web", async () => {
+  const decoders: Array<"h264" | "h265"> = ["h264", "h265"];
+  const balancedDefault = presetSettings(DEFAULT_PRESET, "h265");
+  assert.equal(balancedDefault.maxShort, 1080);
+  assert.equal(balancedDefault.fps, 30);
+
+  // 1. Untouched ConnectView DEFAULT_PRESET ("balanced") with no saved quality -> Native Retina 60fps 25Mbps maxShort: 0
+  assert.deepEqual(resolveIpadConnectQuality(balancedDefault, null, decoders, "h265"), {
+    fps: 60,
+    bitrateKbps: 25000,
+    maxShort: 0,
+    adaptive: true,
+    codec: "h265",
+  });
+  assert.deepEqual(resolveIpadQuality(null, decoders, "h265"), {
+    fps: 60,
+    bitrateKbps: 25000,
+    maxShort: 0,
+    adaptive: true,
+    codec: "h265",
+  });
+
+  // 2. Stale pre-fix "balanced" saved in localStorage is also upgraded to Retina maxShort: 0
+  assert.deepEqual(resolveIpadConnectQuality(balancedDefault, balancedDefault, decoders, "h265"), {
+    fps: 60,
+    bitrateKbps: 25000,
+    maxShort: 0,
+    adaptive: true,
+    codec: "h265",
+  });
+
+  // 3. Explicit user choice of non-default preset ("saver" 720p or "hd" 1440p) or codecPinned is respected
+  const saver = presetSettings("saver", "h264");
+  assert.deepEqual(resolveIpadConnectQuality(saver, null, decoders, "h265"), {
+    fps: 24,
+    bitrateKbps: 1200,
+    maxShort: 720,
+    adaptive: true,
+    codec: "h265",
+  });
+  const pinnedBalanced = { ...balancedDefault, codec: "h264" as const, codecPinned: true };
+  assert.deepEqual(resolveIpadConnectQuality(pinnedBalanced, null, decoders, "h265"), pinnedBalanced);
+
+  // 4. End-to-end openSession integration on iPad web vs desktop browser vs single-app mode
+  const source = fs
+    .readFileSync(new URL("../src/lib/actions.ts", import.meta.url), "utf8")
+    .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "")
+    .replace(/^export\s+\{[^}]+\}\s+from\s+"[^"]+";\r?\n/gm, "");
+  const js =
+    stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") +
+    "\nglobalThis.openSession = openSession;";
+
+  const created: any[] = [];
+  let buildChecks = 0;
+  let simulateIpadWeb = true;
+  const state: any = {
+    view: "new",
+    draft: { digits: [], mode: "desktop", preset: DEFAULT_PRESET, busy: false, error: null },
+    sessions: [],
+    devices: [],
+    devicesSaved: true,
+    immersive: false,
+    decoders: ["h264", "h265"],
+  };
+  const store = {
+    get: () => state,
+    newTab: () => {
+      state.draft = { digits: [], mode: "desktop", preset: DEFAULT_PRESET, busy: false, error: null };
+    },
+    closeDraft: () => {
+      state.draft = null;
+    },
+    setView: (v: string) => {
+      state.view = v;
+    },
+    patchDraft: (p: any) => Object.assign(state.draft, p),
+    add: (s: any) => {
+      state.sessions.push(s);
+      state.draft = null;
+    },
+    setDevices: (d: any[]) => {
+      state.devices = d;
+    },
+  };
+  class FakeSession {
+    id = `s${created.length + 1}`;
+    code: string;
+    settings: any;
+    application: boolean;
+    hostKey = null;
+    hostName = "mac-xiling";
+    hostOs = "macOS";
+    resumeToken = null;
+    mouseMode = "auto";
+    sid: number | null = 1;
+    state = "live";
+    constructor(code: string, settings: any, _saved: any, _pairing: any, _kind: any, app: boolean) {
+      this.code = code;
+      this.settings = settings;
+      this.application = Boolean(app);
+      created.push(this);
+    }
+    async open() {}
+    dispose() {}
+  }
+  const sandbox: any = {
+    console,
+    Date,
+    Promise,
+    setTimeout,
+    api: { kind: "web", saveDevices: async () => {}, frame: null },
+    toProblem: (e: any) => e,
+    bestCodec,
+    CODEC_PRIORITY,
+    checkWebBuildUpdate: async () => {
+      buildChecks += 1;
+      return false;
+    },
+    isIpadMode: () => false,
+    isIpadWebClient: () => simulateIpadWeb,
+    resolveIpadConnectQuality,
+    devices,
+    OS: "mac",
+    RemoteSession: FakeSession,
+    emptyDraft: () => ({}),
+    store,
+  };
+  vm.runInNewContext(js, sandbox);
+
+  // iPad web desktop session from ConnectView -> upgraded from 1080p balanced to Retina maxShort: 0 @ 60fps
+  await sandbox.openSession("333333", presetSettings(DEFAULT_PRESET, "h264"));
+  assert.equal(buildChecks, 1);
+  assert.deepEqual(created[0].settings, {
+    fps: 60,
+    bitrateKbps: 25000,
+    maxShort: 0,
+    adaptive: true,
+    codec: "h265",
+  });
+
+  // iPad web single-application session -> keeps ConnectView's requested preset (not virtual display)
+  await sandbox.openSession("333333", presetSettings(DEFAULT_PRESET, "h265"), { application: true });
+  assert.equal(created[1].settings.maxShort, 1080);
+  assert.equal(created[1].settings.fps, 30);
+
+  // Non-iPad desktop browser -> keeps ConnectView's 1080p balanced preset
+  simulateIpadWeb = false;
+  await sandbox.openSession("444444", presetSettings(DEFAULT_PRESET, "h265"));
+  assert.equal(created[2].settings.maxShort, 1080);
+  assert.equal(created[2].settings.fps, 30);
 });
