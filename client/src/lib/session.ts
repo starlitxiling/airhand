@@ -57,7 +57,7 @@ import { applyMicCaptureCompleted } from "./mic-logic";
 import { ConnectionAttempt } from "./connection-attempt";
 import { isUnicastMac, normalizeMac } from "./devices";
 import { RemoteInput, type DisplayShortcutAction } from "./input";
-import { isIpadMode } from "./ipad-launch";
+import { isIpadMode, isIpadWebClient } from "./ipad-launch";
 import { gamepads, MAX_PADS, type GamepadTarget } from "./gamepad";
 import type { AvSyncStats } from "./avsync";
 import { bestCodec, codecUsable } from "./codec";
@@ -214,9 +214,10 @@ export function isCrossPlatformMac(hostPlatform: Platform | null, localOs: Os = 
   return (localOs === "mac") !== (hostPlatform === "mac");
 }
 
-/** 是否运行在 iPad 无线扩展副屏模式下（`#ipad=1` 或 `:18443` 注入的 `<meta name="airhand-ipad-display">`） */
+/** 是否运行在 iPad 网页端或无线扩展副屏模式下（`#ipad=1`、`:18443` `<meta>` 或 iPad Safari / Web App） */
 function isIpadDisplayMode(): boolean {
   if (typeof isIpadMode === "function" && isIpadMode()) return true;
+  if (api.kind === "web" && typeof isIpadWebClient === "function" && isIpadWebClient()) return true;
   if (typeof location !== "undefined" && typeof location.hash === "string") {
     const raw = location.hash.startsWith("#") ? location.hash.slice(1) : location.hash;
     if (new URLSearchParams(raw).get("ipad") === "1") return true;
@@ -667,7 +668,7 @@ export class RemoteSession implements GamepadTarget {
     input.shouldInvertScroll = () => this.invertScroll;
     // Phase 3 (#3-Lite): iPad-Only Apple Pencil — only emit InputEvent::Stylus in iPad display mode
     // when the remote host declared HostHello::stylus == true (older v0.4.21 hosts fall back to mouse).
-    input.shouldUseStylus = () => isIpadMode() && this.hostStylus;
+    input.shouldUseStylus = () => isIpadDisplayMode() && this.hostStylus;
     // 让对方"释放所有按键"时它也把手柄放回了原位：之后重新发一遍手柄现在的样子（按着不动的也得告诉它）
     input.onReleaseAll = () => {
       if (this.gamepadClaimed) gamepads.resync(this);

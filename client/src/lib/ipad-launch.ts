@@ -472,6 +472,43 @@ export function isStandaloneDisplayMode(): boolean {
   );
 }
 
+/**
+ * Detects whether the web client is running on an iPad:
+ * - Classic iPad / mobile-website UA (`/\biPad\b/i`, including third-party iPadOS browsers).
+ * - Modern iPadOS 13–26 desktop-class Safari / Home Screen Web App (`Macintosh` in `userAgent` or
+ *   `platform === "MacIntel" | "MacARM"` combined with `maxTouchPoints > 1`; real Macs report
+ *   `maxTouchPoints === 0`, iPhones report `iPhone` in UA, Windows touch PCs report `Windows`/`Win32`).
+ */
+export function isIpadWebClient(
+  nav:
+    | {
+        readonly userAgent?: string;
+        readonly platform?: string;
+        readonly maxTouchPoints?: number;
+      }
+    | null
+    | undefined = typeof navigator !== "undefined" ? navigator : null,
+): boolean {
+  if (!nav) return false;
+  const ua = nav.userAgent ?? "";
+  if (/\biPad\b/i.test(ua)) return true;
+  if (/\b(iPhone|iPod|Android|Windows)\b/i.test(ua)) return false;
+  const platform = nav.platform ?? "";
+  const isMacLike =
+    /\bMacintosh\b/i.test(ua) || platform === "MacIntel" || platform === "MacARM";
+  return isMacLike && (nav.maxTouchPoints ?? 0) > 1;
+}
+
+/**
+ * Returns true when a `RemoteSession` is a full desktop remote-control session eligible for
+ * automatic iPad virtual extended display mounting (excludes single-app and headless terminal modes).
+ */
+export function isIpadExtendableSession(
+  sess: { readonly kind?: string; readonly application?: boolean } | null | undefined,
+): boolean {
+  return Boolean(sess && sess.kind !== "terminal" && !sess.application);
+}
+
 /** Pure visibility decision for the iPad Safari tap-to-fullscreen pill. */
 export function shouldShowIpadFullscreenPill(opts: {
   ipadActive: boolean;
@@ -710,9 +747,17 @@ export class IpadVirtualDisplayAutoSelect<
   }
 }
 
+interface IpadSessionSizeEntry {
+  mountInFlight: boolean;
+  lastSent: { w: number; h: number };
+  pendingSize: { w: number; h: number } | null;
+  pendingForceExact: boolean;
+}
+
 /**
  * Per-session iPad virtual-display viewport synchronizer (single-sender during cold mount):
- * - Binds pending resize/fullscreen intents to a specific `sessionId` (invalidated on reconnect).
+ * - Isolates state per `sessionId` so multi-tab sessions on standalone `airhand-web` never clobber
+ *   each other's `lastSent` or `mountInFlight` state.
  * - While `mountInFlight` is true, `takeDueSync` defers to `finishMount` so cold-mount polling
  *   and debounce timers never race, duplicate sends, or roll `lastSent` backwards with stale
  *   `Active(A)` receipts.
@@ -725,41 +770,60 @@ export class IpadDisplaySizeSync {
     return now + (platform === "windows" ? 18000 : 7000);
   }
 
-  private sessionId: string | null = null;
-  private mountInFlight = false;
-  private lastSent: { w: number; h: number } = { w: 0, h: 0 };
-  private pendingSize: { w: number; h: number } | null = null;
-  private pendingForceExact = false;
+  private readonly entries = new Map<string, IpadSessionSizeEntry>();
 
   /** Starts tracking a fresh cold mount for `sessionId` at its initial configured dimensions. */
   beginSession(sessionId: string, initial: { w: number; h: number }): void {
-    this.sessionId = sessionId;
-    this.mountInFlight = true;
-    this.lastSent = { w: initial.w, h: initial.h };
-    this.pendingSize = null;
-    this.pendingForceExact = false;
+    this.entries.set(sessionId, {
+      mountInFlight: true,
+      lastSent: { w: initial.w, h: initial.h },
+      pendingSize: null,
+      pendingForceExact: false,
+    });
+  }
+
+  /** Records an already-settled manual virtual display configuration so later rotations can sync. */
+  recordConfigured(sessionId: string, size: { w: number; h: number }): void {
+    if (size.w <= 0 || size.h <= 0) return;
+    this.entries.set(sessionId, {
+      mountInFlight: false,
+      lastSent: { w: size.w, h: size.h },
+      pendingSize: null,
+      pendingForceExact: false,
+    });
   }
 
   /** Invalidates pending sync state when a session disconnects, fails, or exits. */
   clear(sessionId?: string): void {
-    if (sessionId !== undefined && this.sessionId !== sessionId) return;
-    this.sessionId = null;
-    this.mountInFlight = false;
-    this.pendingSize = null;
-    this.pendingForceExact = false;
+    if (sessionId !== undefined) {
+      this.entries.delete(sessionId);
+      return;
+    }
+    this.entries.clear();
+  }
+
+  /** Drops sync state for closed tabs no longer present in `activeSessionIds`. */
+  retainSessions(activeSessionIds: ReadonlySet<string>): void {
+    for (const id of [...this.entries.keys()]) {
+      if (!activeSessionIds.has(id)) {
+        this.entries.delete(id);
+      }
+    }
   }
 
   /** Records a viewport resize or fullscreen change for `sessionId`, preserving exact-sync intent. */
   noteViewport(sessionId: string, next: { w: number; h: number }, forceExact: boolean): void {
-    if (this.sessionId !== sessionId) return;
-    this.pendingSize = { w: next.w, h: next.h };
-    this.pendingForceExact = this.pendingForceExact || forceExact;
+    const entry = this.entries.get(sessionId);
+    if (!entry) return;
+    entry.pendingSize = { w: next.w, h: next.h };
+    entry.pendingForceExact = entry.pendingForceExact || forceExact;
   }
 
   /** Returns the last logical viewport sent for `sessionId`, or `null` if none is tracked. */
   getLastSent(sessionId: string): { w: number; h: number } | null {
-    if (this.sessionId !== sessionId || this.lastSent.w <= 0 || this.lastSent.h <= 0) return null;
-    return { w: this.lastSent.w, h: this.lastSent.h };
+    const entry = this.entries.get(sessionId);
+    if (!entry || entry.lastSent.w <= 0 || entry.lastSent.h <= 0) return null;
+    return { w: entry.lastSent.w, h: entry.lastSent.h };
   }
 
   /**
@@ -776,27 +840,28 @@ export class IpadDisplaySizeSync {
     liveViewport: { w: number; h: number },
     hostPlatform?: string | null,
   ): { w: number; h: number } | null {
-    if (this.sessionId !== sessionId || !this.mountInFlight) return null;
-    this.mountInFlight = false;
+    const entry = this.entries.get(sessionId);
+    if (!entry || !entry.mountInFlight) return null;
+    entry.mountInFlight = false;
     if (
       reportedActiveSize &&
       reportedActiveSize.w > 0 &&
       reportedActiveSize.h > 0 &&
-      !isWindowsDpiScaledReport(reportedActiveSize, this.lastSent, hostPlatform)
+      !isWindowsDpiScaledReport(reportedActiveSize, entry.lastSent, hostPlatform)
     ) {
-      this.lastSent = { w: reportedActiveSize.w, h: reportedActiveSize.h };
+      entry.lastSent = { w: reportedActiveSize.w, h: reportedActiveSize.h };
     }
     const force =
-      this.pendingForceExact ||
-      liveViewport.w !== this.lastSent.w ||
-      liveViewport.h !== this.lastSent.h;
-    this.pendingSize = null;
-    this.pendingForceExact = false;
-    if (!shouldSyncIpadDisplaySize(this.lastSent, liveViewport, force)) {
+      entry.pendingForceExact ||
+      liveViewport.w !== entry.lastSent.w ||
+      liveViewport.h !== entry.lastSent.h;
+    entry.pendingSize = null;
+    entry.pendingForceExact = false;
+    if (!shouldSyncIpadDisplaySize(entry.lastSent, liveViewport, force)) {
       return null;
     }
-    this.lastSent = { w: liveViewport.w, h: liveViewport.h };
-    return this.lastSent;
+    entry.lastSent = { w: liveViewport.w, h: liveViewport.h };
+    return { w: entry.lastSent.w, h: entry.lastSent.h };
   }
 
   /**
@@ -805,17 +870,254 @@ export class IpadDisplaySizeSync {
    * stale host receipts).
    */
   takeDueSync(sessionId: string, isActive: boolean): { w: number; h: number } | null {
-    if (this.sessionId !== sessionId || this.mountInFlight || !isActive || !this.pendingSize) {
+    const entry = this.entries.get(sessionId);
+    if (!entry || entry.mountInFlight || !isActive || !entry.pendingSize) {
       return null;
     }
-    const candidate = this.pendingSize;
-    const forceExact = this.pendingForceExact;
-    this.pendingSize = null;
-    this.pendingForceExact = false;
-    if (!shouldSyncIpadDisplaySize(this.lastSent, candidate, forceExact)) {
+    const candidate = entry.pendingSize;
+    const forceExact = entry.pendingForceExact;
+    entry.pendingSize = null;
+    entry.pendingForceExact = false;
+    if (!shouldSyncIpadDisplaySize(entry.lastSent, candidate, forceExact)) {
       return null;
     }
-    this.lastSent = candidate;
+    entry.lastSent = candidate;
     return candidate;
+  }
+}
+
+interface TrackableSession {
+  readonly id: string;
+  readonly kind?: "desktop" | "terminal";
+  readonly application?: boolean;
+  state: "connecting" | "live" | "reconnecting" | "waiting" | "closed";
+  currentDisplay: number;
+  allDisplays?: boolean;
+  viewOnly?: boolean;
+  virtualDisplay: {
+    state: string;
+    displayIndex: number | null;
+  } | null;
+  onConnected: ((s: any) => void) | null;
+  configureVirtualDisplay(
+    enabled: boolean,
+    width?: number,
+    height?: number,
+    hiDpi?: boolean,
+    refreshHz?: number,
+    keepWarm?: boolean,
+    placement?: string,
+  ): void;
+  selectDisplay(index: number): void;
+  setAllDisplays?(on: boolean): void;
+  reconnect?(): void;
+}
+
+interface SessionExtendRecord<S> {
+  defaultExtend: boolean;
+  extendEnabled: boolean;
+  followVirtualDisplay: boolean;
+  programmaticDepth: number;
+  baseOnConnected: ((s: S) => void) | null;
+}
+
+/**
+ * Per-session iPad virtual-display lifecycle & user-intent tracker:
+ * - Idempotently hooks desktop `RemoteSession` instances on initial connect (both `:18443` kiosk
+ *   sessions and normal `airhand-web` `ConnectView` reverse-connect sessions) and re-mounts on
+ *   `onConnected` reconnects.
+ * - Respects in-session user overrides:
+ *   - Manual `configureVirtualDisplay(false)` disables auto-extend & resize sync for that session
+ *     (until manually re-enabled or reconnected from `"closed"` / opened in a brand-new session).
+ *   - Manual `selectDisplay(other)` (e.g. physical Display 0) or `setAllDisplays(true)` pauses
+ *     viewport resize sync and `IpadVirtualDisplayAutoSelect` so resizes or `VirtualDisplayReply`
+ *     events never fight the user and snap them away from Display 0.
+ */
+export class IpadSessionExtendTracker<S extends TrackableSession = TrackableSession> {
+  private readonly records = new WeakMap<S, SessionExtendRecord<S>>();
+  private readonly callbacks: {
+    onSessionConnected?: (sess: S) => void;
+    onMountRequested?: (sess: S, force: boolean) => void;
+    onUserDisabled?: (sess: S) => void;
+    onUserEnabled?: (sess: S, width: number, height: number) => void;
+    onStopFollowing?: (sess: S) => void;
+    onResumeFollowing?: (sess: S) => void;
+  };
+
+  constructor(
+    callbacks: {
+      onSessionConnected?: (sess: S) => void;
+      onMountRequested?: (sess: S, force: boolean) => void;
+      onUserDisabled?: (sess: S) => void;
+      onUserEnabled?: (sess: S, width: number, height: number) => void;
+      onStopFollowing?: (sess: S) => void;
+      onResumeFollowing?: (sess: S) => void;
+    } = {},
+  ) {
+    this.callbacks = callbacks;
+  }
+
+  /** Executes internal auto-mount / auto-select / auto-resize calls without recording a user override. */
+  runProgrammatic<T>(sess: S, fn: () => T): T {
+    const rec = this.records.get(sess);
+    if (!rec) return fn();
+    rec.programmaticDepth += 1;
+    try {
+      return fn();
+    } finally {
+      rec.programmaticDepth -= 1;
+    }
+  }
+
+  /** Updates the host-driven extend setting (used by `:18443` live `/api/ipad-launch` polling). */
+  setHostExtend(sess: S, extendDisplay: boolean): void {
+    const rec = this.records.get(sess);
+    if (!rec) return;
+    rec.defaultExtend = extendDisplay;
+    rec.extendEnabled = extendDisplay;
+    rec.followVirtualDisplay = extendDisplay;
+  }
+
+  isExtendEnabled(sess: S | null | undefined): boolean {
+    if (!sess) return false;
+    return this.records.get(sess)?.extendEnabled ?? false;
+  }
+
+  shouldFollow(sess: S | null | undefined): boolean {
+    if (!sess) return false;
+    const rec = this.records.get(sess);
+    return Boolean(rec && rec.extendEnabled && rec.followVirtualDisplay);
+  }
+
+  shouldSyncViewport(sess: S | null | undefined): boolean {
+    if (!sess || sess.allDisplays) return false;
+    return this.shouldFollow(sess);
+  }
+
+  /**
+   * Attaches lifecycle & user-intent hooks to an extendable desktop session once.
+   * Returns `true` when newly attached, or `false` if already tracked or ineligible (e.g. single-app).
+   */
+  attach(sess: S, initialExtend = true): boolean {
+    if (!isIpadExtendableSession(sess) || this.records.has(sess)) {
+      return false;
+    }
+    const record: SessionExtendRecord<S> = {
+      defaultExtend: initialExtend,
+      extendEnabled: initialExtend,
+      followVirtualDisplay: initialExtend,
+      programmaticDepth: 0,
+      baseOnConnected: sess.onConnected,
+    };
+    this.records.set(sess, record);
+
+    const wrappedOnConnected = (connected: S) => {
+      record.baseOnConnected?.(connected);
+      this.callbacks.onSessionConnected?.(connected);
+      if (record.extendEnabled) {
+        this.callbacks.onMountRequested?.(connected, true);
+      }
+    };
+    const desc = Object.getOwnPropertyDescriptor(sess, "onConnected");
+    if (!desc || desc.configurable) {
+      Object.defineProperty(sess, "onConnected", {
+        configurable: true,
+        enumerable: desc?.enumerable ?? true,
+        get: () => wrappedOnConnected,
+        set: (next: ((s: S) => void) | null) => {
+          record.baseOnConnected = next === wrappedOnConnected ? record.baseOnConnected : next;
+        },
+      });
+    } else {
+      sess.onConnected = wrappedOnConnected;
+    }
+
+    const baseConfigure = sess.configureVirtualDisplay.bind(sess);
+    sess.configureVirtualDisplay = (
+      enabled: boolean,
+      width?: number,
+      height?: number,
+      hiDpi?: boolean,
+      refreshHz?: number,
+      keepWarm?: boolean,
+      placement?: string,
+    ) => {
+      if (record.programmaticDepth === 0) {
+        if (!enabled) {
+          record.extendEnabled = false;
+          record.followVirtualDisplay = false;
+          this.callbacks.onUserDisabled?.(sess);
+        } else if (!sess.viewOnly) {
+          record.extendEnabled = true;
+          record.followVirtualDisplay = true;
+          this.callbacks.onUserEnabled?.(sess, width ?? 0, height ?? 0);
+        }
+      }
+      baseConfigure(enabled, width, height, hiDpi, refreshHz, keepWarm, placement);
+    };
+
+    const baseSelectDisplay = sess.selectDisplay.bind(sess);
+    sess.selectDisplay = (index: number) => {
+      if (record.programmaticDepth === 0) {
+        const vd = sess.virtualDisplay;
+        if (vd?.state === "active" && vd.displayIndex !== null) {
+          const nextFollow = index === vd.displayIndex;
+          const wasFollowing = record.followVirtualDisplay;
+          record.followVirtualDisplay = nextFollow;
+          if (!nextFollow) {
+            this.callbacks.onStopFollowing?.(sess);
+          } else if (!wasFollowing && record.extendEnabled) {
+            this.callbacks.onResumeFollowing?.(sess);
+          }
+        } else {
+          record.followVirtualDisplay = false;
+          this.callbacks.onStopFollowing?.(sess);
+        }
+      }
+      baseSelectDisplay(index);
+    };
+
+    if (typeof sess.setAllDisplays === "function") {
+      const baseSetAllDisplays = sess.setAllDisplays.bind(sess);
+      sess.setAllDisplays = (on: boolean) => {
+        baseSetAllDisplays(on);
+        if (record.programmaticDepth === 0) {
+          if (on) {
+            record.followVirtualDisplay = false;
+            this.callbacks.onStopFollowing?.(sess);
+          } else {
+            const vd = sess.virtualDisplay;
+            if (
+              record.extendEnabled &&
+              vd?.state === "active" &&
+              vd.displayIndex !== null &&
+              sess.currentDisplay === vd.displayIndex
+            ) {
+              const wasFollowing = record.followVirtualDisplay;
+              record.followVirtualDisplay = true;
+              if (!wasFollowing) {
+                this.callbacks.onResumeFollowing?.(sess);
+              }
+            }
+          }
+        }
+      };
+    }
+
+    if (typeof sess.reconnect === "function") {
+      const baseReconnect = sess.reconnect.bind(sess);
+      sess.reconnect = () => {
+        if (record.programmaticDepth === 0 && sess.state === "closed") {
+          record.extendEnabled = record.defaultExtend;
+          record.followVirtualDisplay = record.defaultExtend;
+        }
+        baseReconnect();
+      };
+    }
+
+    if (shouldStartIpadVirtualDisplayMount(sess.state, record.extendEnabled)) {
+      this.callbacks.onMountRequested?.(sess, false);
+    }
+    return true;
   }
 }

@@ -15,9 +15,12 @@ import {
   getIpadToken,
   IpadDisplaySizeSync,
   IpadMountGuard,
+  IpadSessionExtendTracker,
   IpadVirtualDisplayAutoSelect,
+  isIpadExtendableSession,
   isIpadMode,
   isIpadModeExited,
+  isIpadWebClient,
   loadIpadHosts,
   removeIpadHost,
   resolveImmersiveOnFullscreenChange,
@@ -635,4 +638,375 @@ test("iPad multi-host registry migrates legacy token, upserts, caps at 8, switch
   assert.equal(afterRemove.length, 7);
   assert.equal(getIpadToken(), "tok-8");
   assert.equal(storage.get("airhand.ipad.token"), "tok-8");
+});
+
+test("isIpadWebClient detects classic iPad and iPadOS desktop-class Safari while rejecting MacBook, iPhone, Windows touch, and Android", () => {
+  // Classic iPad UA (mobile website mode / Chrome & Firefox on iPadOS)
+  assert.equal(
+    isIpadWebClient({
+      userAgent:
+        "Mozilla/5.0 (iPad; CPU OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1",
+      platform: "iPad",
+      maxTouchPoints: 5,
+    }),
+    true,
+  );
+
+  // Modern iPadOS 13-26 Safari default desktop-class UA + multi-touch
+  assert.equal(
+    isIpadWebClient({
+      userAgent:
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
+      platform: "MacIntel",
+      maxTouchPoints: 5,
+    }),
+    true,
+  );
+
+  // Apple Silicon platform marker with multi-touch
+  assert.equal(
+    isIpadWebClient({
+      userAgent: "Mozilla/5.0 (AppleWebKit/605.1.15)",
+      platform: "MacARM",
+      maxTouchPoints: 5,
+    }),
+    true,
+  );
+
+  // Real MacBook / Mac Studio (macOS Safari, Chrome, Tauri WKWebView): maxTouchPoints === 0
+  assert.equal(
+    isIpadWebClient({
+      userAgent:
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
+      platform: "MacIntel",
+      maxTouchPoints: 0,
+    }),
+    false,
+  );
+
+  // Node.js on macOS (maxTouchPoints undefined) or single-point emulated pointer
+  assert.equal(
+    isIpadWebClient({
+      userAgent: "Node.js/22",
+      platform: "MacIntel",
+    }),
+    false,
+  );
+  assert.equal(
+    isIpadWebClient({
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      platform: "MacIntel",
+      maxTouchPoints: 1,
+    }),
+    false,
+  );
+
+  // iPhone (iOS Safari)
+  assert.equal(
+    isIpadWebClient({
+      userAgent:
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1",
+      platform: "iPhone",
+      maxTouchPoints: 5,
+    }),
+    false,
+  );
+
+  // Windows touch laptop / Surface
+  assert.equal(
+    isIpadWebClient({
+      userAgent:
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+      platform: "Win32",
+      maxTouchPoints: 10,
+    }),
+    false,
+  );
+
+  // Android tablet
+  assert.equal(
+    isIpadWebClient({
+      userAgent:
+        "Mozilla/5.0 (Linux; Android 14; Pixel Tablet) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+      platform: "Linux armv8l",
+      maxTouchPoints: 5,
+    }),
+    false,
+  );
+
+  assert.equal(isIpadWebClient(null), false);
+});
+
+test("normal iPad airhand-web reverse-connect separates :18443 PIN kiosk mode from session-level auto-extended display", () => {
+  const { loc } = mockBrowser("", false);
+  const ipadSafariNav = {
+    userAgent:
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
+    platform: "MacIntel",
+    maxTouchPoints: 5,
+  };
+
+  // Standalone airhand-web MUST NOT enter :18443 kiosk mode (ipadActive stays false -> ConnectView shown, no /api/ipad-launch 404 or PIN overlay)
+  const ipadActive = bootstrapIpadMode();
+  const ipadWebClient = isIpadWebClient(ipadSafariNav);
+  const ipadDisplayActive = ipadActive || ipadWebClient;
+  assert.equal(ipadActive, false);
+  assert.equal(isIpadMode(), false);
+  assert.equal(loc.hash, "");
+  assert.equal(ipadWebClient, true);
+  assert.equal(ipadDisplayActive, true);
+
+  // Eligibility: full desktop sessions auto-extend; single-app and terminal sessions do not
+  assert.equal(isIpadExtendableSession({ kind: "desktop", application: false }), true);
+  assert.equal(isIpadExtendableSession({ kind: "desktop", application: true }), false);
+  assert.equal(isIpadExtendableSession({ kind: "terminal", application: false }), false);
+  assert.equal(isIpadExtendableSession(null), false);
+});
+
+function createMockIpadSession(
+  id: string,
+  opts: {
+    kind?: "desktop" | "terminal";
+    application?: boolean;
+    state?: "connecting" | "live" | "reconnecting" | "waiting" | "closed";
+  } = {},
+) {
+  const calls: Array<{ type: string; args: unknown[] }> = [];
+  const sess = {
+    id,
+    kind: opts.kind ?? ("desktop" as const),
+    application: opts.application ?? false,
+    state: opts.state ?? ("connecting" as const),
+    currentDisplay: 0,
+    shown: [0],
+    allDisplays: false,
+    viewOnly: false,
+    virtualDisplay: null as {
+      state: string;
+      displayIndex: number | null;
+      width?: number;
+      height?: number;
+      hiDpi?: boolean;
+    } | null,
+    onConnected: null as ((s: any) => void) | null,
+    configureVirtualDisplay(
+      enabled: boolean,
+      width = 1920,
+      height = 1080,
+      hiDpi = true,
+      refreshHz = 60,
+    ) {
+      calls.push({ type: "configureVirtualDisplay", args: [enabled, width, height, hiDpi, refreshHz] });
+    },
+    selectDisplay(index: number) {
+      this.currentDisplay = index;
+      this.shown = [index];
+      this.allDisplays = false;
+      calls.push({ type: "selectDisplay", args: [index] });
+    },
+    setAllDisplays(on: boolean) {
+      this.allDisplays = on;
+      calls.push({ type: "setAllDisplays", args: [on] });
+    },
+    reconnect() {
+      this.state = "reconnecting";
+      calls.push({ type: "reconnect", args: [] });
+    },
+  };
+  return { sess, calls };
+}
+
+test("IpadSessionExtendTracker auto-mounts desktop sessions on connect & reconnect, skips app sessions, and preserves rememberSession onConnected", () => {
+  const mounts: Array<{ id: string; force: boolean }> = [];
+  let connectedCount = 0;
+  const tracker = new IpadSessionExtendTracker({
+    onSessionConnected: () => {
+      connectedCount += 1;
+    },
+    onMountRequested: (sess, force) => {
+      mounts.push({ id: sess.id, force });
+    },
+  });
+
+  // Single-app session is skipped completely
+  const { sess: appSess } = createMockIpadSession("app-1", { application: true });
+  assert.equal(tracker.attach(appSess, true), false);
+  assert.equal(mounts.length, 0);
+
+  // Normal desktop session opened from ConnectView in "connecting" state immediately kicks off mount
+  const { sess } = createMockIpadSession("desk-1", { state: "connecting" });
+  let remembered = 0;
+  sess.onConnected = () => {
+    remembered += 1;
+  };
+  assert.equal(tracker.attach(sess, true), true);
+  // Idempotent re-attach on subsequent React renders
+  assert.equal(tracker.attach(sess, true), false);
+  assert.deepEqual(mounts, [{ id: "desk-1", force: false }]);
+  assert.equal(tracker.isExtendEnabled(sess), true);
+  assert.equal(tracker.shouldSyncViewport(sess), true);
+
+  // Assigning onConnected even after attach still composes cleanly without clobbering reconnect mount
+  let postAssignedRemembered = 0;
+  sess.onConnected = () => {
+    postAssignedRemembered += 1;
+  };
+  sess.state = "live";
+  sess.onConnected?.(sess);
+  assert.equal(remembered, 0);
+  assert.equal(postAssignedRemembered, 1);
+  assert.equal(connectedCount, 1);
+  assert.deepEqual(mounts, [
+    { id: "desk-1", force: false },
+    { id: "desk-1", force: true },
+  ]);
+});
+
+test("IpadSessionExtendTracker respects manual virtual-display disable and manual physical display switch without fighting the user", () => {
+  const mounts: Array<{ id: string; force: boolean }> = [];
+  const sizeSync = new IpadDisplaySizeSync();
+  const autoSelect = new IpadVirtualDisplayAutoSelect<object>();
+  const guard = new IpadMountGuard<object>();
+  let resumeSyncs = 0;
+
+  const tracker = new IpadSessionExtendTracker({
+    onMountRequested: (sess, force) => {
+      mounts.push({ id: sess.id, force });
+    },
+    onUserDisabled: (sess) => {
+      guard.cancel(sess);
+      sizeSync.clear(sess.id);
+      autoSelect.clear(sess);
+    },
+    onUserEnabled: (sess, w, h) => {
+      guard.cancel(sess);
+      sizeSync.recordConfigured(sess.id, { w, h });
+    },
+    onStopFollowing: (sess) => {
+      autoSelect.clear(sess);
+    },
+    onResumeFollowing: () => {
+      resumeSyncs += 1;
+    },
+  });
+
+  const { sess, calls } = createMockIpadSession("desk-ipad", { state: "live" });
+  assert.equal(tracker.attach(sess, true), true);
+  assert.equal(mounts.length, 1);
+
+  // Simulate programmatic cold mount completing at 1194x834 on virtual display index 1
+  const gen = guard.begin(sess, 1, false);
+  assert.equal(gen, 1);
+  sizeSync.beginSession(sess.id, { w: 1194, h: 834 });
+  tracker.runProgrammatic(sess, () => {
+    sess.configureVirtualDisplay(true, 1194, 834, true, 120);
+  });
+  const vd1 = { state: "active", displayIndex: 1, width: 1194, height: 834, hiDpi: true };
+  sess.virtualDisplay = vd1;
+  assert.equal(
+    autoSelect.observe(sess, tracker.shouldSyncViewport(sess), vd1, (i) => i <= 1, sess.currentDisplay, sess.shown[0]),
+    1,
+  );
+  tracker.runProgrammatic(sess, () => {
+    sess.selectDisplay(1);
+  });
+  sizeSync.finishMount(sess.id, { w: 1194, h: 834, hiDpi: true }, { w: 1194, h: 834 }, "mac");
+  guard.finish(sess, gen!);
+  assert.equal(tracker.isExtendEnabled(sess), true);
+  assert.equal(tracker.shouldSyncViewport(sess), true);
+
+  // 1. User manually clicks physical screen 1 (Display 0, 复制/主屏) in toolbar:
+  sess.selectDisplay(0);
+  assert.equal(sess.currentDisplay, 0);
+  assert.equal(tracker.isExtendEnabled(sess), true, "virtual display remains mounted unless disabled");
+  assert.equal(tracker.shouldFollow(sess), false, "must stop following virtual display");
+  assert.equal(tracker.shouldSyncViewport(sess), false, "window resize must not reconfigure while on Display 0");
+
+  // Subsequent VirtualDisplayReply or rotation while user is viewing Display 0 MUST NOT snap back to index 1
+  const vd2 = { state: "active", displayIndex: 1, width: 1194, height: 834, hiDpi: true };
+  sess.virtualDisplay = vd2;
+  assert.equal(
+    autoSelect.observe(sess, tracker.shouldSyncViewport(sess), vd2, (i) => i <= 1, sess.currentDisplay, sess.shown[0]),
+    null,
+  );
+
+  // User manually switches back to virtual display 2 (index 1) -> resumes following & triggers viewport sync check
+  sess.selectDisplay(1);
+  assert.equal(tracker.shouldFollow(sess), true);
+  assert.equal(tracker.shouldSyncViewport(sess), true);
+  assert.equal(resumeSyncs, 1);
+
+  // User turns on Show All Displays -> pauses single-display auto-follow until turned off
+  sess.setAllDisplays(true);
+  assert.equal(tracker.shouldSyncViewport(sess), false);
+  sess.setAllDisplays(false);
+  assert.equal(tracker.shouldSyncViewport(sess), true);
+
+  // 2. User manually turns OFF virtual extended display in ScreenModeModal:
+  const inFlightGen = guard.begin(sess, 1, false);
+  assert.notEqual(inFlightGen, null);
+  sess.configureVirtualDisplay(false);
+  assert.equal(guard.isCurrent(sess, inFlightGen!), false, "in-flight mount must be cancelled");
+  assert.equal(tracker.isExtendEnabled(sess), false);
+  assert.equal(tracker.shouldSyncViewport(sess), false);
+  assert.equal(sizeSync.getLastSent(sess.id), null);
+
+  // Subsequent window resize, VirtualDisplayReply, or transient mid-session WS reconnect MUST NOT re-enable
+  sizeSync.noteViewport(sess.id, { w: 834, h: 1194 }, true);
+  assert.equal(sizeSync.takeDueSync(sess.id, true), null);
+  const vdOff = { state: "off", displayIndex: null, width: 1194, height: 834, hiDpi: true };
+  sess.virtualDisplay = vdOff;
+  assert.equal(
+    autoSelect.observe(sess, tracker.shouldSyncViewport(sess), vdOff, (i) => i === 0, 0, 0),
+    null,
+  );
+  const mountsBeforeBlip = mounts.length;
+  sess.state = "reconnecting";
+  sess.state = "live";
+  sess.onConnected?.(sess);
+  assert.equal(mounts.length, mountsBeforeBlip, "mid-session transient reconnect must not force-reenable after user disabled");
+
+  // Manual re-enable in ScreenModeModal restores auto-extend and records configured dimensions
+  sess.configureVirtualDisplay(true, 1194, 834, true, 60);
+  assert.equal(tracker.isExtendEnabled(sess), true);
+  assert.equal(tracker.shouldSyncViewport(sess), true);
+  assert.deepEqual(sizeSync.getLastSent(sess.id), { w: 1194, h: 834 });
+  sizeSync.noteViewport(sess.id, { w: 834, h: 1194 }, false);
+  assert.deepEqual(sizeSync.takeDueSync(sess.id, true), { w: 834, h: 1194 });
+
+  // Disable again, then fully close session and either reconnect from closed or open a brand-new session:
+  // both must re-enable auto-extend by default!
+  sess.configureVirtualDisplay(false);
+  assert.equal(tracker.isExtendEnabled(sess), false);
+  sess.state = "closed";
+  sess.reconnect();
+  assert.equal(tracker.isExtendEnabled(sess), true, "explicit reconnect after session closed re-enables default extend");
+  sess.state = "live";
+  sess.onConnected?.(sess);
+  assert.equal(mounts.length, mountsBeforeBlip + 1);
+
+  const { sess: freshSess } = createMockIpadSession("desk-ipad-new", { state: "connecting" });
+  assert.equal(tracker.attach(freshSess, true), true);
+  assert.equal(tracker.isExtendEnabled(freshSess), true);
+  assert.equal(mounts.at(-1)?.id, "desk-ipad-new");
+  assert.ok(calls.length > 0);
+});
+
+test("IpadDisplaySizeSync isolates multiple concurrent airhand-web session tabs and cleans up closed tabs", () => {
+  const sync = new IpadDisplaySizeSync();
+  sync.beginSession("tab-1", { w: 1194, h: 834 });
+  assert.equal(sync.finishMount("tab-1", { w: 1194, h: 834 }, { w: 1194, h: 834 }, "mac"), null);
+
+  // Opening tab-2 must NOT clobber tab-1's tracked viewport
+  sync.beginSession("tab-2", { w: 1194, h: 834 });
+  assert.equal(sync.finishMount("tab-2", { w: 1194, h: 834 }, { w: 1194, h: 834 }, "mac"), null);
+
+  sync.noteViewport("tab-1", { w: 834, h: 1194 }, false);
+  assert.deepEqual(sync.takeDueSync("tab-1", true), { w: 834, h: 1194 });
+  assert.deepEqual(sync.getLastSent("tab-2"), { w: 1194, h: 834 });
+
+  // Closing tab-2 retains tab-1 cleanly
+  sync.retainSessions(new Set(["tab-1"]));
+  assert.equal(sync.getLastSent("tab-2"), null);
+  assert.deepEqual(sync.getLastSent("tab-1"), { w: 834, h: 1194 });
 });

@@ -14,7 +14,7 @@ import { canAcceptFileDrop } from "../lib/file-drop";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { fmtBytes, fmtSpeed, LocalFiles } from "../lib/files";
 import { gamepads } from "../lib/gamepad";
-import { isIpadMode, type IpadHostEntry } from "../lib/ipad-launch";
+import { isIpadMode, isIpadWebClient, type IpadHostEntry } from "../lib/ipad-launch";
 import { IpadHostSwitcherMenu } from "./IpadHostSwitcher";
 import { errorText, gamepadHint, noticeText, problemText, sessionStateText } from "../lib/messages";
 import { CODEC_LABEL } from "../lib/presets";
@@ -515,9 +515,10 @@ export function SessionView({
   }, [s, panHeight]);
 
   const ipadMode = isIpadMode();
-  // 单屏边缘自动切屏：光标贴近有相邻显示器的边缘停留 200ms 后自动切换（iPad 无线副屏模式下禁用，避免 Apple Pencil / 触控板靠边误切回主屏）
+  const ipadSession = ipadMode || (api.kind === "web" && isIpadWebClient());
+  // 单屏边缘自动切屏：光标贴近有相邻显示器的边缘停留 200ms 后自动切换（iPad 副屏/网页端默认禁用，避免 Apple Pencil / 触控板靠边误切回主屏）
   const canEdgeSwitch = shouldEnableEdgeSwitch({
-    ipadMode,
+    ipadMode: ipadSession,
     showingAll,
     displayCount: s.displays.length,
     edgeSwitchPref: s.edgeSwitch,
@@ -1067,7 +1068,7 @@ export function SessionView({
                       </label>
                     </>
                   )}
-                  {!ipadMode && (
+                  {!ipadSession && (
                     <label className="dd-item toggle">
                       <span>
                         {t("session.edgeSwitch")}

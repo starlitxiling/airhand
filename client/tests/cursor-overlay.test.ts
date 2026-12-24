@@ -108,7 +108,15 @@ function fakeElement(tag: string) {
   return el;
 }
 
-function overlayHarness(opts: { hash?: string; metaIpad?: boolean; nowMs?: () => number } = {}) {
+function overlayHarness(
+  opts: {
+    hash?: string;
+    metaIpad?: boolean;
+    apiKind?: "desktop" | "web";
+    ipadWeb?: boolean;
+    nowMs?: () => number;
+  } = {},
+) {
   const source = fs
     .readFileSync(new URL("../src/lib/session.ts", import.meta.url), "utf8")
     .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "");
@@ -187,7 +195,9 @@ function overlayHarness(opts: { hash?: string; metaIpad?: boolean; nowMs?: () =>
     MAX_PADS: 4,
     gamepads: { claim() {}, release() {}, resync() {}, rumble() {} },
     toProblem: (e: any) => e,
+    isIpadWebClient: () => Boolean(opts.ipadWeb),
     api: {
+      ...(opts.apiKind ? { kind: opts.apiKind } : {}),
       connect: () => new Promise(() => {}),
       command: async (c: any) => {
         calls.push(c);
@@ -508,4 +518,15 @@ test("effectiveSettings smart drawCursor fallback in iPad mode (#ipad=1 and meta
   ipadMeta.session.onCursor(makeCursorPosPacket({ display: 1, x: 1000, y: 1000, inside: true }));
   assert.equal(ipadMeta.session.hostCursorPos, true);
   assert.equal(ipadMeta.session.effectiveSettings().drawCursor, undefined);
+
+  // 4. Standalone airhand-web opened from iPad Safari (no #ipad=1 and no meta tag) also enables smart cursor/stylus mode
+  const ipadStandaloneWeb = overlayHarness({ hash: "", metaIpad: false, apiKind: "web", ipadWeb: true });
+  assert.equal(ipadStandaloneWeb.session.effectiveSettings().drawCursor, true);
+  ipadStandaloneWeb.session.onCursor(makeCursorPosPacket({ display: 1, x: 500, y: 500, inside: true }));
+  assert.equal(ipadStandaloneWeb.session.hostCursorPos, true);
+  assert.equal(ipadStandaloneWeb.session.effectiveSettings().drawCursor, undefined);
+
+  // MacBook opening standalone airhand-web (ipadWeb: false) keeps drawCursor omitted
+  const macStandaloneWeb = overlayHarness({ hash: "", metaIpad: false, apiKind: "web", ipadWeb: false });
+  assert.equal(macStandaloneWeb.session.effectiveSettings().drawCursor, undefined);
 });

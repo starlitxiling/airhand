@@ -32,9 +32,12 @@ import {
   getLegacyIpadLaunchParams,
   IpadDisplaySizeSync,
   IpadMountGuard,
+  IpadSessionExtendTracker,
   IpadVirtualDisplayAutoSelect,
+  isIpadExtendableSession,
   isIpadMode,
   isIpadModeExited,
+  isIpadWebClient,
   isStandaloneDisplayMode,
   loadIpadHosts,
   pairIpadPin,
@@ -168,8 +171,14 @@ function Console() {
     };
   }, []);
 
-  // iPad / 平板 Safari 无线扩展副屏零重扫引导、自动重连与重连后自动重挂虚拟扩展屏（M8 + N1 + N3）
+  // iPad / 平板 Safari 无线扩展副屏零重扫引导、自动重连与重连后自动重挂虚拟扩展屏（M8 + N1 + N3）。
+  // `ipadActive` 仅用于 `:18443` 专属配对/PIN 副屏模式；普通 `airhand-web` 在 iPad 上保持标准 `ConnectView` 首页，
+  // 并通过 `ipadDisplayActive` 在连接桌面会话时默认自动挂载虚拟扩展副屏。
   const [ipadActive, setIpadActive] = useState(() => api.kind === "web" && bootstrapIpadMode());
+  const [ipadWebClient] = useState(() => api.kind === "web" && isIpadWebClient());
+  const ipadDisplayActive = ipadActive || ipadWebClient;
+  const ipadActiveRef = useRef(ipadActive);
+  ipadActiveRef.current = ipadActive;
   const [webFullscreen, setWebFullscreen] = useState(() => isWebFullscreen());
   const [ipadFsDismissed, setIpadFsDismissed] = useState(false);
   const [ipadOverlayMode, setIpadOverlayMode] = useState<IpadOverlayMode>("connecting");
@@ -182,12 +191,10 @@ function Console() {
   const ipadConnectingRef = useRef(false);
   const ipadSizeSyncRef = useRef(new IpadDisplaySizeSync());
   const ipadAutoSelectRef = useRef(new IpadVirtualDisplayAutoSelect<RemoteSession>());
-  const ipadBaseOnConnectedRef = useRef(
-    new WeakMap<RemoteSession, ((s: RemoteSession) => void) | null>(),
-  );
   const ipadMountGuardRef = useRef(new IpadMountGuard<RemoteSession>());
   const ipadRefreshHzRef = useRef<number>(60);
   const ipadRefreshDetectRef = useRef<Promise<number> | null>(null);
+  const ipadSessionTrackerRef = useRef<IpadSessionExtendTracker<RemoteSession> | null>(null);
 
   const getIpadRefreshHz = useCallback((): Promise<number> => {
     if (!ipadRefreshDetectRef.current) {
@@ -207,6 +214,7 @@ function Console() {
   const mountIpadVirtualDisplay = useCallback(
     async (sess: RemoteSession, extendDisplay: boolean, force = false) => {
       const guard = ipadMountGuardRef.current;
+      const tracker = ipadSessionTrackerRef.current;
       if (!extendDisplay) {
         guard.cancel(sess);
         ipadSizeSyncRef.current.clear(sess.id);
@@ -229,7 +237,7 @@ function Console() {
             guard.setSid(sess, myGen, null);
           }
           if (sess.state === "live" && sess.sid !== null && sess.virtualDisplay) {
-            if (sess.virtualDisplay.state === "unsupported") {
+            if ((tracker && !tracker.isExtendEnabled(sess)) || sess.virtualDisplay.state === "unsupported") {
               ipadSizeSyncRef.current.clear(sess.id);
               return;
             }
@@ -249,7 +257,11 @@ function Console() {
                 ipadSizeSyncRef.current.getLastSent(sess.id),
               )
             ) {
-              sess.selectDisplay(prevVd.displayIndex);
+              if (!tracker || tracker.shouldFollow(sess)) {
+                const targetIdx = prevVd.displayIndex;
+                if (tracker) tracker.runProgrammatic(sess, () => sess.selectDisplay(targetIdx));
+                else sess.selectDisplay(targetIdx);
+              }
               ipadSizeSyncRef.current.beginSession(sess.id, initial);
               ipadSizeSyncRef.current.finishMount(
                 sess.id,
@@ -262,7 +274,13 @@ function Console() {
             const hiDpi = resolveIpadVirtualDisplayHiDpi(prevVd, window.devicePixelRatio);
             guard.setSid(sess, myGen, sess.sid);
             ipadSizeSyncRef.current.beginSession(sess.id, initial);
-            sess.configureVirtualDisplay(true, initial.w, initial.h, hiDpi, refreshHz);
+            if (tracker) {
+              tracker.runProgrammatic(sess, () => {
+                sess.configureVirtualDisplay(true, initial.w, initial.h, hiDpi, refreshHz);
+              });
+            } else {
+              sess.configureVirtualDisplay(true, initial.w, initial.h, hiDpi, refreshHz);
+            }
             const vdDeadline = ipadSizeSyncRef.current.mountDeadline(performance.now(), sess.hostPlatform);
             while (performance.now() < vdDeadline) {
               await new Promise((r) => setTimeout(r, 80));
@@ -278,7 +296,11 @@ function Console() {
                 curVd.displayIndex !== null &&
                 Boolean(sess.displays[curVd.displayIndex])
               ) {
-                sess.selectDisplay(curVd.displayIndex);
+                if (!tracker || tracker.shouldFollow(sess)) {
+                  const targetIdx = curVd.displayIndex;
+                  if (tracker) tracker.runProgrammatic(sess, () => sess.selectDisplay(targetIdx));
+                  else sess.selectDisplay(targetIdx);
+                }
                 // Single-sender handoff: flush any fullscreen/rotation change observed during cold
                 // mount against the initial Active receipt, then unlock post-mount debounce syncs.
                 // Pass `hiDpi` and `hostPlatform` so Windows DPI-scaled physical dimensions keep
@@ -293,9 +315,15 @@ function Console() {
                   readIpadViewport(),
                   sess.hostPlatform,
                 );
-                if (due) {
+                if (due && (!tracker || tracker.isExtendEnabled(sess))) {
                   const followHiDpi = resolveIpadVirtualDisplayHiDpi(curVd, window.devicePixelRatio);
-                  sess.configureVirtualDisplay(true, due.w, due.h, followHiDpi, refreshHz);
+                  if (tracker) {
+                    tracker.runProgrammatic(sess, () => {
+                      sess.configureVirtualDisplay(true, due.w, due.h, followHiDpi, refreshHz);
+                    });
+                  } else {
+                    sess.configureVirtualDisplay(true, due.w, due.h, followHiDpi, refreshHz);
+                  }
                 }
                 return;
               }
@@ -315,6 +343,75 @@ function Console() {
     },
     [getIpadRefreshHz],
   );
+
+  const syncSessionViewportNow = useCallback((sess: RemoteSession) => {
+    const tracker = ipadSessionTrackerRef.current;
+    if (
+      sess.state !== "live" ||
+      !isIpadExtendableSession(sess) ||
+      (tracker && !tracker.shouldSyncViewport(sess))
+    ) {
+      return;
+    }
+    const vd = sess.virtualDisplay;
+    if (!vd || vd.state !== "active") return;
+    const viewport = readIpadViewport();
+    if (
+      doesActiveVirtualDisplayMatchViewport(
+        vd,
+        viewport,
+        sess.hostPlatform,
+        ipadSizeSyncRef.current.getLastSent(sess.id),
+      )
+    ) {
+      return;
+    }
+    ipadSizeSyncRef.current.noteViewport(sess.id, viewport, true);
+    const due = ipadSizeSyncRef.current.takeDueSync(sess.id, true);
+    if (!due) return;
+    const hiDpi = resolveIpadVirtualDisplayHiDpi(vd, window.devicePixelRatio);
+    if (tracker) {
+      tracker.runProgrammatic(sess, () => {
+        sess.configureVirtualDisplay(true, due.w, due.h, hiDpi, ipadRefreshHzRef.current);
+      });
+    } else {
+      sess.configureVirtualDisplay(true, due.w, due.h, hiDpi, ipadRefreshHzRef.current);
+    }
+  }, []);
+
+  const mountIpadRef = useRef(mountIpadVirtualDisplay);
+  mountIpadRef.current = mountIpadVirtualDisplay;
+  const syncViewportNowRef = useRef(syncSessionViewportNow);
+  syncViewportNowRef.current = syncSessionViewportNow;
+
+  if (!ipadSessionTrackerRef.current) {
+    ipadSessionTrackerRef.current = new IpadSessionExtendTracker<RemoteSession>({
+      onSessionConnected: () => {
+        if (ipadActiveRef.current) {
+          store.setImmersive(true);
+        }
+      },
+      onMountRequested: (sess, force) => {
+        void mountIpadRef.current(sess, true, force);
+      },
+      onUserDisabled: (sess) => {
+        ipadMountGuardRef.current.cancel(sess);
+        ipadSizeSyncRef.current.clear(sess.id);
+        ipadAutoSelectRef.current.clear(sess);
+      },
+      onUserEnabled: (sess, width, height) => {
+        ipadMountGuardRef.current.cancel(sess);
+        const vp = width > 0 && height > 0 ? { w: width, h: height } : readIpadViewport();
+        ipadSizeSyncRef.current.recordConfigured(sess.id, vp);
+      },
+      onStopFollowing: (sess) => {
+        ipadAutoSelectRef.current.clear(sess);
+      },
+      onResumeFollowing: (sess) => {
+        syncViewportNowRef.current(sess);
+      },
+    });
+  }
 
   const connectIpadSession = useCallback(async (targetHost?: IpadHostEntry) => {
     if (api.kind !== "web" || !ipadActive || ipadConnectingRef.current) return;
@@ -423,21 +520,12 @@ function Console() {
       }
       store.setImmersive(true);
       const ext = launch.extendDisplay;
-      // S6：串联保留 openSession 注册的 onConnected（如 rememberSession 刷新 ResumeToken），
-      // 并按 RemoteSession 实例幂等保存基础回调，避免 dup 重用或多次重连重复嵌套包裹。
-      if (!ipadBaseOnConnectedRef.current.has(sess)) {
-        ipadBaseOnConnectedRef.current.set(sess, sess.onConnected);
-      }
-      const baseOnConnected = ipadBaseOnConnectedRef.current.get(sess) ?? null;
-      sess.onConnected = (connected) => {
-        baseOnConnected?.(connected);
-        store.setImmersive(true);
-        // `onConnected` fires once per newly established connection: force-supersede any prior
-        // mount generation even if a fresh `:18443/ws` connection reused `sid = 1`.
-        void mountIpadVirtualDisplay(connected, ipadExtendRef.current, true);
-      };
-      if (shouldStartIpadVirtualDisplayMount(sess.state, ext)) {
-        void mountIpadVirtualDisplay(sess, ext, false);
+      const tracker = ipadSessionTrackerRef.current!;
+      if (!tracker.attach(sess, ext)) {
+        tracker.setHostExtend(sess, ext);
+        if (shouldStartIpadVirtualDisplayMount(sess.state, ext)) {
+          void mountIpadVirtualDisplay(sess, ext, false);
+        }
       }
     } catch {
       setIpadOverlayMode("disconnected");
@@ -474,28 +562,51 @@ function Console() {
     void connectIpadSession();
   }, [ipadActive, connectIpadSession]);
 
+  // Pre-warm iPad ProMotion / 60 Hz refresh detection and auto-attach virtual extended display
+  // hooks to desktop sessions opened from normal `airhand-web` (`ConnectView`, `MyDevices`, etc.).
+  useEffect(() => {
+    if (!ipadDisplayActive) return;
+    void getIpadRefreshHz();
+  }, [ipadDisplayActive, getIpadRefreshHz]);
+
+  useEffect(() => {
+    ipadSizeSyncRef.current.retainSessions(new Set(sessions.map((s) => s.id)));
+    if (!ipadDisplayActive) return;
+    const tracker = ipadSessionTrackerRef.current!;
+    const defaultExtend = ipadActive ? ipadExtendRef.current : true;
+    for (const sess of sessions) {
+      if (!isIpadExtendableSession(sess)) continue;
+      tracker.attach(sess, defaultExtend);
+    }
+  }, [ipadDisplayActive, ipadActive, sessions]);
+
   // Sync virtual display resolution on iPad rotation, resize, or Safari fullscreen entry/exit.
   useEffect(() => {
-    if (!ipadActive) return;
+    if (!ipadDisplayActive) return;
     let timer: number | undefined;
+    const tracker = ipadSessionTrackerRef.current!;
     const scheduleSync = (forceExact: boolean) => {
       const st = store.get();
       const cur = st.sessions.find((s) => s.id === st.view);
-      if (cur && cur.state === "live" && ipadExtendRef.current) {
+      if (cur && cur.state === "live" && isIpadExtendableSession(cur) && tracker.shouldSyncViewport(cur)) {
         ipadSizeSyncRef.current.noteViewport(cur.id, readIpadViewport(), forceExact);
       }
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         const latest = store.get();
         const sess = latest.sessions.find((s) => s.id === latest.view);
-        if (!sess || sess.state !== "live" || !ipadExtendRef.current) return;
+        if (!sess || sess.state !== "live" || !isIpadExtendableSession(sess) || !tracker.shouldSyncViewport(sess)) {
+          return;
+        }
         const isActive = sess.virtualDisplay?.state === "active";
         // Re-record latest dimensions right before flushing while preserving accumulated forceExact.
         ipadSizeSyncRef.current.noteViewport(sess.id, readIpadViewport(), false);
         const due = ipadSizeSyncRef.current.takeDueSync(sess.id, isActive);
         if (!due) return;
         const hiDpi = resolveIpadVirtualDisplayHiDpi(sess.virtualDisplay, window.devicePixelRatio);
-        sess.configureVirtualDisplay(true, due.w, due.h, hiDpi, ipadRefreshHzRef.current);
+        tracker.runProgrammatic(sess, () => {
+          sess.configureVirtualDisplay(true, due.w, due.h, hiDpi, ipadRefreshHzRef.current);
+        });
       }, forceExact ? 160 : 500);
     };
     const onResize = () => scheduleSync(false);
@@ -511,7 +622,7 @@ function Console() {
       document.removeEventListener("fullscreenchange", onFsSync);
       document.removeEventListener("webkitfullscreenchange", onFsSync);
     };
-  }, [ipadActive]);
+  }, [ipadDisplayActive]);
 
   // Live Mirror <-> Extend sync: poll GET /api/ipad-launch while connected so toggling Extend
   // on the host dynamically mounts or unmounts the virtual display without reloading the page.
@@ -535,15 +646,19 @@ function Console() {
         if (nextExtend === ipadExtendRef.current) return;
         ipadExtendRef.current = nextExtend;
         if (sess.state !== "live") return;
+        const tracker = ipadSessionTrackerRef.current!;
+        tracker.setHostExtend(sess, nextExtend);
         if (nextExtend) {
           void mountIpadVirtualDisplay(sess, true, true);
         } else {
           ipadMountGuardRef.current.cancel(sess);
           ipadSizeSyncRef.current.clear(sess.id);
           ipadAutoSelectRef.current.clear(sess);
-          sess.configureVirtualDisplay(false, 0, 0, false, ipadRefreshHzRef.current);
-          const primaryIdx = sess.displays.findIndex((d) => d.primary);
-          sess.selectDisplay(primaryIdx >= 0 ? primaryIdx : 0);
+          tracker.runProgrammatic(sess, () => {
+            sess.configureVirtualDisplay(false, 0, 0, false, ipadRefreshHzRef.current);
+            const primaryIdx = sess.displays.findIndex((d) => d.primary);
+            sess.selectDisplay(primaryIdx >= 0 ? primaryIdx : 0);
+          });
         }
       } finally {
         inFlight = false;
@@ -607,34 +722,44 @@ function Console() {
     );
   }, [ipadActive, active?.hostName, active?.code, active?.hostKey, active?.resumeToken, ipadActiveToken, ipadHosts]);
 
+  // Re-sync viewport resolution when switching back to a background session tab after an iPad rotation.
+  useEffect(() => {
+    if (!ipadDisplayActive || !active) return;
+    syncSessionViewportNow(active);
+  }, [ipadDisplayActive, active, syncSessionViewportNow]);
+
   // Re-select virtual display after post-mount resize / rotation / Safari fullscreen recreates
   // (e.g. MttVDD or CGVirtualDisplay recreation briefly snapping host follow_view back to Main [0]).
   useEffect(() => {
-    if (!ipadActive || !active || active.state !== "live") return;
+    if (!ipadDisplayActive || !active || active.state !== "live" || !isIpadExtendableSession(active)) return;
+    const tracker = ipadSessionTrackerRef.current!;
     const targetIdx = ipadAutoSelectRef.current.observe(
       active,
-      ipadExtendRef.current,
+      tracker.shouldSyncViewport(active),
       active.virtualDisplay,
       (idx) => Boolean(active.displays[idx]),
       active.currentDisplay,
       active.shown[0],
     );
     if (targetIdx !== null) {
-      active.selectDisplay(targetIdx);
+      tracker.runProgrammatic(active, () => {
+        active.selectDisplay(targetIdx);
+      });
     }
   }, [
-    ipadActive,
+    ipadDisplayActive,
     active,
     active?.state,
     active?.virtualDisplay,
     active?.displays,
     active?.currentDisplay,
     active?.shown,
+    active?.allDisplays,
   ]);
 
   const showIpadOverlay = ipadActive && (!active || active.state !== "live");
   const showIpadFsPill = shouldShowIpadFullscreenPill({
-    ipadActive,
+    ipadActive: ipadDisplayActive && isIpadExtendableSession(active),
     sessionLive: active?.state === "live",
     standalone: isStandaloneDisplayMode(),
     canFullscreen: canWebFullscreen(),
@@ -669,7 +794,16 @@ function Console() {
         )}
       </main>
       {showIpadFsPill && (
-        <div className="ipad-fs-pill" role="region" aria-label={t("ipad.fullscreenTap")}>
+        <div
+          className="ipad-fs-pill"
+          role="region"
+          aria-label={t("ipad.fullscreenTap")}
+          style={
+            !immersive
+              ? { top: "calc(env(safe-area-inset-top, 0px) + var(--titlebar-h) + var(--toolbar-h) + 12px)" }
+              : undefined
+          }
+        >
           <button
             type="button"
             className="ipad-fs-pill-btn"
