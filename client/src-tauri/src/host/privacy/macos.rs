@@ -1,24 +1,28 @@
-//! macOS 隐私屏（防窥黑屏）：每块显示器一个无边框黑色 `NSWindow` + ScreenCaptureKit 窗口排除 + 物理按键紧急退出。
+//! macOS 隐私屏（防窥黑屏）：每块显示器一个无边框黑色 `NSWindow`（`NSWindowSharingNone`）+ ScreenCaptureKit 排除 + 物理按键紧急退出。
 //!
-//! # 零闪黑激活顺序
+//! # 零闪黑与本地 GUI 自动化穿透激活顺序
 //! 1. 先检查系统权限（屏幕录制 + 辅助功能）并启动只听型 `CGEventTap` 紧急退出钩子（确保本机用户一定能退出）；
-//! 2. 在主线程为每块 `NSScreen` 创建 `alphaValue = 0.0` 的透明黑屏窗口并 `orderFrontRegardless`（获得 `CGWindowID`）；
-//! 3. 登记所有黑屏窗口 ID 到全局排除列表，并等待 `SCShareableContent` 枚举到全部黑屏窗口，通过
-//!    `SCStream::updateContentFilter_completionHandler` 在线更新所有活动视频流（不中断流、不丢帧）；
-//! 4. 仅当全部采集流都已排除黑屏窗口后，再将 `alphaValue` 置为 `1.0` 并注册
-//!    `NSApplicationDidChangeScreenParametersNotification` 监听 —— 控制端画面全程零黑屏闪烁。
+//! 2. 在主线程为每块 `NSScreen` 创建 `alphaValue = 0.0` 的透明黑屏窗口，并在 `orderFrontRegardless` **之前**设置
+//!    `NSWindowSharingType::None`（`kCGWindowSharingNone`）——WindowServer 在合成器层即保证任何进程
+//!    （包括 Airhand 自身的 `SCStream` 与 `SkyComputerUseService` / Skydive 的 `SCScreenshotManager`）
+//!    都不会捕获黑屏图层，物理显示器遮蔽而控制端与本地 GUI 自动化始终看到底层真实桌面；
+//! 3. 将所有黑屏窗口 ID 登记到全局 SCK 排除表并在线刷新活动视频流（`NSWindowSharingNone` 窗口会被
+//!    `SCShareableContent` 省略，无需阻塞等待枚举可见，同时保留同进程防御性排除并集）；
+//! 4. 随后将 `alphaValue` 置为 `1.0` 并注册 `NSApplicationDidChangeScreenParametersNotification` 监听
+//!    —— 控制端画面全程零黑屏闪烁。
 //!
 //! # 多屏热插拔 / 分辨率变化双缓冲切换顺序
 //! 1. 比对规范化多屏几何签名，若屏幕布局未变化（或切换瞬间为空）则跳过，避免无意义重建；
-//! 2. 保留旧黑屏窗口不动，在主线程为当前全部 `NSScreen` 创建 `alphaValue = 0.0` 的新黑屏窗口；
-//! 3. 将 `old_ids ∪ new_ids` 写入排除表，等待 `SCShareableContent` 看到全部 `new_ids` 并刷新所有活动流；
+//! 2. 保留旧黑屏窗口不动，在主线程为当前全部 `NSScreen` 创建 `alphaValue = 0.0` 且 `NSWindowSharingType::None` 的新黑屏窗口；
+//! 3. 将 `old_ids ∪ new_ids` 写入排除表并刷新活动流；
 //! 4. 先显现全部新黑屏（`alphaValue = 1.0` + `orderFrontRegardless`），再关闭旧黑屏（零露屏、零闪黑）；
 //! 5. 最后将排除表收敛为 `new_ids` 并清理活动流中的旧窗口引用。
 //!
 //! # 紧急退出
 //! * 物理键盘 1.5 秒内连按 3 次 `Esc`，或按 `Ctrl + Option + Esc`（避开系统 `Cmd+Opt+Esc` 强制退出面板）；
-//! * 自动忽略由 Airhand 远端注入的事件（`kCGEventSourceUserData == AIRHAND_INJECTED_TAG` 或同 PID），
-//!   避免远端用户在 Vim / 对话框中连按 `Esc` 误关隐私屏。
+//! * 仅响应真实硬件 HID 键盘事件（`kCGEventSourceUnixProcessID == 0`、非长按连发且无 `AIRHAND_INJECTED_TAG`），
+//!   自动忽略 Airhand 远端注入按键以及本机 GUI 自动化服务（如 `SkyComputerUseService` / Skydive，`src_pid > 0`）
+//!   合成注入的 `Esc` 按键，避免远端用户或本地自动化代理连按 `Esc` 误关物理隐私屏。
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -36,7 +40,8 @@ use objc2_app_kit::{
     NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSColor,
     NSGraphicsContext, NSImage, NSModalResponseOK, NSOpenPanel, NSScreen, NSScreenSaverWindowLevel,
     NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowLevel,
-    NSWindowStyleMask, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSWindowSharingType, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceActiveSpaceDidChangeNotification,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -106,7 +111,8 @@ struct SkyLightApi {
     space_set_absolute_level: unsafe extern "C" fn(cid: i32, sid: u64, level: i32) -> i32,
     show_spaces: unsafe extern "C" fn(cid: i32, spaces: *const c_void),
     hide_spaces: unsafe extern "C" fn(cid: i32, spaces: *const c_void),
-    add_windows_to_spaces: unsafe extern "C" fn(cid: i32, windows: *const c_void, spaces: *const c_void),
+    add_windows_to_spaces:
+        unsafe extern "C" fn(cid: i32, windows: *const c_void, spaces: *const c_void),
     remove_windows_from_spaces:
         unsafe extern "C" fn(cid: i32, windows: *const c_void, spaces: *const c_void),
 }
@@ -193,7 +199,10 @@ impl OverlaySpace {
             unsafe { (api.space_destroy)(cid, sid) };
             return None;
         }
-        debug!(sid, "created macOS SkyLight overlay space for privacy curtains");
+        debug!(
+            sid,
+            "created macOS SkyLight overlay space for privacy curtains"
+        );
         Some(Self { api, cid, sid })
     }
 
@@ -799,6 +808,66 @@ define_class!(
     }
 );
 
+/// 隐私屏 `NSWindow` 窗口属性策略：统一收敛 `NSWindowSharingType::None`、初始 `alpha = 0.0`、
+/// `CGShieldingWindowLevel` 与空间集合行为，确保在 `orderFrontRegardless` 之前完成合成器防捕获设置。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CurtainWindowConfig {
+    initial_alpha: f64,
+    opaque: bool,
+    has_shadow: bool,
+    hides_on_deactivate: bool,
+    ignores_mouse_events: bool,
+    excluded_from_windows_menu: bool,
+    animation_behavior: NSWindowAnimationBehavior,
+    sharing_type: NSWindowSharingType,
+    level: NSWindowLevel,
+    collection_behavior: NSWindowCollectionBehavior,
+}
+
+impl CurtainWindowConfig {
+    const SHARING_TYPE: NSWindowSharingType = NSWindowSharingType::None;
+
+    fn for_space(in_overlay_space: bool) -> Self {
+        // 使用独立 SkyLight 覆盖空间时不设 CanJoinAllSpaces，避免 AppKit 在切空间时把窗口拉回用户空间
+        let collection_behavior = if in_overlay_space {
+            NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle
+        } else {
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle
+        };
+        Self {
+            initial_alpha: 0.0,
+            opaque: true,
+            has_shadow: false,
+            hides_on_deactivate: false,
+            ignores_mouse_events: true,
+            excluded_from_windows_menu: true,
+            animation_behavior: NSWindowAnimationBehavior::None,
+            sharing_type: Self::SHARING_TYPE,
+            level: curtain_window_level(),
+            collection_behavior,
+        }
+    }
+
+    fn apply(&self, w: &AirhandCurtainWindow) {
+        w.setBackgroundColor(Some(&NSColor::blackColor()));
+        w.setOpaque(self.opaque);
+        w.setAlphaValue(self.initial_alpha);
+        w.setHasShadow(self.has_shadow);
+        w.setHidesOnDeactivate(self.hides_on_deactivate);
+        w.setIgnoresMouseEvents(self.ignores_mouse_events);
+        w.setExcludedFromWindowsMenu(self.excluded_from_windows_menu);
+        w.setAnimationBehavior(self.animation_behavior);
+        // 必须在 orderFrontRegardless 之前设为 NSWindowSharingNone，使 WindowServer 从首帧起就不向任何
+        // ScreenCaptureKit 流或截图（含本机 SkyComputerUseService / Skydive）合成隐私黑幕图层。
+        w.setSharingType(self.sharing_type);
+        w.setLevel(self.level);
+        w.setCollectionBehavior(self.collection_behavior);
+    }
+}
+
 impl AirhandCurtainWindow {
     fn create_slot(
         frame: NSRect,
@@ -821,25 +890,7 @@ impl AirhandCurtainWindow {
         unsafe {
             w.setReleasedWhenClosed(false);
         }
-        w.setBackgroundColor(Some(&NSColor::blackColor()));
-        w.setOpaque(true);
-        w.setAlphaValue(0.0);
-        w.setHasShadow(false);
-        w.setHidesOnDeactivate(false);
-        w.setIgnoresMouseEvents(true);
-        w.setExcludedFromWindowsMenu(true);
-        w.setAnimationBehavior(NSWindowAnimationBehavior::None);
-        w.setLevel(curtain_window_level());
-        // 使用独立 SkyLight 覆盖空间时不设 CanJoinAllSpaces，避免 AppKit 在切空间时把窗口拉回用户空间
-        let behavior = if in_overlay_space {
-            NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle
-        } else {
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::Stationary
-                | NSWindowCollectionBehavior::IgnoresCycle
-        };
-        w.setCollectionBehavior(behavior);
+        CurtainWindowConfig::for_space(in_overlay_space).apply(&w);
         let view = AirhandCurtainView::new(frame, image, mtm);
         w.setContentView(Some(&view));
         // 显式按目标显示器全局坐标定位（覆盖负坐标副屏与混合 Retina 2x/1x 场景）
@@ -856,7 +907,7 @@ impl AirhandCurtainWindow {
     }
 }
 
-/// 空间切换完成后的兜底加固：确保覆盖空间保持显示且所有活动黑屏窗口维持在 shielding 层级最前
+/// 空间切换完成后的兜底加固：确保覆盖空间保持显示且所有活动黑屏窗口维持 `NSWindowSharingNone` 与 shielding 最前层级
 fn reinforce_curtains_on_space_change() {
     let level = curtain_window_level();
     OVERLAY_SPACE.with(|cell| {
@@ -866,6 +917,8 @@ fn reinforce_curtains_on_space_change() {
     });
     CURTAINS.with(|cell| {
         for slot in cell.borrow().iter() {
+            slot.window
+                .setSharingType(CurtainWindowConfig::SHARING_TYPE);
             slot.window.setLevel(level);
             slot.window.orderFrontRegardless();
         }
@@ -1156,14 +1209,28 @@ fn apply_wallpaper_to_live_curtains(wallpaper: Option<&WallpaperImage>, _mtm: Ma
     });
 }
 
-fn wait_and_exclude(exclude_ids: &[u32], required_ids: &[u32]) -> Result<(), String> {
+/// 计算需要等待 `SCShareableContent.windows()` 枚举可见的黑屏窗口 ID 子集：
+/// 当窗口设为 `NSWindowSharingType::None` 时，WindowServer 已在合成器层将其从所有 `ScreenCaptureKit`
+/// 采集（`SCStream` / `SCScreenshotManager`）中剔除，且 `SCShareableContent` 枚举可共享窗口时会省略它，
+/// 因此返回空切片避免死等，同时仍将 `exclude_ids` 写入 `ExclusionOwner::Privacy` 作同进程防御性排除。
+fn required_sck_window_ids(sharing_type: NSWindowSharingType, curtain_ids: &[u32]) -> &[u32] {
+    if sharing_type == NSWindowSharingType::None {
+        &[]
+    } else {
+        curtain_ids
+    }
+}
+
+fn wait_and_exclude_with(
+    exclude_ids: &[u32],
+    curtain_ids: &[u32],
+    sharing_type: NSWindowSharingType,
+    mut apply: impl FnMut(Vec<u32>, &[u32]) -> anyhow::Result<()>,
+) -> Result<(), String> {
+    let required_ids = required_sck_window_ids(sharing_type, curtain_ids);
     let mut last_err = String::new();
     for attempt in 0..SCK_PUBLISH_ATTEMPTS {
-        match sck::set_excluded_windows(
-            sck::ExclusionOwner::Privacy,
-            exclude_ids.to_vec(),
-            required_ids,
-        ) {
+        match apply(exclude_ids.to_vec(), required_ids) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last_err = format!("{e:#}");
@@ -1171,15 +1238,28 @@ fn wait_and_exclude(exclude_ids: &[u32], required_ids: &[u32]) -> Result<(), Str
                     attempt,
                     ?exclude_ids,
                     ?required_ids,
-                    "waiting for ScreenCaptureKit to see curtain windows: {last_err}"
+                    "updating ScreenCaptureKit exclusion filter for curtain windows: {last_err}"
                 );
-                std::thread::sleep(SCK_PUBLISH_INTERVAL);
+                if attempt + 1 < SCK_PUBLISH_ATTEMPTS {
+                    std::thread::sleep(SCK_PUBLISH_INTERVAL);
+                }
             }
         }
     }
     Err(format!(
         "ScreenCaptureKit couldn't exclude curtain windows: {last_err}"
     ))
+}
+
+fn wait_and_exclude(exclude_ids: &[u32], curtain_ids: &[u32]) -> Result<(), String> {
+    wait_and_exclude_with(
+        exclude_ids,
+        curtain_ids,
+        CurtainWindowConfig::SHARING_TYPE,
+        |ids, required_ids| {
+            sck::set_excluded_windows(sck::ExclusionOwner::Privacy, ids, required_ids)
+        },
+    )
 }
 
 fn rollback_curtains() {
@@ -1193,7 +1273,9 @@ fn rollback_curtains() {
             tap.stop();
         }
     } else {
-        warn!("rollback_curtains: main-thread teardown failed; keeping escape tap and SCK exclusions active");
+        warn!(
+            "rollback_curtains: main-thread teardown failed; keeping escape tap and SCK exclusions active"
+        );
     }
 }
 
@@ -1209,8 +1291,7 @@ pub(super) fn set_enabled(on: bool, on_local_exit: fn()) -> Result<(), String> {
             }
             *lock_unpoison(&LOADED_WALLPAPER) = None;
             *lock_unpoison(&EXCLUDED_IDS) = Vec::new();
-            if let Err(e) =
-                sck::set_excluded_windows(sck::ExclusionOwner::Privacy, Vec::new(), &[])
+            if let Err(e) = sck::set_excluded_windows(sck::ExclusionOwner::Privacy, Vec::new(), &[])
             {
                 debug!("clearing ScreenCaptureKit exclusion filter: {e:#}");
             }
@@ -1403,9 +1484,18 @@ impl Drop for RetainedRunLoop {
     }
 }
 
+/// 判断 `CGEventTap` 监听到的 `KeyDown` 事件是否来自本机真实物理键盘：
+/// * `autorepeat == 0`：忽略长按自动连发；
+/// * `user_data != AIRHAND_INJECTED_TAG`：忽略 Airhand 远端控制注入的按键；
+/// * `src_pid == 0`：macOS 上真实硬件 HID 键盘（内核 `IOHIDSystem`）产生的事件 `kCGEventSourceUnixProcessID`
+///   恒为 `0`；而任何本机用户态进程（包括 Airhand 自身与 `SkyComputerUseService` / Skydive 等本地 GUI 自动化代理）
+///   经 `CGEventPost` 合成的按键均由 WindowServer 填入发送方 UNIX PID（`src_pid > 0`），不得触发物理隐私屏退出。
+fn is_physical_escape_key_event(autorepeat: i64, user_data: i64, src_pid: i64) -> bool {
+    autorepeat == 0 && user_data != AIRHAND_INJECTED_TAG && src_pid == 0
+}
+
 struct TapCtx {
     port: AtomicPtr<c_void>,
-    my_pid: i64,
     detector: Mutex<EscapeDetector>,
     triggered: AtomicBool,
     on_local_exit: fn(),
@@ -1465,7 +1555,6 @@ fn run_escape_tap(
 ) {
     let ctx = Box::new(TapCtx {
         port: AtomicPtr::new(std::ptr::null_mut()),
-        my_pid: std::process::id() as i64,
         detector: Mutex::new(EscapeDetector::default()),
         triggered: AtomicBool::new(false),
         on_local_exit,
@@ -1556,13 +1645,10 @@ unsafe extern "C" fn escape_tap_callback(
         return event;
     }
     unsafe {
-        if CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_AUTOREPEAT) != 0 {
-            return event;
-        }
-        // 忽略 Airhand 自身注入的远端按键
+        let autorepeat = CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_AUTOREPEAT);
         let user_data = CGEventGetIntegerValueField(event, CG_EVENT_SOURCE_USER_DATA);
         let src_pid = CGEventGetIntegerValueField(event, CG_EVENT_SOURCE_UNIX_PID);
-        if user_data == AIRHAND_INJECTED_TAG || src_pid == ctx.my_pid {
+        if !is_physical_escape_key_event(autorepeat, user_data, src_pid) {
             return event;
         }
         let keycode = CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_KEYCODE) as u16;
@@ -1751,5 +1837,249 @@ mod tests {
             space.show();
             space.destroy();
         }
+    }
+
+    #[test]
+    fn curtain_window_config_enforces_sharing_none_hidden_staging_and_space_policy() {
+        let overlay_cfg = CurtainWindowConfig::for_space(true);
+        assert_eq!(overlay_cfg.sharing_type, NSWindowSharingType::None);
+        assert_eq!(overlay_cfg.initial_alpha, 0.0);
+        assert!(overlay_cfg.opaque);
+        assert!(!overlay_cfg.has_shadow);
+        assert!(overlay_cfg.ignores_mouse_events);
+        assert_eq!(
+            overlay_cfg.animation_behavior,
+            NSWindowAnimationBehavior::None
+        );
+        assert!(overlay_cfg.level > NSScreenSaverWindowLevel);
+        assert!(
+            !overlay_cfg
+                .collection_behavior
+                .contains(NSWindowCollectionBehavior::CanJoinAllSpaces),
+            "SkyLight overlay-space curtains must not set CanJoinAllSpaces"
+        );
+        assert!(overlay_cfg.collection_behavior.contains(
+            NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle
+        ));
+
+        let fallback_cfg = CurtainWindowConfig::for_space(false);
+        assert_eq!(fallback_cfg.sharing_type, NSWindowSharingType::None);
+        assert_eq!(fallback_cfg.initial_alpha, 0.0);
+        assert!(fallback_cfg.collection_behavior.contains(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle
+        ));
+    }
+
+    #[test]
+    fn wait_and_exclude_succeeds_when_sck_omits_sharing_none_curtains() {
+        let mut recorded: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
+        let res = wait_and_exclude_with(
+            &[101, 201],
+            &[201],
+            CurtainWindowConfig::SHARING_TYPE,
+            |exclude_ids, required_ids| {
+                recorded.push((exclude_ids, required_ids.to_vec()));
+                // Simulate SCShareableContent omitting NSWindowSharingNone windows (visible_ids = [])
+                if !required_ids.is_empty() {
+                    anyhow::bail!(
+                        "curtain window(s) {required_ids:?} not yet visible in SCShareableContent"
+                    );
+                }
+                Ok(())
+            },
+        );
+        assert!(
+            res.is_ok(),
+            "expected NSWindowSharingNone wait_and_exclude to succeed: {res:?}"
+        );
+        assert_eq!(recorded, vec![(vec![101, 201], Vec::<u32>::new())]);
+
+        // Contrast: ReadOnly windows still require SCShareableContent visibility and fail if omitted
+        let mut ro_attempts = 0usize;
+        let err = wait_and_exclude_with(
+            &[201],
+            &[201],
+            NSWindowSharingType::ReadOnly,
+            |_exclude_ids, required_ids| {
+                ro_attempts += 1;
+                anyhow::ensure!(required_ids.is_empty(), "missing {required_ids:?}");
+                Ok(())
+            },
+        )
+        .expect_err("ReadOnly window missing from SCShareableContent must fail");
+        assert_eq!(ro_attempts, SCK_PUBLISH_ATTEMPTS);
+        assert!(err.contains("missing [201]"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn physical_escape_key_filter_rejects_synthetic_pids_remote_tags_and_autorepeat() {
+        // Real hardware HID keyboard event: autorepeat=0, user_data=0, src_pid=0
+        assert!(is_physical_escape_key_event(0, 0, 0));
+        // Unrelated user_data from hardware driver with src_pid=0 is still physical
+        assert!(is_physical_escape_key_event(0, 0x1234, 0));
+
+        // Local GUI automation (SkyComputerUseService / Skydive / osascript / self) sets src_pid > 0
+        assert!(!is_physical_escape_key_event(0, 0, 1));
+        assert!(!is_physical_escape_key_event(0, 0, 20149));
+        assert!(!is_physical_escape_key_event(
+            0,
+            0,
+            std::process::id() as i64
+        ));
+        assert!(!is_physical_escape_key_event(0, 0, -1));
+
+        // Airhand remote-injected event tag must always be ignored even if src_pid were 0
+        assert!(!is_physical_escape_key_event(0, AIRHAND_INJECTED_TAG, 0));
+        assert!(!is_physical_escape_key_event(
+            0,
+            AIRHAND_INJECTED_TAG,
+            20149
+        ));
+
+        // Physical key hold autorepeat must be ignored
+        assert!(!is_physical_escape_key_event(1, 0, 0));
+    }
+
+    #[test]
+    fn escape_tap_callback_ignores_skydive_synthetic_cgevents_and_fires_on_physical_hid() {
+        use objc2_core_graphics::{
+            CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        static EXIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+        fn record_exit() {
+            EXIT_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+
+        EXIT_COUNT.store(0, Ordering::SeqCst);
+        let ctx = TapCtx {
+            port: AtomicPtr::new(std::ptr::null_mut()),
+            detector: Mutex::new(EscapeDetector::default()),
+            triggered: AtomicBool::new(false),
+            on_local_exit: record_exit,
+        };
+        let ctx_ptr: *mut c_void = (&ctx as *const TapCtx as *mut TapCtx).cast();
+
+        let make_esc = |src_pid: i64, user_data: i64, autorepeat: i64, flags: u64| {
+            let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
+            let ev = CGEvent::new_keyboard_event(src.as_deref(), KVK_ESCAPE, true)
+                .expect("create keyboard CGEvent");
+            CGEvent::set_flags(Some(&ev), CGEventFlags(flags));
+            CGEvent::set_integer_value_field(
+                Some(&ev),
+                CGEventField::KeyboardEventAutorepeat,
+                autorepeat,
+            );
+            CGEvent::set_integer_value_field(
+                Some(&ev),
+                CGEventField::EventSourceUserData,
+                user_data,
+            );
+            CGEvent::set_integer_value_field(
+                Some(&ev),
+                CGEventField::EventSourceUnixProcessID,
+                src_pid,
+            );
+            ev
+        };
+
+        // 1. Default newly created userland CGEvent already carries current process's UNIX PID (> 0)
+        let default_synth = CGEvent::new_keyboard_event(None, KVK_ESCAPE, true)
+            .expect("create default keyboard CGEvent");
+        let default_pid = unsafe {
+            CGEventGetIntegerValueField(
+                CFRetained::as_ptr(&default_synth).as_ptr().cast(),
+                CG_EVENT_SOURCE_UNIX_PID,
+            )
+        };
+        assert_eq!(default_pid, std::process::id() as i64);
+
+        // 2. Local GUI automation (SkyComputerUseService PID=42424) pressing Esc 5x + Ctrl+Opt+Esc
+        //    must NEVER trip the privacy curtain escape hatch!
+        for _ in 0..5 {
+            let ev = make_esc(42_424, 0, 0, 0);
+            unsafe {
+                escape_tap_callback(
+                    std::ptr::null_mut(),
+                    CG_EVENT_KEY_DOWN,
+                    CFRetained::as_ptr(&ev).as_ptr().cast(),
+                    ctx_ptr,
+                );
+            }
+        }
+        let synth_chord = make_esc(42_424, 0, 0, FLAG_CONTROL | FLAG_OPTION);
+        unsafe {
+            escape_tap_callback(
+                std::ptr::null_mut(),
+                CG_EVENT_KEY_DOWN,
+                CFRetained::as_ptr(&synth_chord).as_ptr().cast(),
+                ctx_ptr,
+            );
+        }
+        // 3. Airhand remote-injected Esc 3x + autorepeat Esc 3x must also NEVER trip it
+        for _ in 0..3 {
+            let remote_ev = make_esc(0, AIRHAND_INJECTED_TAG, 0, 0);
+            let repeat_ev = make_esc(0, 0, 1, 0);
+            unsafe {
+                escape_tap_callback(
+                    std::ptr::null_mut(),
+                    CG_EVENT_KEY_DOWN,
+                    CFRetained::as_ptr(&remote_ev).as_ptr().cast(),
+                    ctx_ptr,
+                );
+                escape_tap_callback(
+                    std::ptr::null_mut(),
+                    CG_EVENT_KEY_DOWN,
+                    CFRetained::as_ptr(&repeat_ev).as_ptr().cast(),
+                    ctx_ptr,
+                );
+            }
+        }
+        assert_eq!(EXIT_COUNT.load(Ordering::SeqCst), 0);
+        assert!(!ctx.triggered.load(Ordering::Acquire));
+
+        // 4. Real physical hardware keyboard Esc 3x (src_pid == 0) interleaved with synthetic Skydive Esc
+        //    still triggers local emergency exit on the 3rd physical press!
+        for i in 0..3 {
+            let phys = make_esc(0, 0, 0, 0);
+            let skydive = make_esc(42_424, 0, 0, 0);
+            unsafe {
+                escape_tap_callback(
+                    std::ptr::null_mut(),
+                    CG_EVENT_KEY_DOWN,
+                    CFRetained::as_ptr(&phys).as_ptr().cast(),
+                    ctx_ptr,
+                );
+                escape_tap_callback(
+                    std::ptr::null_mut(),
+                    CG_EVENT_KEY_DOWN,
+                    CFRetained::as_ptr(&skydive).as_ptr().cast(),
+                    ctx_ptr,
+                );
+            }
+            if i < 2 {
+                assert_eq!(EXIT_COUNT.load(Ordering::SeqCst), 0);
+            }
+        }
+        assert_eq!(EXIT_COUNT.load(Ordering::SeqCst), 1);
+        assert!(ctx.triggered.load(Ordering::Acquire));
+
+        // 5. Physical Ctrl+Opt+Esc (src_pid == 0) triggers immediately after resetting `triggered`
+        ctx.triggered.store(false, Ordering::Release);
+        let phys_chord = make_esc(0, 0, 0, FLAG_CONTROL | FLAG_OPTION);
+        unsafe {
+            escape_tap_callback(
+                std::ptr::null_mut(),
+                CG_EVENT_KEY_DOWN,
+                CFRetained::as_ptr(&phys_chord).as_ptr().cast(),
+                ctx_ptr,
+            );
+        }
+        assert_eq!(EXIT_COUNT.load(Ordering::SeqCst), 2);
+        assert!(ctx.triggered.load(Ordering::Acquire));
     }
 }

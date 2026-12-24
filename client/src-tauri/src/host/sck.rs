@@ -175,12 +175,12 @@ pub fn shareable_display(id: u32) -> Result<Retained<SCDisplay>> {
         .ok_or_else(|| anyhow!("ScreenCaptureKit doesn't know display {id}"))
 }
 
-/// 按显示器 ID 和需要排除的窗口 ID 列表构造 `SCContentFilter`；同时返回实际匹配到的唯一窗口 ID 数量。
+/// 按显示器 ID 和需要排除的窗口 ID 列表构造 `SCContentFilter`；同时返回实际在 `SCShareableContent` 中匹配到的唯一窗口 ID 列表。
 fn build_filter(
     content: &SCShareableContent,
     display_id: u32,
     exclude_window_ids: &[u32],
-) -> Result<(Retained<SCContentFilter>, usize)> {
+) -> Result<(Retained<SCContentFilter>, Vec<u32>)> {
     let displays = unsafe { content.displays() };
     let display = (0..displays.count())
         .map(|i| displays.objectAtIndex(i))
@@ -206,12 +206,11 @@ fn build_filter(
             })
             .collect()
     };
-    let count = matched_ids.len();
     let arr = NSArray::from_retained_slice(&excluded);
     let filter = unsafe {
         SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &arr)
     };
-    Ok((filter, count))
+    Ok((filter, matched_ids))
 }
 
 /// 计算 `required_window_ids` 中尚未出现在 `visible_window_ids` 里的去重 ID 列表。
@@ -237,15 +236,18 @@ fn unique_window_id_count(ids: &[u32]) -> usize {
 }
 
 /// 判断新建视频流登记后是否需要再刷新一次 `SCContentFilter`：
-/// * 建流期间排除列表发生变化（隐私屏刚开启、关闭或热插拔更换了窗口 ID）；
-/// * 或建流初次匹配到的窗口数少于排除列表去重数量（新建黑屏窗口尚未发布到 `SCShareableContent`）。
+/// * 建流期间排除列表发生变化（隐私屏或屏幕标注刚开启、关闭或热插拔更换了窗口 ID）；
+/// * 或建流初次匹配到的窗口中仍缺少必须由 `SCShareableContent` 显式枚举到的排除窗口
+///   （如新建标注窗口尚未发布；已设置 `NSWindowSharingNone` 的隐私屏窗口由 WindowServer 合成器原生剔除，
+///   被 `SCShareableContent` 省略时无需重复刷新或失败关闭）。
 fn start_video_needs_filter_refresh(
     initial_excluded: &[u32],
-    initial_matched: usize,
+    initial_matched_ids: &[u32],
     current_excluded: &[u32],
+    current_required: &[u32],
 ) -> bool {
     current_excluded != initial_excluded
-        || initial_matched < unique_window_id_count(initial_excluded)
+        || !missing_window_ids(initial_matched_ids, current_required).is_empty()
 }
 
 /// 活动视频采集流登记项：隐私屏开关或显示器变化时在线调用 `updateContentFilter`，无需重启流
@@ -267,27 +269,57 @@ pub(crate) enum ExclusionOwner {
     Annotation,
 }
 
+impl ExclusionOwner {
+    /// 该归属方的窗口是否必须在 `SCShareableContent.windows()` 中显式匹配后才允许视频流放行：
+    /// * `Privacy`：黑屏窗口在 `orderFrontRegardless` 前已设为 `NSWindowSharingType::None`（`kCGWindowSharingNone`），
+    ///   WindowServer 在合成器层已原生阻止所有 `ScreenCaptureKit` 流与截屏渲染该窗口，且 `SCShareableContent`
+    ///   可能直接省略 `NSWindowSharingNone` 窗口；保留在 `exclude_window_ids` 并集中仅作同进程防御性过滤。
+    /// * `Annotation`：透明标注覆盖窗未设置 `NSWindowSharingNone`，依赖 `SCContentFilter` 显式排除（fail-closed）。
+    const fn requires_shareable_visibility(self) -> bool {
+        match self {
+            Self::Privacy => false,
+            Self::Annotation => true,
+        }
+    }
+}
+
 static EXCLUSIONS: LazyLock<Mutex<std::collections::HashMap<ExclusionOwner, Vec<u32>>>> =
     LazyLock::new(Default::default);
 static FILTER_UPDATE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-fn union_excluded_ids(map: &std::collections::HashMap<ExclusionOwner, Vec<u32>>) -> Vec<u32> {
-    let mut out = Vec::new();
-    for ids in map.values() {
+fn exclusion_lists(
+    map: &std::collections::HashMap<ExclusionOwner, Vec<u32>>,
+) -> (Vec<u32>, Vec<u32>) {
+    let mut all = Vec::new();
+    let mut required = Vec::new();
+    for (&owner, ids) in map {
+        let must_see = owner.requires_shareable_visibility();
         for &id in ids {
-            if id != 0 && !out.contains(&id) {
-                out.push(id);
+            if id == 0 {
+                continue;
+            }
+            if !all.contains(&id) {
+                all.push(id);
+            }
+            if must_see && !required.contains(&id) {
+                required.push(id);
             }
         }
     }
-    out.sort_unstable();
-    out
+    all.sort_unstable();
+    required.sort_unstable();
+    (all, required)
 }
 
 /// 返回当前所有归属方合并去重后的 SCK 排除窗口 ID 列表。
 pub(crate) fn all_excluded_window_ids() -> Vec<u32> {
     let guard = EXCLUSIONS.lock().unwrap();
-    union_excluded_ids(&guard)
+    exclusion_lists(&guard).0
+}
+
+fn current_exclusion_lists() -> (Vec<u32>, Vec<u32>) {
+    let guard = EXCLUSIONS.lock().unwrap();
+    exclusion_lists(&guard)
 }
 
 /// 更新指定归属方的排除窗口列表，并串行将全部归属方的并集应用到所有活动 SCK 视频流。
@@ -304,7 +336,7 @@ pub(crate) fn set_excluded_windows(
         } else {
             guard.insert(owner, ids);
         }
-        union_excluded_ids(&guard)
+        exclusion_lists(&guard).0
     };
     exclude_windows_on_all_video_streams(&union, required_window_ids)
 }
@@ -434,7 +466,7 @@ impl Stream {
 
         let initial_excluded = all_excluded_window_ids();
         let content = shareable_content(false)?;
-        let (filter, initial_matched) = build_filter(&content, display_id, &initial_excluded)?;
+        let (filter, initial_matched_ids) = build_filter(&content, display_id, &initial_excluded)?;
         let stream = Self::start_with_filter(
             &filter,
             config,
@@ -444,15 +476,22 @@ impl Stream {
             gated_sample,
             on_stop,
         )?;
-        let current_excluded = all_excluded_window_ids();
-        if start_video_needs_filter_refresh(&initial_excluded, initial_matched, &current_excluded) {
+        let (current_excluded, current_required) = current_exclusion_lists();
+        if start_video_needs_filter_refresh(
+            &initial_excluded,
+            &initial_matched_ids,
+            &current_excluded,
+            &current_required,
+        ) {
             let content2 = shareable_content(false)?;
-            let (updated, matched2) = build_filter(&content2, display_id, &current_excluded)?;
-            if !current_excluded.is_empty() && matched2 < current_excluded.len() {
+            let (updated, matched_ids2) = build_filter(&content2, display_id, &current_excluded)?;
+            let missing_required = missing_window_ids(&matched_ids2, &current_required);
+            if !missing_required.is_empty() {
                 tracing::warn!(
                     display_id,
-                    matched = matched2,
-                    expected = current_excluded.len(),
+                    ?missing_required,
+                    matched = matched_ids2.len(),
+                    expected_required = current_required.len(),
                     "SCContentFilter verification incomplete for excluded windows; stopping stream fail-closed"
                 );
                 drop(stream);
@@ -711,34 +750,60 @@ mod tests {
     }
 
     #[test]
-    fn start_video_refresh_detects_concurrent_changes_and_partial_publish() {
-        // Steady state: no curtains or all initial curtains already matched
-        assert!(!start_video_needs_filter_refresh(&[], 0, &[]));
+    fn exclusion_lists_separates_compositor_excluded_privacy_from_required_annotation() {
+        let mut map = std::collections::HashMap::new();
+        map.insert(ExclusionOwner::Privacy, vec![202, 0, 101, 202]);
+        let (all, required) = exclusion_lists(&map);
+        assert_eq!(all, vec![101, 202]);
+        assert!(
+            required.is_empty(),
+            "NSWindowSharingNone privacy curtains must not require SCShareableContent visibility"
+        );
+
+        map.insert(ExclusionOwner::Annotation, vec![305, 101]);
+        let (all, required) = exclusion_lists(&map);
+        assert_eq!(all, vec![101, 202, 305]);
+        assert_eq!(required, vec![101, 305]);
+    }
+
+    #[test]
+    fn start_video_refresh_detects_concurrent_changes_and_handles_omitted_privacy_curtains() {
+        // Steady state: no exclusions
+        assert!(!start_video_needs_filter_refresh(&[], &[], &[], &[]));
+
+        // Privacy curtains with NSWindowSharingNone omitted from SCShareableContent:
+        // initial_matched_ids is empty, current_required is empty -> no redundant refresh or fail-closed bail!
         assert!(!start_video_needs_filter_refresh(
             &[101, 102],
-            2,
-            &[101, 102]
+            &[],
+            &[101, 102],
+            &[],
         ));
+
+        // Mixed Privacy (101, omitted by SCK) + Annotation (301, required and matched) -> steady
         assert!(!start_video_needs_filter_refresh(
-            &[101, 101],
-            1,
-            &[101, 101]
+            &[101, 301],
+            &[301],
+            &[101, 301],
+            &[301],
         ));
 
-        // Privacy enabled or hotplug swapped IDs while stream was starting
-        assert!(start_video_needs_filter_refresh(&[], 0, &[101, 102]));
+        // Mixed Privacy (101) + Annotation (301, required and NOT yet matched) -> must refresh!
         assert!(start_video_needs_filter_refresh(
-            &[101, 102],
-            2,
-            &[101, 102, 201, 202]
+            &[101, 301],
+            &[],
+            &[101, 301],
+            &[301],
         ));
-        assert!(start_video_needs_filter_refresh(&[101], 1, &[]));
 
-        // Same excluded list, but second curtain wasn't published to SCShareableContent yet during initial build
+        // Privacy enabled, disabled, or hotplug swapped IDs while stream was starting -> must refresh
+        assert!(start_video_needs_filter_refresh(&[], &[], &[101, 102], &[]));
         assert!(start_video_needs_filter_refresh(
             &[101, 102],
-            1,
-            &[101, 102]
+            &[],
+            &[101, 102, 201, 202],
+            &[],
         ));
+        assert!(start_video_needs_filter_refresh(&[101], &[101], &[], &[]));
     }
 }
