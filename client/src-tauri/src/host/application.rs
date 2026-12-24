@@ -817,9 +817,13 @@ impl Application {
         let state = s.target.state();
         #[cfg(target_os = "macos")]
         if matches!(state, State::Active | State::Inactive)
-            && s.display.as_ref().is_some_and(|d| !d.contains_window())
+            && let Some(display) = s.display.as_mut()
         {
-            return self.list(State::Failed).await;
+            let active = s.target.active_window();
+            display.sync_active_window(active);
+            if active == s.target.window && !display.contains_window() {
+                return self.list(State::Failed).await;
+            }
         }
         if !matches!(state, State::Active | State::Inactive | State::Minimized) {
             return self.list(state).await;

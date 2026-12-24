@@ -26,6 +26,7 @@ pub(super) enum PopupHitDecision {
 
 #[derive(Default)]
 pub(super) struct Presented {
+    window_id: Option<u32>,
     pub(super) parent: Option<LogicalRect>,
     pub(super) popups: Vec<Popup>,
     revoked: Vec<(Instant, LogicalRect)>,
@@ -44,6 +45,37 @@ impl Presented {
             self.popups.clear();
             self.popups.extend_from_slice(next);
         }
+    }
+
+    pub(super) fn publish_surface(
+        &mut self,
+        now: Instant,
+        window_id: u32,
+        parent: Option<LogicalRect>,
+        next: &[Popup],
+    ) {
+        if self.window_id != Some(window_id) {
+            self.window_id = Some(window_id);
+            self.parent = parent;
+            self.popups.clear();
+            self.popups.extend_from_slice(next);
+            self.revoked.clear();
+            return;
+        }
+        self.parent = parent;
+        self.publish(now, next);
+    }
+
+    pub(super) fn matches_surface(
+        &self,
+        active_wid: u32,
+        live_bounds: LogicalRect,
+        dragging: bool,
+    ) -> bool {
+        if self.window_id.is_some_and(|id| id != active_wid) {
+            return false;
+        }
+        dragging || !self.parent.is_some_and(|b| b != live_bounds)
     }
 
     pub(super) fn revoked_at(&self, pt: CGPoint, now: Instant) -> bool {
@@ -101,6 +133,25 @@ impl PopupScope {
 
     pub(super) fn arm(&mut self, now: Instant, at: Option<CGPoint>) {
         self.trigger = Some((now, at));
+    }
+
+    /// Arm a pointer-triggered popup scope while keeping already-visible popups eligible
+    /// so clicking inside an open menu to reveal a submenu does not evict the parent menu.
+    pub(super) fn arm_pointer(
+        &mut self,
+        now: Instant,
+        anchor: CGPoint,
+        on_screen: &[CgWindowInfo],
+    ) {
+        let keep: HashSet<u32> = self.visible.iter().map(|p| p.id).collect();
+        self.last_sample = None;
+        self.focus_gap = None;
+        self.existing = on_screen
+            .iter()
+            .filter(|w| !keep.contains(&w.window_id))
+            .map(|w| w.window_id)
+            .collect();
+        self.trigger = Some((now, Some(anchor)));
     }
 
     pub(super) fn prepare(
@@ -175,15 +226,22 @@ impl PopupScope {
         }
         if let Some(pt) = anchor {
             let b = w.bounds;
-            let near = pt.x >= b.x - 32.
+            let near_pt = pt.x >= b.x - 32.
                 && pt.x <= b.x + b.w + 32.
                 && pt.y >= b.y - 32.
                 && pt.y <= b.y + b.h + 32.;
+            let near_visible = self.visible.iter().any(|p| {
+                let pb = p.bounds;
+                b.x <= pb.x + pb.w + 32.
+                    && b.x + b.w >= pb.x - 32.
+                    && b.y <= pb.y + pb.h + 32.
+                    && b.y + b.h >= pb.y - 32.
+            });
             w.pid == target.pid
                 && (w.layer > 0 || w.name.trim().is_empty())
                 && b.w <= 680.
                 && b.h <= 1000.
-                && near
+                && (near_pt || near_visible)
         } else {
             // AppKit may host the candidate strip in the focused application's own PID.
             let inline = w.pid == target.pid
@@ -488,5 +546,80 @@ mod tests {
         assert!(!scope.accepts(now + Duration::from_secs(60), &base, &candidate, true));
         scope.clear();
         assert!(!scope.accepts(now, &base, &candidate, true));
+    }
+
+    #[test]
+    fn surface_switch_gates_input_until_new_window_frame_is_presented() {
+        let now = Instant::now();
+        let qq_bounds = LogicalRect {
+            x: 234.,
+            y: 565.,
+            w: 1572.,
+            h: 859.,
+        };
+        let viewer_bounds = LogicalRect {
+            x: 650.,
+            y: 115.,
+            w: 620.,
+            h: 823.,
+        };
+        let menu = Popup {
+            id: 90,
+            pid: 83791,
+            bounds: LogicalRect {
+                x: 300.,
+                y: 600.,
+                w: 160.,
+                h: 200.,
+            },
+        };
+        let mut frame = Presented::default();
+        frame.publish_surface(now, 37875, Some(qq_bounds), &[menu]);
+        assert!(frame.matches_surface(37875, qq_bounds, false));
+        // Before WindowCapture publishes a frame for viewer 48777, clicks must NOT map onto 48777.
+        assert!(!frame.matches_surface(48777, viewer_bounds, false));
+
+        // Once 48777 publishes its first frame, stale parent menu revocations are cleared and 48777 is live.
+        frame.publish_surface(now + Duration::from_millis(30), 48777, Some(viewer_bounds), &[]);
+        assert!(frame.matches_surface(48777, viewer_bounds, false));
+        assert!(!frame.matches_surface(37875, qq_bounds, false));
+        assert!(!frame.revoked_at(CGPoint::new(320., 620.), now + Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn arm_pointer_preserves_open_menu_and_accepts_cascading_submenu() {
+        let now = Instant::now();
+        let pid = 48482;
+        let chat = win(10, pid, 0, "WeChat", "微信", (100., 100., 900., 700.));
+        let pre_existing_panel = win(11, pid, 8, "WeChat", "", (120., 120., 160., 80.));
+        let menu = win(20, pid, 101, "WeChat", "", (200., 220., 180., 240.));
+        // Submenu opens to the right of `menu`, > 32pt away from the initial click anchor.
+        let submenu = win(21, pid, 101, "WeChat", "", (378., 280., 180., 160.));
+
+        let mut scope = PopupScope::default();
+        scope.arm_pointer(
+            now,
+            CGPoint::new(205., 225.),
+            &[pre_existing_panel.clone(), chat.clone()],
+        );
+        assert!(!scope.accepts(now, &chat, &pre_existing_panel, false));
+        assert!(scope.accepts(now, &chat, &menu, false));
+        scope.visible.push(Popup {
+            id: menu.window_id,
+            pid,
+            bounds: menu.bounds,
+        });
+
+        // Hover-spawned cascading submenu adjacent to `menu` is accepted even when far from initial click.
+        assert!(scope.accepts(now + Duration::from_millis(120), &chat, &submenu, false));
+
+        // Left-clicking an item inside `menu` re-arms pointer without banishing `menu` into `existing`.
+        scope.arm_pointer(
+            now + Duration::from_millis(200),
+            CGPoint::new(260., 300.),
+            &[menu.clone(), pre_existing_panel, chat.clone()],
+        );
+        assert!(scope.accepts(now + Duration::from_millis(220), &chat, &menu, false));
+        assert!(scope.accepts(now + Duration::from_millis(220), &chat, &submenu, false));
     }
 }

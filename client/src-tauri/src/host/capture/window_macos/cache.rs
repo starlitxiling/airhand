@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use airhand_proto::session::ApplicationState;
 use objc2_core_foundation::CGPoint;
 
+use super::Window;
 use super::geometry::{CgWindowInfo, LogicalRect};
 use super::hit_test::{
     is_airhand_overlay_window, is_auxiliary_same_pid_window, is_non_interactive_system_overlay,
@@ -31,6 +32,7 @@ const MAX_HIT_CACHE_ENTRIES: usize = 16;
 pub(super) struct CachedSnapshot {
     pub(super) captured_at: Instant,
     pub(super) state: ApplicationState,
+    pub(super) active_window: Window,
     pub(super) target_info: Option<CgWindowInfo>,
     pub(super) on_screen_windows: Arc<[CgWindowInfo]>,
     pub(super) frontmost_pid: Option<u32>,
@@ -237,14 +239,16 @@ pub(super) fn quantize_hit_cell(pt: CGPoint) -> (i32, i32) {
     )
 }
 
-/// 生成同一 PID 在 Z 序上的窗口拓扑指纹（增删、重排、缩放、移动、隐藏、改名均会变化）。
+/// 生成目标活跃窗口及其所属 PID 在 Z 序上的窗口拓扑指纹（活跃窗口切换、增删、重排、缩放、移动、隐藏、改名均会变化）。
 pub(super) fn same_pid_window_topology_fingerprint(
     on_screen_front_to_back: &[CgWindowInfo],
-    target_pid: u32,
+    active_window: Window,
 ) -> u64 {
     let mut h = DefaultHasher::new();
+    active_window.window_id.hash(&mut h);
+    active_window.pid.hash(&mut h);
     for w in on_screen_front_to_back {
-        if w.pid != target_pid {
+        if w.pid != active_window.pid {
             continue;
         }
         w.window_id.hash(&mut h);
@@ -359,9 +363,14 @@ mod tests {
     }
 
     fn snap(at: Instant, state: ApplicationState, windows: Vec<CgWindowInfo>) -> CachedSnapshot {
+        let active_window = windows
+            .last()
+            .map(|w| Window::from_parts(w.window_id, w.pid))
+            .unwrap_or_else(|| Window::from_parts(10, 200));
         CachedSnapshot {
             captured_at: at,
             state,
+            active_window,
             target_info: windows.last().cloned(),
             on_screen_windows: Arc::from(windows),
             frontmost_pid: Some(200),
@@ -406,8 +415,14 @@ mod tests {
         let mut cache = TargetCache::default();
         let target = win(10, 200, 0, "Safari", "Docs", (0.0, 0.0, 800.0, 600.0));
         let sibling = win(11, 200, 0, "Safari", "Other", (50.0, 50.0, 800.0, 600.0));
-        let fp1 = same_pid_window_topology_fingerprint(std::slice::from_ref(&target), 200);
-        let fp2 = same_pid_window_topology_fingerprint(&[sibling, target], 200);
+        let fp1 = same_pid_window_topology_fingerprint(
+            std::slice::from_ref(&target),
+            Window::from_parts(10, 200),
+        );
+        let fp2 = same_pid_window_topology_fingerprint(
+            &[sibling, target],
+            Window::from_parts(10, 200),
+        );
         assert_ne!(fp1, fp2);
 
         let mut calls = 0usize;

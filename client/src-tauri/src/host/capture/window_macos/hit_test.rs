@@ -375,6 +375,9 @@ pub(super) fn classify_active_state(
     frontmost_pid: Option<u32>,
     ax_confirmed_active: bool,
 ) -> ApplicationState {
+    if frontmost_pid.is_some_and(|fp| fp != target_pid) {
+        return ApplicationState::Inactive;
+    }
     let target_is_frontmost_app = frontmost_pid == Some(target_pid);
     for w in on_screen_front_to_back {
         if w.window_id == target_wid && w.pid == target_pid {
@@ -827,7 +830,7 @@ mod tests {
         );
         assert_eq!(
             classify_active_state(
-                &[overlapping_foreign, wechat_main],
+                &[overlapping_foreign, wechat_main.clone()],
                 500,
                 2000,
                 LogicalRect {
@@ -839,6 +842,30 @@ mod tests {
                 self_pid,
                 Some(2000),
                 true,
+            ),
+            ApplicationState::Inactive
+        );
+
+        // Finder desktop / menu-bar app is frontmost (no layer == 0 window above QQ/WeChat):
+        // target window is unfocused and MUST report Inactive so WindowInput activates it before
+        // injecting the image click rather than letting AppKit/Electron swallow it as click-to-focus.
+        let finder_desktop = win(
+            109,
+            757,
+            -2147483603,
+            "访达",
+            "",
+            (0.0, 0.0, 1920.0, 1080.0),
+        );
+        assert_eq!(
+            classify_active_state(
+                &[wechat_main.clone(), finder_desktop],
+                500,
+                2000,
+                wechat_main.bounds,
+                self_pid,
+                Some(757),
+                false,
             ),
             ApplicationState::Inactive
         );

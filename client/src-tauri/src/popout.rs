@@ -332,6 +332,23 @@ pub(super) fn app_size(current: u32, width: u32, height: u32, scale: f64, ratio:
     (target.round().max(1.) as u32, (target / safe_ratio).round().max(1.) as u32)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn fit_application_size(
+    current: (u32, u32),
+    work_area: (u32, u32),
+    scale: f64,
+    frame: (u32, u32),
+) -> (u32, u32) {
+    let cur_ratio = f64::from(current.0.max(1)) / f64::from(current.1.max(1));
+    let new_ratio = f64::from(frame.0.max(1)) / f64::from(frame.1.max(1));
+    let basis = if (cur_ratio - new_ratio).abs() > 0.01 {
+        frame.0
+    } else {
+        current.0
+    };
+    app_size(basis, work_area.0, work_area.1, scale, new_ratio)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +451,23 @@ mod tests {
             label(&format!("about:blank#popout-{}", "a".repeat(64))),
             None
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fit_application_size_round_trips_landscape_chat_and_portrait_image_viewer() {
+        let area = (2560, 1440);
+        let qq_frame = (3144, 1718); // 1572x859 @2x
+        let viewer_frame = (1240, 1646); // 620x823 @2x
+
+        let initial = fit_application_size((2560, 1399), area, 2.0, qq_frame);
+        assert_eq!(initial, (2560, 1399));
+
+        let viewer = fit_application_size(initial, area, 2.0, viewer_frame);
+        assert_eq!(viewer, (1085, 1440));
+
+        // Closing the portrait viewer must restore the full QQ chat window size rather than shrinking to 1085x593.
+        let restored = fit_application_size(viewer, area, 2.0, qq_frame);
+        assert_eq!(restored, (2560, 1399));
     }
 }

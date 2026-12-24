@@ -26,7 +26,7 @@ use crate::host::macos;
 const UNITS_PER_PIXEL: f64 = 1.2;
 const PIXELS_PER_LINE: f64 = 100.0 / 3.0;
 const MULTI_CLICK_TIME: Duration = Duration::from_millis(500);
-const MULTI_CLICK_DISTANCE: f64 = 4.0;
+const MULTI_CLICK_DISTANCE: f64 = 5.0;
 const TEXT_CHUNK: usize = 20;
 const PERMISSION_CHECK: Duration = Duration::from_secs(10);
 const ACTIVATE_SETTLE_STEP: Duration = Duration::from_millis(20);
@@ -44,10 +44,56 @@ struct Source(CFRetained<CGEventSource>);
 unsafe impl Send for Source {}
 
 struct Clicks {
+    window_id: u32,
     button: MouseButton,
     at: Instant,
     pos: CGPoint,
     count: i64,
+}
+
+#[derive(Default)]
+struct ClickTracker {
+    last: Option<Clicks>,
+}
+
+impl ClickTracker {
+    fn on_down(&mut self, now: Instant, window_id: u32, button: MouseButton, pos: CGPoint) -> i64 {
+        let count = match &self.last {
+            Some(c)
+                if c.window_id == window_id
+                    && c.button == button
+                    && now.saturating_duration_since(c.at) <= MULTI_CLICK_TIME
+                    && (c.pos.x - pos.x).abs() <= MULTI_CLICK_DISTANCE
+                    && (c.pos.y - pos.y).abs() <= MULTI_CLICK_DISTANCE =>
+            {
+                c.count + 1
+            }
+            _ => 1,
+        };
+        self.last = Some(Clicks {
+            window_id,
+            button,
+            at: now,
+            pos,
+            count,
+        });
+        count
+    }
+
+    fn on_up(&self, window_id: u32, button: MouseButton) -> i64 {
+        self.last
+            .as_ref()
+            .filter(|c| c.window_id == window_id && c.button == button)
+            .map_or(1, |c| c.count)
+    }
+}
+
+const MIN_TAP_HOLD: Duration = Duration::from_millis(20);
+
+fn remaining_tap_dwell(pressed_at: Option<Instant>, now: Instant) -> Duration {
+    pressed_at.map_or(Duration::ZERO, |t| {
+        MIN_TAP_HOLD.saturating_sub(now.saturating_duration_since(t))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -220,7 +266,9 @@ pub(crate) struct WindowInput {
     position: Option<(f32, f32)>,
     last_point: Option<CGPoint>,
     drag_origin: Option<LogicalRect>,
-    clicks: Option<Clicks>,
+    clicks: ClickTracker,
+    button_down_at: std::collections::HashMap<MouseButton, Instant>,
+    pressed_window_id: Option<u32>,
     wheel: (f64, f64),
     permission_checked: Option<Instant>,
     warned: bool,
@@ -236,7 +284,9 @@ impl WindowInput {
             position: None,
             last_point: None,
             drag_origin: None,
-            clicks: None,
+            clicks: ClickTracker::default(),
+            button_down_at: std::collections::HashMap::new(),
+            pressed_window_id: None,
             wheel: (0.0, 0.0),
             permission_checked: None,
             warned: false,
@@ -350,36 +400,26 @@ impl WindowInput {
         self.post(&ev, flags);
     }
 
-    fn click_count(&mut self, b: MouseButton, p: CGPoint) -> i64 {
-        let now = Instant::now();
-        let count = match &self.clicks {
-            Some(c)
-                if c.button == b
-                    && now.duration_since(c.at) <= MULTI_CLICK_TIME
-                    && (c.pos.x - p.x).abs() <= MULTI_CLICK_DISTANCE
-                    && (c.pos.y - p.y).abs() <= MULTI_CLICK_DISTANCE =>
-            {
-                c.count + 1
-            }
-            _ => 1,
-        };
-        self.clicks = Some(Clicks {
-            button: b,
-            at: now,
-            pos: p,
-            count,
-        });
-        count
-    }
-
     fn post_mouse_button(&mut self, b: MouseButton, down: bool, p: CGPoint) {
-        let count = if down {
-            self.click_count(b, p)
+        let now = Instant::now();
+        let wid = if down {
+            let active = self.target.active_window().id();
+            self.pressed_window_id = Some(active);
+            self.button_down_at.insert(b, now);
+            active
         } else {
-            self.clicks
-                .as_ref()
-                .filter(|c| c.button == b)
-                .map_or(1, |c| c.count)
+            let pressed_at = self.button_down_at.remove(&b);
+            let dwell = remaining_tap_dwell(pressed_at, now);
+            if !dwell.is_zero() {
+                std::thread::sleep(dwell);
+            }
+            self.pressed_window_id
+                .unwrap_or_else(|| self.target.active_window().id())
+        };
+        let count = if down {
+            self.clicks.on_down(now, wid, b, p)
+        } else {
+            self.clicks.on_up(wid, b)
         };
         let ty = match (b, down) {
             (MouseButton::Left, true) => CGEventType::LeftMouseDown,
@@ -500,6 +540,8 @@ impl WindowInput {
 
     fn release_controls(&mut self) {
         self.drag_origin = None;
+        self.button_down_at.clear();
+        self.pressed_window_id = None;
         self.caps.reset();
         let to_release = self.held.drain_release_order();
         let p = self.cursor_point();
@@ -579,9 +621,7 @@ impl WindowInput {
                         return;
                     };
                     self.drag_origin.get_or_insert(origin);
-                    if *button == MouseButton::Right {
-                        self.target.expect_popup(Some(pt));
-                    }
+                    self.target.arm_pointer_interaction(pt);
                     self.held.press(Control::Button(*button));
                     self.post_mouse_button(*button, true, pt);
                 } else if self.held.release(Control::Button(*button)) {
@@ -595,9 +635,11 @@ impl WindowInput {
                         .unwrap_or_else(|| self.cursor_point());
                     if self.held.any_button().is_none() {
                         self.drag_origin = None;
+                        self.pressed_window_id = None;
                     }
                     self.last_point = Some(pt);
                     self.post_mouse_button(*button, false, pt);
+                    self.target.extend_child_interaction();
                 }
             }
             InputEvent::Wheel { dx, dy } if allows_wheel_in_state(state) => {
@@ -620,8 +662,13 @@ impl WindowInput {
                     }
                     return;
                 }
-                if *down && (code.starts_with("Key") || code == "Space" || kc == VK_CAPS_LOCK) {
-                    self.target.expect_popup(None);
+                if *down {
+                    let expect_ime =
+                        code.starts_with("Key") || code == "Space" || kc == VK_CAPS_LOCK;
+                    let allow_child = mackeys::modifier(kc).is_none() && code != "Escape";
+                    if expect_ime || allow_child {
+                        self.target.arm_key_interaction(expect_ime, allow_child);
+                    }
                 }
                 if kc == VK_CAPS_LOCK {
                     let now = Instant::now();
@@ -656,6 +703,7 @@ impl WindowInput {
                     }
                     return;
                 }
+                self.target.arm_key_interaction(false, true);
                 self.type_text(text);
             }
             // 不转发相对鼠标、压感笔、手柄、系统操作等桌面级输入。
@@ -956,5 +1004,53 @@ mod tests {
         let drained = held.drain_release_order();
         assert_eq!(drained, vec![Control::Key(VK_COMMAND_LEFT)]);
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn click_tracker_increments_double_click_and_resets_across_child_window_switch() {
+        let t0 = Instant::now();
+        let pt = CGPoint::new(520.0, 640.0);
+        let mut tracker = ClickTracker::default();
+
+        // Double-click on parent chat window (wid = 37875) yields clickState 1 then 2.
+        assert_eq!(tracker.on_down(t0, 37875, MouseButton::Left, pt), 1);
+        assert_eq!(tracker.on_up(37875, MouseButton::Left), 1);
+        assert_eq!(
+            tracker.on_down(
+                t0 + Duration::from_millis(140),
+                37875,
+                MouseButton::Left,
+                CGPoint::new(522.0, 641.5),
+            ),
+            2
+        );
+        assert_eq!(tracker.on_up(37875, MouseButton::Left), 2);
+
+        // Child viewer window (wid = 48777) opens at overlapping screen coordinates within 500ms:
+        // first click inside the viewer MUST reset to clickState = 1 rather than bleeding 3!
+        assert_eq!(
+            tracker.on_down(
+                t0 + Duration::from_millis(260),
+                48777,
+                MouseButton::Left,
+                pt,
+            ),
+            1
+        );
+        assert_eq!(tracker.on_up(48777, MouseButton::Left), 1);
+    }
+
+    #[test]
+    fn tap_to_click_dwell_pads_instantaneous_release_without_delaying_held_clicks() {
+        let t0 = Instant::now();
+        assert_eq!(
+            remaining_tap_dwell(Some(t0), t0 + Duration::from_millis(1)),
+            Duration::from_millis(19)
+        );
+        assert_eq!(
+            remaining_tap_dwell(Some(t0), t0 + Duration::from_millis(35)),
+            Duration::ZERO
+        );
+        assert_eq!(remaining_tap_dwell(None, t0), Duration::ZERO);
     }
 }

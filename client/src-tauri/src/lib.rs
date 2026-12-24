@@ -865,8 +865,12 @@ async fn popout_fit_application(app: AppHandle, label: String, width: u32, heigh
                 .ok_or_else(|| Problem::failed("monitor unavailable"))?;
             let area = monitor.work_area().size;
             let current = window.inner_size().map_err(Problem::failed)?;
-            let (w, h) = popout::app_size(current.width, area.width, area.height,
-                monitor.scale_factor(), f64::from(width) / f64::from(height));
+            let (w, h) = popout::fit_application_size(
+                (current.width, current.height),
+                (area.width, area.height),
+                monitor.scale_factor(),
+                (width, height),
+            );
             let (min_w, min_h) = popout::app_min_size(w, h, monitor.scale_factor());
             window.set_min_size(Some(tauri::PhysicalSize::new(min_w, min_h))).map_err(Problem::failed)?;
             ns.setContentAspectRatio(objc2_core_foundation::CGSize::new(width.into(), height.into()));

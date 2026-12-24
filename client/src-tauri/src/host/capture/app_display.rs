@@ -21,6 +21,7 @@ impl Drop for Reservation {
 pub(in crate::host) struct AppDisplay {
     window: Window,
     original: LogicalRect,
+    moved_children: Vec<(Window, LogicalRect)>,
     screen: VirtualScreen,
     _reservation: Reservation,
 }
@@ -93,8 +94,8 @@ impl AppDisplay {
         let original = info.bounds;
         let req = VirtualDisplayReq {
             enabled: true,
-            width: ((original.w.ceil() as u32).saturating_add(81) & !1).max(800),
-            height: ((original.h.ceil() as u32).saturating_add(141) & !1).max(600),
+            width: ((original.w.ceil() as u32).saturating_add(81) & !1).max(1440),
+            height: ((original.h.ceil() as u32).saturating_add(141) & !1).max(960),
             hi_dpi: true,
             refresh_hz: 60,
             keep_warm: None,
@@ -109,6 +110,7 @@ impl AppDisplay {
         let display = Self {
             window,
             original,
+            moved_children: Vec::new(),
             screen,
             _reservation: reservation,
         };
@@ -151,6 +153,61 @@ impl AppDisplay {
         };
         cg_window_info(self.window.window_id)
             .is_some_and(|w| w.pid == self.window.pid && w.bounds.local_crop(screen).is_some())
+    }
+
+    /// Relocate a newly adopted top-level child/viewer window (such as QQ `图片查看器` or WeChat
+    /// `预览` spawned on the physical main screen) onto the dedicated virtual display when it fits.
+    pub(in crate::host) fn sync_active_window(&mut self, active: Window) {
+        self.moved_children.retain(|(w, _)| {
+            cg_window_info(w.window_id).is_some_and(|info| info.pid == w.pid && info.layer == 0)
+        });
+        if active == self.window {
+            return;
+        }
+        let Some(screen) = self.bounds() else {
+            return;
+        };
+        let Some(info) = cg_window_info(active.window_id) else {
+            return;
+        };
+        if info.pid != active.pid
+            || !info.on_screen
+            || info.layer != 0
+            || info.bounds.local_crop(screen).is_some()
+        {
+            return;
+        }
+        let Some(placed) = info.bounds.centered_on(screen) else {
+            return;
+        };
+        if !self.moved_children.iter().any(|(w, _)| *w == active) {
+            self.moved_children.push((active, info.bounds));
+        }
+        if let Err(error) = move_window(active, placed) {
+            tracing::debug!(wid = active.window_id, %error, "could not move child window to dedicated display");
+        }
+    }
+}
+
+impl Drop for AppDisplay {
+    fn drop(&mut self) {
+        // Leave a window moved to a physical screen by its owner alone.
+        if let Some(screen) = self.bounds() {
+            for &(child, original) in &self.moved_children {
+                if cg_window_info(child.window_id).is_some_and(|w| {
+                    w.pid == child.pid && screen.intersection_area(w.bounds) > 0.
+                }) && let Err(error) = move_window(child, original)
+                {
+                    tracing::debug!(wid = child.window_id, %error, "could not restore child window position");
+                }
+            }
+            if cg_window_info(self.window.window_id).is_some_and(|w| {
+                w.pid == self.window.pid && screen.intersection_area(w.bounds) > 0.
+            }) && let Err(error) = move_window(self.window, self.original)
+            {
+                tracing::warn!(%error, "could not restore application window position");
+            }
+        }
     }
 }
 
@@ -211,19 +268,5 @@ mod tests {
         );
         assert!(ok.is_ok());
         assert_eq!(polls, 2);
-    }
-}
-
-impl Drop for AppDisplay {
-    fn drop(&mut self) {
-        // Leave a window moved to a physical screen by its owner alone.
-        if let Some(screen) = self.bounds()
-            && cg_window_info(self.window.window_id).is_some_and(|w| {
-                w.pid == self.window.pid && screen.intersection_area(w.bounds) > 0.
-            })
-            && let Err(error) = move_window(self.window, self.original)
-        {
-            tracing::warn!(%error, "could not restore application window position");
-        }
     }
 }
