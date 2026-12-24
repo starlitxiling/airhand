@@ -35,6 +35,7 @@ import {
   type SavedDevice,
   type SessionEvent,
   type HostMuteState,
+  type MicDriverState,
   type MicState,
   type Platform,
   type PowerAction,
@@ -302,6 +303,14 @@ export class RemoteSession implements GamepadTarget {
   micState: MicState | null = null;
   /** 对方打不开虚拟麦克风的原因（英文技术信息） */
   micDetail: string | null = null;
+  /** macOS 被控端系统级虚拟麦克风驱动状态（仅 ready 时可自动切换系统默认输入；其余为兼容模式或非 macOS） */
+  micDriverState: MicDriverState | null = null;
+  /** 对方是否支持远程一键安装或升级虚拟麦克风驱动 */
+  canInstallMicDriver = false;
+  /** 最近一次远程驱动安装/升级/重载的失败原因（再次点击或驱动就绪时清除） */
+  micDriverError: string | null = null;
+  /** 已向对方发出驱动安装/升级/重载命令、等待结果返回 */
+  micDriverBusy = false;
   /** 把本机麦克风发给对方（用户开关，默认关；实际只在当前查看的会话上发） */
   micEnabled = false;
   /** 本机采集不了麦克风的原因（用户再打开时清掉） */
@@ -761,6 +770,10 @@ export class RemoteSession implements GamepadTarget {
     // 新的会话：对方在 hello 之后重新说它能不能接麦克风、支不支持隐私屏
     this.micState = null;
     this.micDetail = null;
+    this.micDriverState = null;
+    this.canInstallMicDriver = false;
+    this.micDriverError = null;
+    this.micDriverBusy = false;
     this.micOn = false;
     this.micCapturingReady = false;
     this.micActiveDeviceId = null;
@@ -1160,6 +1173,16 @@ export class RemoteSession implements GamepadTarget {
       case "mic":
         this.micState = ev.state;
         this.micDetail = ev.detail;
+        this.micDriverState = ev.driverState ?? null;
+        this.canInstallMicDriver = Boolean(ev.canInstallDriver);
+        if (ev.state !== "preparing") {
+          this.micDriverBusy = false;
+        }
+        if (ev.state === "setupFailed") {
+          this.micDriverError = ev.detail ?? "failed";
+        } else if (ev.driverState === "ready") {
+          this.micDriverError = null;
+        }
         this.syncMic();
         break;
       case "privacy": {
@@ -1275,10 +1298,12 @@ export class RemoteSession implements GamepadTarget {
         this.lockOnDisconnectSynced = false;
         this.cancelFileTransfer();
         if (ev.retry) {
+          this.micDriverBusy = false;
           this.scheduleRetry(ev.reason);
         } else {
           // 对方主动断开：不自动重连
           this.sid = null;
+          this.micDriverBusy = false;
           this.syncAudio();
           this.syncMic();
           this.syncGamepads();
@@ -2192,6 +2217,18 @@ export class RemoteSession implements GamepadTarget {
     this.micEnabled = v;
     if (v) this.micError = null;
     this.syncMic();
+    this.emit();
+  }
+
+  /** 请求远端 macOS 被控端一键安装、升级或重载虚拟麦克风驱动（将在对方桌面弹出系统授权框） */
+  setupRemoteMicDriver() {
+    if (this.sid === null || this.viewOnly || this.disposed) return;
+    if (this.hostPlatform !== "mac") return;
+    if (!this.canInstallMicDriver && this.micDriverState !== "pending_reload") return;
+    if (this.micState === "preparing" || this.micDriverBusy) return;
+    this.micDriverBusy = true;
+    this.micDriverError = null;
+    this.command({ cmd: "setupMicDriver", sid: this.sid });
     this.emit();
   }
 

@@ -495,6 +495,35 @@ pub fn owner_changed() -> watch::Receiver<Option<u64>> {
     OWNER.subscribe()
 }
 
+/// 当前宿主的虚拟麦克风系统驱动状态与一键安装能力（仅 macOS 返回 `Some`）。
+pub(super) fn driver_info() -> (Option<airhand_proto::session::MicDriverState>, bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let (state, can_install) = mac_driver::session_driver_info();
+        (Some(state), can_install)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (None, false)
+    }
+}
+
+/// 在阻塞线程中执行远端触发的 macOS 虚拟麦克风驱动安装/升级或 CoreAudio 重载，并在返回前刷新全部缓存。
+#[cfg(target_os = "macos")]
+pub(super) fn setup_driver() -> Result<()> {
+    native::invalidate_hal_cache();
+    let (state, _) = mac_driver::session_driver_info();
+    let res = match state {
+        airhand_proto::session::MicDriverState::Ready => Ok(()),
+        airhand_proto::session::MicDriverState::PendingReload => mac_driver::reload().map(|_| ()),
+        airhand_proto::session::MicDriverState::NotInstalled
+        | airhand_proto::session::MicDriverState::Outdated
+        | airhand_proto::session::MicDriverState::Unknown(_) => mac_driver::install(true).map(|_| ()),
+    };
+    native::invalidate_hal_cache();
+    res
+}
+
 /// 会话 `session_id` 现在能不能用麦克风（不打开设备）：会话开始时、空出来之后告诉控制端。
 /// 要列举声音设备，放在阻塞线程里
 pub async fn probe(session_id: u64) -> Status {

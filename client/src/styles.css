@@ -1254,6 +1254,77 @@ kbd {
 .mic-note-btn:hover {
   background: rgba(252, 211, 77, 0.22);
 }
+.mic-driver-card {
+  margin: 4px 10px 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.mic-driver-card.warn {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.34);
+}
+.mic-driver-card.info {
+  color: var(--text-2);
+  background: rgba(91, 124, 255, 0.11);
+  border: 1px solid rgba(91, 124, 255, 0.28);
+}
+.mic-driver-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #fff;
+  background: var(--accent);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  cursor: pointer;
+  transition: filter 0.12s, opacity 0.12s;
+}
+.mic-driver-card.warn .mic-driver-btn {
+  background: linear-gradient(180deg, #d97706, #b45309);
+}
+.mic-driver-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.mic-driver-btn:disabled {
+  opacity: 0.68;
+  cursor: default;
+}
+.mic-driver-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.8px solid rgba(255, 255, 255, 0.32);
+  border-top-color: #fff;
+  animation: mic-spin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+@keyframes mic-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.mic-driver-sub {
+  font-size: 10.5px;
+  line-height: 1.35;
+  opacity: 0.82;
+}
+.mic-driver-err {
+  font-size: 11px;
+  line-height: 1.35;
+  color: #fca5a5;
+}
 /* 鼠标菜单：三种模式（图标 + 名称 + 说明）、本机光标的开关、怎么放开鼠标 */
 .mouse-menu {
   width: 360px;
@@ -1960,6 +2031,24 @@ kbd {
 .dp-btn.dp-text {
   padding: 0 9px;
   font-weight: 500;
+}
+.dp-btn.dp-ext {
+  gap: 5px;
+}
+.dp-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.dp-ext-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: rgba(148, 163, 184, 0.55);
+  flex-shrink: 0;
+}
+.dp-ext-dot.on {
+  background: #4ade80;
+  box-shadow: 0 0 6px rgba(74, 222, 128, 0.65);
 }
 .dp-btn.dp-more {
   min-width: 24px;

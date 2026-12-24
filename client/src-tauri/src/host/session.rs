@@ -16,8 +16,8 @@ use airhand_link::host::{
 use airhand_link::tunnel::HostTunnels;
 use airhand_proto::MAX_STREAMS;
 use airhand_proto::session::{
-    DisplayInfo, HostHello, HostMsg, HostMuteState, InputEvent, McpInterruptReason, MicState,
-    Notice, PowerAction, PrivacyState, QualitySettings, StreamView, stricter_short,
+    DisplayInfo, HostHello, HostMsg, HostMuteState, InputEvent, McpInterruptReason, MicDriverState,
+    MicState, Notice, PowerAction, PrivacyState, QualitySettings, StreamView, stricter_short,
 };
 use airhand_proto::tools::{
     TunnelCtrlMsg, TunnelHostMsg, VirtualDisplayReply, VirtualDisplayState,
@@ -145,6 +145,20 @@ async fn mic_changed(mic: &mut Option<MicLease>) -> mic::Status {
         Some(m) => m.changed().await,
         None => std::future::pending().await,
     }
+}
+
+async fn mic_setup_done(
+    task: &mut Option<tokio::task::JoinHandle<Result<()>>>,
+) -> Result<()> {
+    let Some(handle) = task.as_mut() else {
+        return std::future::pending().await;
+    };
+    let res = match handle.await {
+        Ok(res) => res,
+        Err(e) => Err(anyhow::anyhow!("mic driver setup worker panicked: {e}")),
+    };
+    *task = None;
+    res
 }
 
 /// 等到全局隐私屏状态有变化
@@ -480,6 +494,8 @@ struct Privacy {
     worker: AsyncToggle<privacy::Snapshot>,
 }
 
+type SentMic = (mic::Status, Option<MicDriverState>, bool);
+
 /// 控制端的麦克风（见 [`super::mic`]）
 struct Mic {
     /// 控制端麦克风的声音从读任务交到这里（打开了才交给播放线程）
@@ -489,14 +505,20 @@ struct Mic {
     /// 控制端打开了麦克风、而且轮到了这个会话
     lease: Option<MicLease>,
     /// 告诉过控制端的状态（一样的不再发）
-    sent: Option<mic::Status>,
+    sent: Option<SentMic>,
     /// 用麦克风的会话变了（别的会话放开了）
     owner: watch::Receiver<Option<u64>>,
     /// 没有设备、打不开时定时再看看
     tick: Interval,
+    /// 本会话发起的 macOS 虚拟麦克风驱动安装/升级/重载后台任务
+    setup: Option<tokio::task::JoinHandle<Result<()>>>,
 }
 
 impl Mic {
+    fn is_setting_up(&self) -> bool {
+        self.setup.is_some()
+    }
+
     /// 没在用、现在也用不了：要等别的会话放开、维护结束或设备出现。
     /// macOS 13.0–14.1 可能在会话中途动态安装/卸载 HAL 驱动改变 `supported()`，
     /// 因此 macOS 惰性短路且不调用 `mic::supported()`，避免在重载窗口缓存旧状态，也避免漏掉维护释放通知。
@@ -505,7 +527,7 @@ impl Mic {
     }
 
     fn waiting_with(&self, check_supported: impl FnOnce() -> bool) -> bool {
-        self.lease.is_none() && (cfg!(target_os = "macos") || check_supported())
+        !self.is_setting_up() && self.lease.is_none() && (cfg!(target_os = "macos") || check_supported())
     }
 
     fn sink_with(&self, check_supported: impl FnOnce() -> bool) -> Option<Arc<dyn MicSink>> {
@@ -516,19 +538,27 @@ impl Mic {
         }
     }
 
-    /// 现在用不了是因为设备（没有、打不开）：定时再找
+    /// 现在用不了是因为设备（没有、打不开）：定时再找。
+    /// macOS 驱动安装/授权失败（`SetupFailed`）且控制端当前未开麦时保持该状态直至用户重试或开麦，避免被 5s 探针立刻冲掉。
     fn missing(&self) -> bool {
         self.waiting()
-            && matches!(
-                self.sent,
+            && match &self.sent {
+                Some(((MicState::SetupFailed, _), _, _)) if cfg!(target_os = "macos") => {
+                    self.wanted
+                }
                 Some((
-                    MicState::NoDevice
+                    (
+                        MicState::NoDevice
                         | MicState::Failed
                         | MicState::SteamMissing
                         | MicState::SetupFailed,
-                    _
-                ))
-            )
+                        _,
+                    ),
+                    _,
+                    _,
+                )) => true,
+                _ => false,
+            }
     }
 }
 
@@ -543,6 +573,8 @@ enum Tick {
     Mic(mic::Status),
     /// 别的会话放开了麦克风，或者该再找一次设备了
     MicCheck,
+    /// 虚拟麦克风驱动安装/升级/重载后台任务完成
+    MicSetupDone(Result<()>),
     /// 全局隐私屏状态变化（其他会话切换、本机紧急退出等）
     Privacy(privacy::Snapshot),
     /// 本会话提交的隐私屏异步切换完成
@@ -635,6 +667,7 @@ impl Desktop {
                 sent: None,
                 owner: mic::owner_changed(),
                 tick: ticker(MIC_CHECK),
+                setup: None,
             },
             privacy: {
                 let watch = privacy::subscribe();
@@ -842,18 +875,30 @@ impl Desktop {
 
     /// 告诉控制端麦克风现在怎么样（和上次说的一样就不说了）
     fn send_mic(&mut self, status: mic::Status) -> Result<()> {
-        if self.mic.sent.as_ref() == Some(&status) {
+        let (driver_state, can_install_driver) = mic::driver_info();
+        let snap = (status, driver_state, can_install_driver);
+        if self.mic.sent.as_ref() == Some(&snap) {
             return Ok(());
         }
-        let (state, detail) = status.clone();
-        self.out.send(&HostMsg::Mic { state, detail })?;
-        self.mic.sent = Some(status);
+        let ((state, detail), driver_state, can_install_driver) = snap.clone();
+        self.out.send(&HostMsg::Mic {
+            state,
+            detail,
+            driver_state,
+            can_install_driver,
+        })?;
+        self.mic.sent = Some(snap);
         Ok(())
     }
 
     /// 控制端要开着麦克风：轮到这个会话了就打开，不然告诉它为什么开不了
     fn open_mic(&mut self) -> Result<()> {
-        let initial = self.mic.sent.clone().unwrap_or((MicState::Preparing, None));
+        let initial = self
+            .mic
+            .sent
+            .as_ref()
+            .map(|(s, _, _)| s.clone())
+            .unwrap_or((MicState::Preparing, None));
         let status = match mic::open(self.session_id, &self.mic.input, initial) {
             Ok(lease) => {
                 let s = lease.status();
@@ -1270,6 +1315,12 @@ impl Platform for Desktop {
                     return Ok(());
                 }
                 self.mic.wanted = enabled;
+                if self.mic.is_setting_up() {
+                    if !enabled {
+                        self.mic.lease = None;
+                    }
+                    return Ok(());
+                }
                 if enabled && self.mic.lease.is_none() {
                     self.open_mic()?;
                 } else if !enabled {
@@ -1277,6 +1328,20 @@ impl Platform for Desktop {
                     self.mic.lease = None;
                     let status = mic::probe(self.session_id).await;
                     self.send_mic(status)?;
+                }
+            }
+            Request::SetupMicDriver => {
+                if self.is_read_only() {
+                    return Ok(());
+                }
+                #[cfg(target_os = "macos")]
+                if !self.mic.is_setting_up() {
+                    // 先释放本会话活跃的 CATap / HAL 租约（不清除 wanted），无需用户手动先关麦再点升级。
+                    self.mic.lease = None;
+                    let _ = self.mic.owner.borrow_and_update();
+                    self.mic.sent = None;
+                    self.send_mic((MicState::Preparing, None))?;
+                    self.mic.setup = Some(tokio::task::spawn_blocking(mic::setup_driver));
                 }
             }
             Request::Privacy(enabled) => {
@@ -1583,14 +1648,15 @@ impl Platform for Desktop {
                 let vd = self.vdisplay.clone();
                 let (reply, now) = tokio::task::spawn_blocking(move || {
                     let saved_profile = crate::config::load_vdisplay_profile(&controller_id);
-                    if req.enabled && (req.width == 0 || req.height == 0) {
-                        if let Some(saved) = saved_profile.as_ref() {
-                            req.width = saved.width;
-                            req.height = saved.height;
-                            req.hi_dpi = saved.hi_dpi;
-                            if req.refresh_hz == 0 {
-                                req.refresh_hz = saved.refresh_hz;
-                            }
+                    if req.enabled
+                        && (req.width == 0 || req.height == 0)
+                        && let Some(saved) = saved_profile.as_ref()
+                    {
+                        req.width = saved.width;
+                        req.height = saved.height;
+                        req.hi_dpi = saved.hi_dpi;
+                        if req.refresh_hz == 0 {
+                            req.refresh_hz = saved.refresh_hz;
                         }
                     }
                     let mut reply = vd.lock().unwrap().configure(&req);
@@ -1721,6 +1787,7 @@ impl Platform for Desktop {
                 Tick::Displays
             }
             status = mic_changed(&mut self.mic.lease) => Tick::Mic(status),
+            res = mic_setup_done(&mut self.mic.setup) => Tick::MicSetupDone(res),
             // 只关心别的会话放开了麦克风：自己打开、放开的时候不在等
             _ = self.mic.owner.changed(), if self.mic.waiting() => Tick::MicCheck,
             _ = self.mic.tick.tick(), if self.mic.missing() => Tick::MicCheck,
@@ -1879,11 +1946,34 @@ impl Platform for Desktop {
             Tick::Mic(status) => self.send_mic(status)?,
             // 能用了的话：控制端一直想开着就打开，不然告诉它现在能开了
             Tick::MicCheck => {
-                if self.mic.wanted {
+                if self.mic.wanted && !self.is_read_only() {
                     self.open_mic()?;
                 } else {
                     let status = mic::probe(self.session_id).await;
                     self.send_mic(status)?;
+                }
+            }
+            Tick::MicSetupDone(res) => {
+                let _ = self.mic.owner.borrow_and_update();
+                self.mic.sent = None;
+                match res {
+                    Ok(()) => {
+                        if self.mic.wanted && !self.is_read_only() {
+                            self.open_mic()?;
+                        } else {
+                            let status = mic::probe(self.session_id).await;
+                            self.send_mic(status)?;
+                        }
+                    }
+                    Err(err) => {
+                        let detail = capture::wire_detail(&err);
+                        warn!(session_id, %detail, "remote macOS mic driver setup failed");
+                        self.send_mic((MicState::SetupFailed, Some(detail)))?;
+                        if self.mic.wanted && !self.is_read_only() {
+                            // 用户原本开着麦时自动回退重开兼容模式，绝不因取消授权或安装失败卡死会话语音。
+                            self.open_mic()?;
+                        }
+                    }
                 }
             }
             Tick::Privacy(snap) => self.send_privacy(snap)?,
@@ -2156,13 +2246,14 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let mic = Mic {
+            let mut mic = Mic {
                 input: Arc::new(MicInput::default()),
                 wanted: false,
                 lease: None,
-                sent: Some((MicState::Unsupported, None)),
+                sent: Some(((MicState::Unsupported, None), None, false)),
                 owner: mic::owner_changed(),
                 tick: tokio::time::interval(Duration::from_secs(1)),
+                setup: None,
             };
             let calls = AtomicUsize::new(0);
             let probe_false = || {
@@ -2194,6 +2285,22 @@ mod tests {
             }
             assert!(mic.sink_with(|| true).is_some());
             assert!(mic.waiting_with(|| true));
+
+            #[cfg(target_os = "macos")]
+            {
+                // In-flight setup must suppress waiting() so owner_changed() cannot prematurely
+                // reopen MicLease before driver maintenance acquires WORKERS.
+                mic.setup = Some(tokio::spawn(async { Ok(()) }));
+                assert!(!mic.waiting());
+                let _ = mic.setup.take().unwrap().await;
+
+                // SetupFailed while !wanted stays sticky instead of spinning the 5s missing() poll.
+                mic.sent = Some(((MicState::SetupFailed, Some("cancelled".into())), Some(MicDriverState::Outdated), true));
+                mic.wanted = false;
+                assert!(!mic.missing());
+                mic.wanted = true;
+                assert!(mic.missing());
+            }
         });
     }
 

@@ -14,11 +14,51 @@ static bool is_authorized_bundle(const char *bundle_id, bool allow_unbundled_for
 
 static AHFeedClient *find_feed_client(AHCoreState *core, uint32_t client_id) {
     for (uint32_t i = 0; i < AH_MAX_CLIENTS; ++i) {
-        if (core->feed_clients[i].used && core->feed_clients[i].client_id == client_id) {
+        if (atomic_load_explicit(&core->feed_clients[i].used, memory_order_acquire) &&
+            atomic_load_explicit(&core->feed_clients[i].client_id, memory_order_relaxed) == client_id) {
             return &core->feed_clients[i];
         }
     }
     return NULL;
+}
+
+static bool is_same_authorized_feed_pid(
+    const AHCoreState *core,
+    uint32_t active_id,
+    uint32_t client_id
+) {
+    if (active_id == 0u || client_id == 0u) {
+        return false;
+    }
+    int32_t active_pid = 0;
+    int32_t caller_pid = 0;
+    bool found_active = false;
+    bool found_caller = false;
+    for (uint32_t i = 0; i < AH_MAX_CLIENTS; ++i) {
+        const AHFeedClient *entry = &core->feed_clients[i];
+        if (!atomic_load_explicit(&entry->used, memory_order_acquire) ||
+            !atomic_load_explicit(&entry->authorized, memory_order_acquire)) {
+            continue;
+        }
+        uint32_t cid = atomic_load_explicit(&entry->client_id, memory_order_acquire);
+        int32_t pid = atomic_load_explicit(&entry->pid, memory_order_acquire);
+        // Re-check liveness & authorization after reading cid/pid so concurrent removal
+        // on the control plane cannot pair stale fields across slot reuse.
+        if (!atomic_load_explicit(&entry->used, memory_order_acquire) ||
+            !atomic_load_explicit(&entry->authorized, memory_order_acquire) ||
+            atomic_load_explicit(&entry->client_id, memory_order_relaxed) != cid) {
+            continue;
+        }
+        if (cid == active_id) {
+            active_pid = pid;
+            found_active = true;
+        }
+        if (cid == client_id) {
+            caller_pid = pid;
+            found_caller = true;
+        }
+    }
+    return found_active && found_caller && active_pid != 0 && caller_pid == active_pid;
 }
 
 static void clock_start_if_idle(AHCoreState *core, uint64_t now_host_time) {
@@ -71,8 +111,9 @@ bool ah_core_can_attach_feed_pid(const AHCoreState *core, int32_t pid) {
         return true;
     }
     for (uint32_t i = 0; i < AH_MAX_CLIENTS; ++i) {
-        if (core->feed_clients[i].used && core->feed_clients[i].client_id == active_id) {
-            return core->feed_clients[i].pid == pid;
+        if (atomic_load_explicit(&core->feed_clients[i].used, memory_order_acquire) &&
+            atomic_load_explicit(&core->feed_clients[i].client_id, memory_order_relaxed) == active_id) {
+            return atomic_load_explicit(&core->feed_clients[i].pid, memory_order_relaxed) == pid;
         }
     }
     return true;
@@ -85,21 +126,22 @@ AHCoreStatus ah_core_add_feed_client(
     const char *bundle_id,
     bool allow_unbundled_for_test
 ) {
+    bool is_auth = is_authorized_bundle(bundle_id, allow_unbundled_for_test);
     AHFeedClient *existing = find_feed_client(core, client_id);
     if (existing != NULL) {
-        existing->pid = pid;
-        existing->authorized = is_authorized_bundle(bundle_id, allow_unbundled_for_test);
+        atomic_store_explicit(&existing->authorized, false, memory_order_release);
+        atomic_store_explicit(&existing->pid, pid, memory_order_release);
+        atomic_store_explicit(&existing->authorized, is_auth, memory_order_release);
         return AH_OK;
     }
     for (uint32_t i = 0; i < AH_MAX_CLIENTS; ++i) {
-        if (!core->feed_clients[i].used) {
-            core->feed_clients[i].used = true;
-            core->feed_clients[i].client_id = client_id;
-            core->feed_clients[i].pid = pid;
-            core->feed_clients[i].authorized =
-                is_authorized_bundle(bundle_id, allow_unbundled_for_test);
+        if (!atomic_load_explicit(&core->feed_clients[i].used, memory_order_acquire)) {
+            atomic_store_explicit(&core->feed_clients[i].client_id, client_id, memory_order_relaxed);
+            atomic_store_explicit(&core->feed_clients[i].pid, pid, memory_order_relaxed);
+            atomic_store_explicit(&core->feed_clients[i].authorized, is_auth, memory_order_release);
             core->feed_clients[i].feed_io_active = false;
             core->feed_clients[i].feed_io_count = 0;
+            atomic_store_explicit(&core->feed_clients[i].used, true, memory_order_release);
             return AH_OK;
         }
     }
@@ -134,7 +176,12 @@ void ah_core_remove_feed_client(
             }
         }
     }
-    memset(client, 0, sizeof(*client));
+    atomic_store_explicit(&client->used, false, memory_order_release);
+    atomic_store_explicit(&client->authorized, false, memory_order_release);
+    atomic_store_explicit(&client->client_id, 0u, memory_order_relaxed);
+    atomic_store_explicit(&client->pid, 0, memory_order_relaxed);
+    client->feed_io_active = false;
+    client->feed_io_count = 0u;
 }
 
 AHCoreStatus ah_core_start_feed_io(
@@ -147,7 +194,7 @@ AHCoreStatus ah_core_start_feed_io(
         *device_list_changed = false;
     }
     AHFeedClient *client = find_feed_client(core, client_id);
-    if (client == NULL || !client->authorized) {
+    if (client == NULL || !atomic_load_explicit(&client->authorized, memory_order_acquire)) {
         return AH_ERR_UNAUTHORIZED;
     }
 
@@ -233,18 +280,20 @@ uint32_t ah_core_resolve_engine_feed_client(const AHCoreState *core) {
     uint32_t active_id = atomic_load_explicit(&core->active_feed_client_id, memory_order_acquire);
     if (active_id != 0u) {
         for (uint32_t i = 0; i < AH_MAX_CLIENTS; ++i) {
-            if (core->feed_clients[i].used &&
-                core->feed_clients[i].client_id == active_id &&
-                core->feed_clients[i].authorized) {
+            if (atomic_load_explicit(&core->feed_clients[i].used, memory_order_acquire) &&
+                atomic_load_explicit(&core->feed_clients[i].client_id, memory_order_relaxed) == active_id &&
+                atomic_load_explicit(&core->feed_clients[i].authorized, memory_order_acquire)) {
                 return active_id;
             }
         }
     }
     for (uint32_t i = 0; i < AH_MAX_CLIENTS; ++i) {
-        if (core->feed_clients[i].used &&
-            core->feed_clients[i].authorized &&
-            core->feed_clients[i].client_id != 0u) {
-            return core->feed_clients[i].client_id;
+        if (atomic_load_explicit(&core->feed_clients[i].used, memory_order_acquire) &&
+            atomic_load_explicit(&core->feed_clients[i].authorized, memory_order_acquire)) {
+            uint32_t cid = atomic_load_explicit(&core->feed_clients[i].client_id, memory_order_relaxed);
+            if (cid != 0u) {
+                return cid;
+            }
         }
     }
     return 0u;
@@ -355,7 +404,11 @@ void ah_core_write_mix(
     if (!atomic_load_explicit(&core->mic_published, memory_order_acquire)) {
         return;
     }
-    if (atomic_load_explicit(&core->active_feed_client_id, memory_order_acquire) != client_id) {
+    uint32_t active_id = atomic_load_explicit(&core->active_feed_client_id, memory_order_acquire);
+    if (active_id == 0u) {
+        return;
+    }
+    if (client_id != active_id && !is_same_authorized_feed_pid(core, active_id, client_id)) {
         return;
     }
     uint32_t idx = atomic_load_explicit(&core->active_slot_idx, memory_order_acquire);

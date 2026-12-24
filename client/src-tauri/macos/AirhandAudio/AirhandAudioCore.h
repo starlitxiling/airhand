@@ -56,10 +56,10 @@ typedef struct {
 } AHRingSlot;
 
 typedef struct {
-    bool used;
-    uint32_t client_id;
-    int32_t pid;
-    bool authorized;
+    _Atomic bool used;
+    _Atomic uint32_t client_id;
+    _Atomic int32_t pid;
+    _Atomic bool authorized;
     bool feed_io_active;
     uint32_t feed_io_count;
 } AHFeedClient;

@@ -208,7 +208,7 @@ impl Platform for Phone {
             }
             Request::Audio(false) => sh.audio.unsubscribe(self.id),
             // 手机不接控制端的麦克风：没有 Platform::mic，也不发 HostMsg::Mic，控制端不会显示麦克风
-            Request::Mic(_) => {}
+            Request::Mic(_) | Request::SetupMicDriver => {}
             // 手机不支持隐私屏，不发 HostMsg::Privacy
             Request::Privacy(_) => {}
             // 手机不支持桌面电源操作、断开自动锁屏、被控端外放静音与桌面 MCP 扩展

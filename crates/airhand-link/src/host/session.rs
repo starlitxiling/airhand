@@ -169,6 +169,8 @@ pub enum Request {
     Audio(bool),
     /// 打开 / 关闭控制端的麦克风（见 [`MicSink`]）
     Mic(bool),
+    /// 控制端请求安装、升级或重载 macOS 虚拟麦克风驱动
+    SetupMicDriver,
     /// 开启 / 关闭被控端隐私屏（防窥黑屏）
     Privacy(bool),
     /// 执行远程电源操作（锁屏 / 睡眠 / 重启 / 关机）

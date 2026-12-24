@@ -215,6 +215,10 @@ pub(super) fn supported() -> bool {
 }
 
 pub(super) fn probe() -> Status {
+    #[cfg(target_os = "macos")]
+    if !cfg!(test) {
+        super::mac_driver::warm_bundled_driver_cache();
+    }
     if !supported() {
         return (MicState::Unsupported, None);
     }

@@ -290,6 +290,7 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::Clipboard { text } => Request::Clipboard(text),
         ControllerMsg::Audio { enabled } => Request::Audio(enabled),
         ControllerMsg::Mic { enabled } => Request::Mic(enabled),
+        ControllerMsg::SetupMicDriver => Request::SetupMicDriver,
         ControllerMsg::Privacy { enabled } => Request::Privacy(enabled),
         ControllerMsg::Power { action } => {
             if !action.is_known() {
@@ -880,6 +881,10 @@ mod tests {
         assert_eq!(
             request(ControllerMsg::Mic { enabled: true }),
             Some(Request::Mic(true))
+        );
+        assert_eq!(
+            request(ControllerMsg::SetupMicDriver),
+            Some(Request::SetupMicDriver)
         );
         assert_eq!(
             request(ControllerMsg::Privacy { enabled: true }),

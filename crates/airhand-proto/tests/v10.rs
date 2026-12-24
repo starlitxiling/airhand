@@ -171,6 +171,8 @@ fn session_messages_layout() {
         HostMsg::Mic {
             state: MicState::Ready,
             detail: None,
+            driver_state: None,
+            can_install_driver: false,
         },
         "820c8102",
     );
@@ -178,6 +180,8 @@ fn session_messages_layout() {
         HostMsg::Mic {
             state: MicState::Failed,
             detail: Some("x".into()),
+            driver_state: None,
+            can_install_driver: false,
         },
         "820c82046178",
     );
@@ -190,6 +194,8 @@ fn session_messages_layout() {
             HostMsg::Mic {
                 state,
                 detail: None,
+                driver_state: None,
+                can_install_driver: false,
             },
             bytes,
         );
@@ -663,6 +669,100 @@ fn clipboard_image_offer_and_kind_preserve_039_wire_compat() {
         }
         other => panic!("unexpected 0.3.9 decode: {other:?}"),
     }
+
+    // HostMsg::Mic driver_state + can_install_driver + ControllerMsg::SetupMicDriver backward/forward compat
+    #[derive(Encode, Decode, Debug)]
+    enum LegacyHostMsgMic {
+        #[n(12)]
+        Mic {
+            #[n(0)]
+            state: MicState,
+            #[n(1)]
+            detail: Option<String>,
+        },
+    }
+    #[derive(Encode, Decode, Debug)]
+    enum LegacyControllerMsg {
+        #[n(10)]
+        Mic {
+            #[n(0)]
+            enabled: bool,
+        },
+    }
+
+    let mac_mic = HostMsg::Mic {
+        state: MicState::Ready,
+        detail: None,
+        driver_state: Some(airhand_proto::session::MicDriverState::Outdated),
+        can_install_driver: true,
+    };
+    let mac_mic_wire = framing::to_vec(&mac_mic);
+    match framing::decode_known::<HostMsg>(&mac_mic_wire).unwrap() {
+        HostMsg::Mic {
+            state,
+            detail,
+            driver_state,
+            can_install_driver,
+        } => {
+            assert_eq!(state, MicState::Ready);
+            assert_eq!(detail, None);
+            assert_eq!(
+                driver_state,
+                Some(airhand_proto::session::MicDriverState::Outdated)
+            );
+            assert!(can_install_driver);
+        }
+        other => panic!("unexpected HostMsg::Mic decode: {other:?}"),
+    }
+    match framing::decode_known::<LegacyHostMsgMic>(&mac_mic_wire).unwrap() {
+        LegacyHostMsgMic::Mic { state, detail } => {
+            assert_eq!(state, MicState::Ready);
+            assert_eq!(detail, None);
+        }
+    }
+    let old_mic_wire = framing::to_vec(&LegacyHostMsgMic::Mic {
+        state: MicState::Ready,
+        detail: Some("legacy".into()),
+    });
+    match framing::decode_known::<HostMsg>(&old_mic_wire).unwrap() {
+        HostMsg::Mic {
+            state,
+            detail,
+            driver_state,
+            can_install_driver,
+        } => {
+            assert_eq!(state, MicState::Ready);
+            assert_eq!(detail.as_deref(), Some("legacy"));
+            assert_eq!(driver_state, None);
+            assert!(!can_install_driver);
+        }
+        other => panic!("unexpected legacy HostMsg::Mic decode: {other:?}"),
+    }
+    let future_drv_wire = framing::to_vec(&HostMsg::Mic {
+        state: MicState::Ready,
+        detail: None,
+        driver_state: Some(airhand_proto::session::MicDriverState::Unknown(77)),
+        can_install_driver: false,
+    });
+    match framing::decode_known::<HostMsg>(&future_drv_wire).unwrap() {
+        HostMsg::Mic { driver_state, .. } => {
+            assert_eq!(
+                driver_state,
+                Some(airhand_proto::session::MicDriverState::Unknown(77))
+            );
+        }
+        other => panic!("unexpected future MicDriverState decode: {other:?}"),
+    }
+
+    let setup_wire = framing::to_vec(&ControllerMsg::SetupMicDriver);
+    assert!(matches!(
+        framing::decode_known::<ControllerMsg>(&setup_wire).unwrap(),
+        ControllerMsg::SetupMicDriver
+    ));
+    assert!(matches!(
+        framing::decode::<LegacyControllerMsg>(&setup_wire).unwrap(),
+        framing::Decoded::Unknown(35)
+    ));
 }
 
 #[test]

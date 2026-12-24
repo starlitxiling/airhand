@@ -229,6 +229,12 @@ pub enum HostMsg {
         state: MicState,
         #[n(1)]
         detail: Option<String>,
+        /// macOS 被控端系统级虚拟麦克风 HAL 驱动状态（非 macOS 或旧版被控端省略）
+        #[cbor(n(2), default, skip_if = "Option::is_none")]
+        driver_state: Option<MicDriverState>,
+        /// 被控端是否内置可安装/升级的已签名虚拟麦克风驱动包
+        #[cbor(n(3), default, skip_if = "is_false")]
+        can_install_driver: bool,
     },
     /// 剪贴板里的文件（见模块说明的"剪贴板里的文件"）。
     /// 不认识的（对方版本新增的）是 `None`：跳过
@@ -496,6 +502,22 @@ open_enum! {
         Preparing = 6 => "preparing",
         /// Steam 在，但驱动包不可用、安装失败或设备没有出现。detail 给出原因
         SetupFailed = 7 => "setupFailed",
+    }
+}
+
+open_enum! {
+    /// macOS 被控端系统级虚拟麦克风 HAL 驱动（`AirhandAudio.driver`）状态。
+    /// 仅在 `Ready` 时开麦可自动切换系统默认输入；其余状态走零安装 `CATap` 兼容模式（不切系统默认输入）。
+    /// 不认识的值（对方版本新增的）控制端忽略。
+    pub enum MicDriverState {
+        /// 兼容版本已加载且当前进程满足 HAL 签名准入，开麦自动切换系统默认麦克风
+        Ready = 0 => "ready",
+        /// 尚未安装系统级 HAL 驱动（或当前构建未满足 HAL 签名准入），仅启用 CATap 兼容模式
+        NotInstalled = 1 => "not_installed",
+        /// 已安装的驱动版本低于当前所需或内置版本（如 `v1.0.0`），已回退 CATap 兼容模式
+        Outdated = 2 => "outdated",
+        /// 驱动文件已写入磁盘，需重载 CoreAudio 音频服务后生效
+        PendingReload = 3 => "pending_reload",
     }
 }
 
@@ -1055,6 +1077,9 @@ pub enum ControllerMsg {
         #[n(0)]
         seq: u64,
     },
+    /// 请求远端 macOS 被控端一键安装、升级或重载虚拟麦克风驱动（将在被控端桌面弹出系统管理员授权框）。
+    #[n(35)]
+    SetupMicDriver,
 }
 
 impl ControllerMsg {
@@ -1093,7 +1118,8 @@ impl ControllerMsg {
             | Self::Application { .. }
             | Self::Annotate(_)
             | Self::QueryUiTree(_)
-            | Self::ClipSyncBegin { .. } => SessionLane::Control,
+            | Self::ClipSyncBegin { .. }
+            | Self::SetupMicDriver => SessionLane::Control,
         }
     }
 }
@@ -2165,13 +2191,17 @@ mod tests {
         let mic = HostMsg::Mic {
             state: MicState::Unknown(9),
             detail: None,
+            driver_state: None,
+            can_install_driver: false,
         };
         let back: HostMsg = minicbor::decode(&minicbor::to_vec(&mic).unwrap()).unwrap();
         assert!(matches!(
             back,
             HostMsg::Mic {
                 state: MicState::Unknown(9),
-                detail: None
+                detail: None,
+                driver_state: None,
+                can_install_driver: false,
             }
         ));
         assert_eq!(back.lane(), SessionLane::Control);
@@ -2179,6 +2209,7 @@ mod tests {
             ControllerMsg::Mic { enabled: true }.lane(),
             SessionLane::Control
         );
+        assert_eq!(ControllerMsg::SetupMicDriver.lane(), SessionLane::Control);
 
         // 隐私屏的状态：新版本加的状态留着原值，控制端当作不支持
         let privacy = HostMsg::Privacy {

@@ -382,6 +382,8 @@ mod tests {
                 HostMsg::Mic {
                     state: airhand_proto::session::MicState::Ready,
                     detail: None,
+                    driver_state: None,
+                    can_install_driver: false,
                 },
                 SessionLane::Control,
             ),

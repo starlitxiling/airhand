@@ -18,8 +18,9 @@ use crate::transport::write_lane;
 use airhand_proto::media::{self, VideoHeader};
 use airhand_proto::session::{
     AppWindow, ApplicationState, ByeReason, Codec, ControllerDatagram, ControllerMsg, DirectOffer,
-    DisplayInfo, GamepadSupport, HostHello, HostMsg, HostMuteState, MAX_GAMEPADS, MicState, Notice,
-    Platform, PrivacyState, REPORT_EVERY, SystemAction, SystemStatusReply, VideoReport,
+    DisplayInfo, GamepadSupport, HostHello, HostMsg, HostMuteState, MAX_GAMEPADS, MicDriverState,
+    MicState, Notice, Platform, PrivacyState, REPORT_EVERY, SystemAction, SystemStatusReply,
+    VideoReport,
 };
 use airhand_proto::tools::{FsHostMsg, TermHostMsg, VirtualDisplayState};
 use airhand_proto::{MAX_STREAMS, datagram};
@@ -463,6 +464,10 @@ pub enum SessionEvent {
     Mic {
         state: MicState,
         detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver_state: Option<MicDriverState>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        can_install_driver: bool,
     },
     /// 被控端隐私屏（防窥黑屏）的状态：会话开始时一次，之后有变化再来。
     /// 被控端不支持（版本旧）时不会有。`detail`：出错时给排查问题用的技术信息（英文）
@@ -1061,14 +1066,25 @@ pub(super) async fn run(
                 HostMsg::Direct(offer) => {
                     let _ = offers.try_send(offer);
                 }
-                HostMsg::Mic { state, detail } => {
+                HostMsg::Mic {
+                    state,
+                    detail,
+                    driver_state,
+                    can_install_driver,
+                } => {
                     // 对方版本新增的状态：不知道能不能接，当作不支持（界面不显示麦克风）
                     let state = if state.is_known() {
                         state
                     } else {
                         MicState::Unsupported
                     };
-                    let _ = out.event(SessionEvent::Mic { state, detail });
+                    let driver_state = driver_state.filter(|d| d.is_known());
+                    let _ = out.event(SessionEvent::Mic {
+                        state,
+                        detail,
+                        driver_state,
+                        can_install_driver,
+                    });
                 }
                 HostMsg::Privacy { state, detail } => {
                     // 对方版本新增的状态：当作不支持
@@ -1585,7 +1601,9 @@ mod tests {
         assert_eq!(
             serde_json::to_value(SessionEvent::Mic {
                 state: MicState::NoDevice,
-                detail: None
+                detail: None,
+                driver_state: None,
+                can_install_driver: false,
             })
             .unwrap(),
             json!({ "type": "mic", "state": "noDevice", "detail": null })
@@ -1593,10 +1611,28 @@ mod tests {
         assert_eq!(
             serde_json::to_value(SessionEvent::Mic {
                 state: MicState::Failed,
-                detail: Some("0x8889000A".into())
+                detail: Some("0x8889000A".into()),
+                driver_state: None,
+                can_install_driver: false,
             })
             .unwrap(),
             json!({ "type": "mic", "state": "failed", "detail": "0x8889000A" })
+        );
+        assert_eq!(
+            serde_json::to_value(SessionEvent::Mic {
+                state: MicState::Ready,
+                detail: None,
+                driver_state: Some(MicDriverState::Outdated),
+                can_install_driver: true,
+            })
+            .unwrap(),
+            json!({
+                "type": "mic",
+                "state": "ready",
+                "detail": null,
+                "driverState": "outdated",
+                "canInstallDriver": true
+            })
         );
         assert_eq!(
             serde_json::to_value(SessionEvent::Privacy {

@@ -432,7 +432,7 @@ async fn e2e_roundtrip() {
             // 剪贴板里的文件：这个测试不管（见 airhand_link::files 的测试、服务器的测试）
             HostMsg::Files(_) => {}
             HostMsg::Displays { .. } => {}
-            HostMsg::Mic { state, detail } => {
+            HostMsg::Mic { state, detail, .. } => {
                 println!("麦克风: {state:?} {detail:?}");
                 rep.mic = Some(state);
             }
@@ -794,7 +794,7 @@ async fn e2e_mic() {
     loop {
         assert!(Instant::now() < deadline, "等待虚拟麦克风就绪超时");
         datagrams.send(&ControllerDatagram::Ping { t: 1 });
-        let Ok(Ok(FromHost::Control(HostMsg::Mic { state, detail }))) =
+        let Ok(Ok(FromHost::Control(HostMsg::Mic { state, detail, .. }))) =
             tokio::time::timeout(Duration::from_millis(500), recv.recv()).await
         else {
             continue;
@@ -871,7 +871,7 @@ async fn e2e_mic() {
         while let Ok(Ok(m)) =
             tokio::time::timeout(slice.saturating_duration_since(Instant::now()), recv.recv()).await
         {
-            if let FromHost::Control(HostMsg::Mic { state, detail }) = m {
+            if let FromHost::Control(HostMsg::Mic { state, detail, .. }) = m {
                 println!("麦克风: {state:?} {detail:?}");
                 states.push(state);
             }
@@ -1668,7 +1668,10 @@ async fn e2e_live_046_win_vdd_probe() {
     while Instant::now() < dl && (!vd_off || !back_to_one) {
         if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), ev_rx.recv()).await {
             match ev {
-                SessionEvent::VirtualDisplay { state, .. } if state == VirtualDisplayState::Off => {
+                SessionEvent::VirtualDisplay {
+                    state: VirtualDisplayState::Off,
+                    ..
+                } => {
                     vd_off = true;
                 }
                 SessionEvent::Displays { displays, .. } => {

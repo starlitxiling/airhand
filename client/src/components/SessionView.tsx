@@ -299,6 +299,28 @@ export function SessionView({
   useSyncExternalStore(gamepads.subscribe, gamepads.getVersion);
   const pads = gamepads.pads;
   const [waking, setWaking] = useState(false);
+  const [extMounting, setExtMounting] = useState(false);
+  useEffect(() => {
+    if (!extMounting) return;
+    const vd = s.virtualDisplay;
+    if (!vd || vd.state === "unsupported") {
+      setExtMounting(false);
+      return;
+    }
+    if (vd.state === "active" && vd.displayIndex !== null) {
+      setExtMounting(false);
+      s.selectDisplay(vd.displayIndex);
+      s.focus();
+      return;
+    }
+    if (vd.state === "failed") {
+      setExtMounting(false);
+      if (vd.detail) setToast(vd.detail);
+      return;
+    }
+    const timer = window.setTimeout(() => setExtMounting(false), 3500);
+    return () => window.clearTimeout(timer);
+  }, [extMounting, s, s.virtualDisplay]);
   /** 正在往画面上拖文件 */
   const [dropping, setDropping] = useState(false);
   /** 多屏平铺时当前悬停的显示器序号 */
@@ -607,6 +629,8 @@ export function SessionView({
         ? s.displays.slice(0, 4)
         : [...s.displays.slice(0, 3), ...s.displays.filter((d) => d.index === s.currentDisplay)];
   const canPopOutOthers = s.displays.some((d) => d.index !== s.currentDisplay && s.canPopOut(d.index));
+  const showWebExtPill =
+    api.kind === "web" && s.virtualDisplay !== null && s.virtualDisplay.state !== "unsupported";
 
   const onScreensPointerMove = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
@@ -899,40 +923,41 @@ export function SessionView({
               )}
             </>
           )}
-          {!s.application && s.displays.length > 1 && (
+          {!s.application && (s.displays.length > 1 || showWebExtPill) && (
             <div className="menu-anchor">
               <div className="display-pills" role="group" aria-label={t("session.switchDisplay")}>
                 <span className="dp-icon" aria-hidden>
                   <IconMonitor size={15} />
                 </span>
-                {quickDisplays.map((d) => {
-                  const popped = s.isPopped(d.index);
-                  const active = !showingAll && !popped && d.index === s.currentDisplay;
-                  return (
-                    <button
-                      key={d.index}
-                      className={`dp-btn ${active ? "active" : ""} ${popped ? "popped" : ""}`}
-                      title={
-                        popped
-                          ? `${t("session.display", { n: d.index + 1 })} · ${t("session.inWindow")}`
-                          : `${t("session.display", { n: d.index + 1 })}${d.primary ? t("session.primary") : ""} (${d.width}×${d.height})`
-                      }
-                      onClick={() => {
-                        setMenu(null);
-                        if (popped) {
-                          s.focusPopout(d.index);
-                        } else {
-                          s.selectDisplay(d.index);
-                          s.focus();
+                {s.displays.length > 1 &&
+                  quickDisplays.map((d) => {
+                    const popped = s.isPopped(d.index);
+                    const active = !showingAll && !popped && d.index === s.currentDisplay;
+                    return (
+                      <button
+                        key={d.index}
+                        className={`dp-btn ${active ? "active" : ""} ${popped ? "popped" : ""}`}
+                        title={
+                          popped
+                            ? `${t("session.display", { n: d.index + 1 })} · ${t("session.inWindow")}`
+                            : `${t("session.display", { n: d.index + 1 })}${d.primary ? t("session.primary") : ""} (${d.width}×${d.height})`
                         }
-                      }}
-                    >
-                      <span>{d.index + 1}</span>
-                      {popped && <span className="dp-pop-dot" />}
-                    </button>
-                  );
-                })}
-                {s.canShowAll && (
+                        onClick={() => {
+                          setMenu(null);
+                          if (popped) {
+                            s.focusPopout(d.index);
+                          } else {
+                            s.selectDisplay(d.index);
+                            s.focus();
+                          }
+                        }}
+                      >
+                        <span>{d.index + 1}</span>
+                        {popped && <span className="dp-pop-dot" />}
+                      </button>
+                    );
+                  })}
+                {s.displays.length > 1 && s.canShowAll && (
                   <button
                     className={`dp-btn dp-text ${showingAll ? "active" : ""}`}
                     title={`${t("session.allDisplays")} (Ctrl+Alt+0)`}
@@ -945,7 +970,7 @@ export function SessionView({
                     {t("session.allShort")}
                   </button>
                 )}
-                {showingAll && s.scaleMode === "fit" && (
+                {s.displays.length > 1 && showingAll && s.scaleMode === "fit" && (
                   <button
                     className={`dp-btn dp-text ${s.allDisplaysFit === "panHeight" ? "active" : ""}`}
                     title={t("session.panHeightHint")}
@@ -958,15 +983,53 @@ export function SessionView({
                     {s.allDisplaysFit === "panHeight" ? t("session.fitWindow") : t("session.panHeight")}
                   </button>
                 )}
-                <button
-                  className={`dp-btn dp-more ${menu === "display" ? "on" : ""}`}
-                  title={t("session.switchDisplay")}
-                  onClick={() => toggleMenu("display")}
-                >
-                  <IconChevron size={13} />
-                </button>
+                {showWebExtPill && (
+                  <button
+                    type="button"
+                    className={`dp-btn dp-text dp-ext ${s.virtualDisplay?.state === "active" ? "active" : ""}`}
+                    disabled={s.viewOnly || extMounting}
+                    title={
+                      s.virtualDisplay?.state === "active"
+                        ? t("session.extDisplayActiveTitle")
+                        : t("session.extDisplayMountTitle")
+                    }
+                    onClick={() => {
+                      if (s.viewOnly || extMounting) return;
+                      setMenu(null);
+                      if (s.virtualDisplay?.state === "active") {
+                        s.configureVirtualDisplay(false);
+                        s.focus();
+                        return;
+                      }
+                      const vpW =
+                        typeof window !== "undefined" ? Math.max(640, Math.round(window.innerWidth) & ~1) : 1366;
+                      const vpH =
+                        typeof window !== "undefined" ? Math.max(480, Math.round(window.innerHeight) & ~1) : 1024;
+                      const hiDpi =
+                        s.virtualDisplay && s.virtualDisplay.width > 0
+                          ? s.virtualDisplay.hiDpi
+                          : typeof window !== "undefined"
+                            ? window.devicePixelRatio >= 1.5
+                            : true;
+                      setExtMounting(true);
+                      s.configureVirtualDisplay(true, vpW, vpH, hiDpi, 60);
+                    }}
+                  >
+                    <span className={`dp-ext-dot ${s.virtualDisplay?.state === "active" ? "on" : ""}`} aria-hidden />
+                    <span>{t("session.extDisplay")}</span>
+                  </button>
+                )}
+                {s.displays.length > 1 && (
+                  <button
+                    className={`dp-btn dp-more ${menu === "display" ? "on" : ""}`}
+                    title={t("session.switchDisplay")}
+                    onClick={() => toggleMenu("display")}
+                  >
+                    <IconChevron size={13} />
+                  </button>
+                )}
               </div>
-              {menu === "display" && (
+              {s.displays.length > 1 && menu === "display" && (
                 <Dropdown onClose={closeMenu} className="display-menu">
                   {s.displays.map((d) => {
                     const popped = s.isPopped(d.index);
@@ -1280,7 +1343,11 @@ export function SessionView({
                 onClick={() => toggleMenu("mic")}
               >
                 {s.micEnabled ? <IconMic size={17} /> : <IconMicOff size={17} />}
-                {micProblem(s) ? <span className="tb-dot warn" /> : s.micLive && <span className="tb-dot" />}
+                {micProblem(s) || macMicDriverNeedsWarning(s) ? (
+                  <span className="tb-dot warn" />
+                ) : (
+                  s.micLive && <span className="tb-dot" />
+                )}
               </button>
               {menu === "mic" && (
                 <Dropdown onClose={closeMenu} className="audio-menu mic-menu">
@@ -2144,6 +2211,13 @@ function micProblem(s: RemoteSession): boolean {
   return s.micError !== null || (s.micEnabled && s.micState !== "ready");
 }
 
+function macMicDriverNeedsWarning(s: RemoteSession): boolean {
+  return (
+    s.hostPlatform === "mac" &&
+    (s.micDriverState === "outdated" || s.micDriverState === "pending_reload" || s.micState === "setupFailed")
+  );
+}
+
 function privacyTitle(s: RemoteSession): string {
   switch (s.privacyState) {
     case "on":
@@ -2175,15 +2249,23 @@ function micHint(s: RemoteSession): string {
     case "steamMissing":
       return t("mic.steamMissing");
     case "preparing":
-      return s.hostPlatform === "windows" ? t("mic.preparingSteam") : t("mic.preparing");
+      if (s.hostPlatform === "windows") return t("mic.preparingSteam");
+      if (s.hostPlatform === "mac" && s.micDriverBusy) return t("mic.preparingDriverMac");
+      return t("mic.preparing");
     case "setupFailed":
+      if (s.hostPlatform === "mac") {
+        return s.micDetail === "cancelled"
+          ? t("mic.setupCancelledMac")
+          : t("mic.setupFailedMac", { detail: s.micDetail ?? "—" });
+      }
       return t("mic.setupFailed", { detail: s.micDetail ?? "—" });
     case "busy":
       return t("mic.busy");
     case "failed":
       return t("mic.failed", { device, detail: s.micDetail ?? "—" });
     default: {
-      const autoSwitch = s.hostPlatform === "mac" || s.hostPlatform === "windows";
+      const autoSwitch =
+        s.hostPlatform === "windows" || (s.hostPlatform === "mac" && s.micDriverState === "ready");
       const key = autoSwitch
         ? s.micLive
           ? "mic.liveAuto"
@@ -2192,7 +2274,9 @@ function micHint(s: RemoteSession): string {
           ? "mic.live"
           : "mic.ready";
       const hint = t(key, { device });
-      return s.hostPlatform === "mac" ? `${hint} ${t("mic.macPermission")}` : hint;
+      if (s.hostPlatform !== "mac") return hint;
+      const sep = /[。.!?！？]$/.test(hint) ? " " : "。";
+      return `${hint}${sep}${t("mic.macPermission")}`;
     }
   }
 }
@@ -2261,6 +2345,37 @@ function MicMenuContent({ session: s }: { session: RemoteSession }) {
       ? t("mic.levelActive")
       : t("mic.levelQuiet");
 
+  const macDriverIssue =
+    s.hostPlatform === "mac" &&
+    (s.micDriverState === "outdated" ||
+      s.micDriverState === "not_installed" ||
+      s.micDriverState === "pending_reload")
+      ? s.micDriverState
+      : null;
+  const canSetupMacDriver =
+    macDriverIssue !== null && !s.viewOnly && (s.canInstallMicDriver || macDriverIssue === "pending_reload");
+  const macDriverBusy = s.micState === "preparing" || s.micDriverBusy;
+  const macDriverNote =
+    macDriverIssue === "outdated"
+      ? t("mic.driverOutdated")
+      : macDriverIssue === "pending_reload"
+        ? t("mic.driverPendingReload")
+        : macDriverIssue === "not_installed"
+          ? t("mic.driverNotInstalled")
+          : null;
+  const macDriverActionLabel =
+    macDriverIssue === "outdated"
+      ? t("mic.driverUpgradeBtn")
+      : macDriverIssue === "pending_reload"
+        ? t("mic.driverReloadBtn")
+        : t("mic.driverInstallBtn");
+  const macDriverErrText =
+    s.micDriverError && s.micState !== "setupFailed"
+      ? s.micDriverError === "cancelled"
+        ? t("mic.setupCancelledMac")
+        : t("mic.setupFailedMac", { detail: s.micDriverError })
+      : null;
+
   return (
     <>
       <label className="dd-item toggle">
@@ -2275,6 +2390,26 @@ function MicMenuContent({ session: s }: { session: RemoteSession }) {
           onChange={(e) => s.setMicEnabled(e.target.checked)}
         />
       </label>
+      {macDriverIssue !== null && macDriverNote !== null && (
+        <div className={`mic-driver-card ${macDriverIssue === "not_installed" ? "info" : "warn"}`}>
+          <span>{macDriverNote}</span>
+          {macDriverErrText && <span className="mic-driver-err">{macDriverErrText}</span>}
+          {canSetupMacDriver && (
+            <>
+              <button
+                type="button"
+                className="mic-driver-btn"
+                disabled={macDriverBusy}
+                onClick={() => s.setupRemoteMicDriver()}
+              >
+                {macDriverBusy && <span className="mic-driver-spinner" aria-hidden />}
+                <span>{macDriverBusy ? t("mic.driverWorkingBtn") : macDriverActionLabel}</span>
+              </button>
+              <span className="mic-driver-sub">{t("mic.driverPromptHint")}</span>
+            </>
+          )}
+        </div>
+      )}
       <div className="dd-sep" />
       <div className="mic-section">
         <div className="mic-section-head">

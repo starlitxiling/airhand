@@ -6,6 +6,7 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use airhand_proto::session::MicDriverState;
 use anyhow::{Result, bail};
 use serde::Serialize;
 
@@ -284,8 +285,68 @@ fn derive_driver_state(
 }
 
 static BUNDLED_TRAY_VER: OnceLock<Option<String>> = OnceLock::new();
+static BUNDLED_INSTALLABLE: OnceLock<(Option<String>, bool)> = OnceLock::new();
 static INSTALLED_VER_CACHE: Mutex<Option<(Option<SystemTime>, Option<String>)>> = Mutex::new(None);
 static TRAY_STATE_CACHE: Mutex<Option<(Instant, &'static str)>> = Mutex::new(None);
+
+fn cached_bundled_installable() -> (Option<&'static str>, bool) {
+    let (ver, can_install) = BUNDLED_INSTALLABLE.get_or_init(|| match validate_bundled_driver() {
+        Ok((_, ver, _)) => (Some(ver), true),
+        Err(_) => (
+            bundled_driver_path().and_then(|p| plist_string(&p, "CFBundleShortVersionString")),
+            false,
+        ),
+    });
+    (ver.as_deref(), *can_install)
+}
+
+pub(super) fn warm_bundled_driver_cache() {
+    let _ = cached_bundled_installable();
+}
+
+/// Pure derivation of remote-session `MicDriverState` including `hal_client_eligible` so dev/ad-hoc
+/// builds or certificate-mismatched installs never falsely advertise automatic default-mic switching.
+fn derive_session_driver_state(
+    bundled_ver: Option<&str>,
+    can_install: bool,
+    installed_ver: Option<&str>,
+    load_state: &HalLoadState,
+    hal_eligible: bool,
+) -> MicDriverState {
+    match derive_driver_state(bundled_ver, installed_ver, load_state).0 {
+        "outdated" => MicDriverState::Outdated,
+        "pending_restart" => MicDriverState::PendingReload,
+        "ready" => {
+            if hal_eligible {
+                MicDriverState::Ready
+            } else if can_install {
+                // Installed driver version is >= 1.0.1, but its leaf signing certificate does not
+                // match the running signed Airhand.app; reinstalling aligns the cert for HAL use.
+                MicDriverState::Outdated
+            } else {
+                // Running from an unsigned/ad-hoc binary that cannot attach to AirhandAudio.driver.
+                MicDriverState::NotInstalled
+            }
+        }
+        _ => MicDriverState::NotInstalled,
+    }
+}
+
+/// Fast (zero subprocesses after one-time warm-up) remote-session macOS HAL driver status snapshot.
+pub(super) fn session_driver_info() -> (MicDriverState, bool) {
+    let (bundled, can_install) = cached_bundled_installable();
+    let inst = cached_installed_version_for_tray();
+    let load = super::native::hal_load_state();
+    let eligible = super::native::hal_client_eligible();
+    let state = derive_session_driver_state(
+        bundled,
+        can_install,
+        inst.as_deref(),
+        &load,
+        eligible,
+    );
+    (state, can_install)
+}
 
 pub(super) fn invalidate_tray_cache() {
     if let Ok(mut g) = INSTALLED_VER_CACHE.lock() {
@@ -1080,7 +1141,7 @@ fi
 mod tests {
     use super::*;
     use std::ffi::{CString, c_char, c_void};
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
     // Exact ABI mirror of `AHCoreState` in `AirhandAudioCore.h` for direct production C DST.
     const AH_RING_SLOTS: usize = 4;
@@ -1104,10 +1165,10 @@ mod tests {
 
     #[repr(C)]
     struct AHFeedClient {
-        used: bool,
-        client_id: u32,
-        pid: i32,
-        authorized: bool,
+        used: AtomicBool,
+        client_id: AtomicU32,
+        pid: AtomicI32,
+        authorized: AtomicBool,
         feed_io_active: bool,
         feed_io_count: u32,
     }
@@ -2256,5 +2317,149 @@ mod tests {
             assert!(unpub && !ah_core_is_mic_published(&*core));
             assert!(ah_core_can_attach_feed_pid(&*core, 99999));
         }
+    }
+
+    #[test]
+    fn multi_client_same_pid_allows_authorized_write_mix_and_blocks_rogue_or_zero_pid() {
+        assert_eq!(std::mem::size_of::<AHFeedClient>(), 20);
+        let auth_bid = CString::new("app.airhand.client").unwrap();
+        let rogue_bid = CString::new("com.evil.snooper").unwrap();
+        let mut core = new_core();
+        let mut changed = false;
+
+        unsafe {
+            // coreaudiod registers two HALS_Client IDs (6320 and 6321) for the same authorized PID 97243.
+            assert_eq!(
+                ah_core_add_feed_client(&mut *core, 6320, 97243, auth_bid.as_ptr(), false),
+                AH_OK
+            );
+            assert_eq!(
+                ah_core_add_feed_client(&mut *core, 6321, 97243, auth_bid.as_ptr(), false),
+                AH_OK
+            );
+            // Rogue client even with same PID (or different PID) and authorized client from another PID.
+            assert_eq!(
+                ah_core_add_feed_client(&mut *core, 6399, 97243, rogue_bid.as_ptr(), false),
+                AH_OK
+            );
+            assert_eq!(
+                ah_core_add_feed_client(&mut *core, 6400, 88888, auth_bid.as_ptr(), false),
+                AH_OK
+            );
+
+            assert_eq!(
+                ah_core_start_feed_io(&mut *core, 6320, 1_000_000, &mut changed),
+                AH_OK
+            );
+            assert!(changed && ah_core_is_mic_published(&*core));
+            assert_eq!(core.active_feed_client_id.load(Ordering::Acquire), 6320);
+            assert_eq!(ah_core_start_mic_io(&mut *core, 1_000_000), AH_OK);
+
+            // Rogue same-PID, authorized different-PID, and unregistered client writes MUST be dropped.
+            let poison = [0.99f32; 128];
+            ah_core_write_mix(&mut *core, 6399, poison.as_ptr(), 128, 1_500_000);
+            ah_core_write_mix(&mut *core, 6400, poison.as_ptr(), 128, 1_500_000);
+            ah_core_write_mix(&mut *core, 7777, poison.as_ptr(), 128, 1_500_000);
+            let mut out = [1.0f32; 128];
+            ah_core_read_input(&mut *core, out.as_mut_ptr(), 128, 1_600_000, 250_000_000);
+            assert!(out.iter().all(|&s| s == 0.0));
+
+            // Second authorized HALS_Client (6321) belonging to exact same non-zero PID (97243) succeeds!
+            let voice = [0.37f32; 128];
+            ah_core_write_mix(&mut *core, 6321, voice.as_ptr(), 128, 2_000_000);
+            ah_core_read_input(&mut *core, out.as_mut_ptr(), 128, 2_100_000, 250_000_000);
+            assert_eq!(out.as_slice(), voice.as_slice());
+
+            // Once 6321 is removed, writing with 6321 is immediately blocked.
+            let mut removed_change = false;
+            ah_core_remove_feed_client(&mut *core, 6321, &mut removed_change);
+            assert!(!removed_change && ah_core_is_mic_published(&*core));
+            ah_core_write_mix(&mut *core, 6321, poison.as_ptr(), 128, 2_500_000);
+            ah_core_read_input(&mut *core, out.as_mut_ptr(), 128, 2_600_000, 250_000_000);
+            assert!(out.iter().all(|&s| s == 0.0));
+
+            let mut unpub = false;
+            ah_core_stop_mic_io(&mut *core);
+            ah_core_stop_feed_io(&mut *core, 6320, &mut unpub);
+            assert!(unpub);
+
+            // Zero PID must NEVER cross-match across distinct client IDs.
+            let mut core_zero = new_core();
+            assert_eq!(
+                ah_core_add_feed_client(&mut *core_zero, 101, 0, auth_bid.as_ptr(), false),
+                AH_OK
+            );
+            assert_eq!(
+                ah_core_add_feed_client(&mut *core_zero, 102, 0, auth_bid.as_ptr(), false),
+                AH_OK
+            );
+            assert_eq!(
+                ah_core_start_feed_io(&mut *core_zero, 101, 1_000_000, &mut changed),
+                AH_OK
+            );
+            assert_eq!(ah_core_start_mic_io(&mut *core_zero, 1_000_000), AH_OK);
+            ah_core_write_mix(&mut *core_zero, 102, voice.as_ptr(), 128, 2_000_000);
+            ah_core_read_input(&mut *core_zero, out.as_mut_ptr(), 128, 2_100_000, 250_000_000);
+            assert!(out.iter().all(|&s| s == 0.0));
+        }
+    }
+
+    #[test]
+    fn derive_session_driver_state_checks_hal_client_eligibility() {
+        // Signed eligible client + loaded 1.0.1 -> Ready
+        assert_eq!(
+            derive_session_driver_state(
+                Some("1.0.1"),
+                true,
+                Some("1.0.1"),
+                &HalLoadState::Loaded("1.0.1".into()),
+                true,
+            ),
+            MicDriverState::Ready
+        );
+        // Signed client + loaded 1.0.1 signed by a different cert (ineligible) -> Outdated (reinstallable)
+        assert_eq!(
+            derive_session_driver_state(
+                Some("1.0.1"),
+                true,
+                Some("1.0.1"),
+                &HalLoadState::Loaded("1.0.1".into()),
+                false,
+            ),
+            MicDriverState::Outdated
+        );
+        // Unsigned/ad-hoc dev build (can_install=false, eligible=false) even with 1.0.1 on host -> NotInstalled (CATap)
+        assert_eq!(
+            derive_session_driver_state(
+                None,
+                false,
+                Some("1.0.1"),
+                &HalLoadState::Loaded("1.0.1".into()),
+                false,
+            ),
+            MicDriverState::NotInstalled
+        );
+        // Legacy 1.0.0 installed -> Outdated
+        assert_eq!(
+            derive_session_driver_state(
+                Some("1.0.1"),
+                true,
+                Some("1.0.0"),
+                &HalLoadState::Loaded("1.0.0".into()),
+                true,
+            ),
+            MicDriverState::Outdated
+        );
+        // 1.0.1 written on disk while coreaudiod still runs 1.0.0 -> PendingReload
+        assert_eq!(
+            derive_session_driver_state(
+                Some("1.0.1"),
+                true,
+                Some("1.0.1"),
+                &HalLoadState::Loaded("1.0.0".into()),
+                true,
+            ),
+            MicDriverState::PendingReload
+        );
     }
 }

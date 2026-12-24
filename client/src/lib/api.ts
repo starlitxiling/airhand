@@ -276,6 +276,9 @@ export type Platform = "windows" | "mac" | "linux" | "android";
  */
 export type MicState = "unsupported" | "noDevice" | "ready" | "busy" | "failed" | "steamMissing" | "preparing" | "setupFailed";
 
+/** macOS 被控端系统级虚拟麦克风 HAL 驱动状态（airhand_proto::session::MicDriverState） */
+export type MicDriverState = "ready" | "not_installed" | "outdated" | "pending_reload";
+
 /** 被控端防窥隐私屏状态（airhand_proto::session::PrivacyState） */
 export type PrivacyState = "unsupported" | "off" | "on" | "failed";
 
@@ -546,7 +549,13 @@ export type SessionEvent =
   /** 被控端复制的文本（只有网页版会收到，由 backend/web.ts 处理） */
   | { type: "clipboard"; text: string }
   /** 被控端能不能接本机的麦克风：会话开始时一次，之后有变化再来；对方的版本旧时没有。detail：出错时的技术信息 */
-  | { type: "mic"; state: MicState; detail: string | null }
+  | {
+      type: "mic";
+      state: MicState;
+      detail: string | null;
+      driverState?: MicDriverState | null;
+      canInstallDriver?: boolean;
+    }
   /** 被控端防窥隐私屏状态：会话开始时一次，之后有变化再来；对方的版本旧时没有。detail：失败时的技术信息 */
   | { type: "privacy"; state: PrivacyState; detail: string | null }
   /** 被控端外放静音状态：会话开始时一次，之后有变化再来；对方的版本旧时没有。detail：失败时的技术信息 */
@@ -641,6 +650,8 @@ export type Command =
   | { cmd: "audio"; sid: number; enabled: boolean }
   /** 打开 / 关闭本机的麦克风（打开之后 Worker 把编好的声音包发给控制端服务，见 media.ts 的 micMessage） */
   | { cmd: "mic"; sid: number; enabled: boolean }
+  /** 请求远端 macOS 被控端一键安装、升级或重载虚拟麦克风驱动 */
+  | { cmd: "setupMicDriver"; sid: number }
   /** 开启 / 关闭被控端的防窥隐私屏 */
   | { cmd: "privacy"; sid: number; enabled: boolean }
   /** 远程电源操作（锁屏 / 睡眠 / 重启 / 关机） */
