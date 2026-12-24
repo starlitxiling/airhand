@@ -85,6 +85,22 @@ static void notify_device_list_changed_async(void) {
     });
 }
 
+static void notify_device_running_changed_async(AudioObjectID dev_id) {
+    AudioServerPlugInHostRef host = gHost;
+    dispatch_queue_t q = gNotifyQueue;
+    if (host == NULL || q == NULL) {
+        return;
+    }
+    dispatch_async(q, ^{
+        AudioObjectPropertyAddress addr = {
+            kAudioDevicePropertyDeviceIsRunning,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain,
+        };
+        host->PropertiesChanged(host, dev_id, 1, &addr);
+    });
+}
+
 static AudioStreamBasicDescription make_pcm_format(void) {
     AudioStreamBasicDescription fmt;
     memset(&fmt, 0, sizeof(fmt));
@@ -224,6 +240,10 @@ static OSStatus ah_add_device_client(
             return kAudioHardwareIllegalOperationError;
         }
         pthread_mutex_lock(&gControlLock);
+        if (!ah_core_can_attach_feed_pid(&gCore, (int32_t)inClientInfo->mProcessID)) {
+            pthread_mutex_unlock(&gControlLock);
+            return kAudioHardwareIllegalOperationError;
+        }
         AHCoreStatus st = ah_core_add_feed_client(
             &gCore,
             inClientInfo->mClientID,
@@ -252,6 +272,7 @@ static OSStatus ah_remove_device_client(
         ah_core_remove_feed_client(&gCore, inClientInfo->mClientID, &changed);
         pthread_mutex_unlock(&gControlLock);
         if (changed) {
+            notify_device_running_changed_async(AH_OBJ_FEED_DEV);
             notify_device_list_changed_async();
         }
     }
@@ -918,7 +939,7 @@ static OSStatus ah_start_io(
     if (inDeviceObjectID == AH_OBJ_FEED_DEV) {
         bool changed = false;
         pthread_mutex_lock(&gControlLock);
-        uint32_t effective_id = (inClientID != 0u)
+        uint32_t effective_id = (inClientID != kAudioServerPlugInHostClientID)
             ? inClientID
             : ah_core_resolve_engine_feed_client(&gCore);
         AHCoreStatus st = ah_core_start_feed_io(&gCore, effective_id, now, &changed);
@@ -927,15 +948,23 @@ static OSStatus ah_start_io(
             return kAudioHardwareIllegalOperationError;
         }
         if (changed) {
+            notify_device_running_changed_async(AH_OBJ_FEED_DEV);
             notify_device_list_changed_async();
         }
         return kAudioHardwareNoError;
     }
     if (inDeviceObjectID == AH_OBJ_MIC_DEV) {
         pthread_mutex_lock(&gControlLock);
+        bool was_idle = (gCore.active_mic_io_count == 0u);
         AHCoreStatus st = ah_core_start_mic_io(&gCore, now);
         pthread_mutex_unlock(&gControlLock);
-        return (st == AH_OK) ? kAudioHardwareNoError : kAudioHardwareNotRunningError;
+        if (st != AH_OK) {
+            return kAudioHardwareNotRunningError;
+        }
+        if (was_idle) {
+            notify_device_running_changed_async(AH_OBJ_MIC_DEV);
+        }
+        return kAudioHardwareNoError;
     }
     return kAudioHardwareBadObjectError;
 }
@@ -949,20 +978,26 @@ static OSStatus ah_stop_io(
     if (inDeviceObjectID == AH_OBJ_FEED_DEV) {
         bool changed = false;
         pthread_mutex_lock(&gControlLock);
-        uint32_t effective_id = (inClientID != 0u)
+        uint32_t effective_id = (inClientID != kAudioServerPlugInHostClientID)
             ? inClientID
             : atomic_load_explicit(&gCore.active_feed_client_id, memory_order_acquire);
         ah_core_stop_feed_io(&gCore, effective_id, &changed);
         pthread_mutex_unlock(&gControlLock);
         if (changed) {
+            notify_device_running_changed_async(AH_OBJ_FEED_DEV);
             notify_device_list_changed_async();
         }
         return kAudioHardwareNoError;
     }
     if (inDeviceObjectID == AH_OBJ_MIC_DEV) {
         pthread_mutex_lock(&gControlLock);
+        bool was_running = (gCore.active_mic_io_count > 0u);
         ah_core_stop_mic_io(&gCore);
+        bool now_idle = (gCore.active_mic_io_count == 0u);
         pthread_mutex_unlock(&gControlLock);
+        if (was_running && now_idle) {
+            notify_device_running_changed_async(AH_OBJ_MIC_DEV);
+        }
         return kAudioHardwareNoError;
     }
     return kAudioHardwareBadObjectError;
@@ -1066,7 +1101,7 @@ static OSStatus ah_do_io_operation(
     }
     uint64_t now = mach_absolute_time();
     if (inDeviceObjectID == AH_OBJ_FEED_DEV && inOperationID == kAudioServerPlugInIOOperationWriteMix) {
-        uint32_t effective_id = (inClientID != 0u)
+        uint32_t effective_id = (inClientID != kAudioServerPlugInHostClientID)
             ? inClientID
             : atomic_load_explicit(&gCore.active_feed_client_id, memory_order_acquire);
         ah_core_write_mix(&gCore, effective_id, (const float *)ioMainBuffer, inIOBufferFrameSize, now);

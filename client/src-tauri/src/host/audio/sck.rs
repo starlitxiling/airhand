@@ -54,6 +54,8 @@ pub struct Loopback(LoopbackInner);
 impl Loopback {
     pub fn open() -> Result<Self> {
         if mute::is_active() {
+            mute::macos::ensure_healthy()
+                .map_err(|e| anyhow!("reopen macOS muted audio tap: {e:?}"))?;
             tracing::info!("audio capture opened (CoreAudio muted process tap)");
             return Ok(Self(LoopbackInner::MutedTap {
                 resampler: mute::macos::StereoResampler::default(),

@@ -129,6 +129,7 @@ pub(crate) fn invalidate_hal_cache() {
     if let Ok(mut g) = HAL_ELIGIBLE_CACHE.lock() {
         *g = None;
     }
+    super::mac_driver::invalidate_tray_cache();
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -197,12 +198,17 @@ pub(super) fn supported() -> bool {
             {
                 return avail;
             }
-            let avail =
-                matches!(hal_load_state(), HalLoadState::Loaded(_)) && hal_client_eligible();
+            let avail = matches!(
+                hal_load_state(),
+                HalLoadState::Loaded(ref v) if super::mac_driver::is_hal_version_compatible(v)
+            ) && hal_client_eligible();
             *guard = Some((now, avail));
             return avail;
         }
-        matches!(hal_load_state(), HalLoadState::Loaded(_)) && hal_client_eligible()
+        matches!(
+            hal_load_state(),
+            HalLoadState::Loaded(ref v) if super::mac_driver::is_hal_version_compatible(v)
+        ) && hal_client_eligible()
     }
     #[cfg(target_os = "linux")]
     true
@@ -466,9 +472,19 @@ fn open_inner() -> Result<Option<Box<dyn Output>>> {
     #[cfg(target_os = "macos")]
     if !cfg!(test) && hal_client_eligible() {
         let hal_state = hal_load_state();
-        let skip_legacy_v100 = objc2::available!(macos = 14.2)
-            && matches!(&hal_state, HalLoadState::Loaded(v) if v == "1.0.0");
-        if !matches!(hal_state, HalLoadState::Absent) && !skip_legacy_v100 {
+        let skip_incompatible_hal = objc2::available!(macos = 14.2)
+            && match &hal_state {
+                HalLoadState::Loaded(v) => !super::mac_driver::is_hal_version_compatible(v),
+                HalLoadState::Unreadable(_) => true,
+                HalLoadState::Absent | HalLoadState::QueryFailed(_) => false,
+            };
+        if skip_incompatible_hal {
+            tracing::warn!(
+                ?hal_state,
+                min_required = super::mac_driver::MIN_COMPATIBLE_DRIVER_VERSION_STR,
+                "installed AirhandAudio.driver is older than v1.0.1 (incompatible with macOS HALS_IOEngine2); falling back to CATap Airhand Microphone (System Default Input will not auto-switch until AirhandAudio.driver is upgraded)"
+            );
+        } else if !matches!(hal_state, HalLoadState::Absent) {
             let c_feed = CString::new(HAL_FEED_UID).unwrap();
             let c_mic = CString::new(HAL_MIC_UID).unwrap();
             let mut error = [0; 256];

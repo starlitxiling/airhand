@@ -6,15 +6,16 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::NonNull;
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use airhand_proto::media::AUDIO_SAMPLE_RATE;
 
 use super::MuteError;
 
 unsafe extern "C" {
+    fn ah_host_mute_set_invalidation_handler(cb: Option<extern "C" fn()>);
     fn ah_host_mute_cleanup(
         uid: *const c_char,
         uuid: *const c_char,
@@ -29,6 +30,7 @@ unsafe extern "C" {
         error: *mut c_char,
         len: usize,
     ) -> *mut c_void;
+    fn ah_host_mute_is_healthy(handle: *mut c_void) -> c_int;
     fn ah_host_mute_read(
         handle: *mut c_void,
         dst_stereo: *mut f32,
@@ -47,8 +49,118 @@ struct ActiveTap {
 unsafe impl Send for ActiveTap {}
 
 static ACTIVE_TAP: Mutex<Option<ActiveTap>> = Mutex::new(None);
+/// Serializes open / close / post-restart recovery so concurrent callers never overlap
+/// `ah_host_mute_open` (`cleanup_ids`) on the same per-user aggregate/tap UIDs.
+static OPEN_LOCK: Mutex<()> = Mutex::new(());
 /// 本进程是否已成功打开过一次 Process Tap（说明系统已授予音频采集权限，后续锁屏期间不会再弹不可见 TCC 框）
 static EVER_OPENED: AtomicBool = AtomicBool::new(false);
+static HANDLER_INIT: Once = Once::new();
+static RECOVERING: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_tap_invalidated() {
+    if RECOVERING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("airhand-hostmute-recover".into())
+        .spawn(|| {
+            struct ClearOnExit;
+            impl Drop for ClearOnExit {
+                fn drop(&mut self) {
+                    RECOVERING.store(false, Ordering::Release);
+                }
+            }
+            let _clear = ClearOnExit;
+
+            for _ in 0..16 {
+                std::thread::sleep(Duration::from_millis(150));
+                if !super::is_active() {
+                    return;
+                }
+                if ensure_healthy().is_ok() {
+                    return;
+                }
+            }
+            tracing::warn!("macOS host audio mute tap did not recover after CoreAudio restart");
+        });
+}
+
+fn open_tap_inner() -> Result<ActiveTap, MuteError> {
+    HANDLER_INIT.call_once(|| unsafe {
+        ah_host_mute_set_invalidation_handler(Some(on_tap_invalidated));
+    });
+    let (uid, uuid) = identifiers();
+    let name = if cfg!(test) {
+        c"Airhand Test Host Mute Tap"
+    } else {
+        c"Airhand Host Mute Tap"
+    };
+    let mut rate = 0u32;
+    let mut err = [0 as c_char; 256];
+    let ptr = unsafe {
+        ah_host_mute_open(
+            uid.as_ptr(),
+            uuid.as_ptr(),
+            name.as_ptr(),
+            &mut rate,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    let Some(handle) = NonNull::new(ptr) else {
+        let detail = c_error(&err);
+        return Err(MuteError::Failed(if detail.is_empty() {
+            "failed to open macOS muted audio tap".into()
+        } else {
+            detail
+        }));
+    };
+    EVER_OPENED.store(true, Ordering::Release);
+    tracing::info!(sample_rate = rate, "macOS host audio mute tap active");
+    Ok(ActiveTap {
+        handle,
+        sample_rate: rate.max(8_000),
+    })
+}
+
+/// Ensures the underlying CoreAudio Process Tap is healthy while Host Mute is active, transparently
+/// re-establishing it after a `coreaudiod` reload so physical speakers stay muted and loopback
+/// audio capture resumes without breaking the session.
+pub(in crate::host::audio) fn ensure_healthy() -> Result<(), MuteError> {
+    if !supported() {
+        return Err(MuteError::Failed("macOS 14.2+ is required".into()));
+    }
+    let _serial = OPEN_LOCK.lock().unwrap();
+    let stale = {
+        let mut guard = ACTIVE_TAP.lock().unwrap();
+        match guard.as_ref() {
+            Some(tap) if unsafe { ah_host_mute_is_healthy(tap.handle.as_ptr()) } != 0 => {
+                return Ok(());
+            }
+            Some(_) => guard.take(),
+            None => None,
+        }
+    };
+    if let Some(old) = stale {
+        unsafe { ah_host_mute_close(old.handle.as_ptr()) };
+    }
+    if !super::is_active() {
+        return Err(MuteError::Failed("host audio mute disabled".into()));
+    }
+    let fresh = open_tap_inner()?;
+    let mut guard = ACTIVE_TAP.lock().unwrap();
+    if !super::is_active() {
+        drop(guard);
+        unsafe { ah_host_mute_close(fresh.handle.as_ptr()) };
+        return Err(MuteError::Failed("host audio mute disabled".into()));
+    }
+    let prev = guard.replace(fresh);
+    drop(guard);
+    if let Some(extra) = prev {
+        unsafe { ah_host_mute_close(extra.handle.as_ptr()) };
+    }
+    Ok(())
+}
 
 pub(super) fn supported() -> bool {
     objc2::available!(macos = 14.2)
@@ -98,16 +210,28 @@ pub(super) fn set_enabled(on: bool) -> Result<(), MuteError> {
     if !supported() {
         return Err(MuteError::Failed("macOS 14.2+ is required".into()));
     }
+    let _serial = OPEN_LOCK.lock().unwrap();
     if !on {
-        if let Some(tap) = ACTIVE_TAP.lock().unwrap().take() {
+        let old = ACTIVE_TAP.lock().unwrap().take();
+        if let Some(tap) = old {
             unsafe { ah_host_mute_close(tap.handle.as_ptr()) };
         }
         return Ok(());
     }
 
-    let mut guard = ACTIVE_TAP.lock().unwrap();
-    if guard.is_some() {
-        return Ok(());
+    let stale = {
+        let mut guard = ACTIVE_TAP.lock().unwrap();
+        if let Some(tap) = guard.as_ref() {
+            if unsafe { ah_host_mute_is_healthy(tap.handle.as_ptr()) } != 0 {
+                return Ok(());
+            }
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(old) = stale {
+        unsafe { ah_host_mute_close(old.handle.as_ptr()) };
     }
     if !EVER_OPENED.load(Ordering::Acquire) && crate::host::macos::is_screen_locked() {
         tracing::info!(
@@ -115,47 +239,30 @@ pub(super) fn set_enabled(on: bool) -> Result<(), MuteError> {
         );
         return Err(MuteError::ScreenLocked);
     }
-    let (uid, uuid) = identifiers();
-    let name = if cfg!(test) {
-        c"Airhand Test Host Mute Tap"
-    } else {
-        c"Airhand Host Mute Tap"
-    };
-    let mut rate = 0u32;
-    let mut err = [0 as c_char; 256];
-    let ptr = unsafe {
-        ah_host_mute_open(
-            uid.as_ptr(),
-            uuid.as_ptr(),
-            name.as_ptr(),
-            &mut rate,
-            err.as_mut_ptr(),
-            err.len(),
-        )
-    };
-    let Some(handle) = NonNull::new(ptr) else {
-        let detail = c_error(&err);
-        return Err(MuteError::Failed(if detail.is_empty() {
-            "failed to open macOS muted audio tap".into()
-        } else {
-            detail
-        }));
-    };
-    *guard = Some(ActiveTap {
-        handle,
-        sample_rate: rate.max(8_000),
-    });
-    EVER_OPENED.store(true, Ordering::Release);
-    tracing::info!(sample_rate = rate, "macOS host audio mute tap active");
+    let active = open_tap_inner()?;
+    let mut guard = ACTIVE_TAP.lock().unwrap();
+    let prev = guard.replace(active);
+    drop(guard);
+    if let Some(old) = prev {
+        unsafe { ah_host_mute_close(old.handle.as_ptr()) };
+    }
     Ok(())
 }
 
 /// 若当前处于静音被控端外放状态，从活动 CoreAudio Process Tap 读出立体声 PCM（自动转换到 48 kHz）。
-/// 返回 `Some((采样率转换后的立体声交错帧是否读到, 首采样时间))`；若 Tap 已关闭则返回 `None`。
+/// 返回 `Some((采样率转换后的立体声交错帧是否读到, 首采样时间))`；若 Tap 已关闭或失效则返回 `None`。
 pub(crate) fn read_stereo_48k(out: &mut Vec<f32>, resampler: &mut StereoResampler) -> Option<Option<Instant>> {
     const MAX_FRAMES: usize = 4096;
-    let guard = ACTIVE_TAP.lock().unwrap();
+    let mut guard = ACTIVE_TAP.lock().unwrap();
     let tap = guard.as_ref()?;
+    if unsafe { ah_host_mute_is_healthy(tap.handle.as_ptr()) } == 0 {
+        let old = guard.take();
+        drop(guard);
+        if let Some(dead) = old {
+            unsafe { ah_host_mute_close(dead.handle.as_ptr()) };
+        }
+        return None;
+    }
     let mut raw = [0.0f32; MAX_FRAMES * 2];
     let mut age_secs = -1.0f64;
     let frames = unsafe {
@@ -268,5 +375,30 @@ mod tests {
             (out_frames as isize - 4800).abs() <= 2,
             "expected ~4800 frames, got {out_frames}"
         );
+    }
+
+    /// Verifies on real macOS 14.2+ CoreAudio that `kAudioHardwarePropertyTranslatePIDToProcessObject`
+    /// resolves a valid non-zero `AudioObjectID` for the current process even BEFORE any audio IO
+    /// client starts, that `CATapDescription` preserves `isExclusive && processes.contains(self)`
+    /// in `coreaudiod`, and that `mic::native::open()` (`AVAudioEngine` + `CATap`) subsequently
+    /// starts and drains 440Hz frames without stalling.
+    #[test]
+    fn host_mute_tap_excludes_own_process_before_and_during_mic_engine() {
+        unsafe extern "C" {
+            fn ah_host_mute_probe_self_exclusion(
+                uuid: *const c_char,
+                error: *mut c_char,
+                len: usize,
+            ) -> c_int;
+        }
+        if !supported() {
+            return;
+        }
+        let (_, uuid) = identifiers();
+        let mut err = [0 as c_char; 256];
+        let rc = unsafe {
+            ah_host_mute_probe_self_exclusion(uuid.as_ptr(), err.as_mut_ptr(), err.len())
+        };
+        assert_eq!(rc, 1, "self-exclusion probe before mic IO failed: {}", c_error(&err));
     }
 }

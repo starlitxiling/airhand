@@ -430,6 +430,57 @@ fn permission_items(app: &AppHandle, menu: &Menu<Wry>) -> tauri::Result<()> {
     if !p.screen || !p.input {
         menu.append(&PredefinedMenuItem::separator(app)?)?;
     }
+    match crate::host::mic::mac_driver::tray_hint() {
+        crate::host::mic::mac_driver::TrayDriverHint::NeedsUpgrade {
+            can_install: true,
+            mic_active: false,
+        } => {
+            menu.append(&item(
+                app,
+                "upgrade_mac_mic_driver",
+                tr!(
+                    "⚠ 虚拟麦克风驱动需升级（点击升级以自动切换默认麦克风）",
+                    "⚠ Virtual mic driver needs upgrade (click to upgrade & enable default mic)"
+                ),
+            )?)?;
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+        }
+        crate::host::mic::mac_driver::TrayDriverHint::NeedsUpgrade {
+            can_install: true,
+            mic_active: true,
+        } => {
+            menu.append(&label(
+                app,
+                tr!(
+                    "⚠ 虚拟麦克风驱动需升级（请先关闭远程麦克风后再点此升级）",
+                    "⚠ Virtual mic driver needs upgrade (stop remote mic first)"
+                ),
+            )?)?;
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+        }
+        crate::host::mic::mac_driver::TrayDriverHint::NeedsReload { mic_active: false } => {
+            menu.append(&item(
+                app,
+                "reload_mac_mic_driver",
+                tr!(
+                    "⚠ 虚拟麦克风待重载音频服务（点击立即生效）",
+                    "⚠ Virtual mic needs audio reload (click to activate)"
+                ),
+            )?)?;
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+        }
+        crate::host::mic::mac_driver::TrayDriverHint::NeedsReload { mic_active: true } => {
+            menu.append(&label(
+                app,
+                tr!(
+                    "⚠ 虚拟麦克风待重载音频服务（请先关闭远程麦克风后再重载）",
+                    "⚠ Virtual mic needs audio reload (stop remote mic first)"
+                ),
+            )?)?;
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+        }
+        _ => {}
+    }
     Ok(())
 }
 

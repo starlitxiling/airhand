@@ -92,6 +92,8 @@ typedef struct {
 void ah_core_init(AHCoreState *core);
 
 // Control-plane methods (caller must hold control mutex).
+bool ah_core_can_attach_feed_pid(const AHCoreState *core, int32_t pid);
+
 AHCoreStatus ah_core_add_feed_client(
     AHCoreState *core,
     uint32_t client_id,

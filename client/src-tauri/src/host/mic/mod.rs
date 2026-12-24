@@ -1443,6 +1443,117 @@ pub(crate) mod tests {
         }
     }
 
+    /// End-to-end macOS CoreAudio regression test:
+    /// 1) `mic::open` (`CATap` fallback) ALONE feeding a 440 Hz Opus sine wave -> `unix_recorder`
+    ///    records non-zero RMS with dominant 440 Hz tone.
+    /// 2) `audio::mute::set(_, true)` (`Airhand Host Mute Tap`) opened FIRST, followed by
+    ///    `mic::open` feeding a 440 Hz Opus sine wave -> `unix_recorder` STILL records non-zero
+    ///    440 Hz RMS while physical speakers stay muted and `HostMute` loopback does NOT echo 440 Hz.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "publishes real CoreAudio CATap devices; requires interactive kTCCServiceAudioCapture grant"]
+    fn host_mute_first_then_mic_440hz_unix_recorder() {
+        use airhand_proto::session::HostMuteState;
+
+        let _test_guard = WORKERS_TEST_LOCK.lock().unwrap();
+        if !supported() || crate::host::audio::mute::snapshot().state == HostMuteState::Unsupported {
+            return;
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let verify_440hz_pass = |session_id: u64, with_host_mute: bool| async move {
+                if with_host_mute {
+                    let snap = crate::host::audio::mute::set(session_id, true);
+                    assert_eq!(
+                        snap.state,
+                        HostMuteState::On,
+                        "failed to enable macOS HostMute first: {:?}",
+                        snap.detail
+                    );
+                }
+
+                let input = Arc::new(MicInput::default());
+                let mut lease = super::open(session_id, &input, (MicState::Ready, None)).unwrap();
+                while lease.status().0 == MicState::Preparing {
+                    tokio::time::timeout(Duration::from_secs(5), lease.changed())
+                        .await
+                        .expect("timed out waiting for virtual microphone Ready");
+                }
+                assert_eq!(lease.status(), (MicState::Ready, None));
+
+                let mut rec = super::unix_recorder::Recorder::open()
+                    .expect("open independent unix_recorder on test microphone");
+                let packets = tone_packets(75, 440.0); // 1.5s of 440 Hz Opus @ 20ms
+                let mut recorded = Vec::new();
+                let mut mute_loopback = Vec::new();
+                let mut mute_rs = crate::host::audio::mute::macos::StereoResampler::default();
+
+                let start = Instant::now();
+                for (idx, pkt) in packets.into_iter().enumerate() {
+                    let target = start + Duration::from_millis(20 * idx as u64);
+                    tokio::time::sleep(target.saturating_duration_since(Instant::now())).await;
+                    input.packet(pkt);
+                    rec.read(&mut recorded).unwrap();
+                    if with_host_mute {
+                        let _ = crate::host::audio::mute::macos::read_stereo_48k(
+                            &mut mute_loopback,
+                            &mut mute_rs,
+                        );
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                rec.read(&mut recorded).unwrap();
+                drop(rec);
+                drop(lease);
+
+                if with_host_mute {
+                    let snap = crate::host::audio::mute::set(session_id, false);
+                    assert_eq!(snap.state, HostMuteState::Off);
+                }
+
+                let voice: Vec<f32> = recorded
+                    .iter()
+                    .copied()
+                    .skip_while(|v| v.abs() < 0.05)
+                    .collect();
+                assert!(
+                    voice.len() >= 24_000,
+                    "mode(with_host_mute={with_host_mute}): captured too few active samples ({} / {} total)",
+                    voice.len(),
+                    recorded.len()
+                );
+                let rms = (voice.iter().map(|v| (*v as f64).powi(2)).sum::<f64>()
+                    / voice.len() as f64)
+                    .sqrt();
+                let g440 = goertzel(&voice, 48_000.0, 440.0);
+                let noise = (goertzel(&voice, 48_000.0, 300.0)
+                    + goertzel(&voice, 48_000.0, 700.0)
+                    + goertzel(&voice, 48_000.0, 1000.0))
+                    / 3.0;
+                assert!(
+                    rms > 0.10 && g440 > 0.15 && g440 > noise * 20.0,
+                    "mode(with_host_mute={with_host_mute}): rms={rms:.4} g440={g440:.4} noise={noise:.5}"
+                );
+
+                if with_host_mute && mute_loopback.len() >= 9600 {
+                    let left: Vec<f32> = mute_loopback.iter().step_by(2).copied().collect();
+                    let leak_440 = goertzel(&left, 48_000.0, 440.0);
+                    assert!(
+                        leak_440 < 0.01,
+                        "HostMute leaked Airhand's own 440 Hz mic playout into speaker loopback ({leak_440:.4})"
+                    );
+                }
+            };
+
+            verify_440hz_pass(7101, false).await;
+            verify_440hz_pass(7102, true).await;
+        });
+    }
+
     /// Serializes unit tests that mutate the process-global `WORKERS` state.
     static WORKERS_TEST_LOCK: Mutex<()> = Mutex::new(());
 

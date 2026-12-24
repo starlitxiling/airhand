@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -13,6 +15,45 @@ const APP_BUNDLE_ID: &str = "app.airhand.client";
 const DRIVER_NAME: &str = "AirhandAudio.driver";
 const DRIVER_BUNDLE_ID: &str = "app.airhand.audio.driver";
 const INSTALLED_DRIVER_PATH: &str = "/Library/Audio/Plug-Ins/HAL/AirhandAudio.driver";
+
+/// Minimum `AirhandAudio.driver` version compatible with macOS `HALS_IOEngine2`
+/// (`kAudioServerPlugInHostClientID == 0` on device-level `StartIO` / `StopIO` / `WriteMix`).
+/// `v1.0.0` rejects `StartIO(inClientID=0)` with `Core Audio 2003329396` ('what').
+pub(super) const MIN_COMPATIBLE_DRIVER_VERSION: (u32, u32, u32) = (1, 0, 1);
+pub(super) const MIN_COMPATIBLE_DRIVER_VERSION_STR: &str = "1.0.1";
+
+pub(super) fn parse_driver_version(raw: &str) -> Option<(u32, u32, u32)> {
+    let core = raw.trim().split(['-', '+']).next()?;
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub(super) fn is_hal_version_compatible(ver: &str) -> bool {
+    parse_driver_version(ver).is_some_and(|v| v >= MIN_COMPATIBLE_DRIVER_VERSION)
+}
+
+fn is_bundled_newer_than_installed(bundled: &str, installed: &str) -> bool {
+    match (parse_driver_version(bundled), parse_driver_version(installed)) {
+        (Some(b), Some(i)) => b > i,
+        _ => bundled != installed,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrayDriverHint {
+    None,
+    NeedsUpgrade { can_install: bool, mic_active: bool },
+    NeedsReload { mic_active: bool },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -179,6 +220,16 @@ fn derive_driver_state(
     installed_ver: Option<&str>,
     load_state: &HalLoadState,
 ) -> (&'static str, Option<String>) {
+    if let Some(inst) = installed_ver
+        && !is_hal_version_compatible(inst)
+    {
+        return (
+            "outdated",
+            Some(format!(
+                "installed AirhandAudio.driver v{inst} is older than v{MIN_COMPATIBLE_DRIVER_VERSION_STR} required by macOS CoreAudio HALS_IOEngine2; upgrade to enable automatic default input switching"
+            )),
+        );
+    }
     match (installed_ver, load_state) {
         (None, HalLoadState::Absent) => ("missing", None),
         (None, HalLoadState::Loaded(_)) => ("pending_restart", None),
@@ -193,14 +244,14 @@ fn derive_driver_state(
             Some(format!("CoreAudio query failed (OSStatus {err})")),
         ),
         (Some(inst), HalLoadState::Absent) => {
-            if bundled_ver.is_some_and(|b| b != inst) {
+            if bundled_ver.is_some_and(|b| is_bundled_newer_than_installed(b, inst)) {
                 ("outdated", None)
             } else {
                 ("pending_restart", None)
             }
         }
         (Some(inst), HalLoadState::Unreadable(err)) => {
-            if bundled_ver.is_some_and(|b| b != inst) {
+            if bundled_ver.is_some_and(|b| is_bundled_newer_than_installed(b, inst)) {
                 (
                     "outdated",
                     Some(format!(
@@ -221,14 +272,88 @@ fn derive_driver_state(
             Some(format!("CoreAudio query failed (OSStatus {err})")),
         ),
         (Some(inst), HalLoadState::Loaded(loaded)) => {
-            if bundled_ver.is_some_and(|b| b != inst) {
+            if bundled_ver.is_some_and(|b| is_bundled_newer_than_installed(b, inst)) {
                 ("outdated", None)
-            } else if inst != loaded {
+            } else if inst != loaded || !is_hal_version_compatible(loaded) {
                 ("pending_restart", None)
             } else {
                 ("ready", None)
             }
         }
+    }
+}
+
+static BUNDLED_TRAY_VER: OnceLock<Option<String>> = OnceLock::new();
+static INSTALLED_VER_CACHE: Mutex<Option<(Option<SystemTime>, Option<String>)>> = Mutex::new(None);
+static TRAY_STATE_CACHE: Mutex<Option<(Instant, &'static str)>> = Mutex::new(None);
+
+pub(super) fn invalidate_tray_cache() {
+    if let Ok(mut g) = INSTALLED_VER_CACHE.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = TRAY_STATE_CACHE.lock() {
+        *g = None;
+    }
+}
+
+fn cached_installed_version_for_tray() -> Option<String> {
+    let plist = Path::new(INSTALLED_DRIVER_PATH)
+        .join("Contents")
+        .join("Info.plist");
+    let mtime = std::fs::symlink_metadata(&plist)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    if let Ok(guard) = INSTALLED_VER_CACHE.lock()
+        && let Some((cached_mtime, ref ver)) = *guard
+        && cached_mtime == mtime
+    {
+        return ver.clone();
+    }
+    let ver = if mtime.is_some() {
+        read_installed_version()
+    } else {
+        None
+    };
+    if let Ok(mut guard) = INSTALLED_VER_CACHE.lock() {
+        *guard = Some((mtime, ver.clone()));
+    }
+    ver
+}
+
+/// Fast, cached (5s TTL, zero `codesign`/`openssl` subprocesses) driver health hint for the macOS
+/// menu bar tray so Host-mode users immediately see when an installed `AirhandAudio.driver` needs
+/// a 1-click upgrade (`1.0.0` -> `1.0.1+`) or CoreAudio reload.
+pub(crate) fn tray_hint() -> TrayDriverHint {
+    let bundled = BUNDLED_TRAY_VER
+        .get_or_init(|| {
+            let _ = app_bundle_path()?;
+            let drv = bundled_driver_path()?;
+            plist_string(&drv, "CFBundleShortVersionString")
+        })
+        .as_deref();
+    let now = Instant::now();
+    let state = if let Ok(guard) = TRAY_STATE_CACHE.lock()
+        && let Some((at, st)) = *guard
+        && now.duration_since(at) < Duration::from_secs(5)
+    {
+        st
+    } else {
+        let inst = cached_installed_version_for_tray();
+        let load = super::native::hal_load_state();
+        let (st, _) = derive_driver_state(bundled, inst.as_deref(), &load);
+        if let Ok(mut guard) = TRAY_STATE_CACHE.lock() {
+            *guard = Some((now, st));
+        }
+        st
+    };
+    let mic_active = super::has_active_mic_session();
+    match state {
+        "outdated" => TrayDriverHint::NeedsUpgrade {
+            can_install: bundled.is_some(),
+            mic_active,
+        },
+        "pending_restart" => TrayDriverHint::NeedsReload { mic_active },
+        _ => TrayDriverHint::None,
     }
 }
 
@@ -1011,6 +1136,7 @@ mod tests {
 
     unsafe extern "C" {
         fn ah_core_init(core: *mut AHCoreState);
+        fn ah_core_can_attach_feed_pid(core: *const AHCoreState, pid: i32) -> bool;
         fn ah_core_add_feed_client(
             core: *mut AHCoreState,
             client_id: u32,
@@ -1111,18 +1237,18 @@ mod tests {
     #[test]
     fn derive_driver_state_distinguishes_disk_loaded_unreadable_and_uninstall() {
         assert_eq!(
-            derive_driver_state(Some("1.0.0"), None, &HalLoadState::Absent).0,
+            derive_driver_state(Some("1.0.1"), None, &HalLoadState::Absent).0,
             "missing"
         );
         assert_eq!(
-            derive_driver_state(Some("1.0.0"), Some("1.0.0"), &HalLoadState::Absent).0,
+            derive_driver_state(Some("1.0.1"), Some("1.0.1"), &HalLoadState::Absent).0,
             "pending_restart"
         );
         assert_eq!(
             derive_driver_state(
-                Some("1.0.0"),
-                Some("1.0.0"),
-                &HalLoadState::Loaded("1.0.0".into())
+                Some("1.0.1"),
+                Some("1.0.1"),
+                &HalLoadState::Loaded("1.0.1".into())
             )
             .0,
             "ready"
@@ -1130,8 +1256,8 @@ mod tests {
         assert_eq!(
             derive_driver_state(
                 Some("1.1.0"),
-                Some("1.0.0"),
-                &HalLoadState::Loaded("1.0.0".into())
+                Some("1.0.1"),
+                &HalLoadState::Loaded("1.0.1".into())
             )
             .0,
             "outdated"
@@ -1140,24 +1266,64 @@ mod tests {
             derive_driver_state(
                 Some("1.1.0"),
                 Some("1.1.0"),
+                &HalLoadState::Loaded("1.0.1".into())
+            )
+            .0,
+            "pending_restart"
+        );
+        // Newer installed driver (1.0.2) with older bundled driver (1.0.1) must stay "ready" (no downgrade).
+        assert_eq!(
+            derive_driver_state(
+                Some("1.0.1"),
+                Some("1.0.2"),
+                &HalLoadState::Loaded("1.0.2".into())
+            )
+            .0,
+            "ready"
+        );
+        // Legacy incompatible v1.0.0 on disk MUST ALWAYS report "outdated" — even when bundled_ver
+        // is None (dev/unbundled binary) or Loaded("1.0.0") matches disk!
+        for bundled in [None, Some("1.0.0"), Some("1.0.1")] {
+            let (st, reason) = derive_driver_state(
+                bundled,
+                Some("1.0.0"),
+                &HalLoadState::Loaded("1.0.0".into()),
+            );
+            assert_eq!(st, "outdated", "bundled={bundled:?} must mark 1.0.0 outdated");
+            assert!(
+                reason.as_deref().is_some_and(|r| r.contains("1.0.1")),
+                "expected 1.0.1 requirement in reason, got {reason:?}"
+            );
+        }
+        // Upgraded 1.0.1 on disk while coreaudiod still runs legacy 1.0.0 -> pending_restart.
+        assert_eq!(
+            derive_driver_state(
+                Some("1.0.1"),
+                Some("1.0.1"),
                 &HalLoadState::Loaded("1.0.0".into())
             )
             .0,
             "pending_restart"
         );
+        assert!(!is_hal_version_compatible("0.9.9"));
+        assert!(!is_hal_version_compatible("1.0.0"));
+        assert!(!is_hal_version_compatible("invalid"));
+        assert!(is_hal_version_compatible("1.0.1"));
+        assert!(is_hal_version_compatible("1.0.2"));
+        assert!(is_hal_version_compatible("1.1.0-rc1"));
         // Uninstalled from disk while still loaded in coreaudiod -> pending_restart (reload only).
         assert_eq!(
-            derive_driver_state(Some("1.0.0"), None, &HalLoadState::Loaded("1.0.0".into())).0,
+            derive_driver_state(Some("1.0.1"), None, &HalLoadState::Loaded("1.0.1".into())).0,
             "pending_restart"
         );
         // Unreadable version property surfaces explicit diagnostic reason with OSStatus.
         let (st, reason) =
-            derive_driver_state(Some("1.0.0"), Some("1.0.0"), &HalLoadState::Unreadable(-50));
+            derive_driver_state(Some("1.0.1"), Some("1.0.1"), &HalLoadState::Unreadable(-50));
         assert_eq!(st, "pending_restart");
         assert!(reason.as_deref().is_some_and(|r| r.contains("-50")));
         // CoreAudio query error during restart NEVER misreports missing/ready.
         let (st_q, reason_q) =
-            derive_driver_state(Some("1.0.0"), None, &HalLoadState::QueryFailed(-10851));
+            derive_driver_state(Some("1.0.1"), None, &HalLoadState::QueryFailed(-10851));
         assert_eq!(st_q, "pending_restart");
         assert!(reason_q.as_deref().is_some_and(|r| r.contains("-10851")));
     }
@@ -2072,6 +2238,11 @@ mod tests {
             let pcm = [0.42f32; 256];
             let active = core.active_feed_client_id.load(Ordering::Acquire);
             assert_eq!(active, 6320);
+            // Same PID may attach another client handle; different PID (e.g. fast user switching)
+            // MUST be blocked from attaching to HALS_IOEngine2's pre-mixed output engine while active.
+            assert!(ah_core_can_attach_feed_pid(&*core, 97243));
+            assert!(!ah_core_can_attach_feed_pid(&*core, 99999));
+
             ah_core_write_mix(&mut *core, active, pcm.as_ptr(), 256, 2_000_000);
             assert_eq!(ah_core_start_mic_io(&mut *core, 2_000_000), AH_OK);
 
@@ -2083,6 +2254,7 @@ mod tests {
             let mut unpub = false;
             ah_core_stop_feed_io(&mut *core, active, &mut unpub);
             assert!(unpub && !ah_core_is_mic_published(&*core));
+            assert!(ah_core_can_attach_feed_pid(&*core, 99999));
         }
     }
 }

@@ -62,6 +62,22 @@ void ah_core_init(AHCoreState *core) {
     }
 }
 
+bool ah_core_can_attach_feed_pid(const AHCoreState *core, int32_t pid) {
+    if (core->active_feed_io_count == 0u) {
+        return true;
+    }
+    uint32_t active_id = atomic_load_explicit(&core->active_feed_client_id, memory_order_acquire);
+    if (active_id == 0u) {
+        return true;
+    }
+    for (uint32_t i = 0; i < AH_MAX_CLIENTS; ++i) {
+        if (core->feed_clients[i].used && core->feed_clients[i].client_id == active_id) {
+            return core->feed_clients[i].pid == pid;
+        }
+    }
+    return true;
+}
+
 AHCoreStatus ah_core_add_feed_client(
     AHCoreState *core,
     uint32_t client_id,

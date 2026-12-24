@@ -5,8 +5,10 @@
 #import <CoreAudio/CATapDescription.h>
 #import <CoreAudio/CoreAudio.h>
 #import <Foundation/Foundation.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,7 +18,22 @@
 // 2 seconds of stereo frames at 48 kHz (fits up to ~1s at 96 kHz without overflowing).
 #define AH_MUTE_RING_FRAMES 96000u
 
-typedef struct {
+typedef void (*AHHostMuteInvalidatedFn)(void);
+static _Atomic(AHHostMuteInvalidatedFn) gInvalidatedHandler = NULL;
+
+void ah_host_mute_set_invalidation_handler(AHHostMuteInvalidatedFn cb) {
+    atomic_store_explicit(&gInvalidatedHandler, cb, memory_order_release);
+}
+
+static void notify_invalidated(void) {
+    AHHostMuteInvalidatedFn cb = atomic_load_explicit(&gInvalidatedHandler, memory_order_acquire);
+    if (cb != NULL) {
+        cb();
+    }
+}
+
+@interface AHHostMuteTap : NSObject {
+@public
     AudioObjectID tap;
     AudioObjectID device;
     AudioDeviceIOProcID io_proc;
@@ -25,6 +42,12 @@ typedef struct {
     int non_interleaved;
     int io_started;
 
+    dispatch_queue_t listener_queue;
+    AudioObjectPropertyListenerBlock restart_listener;
+    AudioObjectPropertyListenerBlock alive_listener;
+    _Atomic int service_restarted;
+    _Atomic int device_alive;
+
     os_unfair_lock lock;
     float *ring; // AH_MUTE_RING_FRAMES * 2 floats (interleaved stereo L/R)
     uint32_t read_pos;
@@ -32,7 +55,17 @@ typedef struct {
     uint64_t first_host_ns;
     int has_timestamp;
     mach_timebase_info_data_t timebase;
-} AHHostMuteTap;
+}
+@end
+
+@implementation AHHostMuteTap
+- (void)dealloc {
+    if (ring != NULL) {
+        free(ring);
+        ring = NULL;
+    }
+}
+@end
 
 static uint64_t host_ticks_to_ns(uint64_t ticks, mach_timebase_info_data_t tb) {
     if (tb.denom == 0) return 0;
@@ -102,8 +135,8 @@ static OSStatus host_mute_io_proc(AudioDeviceID dev, const AudioTimeStamp *now,
     (void)dev;
     (void)out_data;
     (void)out_time;
-    AHHostMuteTap *ctx = (AHHostMuteTap *)client_data;
-    if (!ctx || !in_data || in_data->mNumberBuffers == 0) return noErr;
+    if (!client_data || !in_data || in_data->mNumberBuffers == 0) return noErr;
+    AHHostMuteTap *ctx = (__bridge AHHostMuteTap *)client_data;
 
     uint64_t ts_ticks = 0;
     if (in_time && (in_time->mFlags & kAudioTimeStampHostTimeValid)) {
@@ -152,7 +185,7 @@ static OSStatus host_mute_io_proc(AudioDeviceID dev, const AudioTimeStamp *now,
     return noErr;
 }
 
-static void destroy_handle(AHHostMuteTap *ctx) API_AVAILABLE(macos(14.2)) {
+static void teardown_tap(AHHostMuteTap *ctx) API_AVAILABLE(macos(14.2)) {
     if (!ctx) return;
     if (ctx->io_started && ctx->device != kAudioObjectUnknown && ctx->io_proc) {
         AudioDeviceStop(ctx->device, ctx->io_proc);
@@ -162,6 +195,27 @@ static void destroy_handle(AHHostMuteTap *ctx) API_AVAILABLE(macos(14.2)) {
         AudioDeviceDestroyIOProcID(ctx->device, ctx->io_proc);
         ctx->io_proc = NULL;
     }
+    if (ctx->device != kAudioObjectUnknown && ctx->alive_listener != nil &&
+        ctx->listener_queue != nil) {
+        AudioObjectPropertyAddress alive_addr = {kAudioDevicePropertyDeviceIsAlive,
+                                                 kAudioObjectPropertyScopeGlobal,
+                                                 kAudioObjectPropertyElementMain};
+        AudioObjectRemovePropertyListenerBlock(ctx->device, &alive_addr, ctx->listener_queue,
+                                               ctx->alive_listener);
+        ctx->alive_listener = nil;
+    }
+    if (ctx->restart_listener != nil && ctx->listener_queue != nil) {
+        AudioObjectPropertyAddress restart_addr = {kAudioHardwarePropertyServiceRestarted,
+                                                   kAudioObjectPropertyScopeGlobal,
+                                                   kAudioObjectPropertyElementMain};
+        AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &restart_addr,
+                                               ctx->listener_queue, ctx->restart_listener);
+        ctx->restart_listener = nil;
+    }
+    if (ctx->listener_queue != nil) {
+        dispatch_sync(ctx->listener_queue, ^{});
+        ctx->listener_queue = nil;
+    }
     if (ctx->device != kAudioObjectUnknown) {
         AudioHardwareDestroyAggregateDevice(ctx->device);
         ctx->device = kAudioObjectUnknown;
@@ -170,8 +224,10 @@ static void destroy_handle(AHHostMuteTap *ctx) API_AVAILABLE(macos(14.2)) {
         AudioHardwareDestroyProcessTap(ctx->tap);
         ctx->tap = kAudioObjectUnknown;
     }
-    free(ctx->ring);
-    free(ctx);
+    if (ctx->ring != NULL) {
+        free(ctx->ring);
+        ctx->ring = NULL;
+    }
 }
 
 int ah_host_mute_cleanup(const char *uid, const char *uuid, char *error, size_t size)
@@ -186,7 +242,7 @@ void *ah_host_mute_open(const char *uid, const char *uuid, const char *name, uin
     @autoreleasepool {
         (void)cleanup_ids(uid, uuid, NULL, 0);
 
-        AHHostMuteTap *ctx = (AHHostMuteTap *)calloc(1, sizeof(AHHostMuteTap));
+        AHHostMuteTap *ctx = [AHHostMuteTap new];
         if (!ctx) {
             if (error && size > 0) snprintf(error, size, "out of memory");
             return NULL;
@@ -194,21 +250,35 @@ void *ah_host_mute_open(const char *uid, const char *uuid, const char *name, uin
         ctx->tap = kAudioObjectUnknown;
         ctx->device = kAudioObjectUnknown;
         ctx->lock = OS_UNFAIR_LOCK_INIT;
+        atomic_store_explicit(&ctx->service_restarted, 0, memory_order_relaxed);
+        atomic_store_explicit(&ctx->device_alive, 1, memory_order_relaxed);
         mach_timebase_info(&ctx->timebase);
         ctx->ring = (float *)calloc((size_t)AH_MUTE_RING_FRAMES * 2u, sizeof(float));
         if (!ctx->ring) {
-            free(ctx);
             if (error && size > 0) snprintf(error, size, "out of memory for audio ring");
             return NULL;
         }
 
-        // Exclude this Airhand process so controller playback / local feedback is never tapped
+        // Exclude this Airhand process so controller playback / virtual mic playout is never
+        // muted or echoed back into host speaker audio. Never proceed with an empty exclusion list.
         pid_t pid = getpid();
         AudioObjectID proc_obj = kAudioObjectUnknown;
-        OSStatus st = translate_obj(kAudioHardwarePropertyTranslatePIDToProcessObject, sizeof(pid),
-                                    &pid, &proc_obj);
-        NSArray<NSNumber *> *excluded =
-            (st == noErr && proc_obj != kAudioObjectUnknown) ? @[@(proc_obj)] : @[];
+        OSStatus st = noErr;
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            st = translate_obj(kAudioHardwarePropertyTranslatePIDToProcessObject, sizeof(pid),
+                               &pid, &proc_obj);
+            if (st == noErr && proc_obj != kAudioObjectUnknown) {
+                break;
+            }
+            usleep(20000);
+        }
+        if (st != noErr || proc_obj == kAudioObjectUnknown) {
+            set_error(error, size, "resolve Airhand CoreAudio process object for mute exclusion",
+                      st);
+            teardown_tap(ctx);
+            return NULL;
+        }
+        NSArray<NSNumber *> *excluded = @[@(proc_obj)];
 
         CATapDescription *desc =
             [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:excluded];
@@ -220,7 +290,7 @@ void *ah_host_mute_open(const char *uid, const char *uuid, const char *name, uin
         st = AudioHardwareCreateProcessTap(desc, &ctx->tap);
         if (st != noErr || ctx->tap == kAudioObjectUnknown) {
             set_error(error, size, "create global muted audio tap", st);
-            destroy_handle(ctx);
+            teardown_tap(ctx);
             return NULL;
         }
 
@@ -239,7 +309,7 @@ void *ah_host_mute_open(const char *uid, const char *uuid, const char *name, uin
                          asbd.mSampleRate, (unsigned)asbd.mBitsPerChannel,
                          (unsigned)asbd.mFormatFlags);
             }
-            destroy_handle(ctx);
+            teardown_tap(ctx);
             return NULL;
         }
 
@@ -264,32 +334,98 @@ void *ah_host_mute_open(const char *uid, const char *uuid, const char *name, uin
         st = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)agg, &ctx->device);
         if (st != noErr || ctx->device == kAudioObjectUnknown) {
             set_error(error, size, "create private muted tap aggregate device", st);
-            destroy_handle(ctx);
+            teardown_tap(ctx);
             return NULL;
         }
 
-        st = AudioDeviceCreateIOProcID(ctx->device, host_mute_io_proc, ctx, &ctx->io_proc);
+        ctx->listener_queue =
+            dispatch_queue_create("app.airhand.hostmute.listener", DISPATCH_QUEUE_SERIAL);
+        __weak AHHostMuteTap *weak_ctx = ctx;
+
+        AudioObjectPropertyAddress restart_addr = {kAudioHardwarePropertyServiceRestarted,
+                                                   kAudioObjectPropertyScopeGlobal,
+                                                   kAudioObjectPropertyElementMain};
+        ctx->restart_listener =
+            ^(UInt32 n_addrs, const AudioObjectPropertyAddress *addrs) {
+                (void)n_addrs;
+                (void)addrs;
+                AHHostMuteTap *strong = weak_ctx;
+                if (strong != nil) {
+                    atomic_store_explicit(&strong->service_restarted, 1, memory_order_release);
+                    notify_invalidated();
+                }
+            };
+        st = AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &restart_addr,
+                                                 ctx->listener_queue, ctx->restart_listener);
+        if (st != noErr) {
+            ctx->restart_listener = nil;
+            set_error(error, size, "register CoreAudio restart listener for mute tap", st);
+            teardown_tap(ctx);
+            return NULL;
+        }
+
+        AudioObjectPropertyAddress alive_addr = {kAudioDevicePropertyDeviceIsAlive,
+                                                 kAudioObjectPropertyScopeGlobal,
+                                                 kAudioObjectPropertyElementMain};
+        ctx->alive_listener = ^(UInt32 n_addrs, const AudioObjectPropertyAddress *addrs) {
+            (void)n_addrs;
+            (void)addrs;
+            AHHostMuteTap *strong = weak_ctx;
+            if (strong != nil) {
+                UInt32 is_alive = 0;
+                UInt32 sz = sizeof(is_alive);
+                if (AudioObjectGetPropertyData(strong->device, &alive_addr, 0, NULL, &sz,
+                                               &is_alive) != noErr ||
+                    is_alive == 0) {
+                    atomic_store_explicit(&strong->device_alive, 0, memory_order_release);
+                    notify_invalidated();
+                }
+            }
+        };
+        st = AudioObjectAddPropertyListenerBlock(ctx->device, &alive_addr, ctx->listener_queue,
+                                                 ctx->alive_listener);
+        if (st != noErr) {
+            ctx->alive_listener = nil;
+            set_error(error, size, "register device-alive listener for mute tap", st);
+            teardown_tap(ctx);
+            return NULL;
+        }
+
+        st = AudioDeviceCreateIOProcID(ctx->device, host_mute_io_proc, (__bridge void *)ctx,
+                                       &ctx->io_proc);
         if (st != noErr || !ctx->io_proc) {
             set_error(error, size, "create muted tap IOProc", st);
-            destroy_handle(ctx);
+            teardown_tap(ctx);
             return NULL;
         }
 
         st = AudioDeviceStart(ctx->device, ctx->io_proc);
         if (st != noErr) {
             set_error(error, size, "start muted tap IOProc", st);
-            destroy_handle(ctx);
+            teardown_tap(ctx);
             return NULL;
         }
         ctx->io_started = 1;
-        return ctx;
+        return (__bridge_retained void *)ctx;
     }
+}
+
+int ah_host_mute_is_healthy(void *handle) {
+    if (!handle) return 0;
+    AHHostMuteTap *ctx = (__bridge AHHostMuteTap *)handle;
+    if (atomic_load_explicit(&ctx->service_restarted, memory_order_acquire) != 0) {
+        return 0;
+    }
+    if (atomic_load_explicit(&ctx->device_alive, memory_order_acquire) == 0) {
+        return 0;
+    }
+    return 1;
 }
 
 uint32_t ah_host_mute_read(void *handle, float *dst_stereo, uint32_t max_frames,
                            double *out_age_secs) {
-    AHHostMuteTap *ctx = (AHHostMuteTap *)handle;
-    if (!ctx || !dst_stereo || max_frames == 0) return 0;
+    if (!handle || !dst_stereo || max_frames == 0) return 0;
+    AHHostMuteTap *ctx = (__bridge AHHostMuteTap *)handle;
 
     uint32_t to_read = 0;
     uint64_t first_ns = 0;
@@ -334,7 +470,55 @@ uint32_t ah_host_mute_read(void *handle, float *dst_stereo, uint32_t max_frames,
 }
 
 void ah_host_mute_close(void *handle) API_AVAILABLE(macos(14.2)) {
+    if (!handle) return;
     @autoreleasepool {
-        destroy_handle((AHHostMuteTap *)handle);
+        AHHostMuteTap *ctx = (__bridge_transfer AHHostMuteTap *)handle;
+        teardown_tap(ctx);
+    }
+}
+
+int ah_host_mute_probe_self_exclusion(const char *uuid, char *error, size_t size)
+    API_AVAILABLE(macos(14.2)) {
+    @autoreleasepool {
+        pid_t pid = getpid();
+        AudioObjectID proc_obj = kAudioObjectUnknown;
+        OSStatus st = translate_obj(kAudioHardwarePropertyTranslatePIDToProcessObject, sizeof(pid),
+                                    &pid, &proc_obj);
+        if (st != noErr || proc_obj == kAudioObjectUnknown) {
+            return set_error(error, size, "translate current PID to CoreAudio process object", st);
+        }
+        CATapDescription *desc =
+            [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:@[@(proc_obj)]];
+        desc.name = @"Airhand Self Exclusion Probe";
+        desc.UUID = [[NSUUID alloc] initWithUUIDString:@(uuid)];
+        desc.privateTap = YES;
+        desc.muteBehavior = CATapMuted;
+
+        AudioObjectID tap = kAudioObjectUnknown;
+        st = AudioHardwareCreateProcessTap(desc, &tap);
+        if (st != noErr || tap == kAudioObjectUnknown) {
+            return set_error(error, size, "create probe exclusion tap", st);
+        }
+
+        AudioObjectPropertyAddress dprop = {kAudioTapPropertyDescription,
+                                            kAudioObjectPropertyScopeGlobal,
+                                            kAudioObjectPropertyElementMain};
+        CFTypeRef raw_desc = NULL;
+        UInt32 dsz = sizeof(raw_desc);
+        OSStatus rst = AudioObjectGetPropertyData(tap, &dprop, 0, NULL, &dsz, &raw_desc);
+        CATapDescription *rb = (__bridge_transfer CATapDescription *)raw_desc;
+        AudioHardwareDestroyProcessTap(tap);
+
+        if (rst != noErr || rb == nil) {
+            return set_error(error, size, "read back tap description", rst);
+        }
+        if (!rb.isExclusive || ![rb.processes containsObject:@(proc_obj)]) {
+            if (error && size > 0) {
+                snprintf(error, size, "tap description lost self exclusion (exclusive=%d procs=%s)",
+                         (int)rb.isExclusive, rb.processes.description.UTF8String);
+            }
+            return -1;
+        }
+        return 1;
     }
 }
