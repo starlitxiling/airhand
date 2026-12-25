@@ -1,14 +1,13 @@
 //! macOS system-level virtual microphone HAL driver (`AirhandAudio.driver`) status, secure
-//! root installation/uninstallation/reload, and Seed-driven DST for the production C11 HAL core.
+//! root installation/reload, and Seed-driven DST for the production C11 HAL core.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
 use airhand_proto::session::MicDriverState;
 use anyhow::{Result, bail};
-use serde::Serialize;
 
 use super::native::HalLoadState;
 
@@ -47,26 +46,6 @@ fn is_bundled_newer_than_installed(bundled: &str, installed: &str) -> bool {
         (Some(b), Some(i)) => b > i,
         _ => bundled != installed,
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TrayDriverHint {
-    None,
-    NeedsUpgrade { can_install: bool, mic_active: bool },
-    NeedsReload { mic_active: bool },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct MacMicDriverStatus {
-    /// One of: "ready" | "missing" | "outdated" | "pending_restart"
-    pub state: String,
-    pub bundled_version: Option<String>,
-    pub installed_version: Option<String>,
-    pub loaded_version: Option<String>,
-    pub can_install: bool,
-    pub mic_active: bool,
-    pub reason: Option<String>,
 }
 
 /// Locates `AirhandAudio.driver` exclusively from the running `Airhand.app/Contents/PlugIns/`.
@@ -284,10 +263,8 @@ fn derive_driver_state(
     }
 }
 
-static BUNDLED_TRAY_VER: OnceLock<Option<String>> = OnceLock::new();
 static BUNDLED_INSTALLABLE: OnceLock<(Option<String>, bool)> = OnceLock::new();
 static INSTALLED_VER_CACHE: Mutex<Option<(Option<SystemTime>, Option<String>)>> = Mutex::new(None);
-static TRAY_STATE_CACHE: Mutex<Option<(Instant, &'static str)>> = Mutex::new(None);
 
 fn cached_bundled_installable() -> (Option<&'static str>, bool) {
     let (ver, can_install) = BUNDLED_INSTALLABLE.get_or_init(|| match validate_bundled_driver() {
@@ -335,7 +312,7 @@ fn derive_session_driver_state(
 /// Fast (zero subprocesses after one-time warm-up) remote-session macOS HAL driver status snapshot.
 pub(super) fn session_driver_info() -> (MicDriverState, bool) {
     let (bundled, can_install) = cached_bundled_installable();
-    let inst = cached_installed_version_for_tray();
+    let inst = cached_installed_version();
     let load = super::native::hal_load_state();
     let eligible = super::native::hal_client_eligible();
     let state = derive_session_driver_state(
@@ -348,16 +325,13 @@ pub(super) fn session_driver_info() -> (MicDriverState, bool) {
     (state, can_install)
 }
 
-pub(super) fn invalidate_tray_cache() {
+pub(super) fn invalidate_driver_cache() {
     if let Ok(mut g) = INSTALLED_VER_CACHE.lock() {
-        *g = None;
-    }
-    if let Ok(mut g) = TRAY_STATE_CACHE.lock() {
         *g = None;
     }
 }
 
-fn cached_installed_version_for_tray() -> Option<String> {
+fn cached_installed_version() -> Option<String> {
     let plist = Path::new(INSTALLED_DRIVER_PATH)
         .join("Contents")
         .join("Info.plist");
@@ -381,43 +355,6 @@ fn cached_installed_version_for_tray() -> Option<String> {
     ver
 }
 
-/// Fast, cached (5s TTL, zero `codesign`/`openssl` subprocesses) driver health hint for the macOS
-/// menu bar tray so Host-mode users immediately see when an installed `AirhandAudio.driver` needs
-/// a 1-click upgrade (`1.0.0` -> `1.0.1+`) or CoreAudio reload.
-pub(crate) fn tray_hint() -> TrayDriverHint {
-    let bundled = BUNDLED_TRAY_VER
-        .get_or_init(|| {
-            let _ = app_bundle_path()?;
-            let drv = bundled_driver_path()?;
-            plist_string(&drv, "CFBundleShortVersionString")
-        })
-        .as_deref();
-    let now = Instant::now();
-    let state = if let Ok(guard) = TRAY_STATE_CACHE.lock()
-        && let Some((at, st)) = *guard
-        && now.duration_since(at) < Duration::from_secs(5)
-    {
-        st
-    } else {
-        let inst = cached_installed_version_for_tray();
-        let load = super::native::hal_load_state();
-        let (st, _) = derive_driver_state(bundled, inst.as_deref(), &load);
-        if let Ok(mut guard) = TRAY_STATE_CACHE.lock() {
-            *guard = Some((now, st));
-        }
-        st
-    };
-    let mic_active = super::has_active_mic_session();
-    match state {
-        "outdated" => TrayDriverHint::NeedsUpgrade {
-            can_install: bundled.is_some(),
-            mic_active,
-        },
-        "pending_restart" => TrayDriverHint::NeedsReload { mic_active },
-        _ => TrayDriverHint::None,
-    }
-}
-
 fn read_installed_version() -> Option<String> {
     let installed_path = Path::new(INSTALLED_DRIVER_PATH);
     if installed_path.is_dir()
@@ -427,38 +364,6 @@ fn read_installed_version() -> Option<String> {
         plist_string(installed_path, "CFBundleShortVersionString")
     } else {
         None
-    }
-}
-
-pub(crate) fn status() -> MacMicDriverStatus {
-    let installed_version = read_installed_version();
-    let load_state = super::native::hal_load_state();
-    let loaded_version = match &load_state {
-        HalLoadState::Loaded(v) => Some(v.clone()),
-        HalLoadState::Absent | HalLoadState::Unreadable(_) | HalLoadState::QueryFailed(_) => None,
-    };
-    let (bundled_version, can_install, bundle_reason) = match validate_bundled_driver() {
-        Ok((_, ver, _)) => (Some(ver), true, None),
-        Err(err) => (
-            bundled_driver_path().and_then(|p| plist_string(&p, "CFBundleShortVersionString")),
-            false,
-            Some(err),
-        ),
-    };
-    let (state, load_reason) = derive_driver_state(
-        bundled_version.as_deref(),
-        installed_version.as_deref(),
-        &load_state,
-    );
-
-    MacMicDriverStatus {
-        state: state.to_string(),
-        bundled_version,
-        installed_version,
-        loaded_version,
-        can_install,
-        mic_active: super::has_active_mic_session(),
-        reason: load_reason.or(bundle_reason),
     }
 }
 
@@ -625,7 +530,7 @@ fn inspect_installed_driver(expected_ver: &str, expected_cert_sha256: &str) -> I
 ///   operations can exit via `set -e` without entering rollback.
 /// - Reports preserved backup path via elevated stdout (`AIRHAND_BACKUP_PRESERVED=...`) so the
 ///   unprivileged app never relies on `Path::exists()` inside the `0700` backup directory.
-pub(crate) fn install(restart_coreaudiod: bool) -> Result<MacMicDriverStatus> {
+pub(super) fn install(restart_coreaudiod: bool) -> Result<()> {
     let maint = super::try_begin_driver_maintenance()?;
     let (src_driver, expected_ver, expected_cert_sha256) =
         validate_bundled_driver().map_err(|e| anyhow::anyhow!(e))?;
@@ -638,7 +543,7 @@ pub(crate) fn install(restart_coreaudiod: bool) -> Result<MacMicDriverStatus> {
         .map_err(|e| anyhow::anyhow!(e))?;
     if action == InstallAction::NoopAlreadyInstalled {
         drop(maint);
-        return Ok(status());
+        return Ok(());
     }
 
     let preserved_backup = if action == InstallAction::ReloadOnlyPreserveBackup {
@@ -1008,12 +913,12 @@ fi
         }
     }
     drop(maint);
-    Ok(status())
+    Ok(())
 }
 
 /// Reloads `coreaudiod` ONLY — never copies or modifies `/Library/Audio/Plug-Ins/HAL/AirhandAudio.driver`
 /// on disk (safe for both post-install and post-uninstall pending reloads).
-pub(crate) fn reload() -> Result<MacMicDriverStatus> {
+pub(super) fn reload() -> Result<()> {
     let maint = super::try_begin_driver_maintenance()?;
     let expected_installed = read_installed_version();
 
@@ -1057,84 +962,7 @@ reload_coreaudiod
         );
     }
     drop(maint);
-    Ok(status())
-}
-
-/// Removes `/Library/Audio/Plug-Ins/HAL/AirhandAudio.driver` only after verifying it is a real
-/// directory (not a symlink or foreign file/bundle) owned by `app.airhand.audio.driver`.
-/// Also safely cleans only the verified `AirhandAudio.driver` backup bundle inside `HALBackup`.
-pub(crate) fn uninstall(restart_coreaudiod: bool) -> Result<MacMicDriverStatus> {
-    let maint = super::try_begin_driver_maintenance()?;
-    let script = format!(
-        r#"
-set -eu
-{RELOAD_COREAUDIOD_FN}
-EXPECTED_BID="$1"
-DO_RESTART="$2"
-TARGET="/Library/Audio/Plug-Ins/HAL/AirhandAudio.driver"
-APP_SUPPORT="/Library/Application Support"
-AIRHAND_SUPPORT="$APP_SUPPORT/Airhand"
-BACKUP_DIR="$AIRHAND_SUPPORT/HALBackup"
-BACKUP_DRV="$BACKUP_DIR/AirhandAudio.driver"
-
-if [ -L "$TARGET" ]; then
-    echo "refusing to remove symlink at $TARGET" >&2
-    exit 1
-fi
-if [ -e "$TARGET" ]; then
-    if [ ! -d "$TARGET" ]; then
-        echo "refusing to remove non-directory at $TARGET" >&2
-        exit 1
-    fi
-    BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$TARGET/Contents/Info.plist" 2>/dev/null || true)"
-    if [ "$BID" != "$EXPECTED_BID" ]; then
-        echo "refusing to remove unexpected bundle at $TARGET ($BID)" >&2
-        exit 1
-    fi
-    /bin/rm -rf "$TARGET"
-fi
-
-# Clean only a verified, non-symlink AirhandAudio.driver backup under root-owned HALBackup.
-if [ ! -L "$APP_SUPPORT" ] && [ ! -L "$AIRHAND_SUPPORT" ] && [ ! -L "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
-    OWNER_UG="$(/usr/bin/stat -f '%u:%g' "$BACKUP_DIR" 2>/dev/null || true)"
-    if [ "$OWNER_UG" = "0:0" ] && [ ! -L "$BACKUP_DRV" ] && [ -d "$BACKUP_DRV" ]; then
-        BACKUP_BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$BACKUP_DRV/Contents/Info.plist" 2>/dev/null || true)"
-        if [ "$BACKUP_BID" = "$EXPECTED_BID" ]; then
-            /bin/rm -rf "$BACKUP_DRV"
-        fi
-    fi
-    /bin/rmdir "$BACKUP_DIR" 2>/dev/null || true
-fi
-
-if [ "$DO_RESTART" = "1" ]; then
-    reload_coreaudiod
-fi
-"#
-    );
-    let restart_arg = if restart_coreaudiod { "1" } else { "0" };
-    let _ = run_elevated_script(&script, &[DRIVER_BUNDLE_ID, restart_arg])?;
-
-    super::native::invalidate_hal_cache();
-
-    if restart_coreaudiod {
-        let mut unloaded = false;
-        let mut last_state = HalLoadState::QueryFailed(0);
-        for _ in 0..35 {
-            last_state = super::native::hal_load_state();
-            if matches!(last_state, HalLoadState::Absent) {
-                unloaded = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        if !unloaded {
-            bail!(
-                "AirhandAudio.driver was removed from disk, but coreaudiod did not confirm unload within 3.5s (last state: {last_state:?})"
-            );
-        }
-    }
-    drop(maint);
-    Ok(status())
+    Ok(())
 }
 
 #[cfg(test)]

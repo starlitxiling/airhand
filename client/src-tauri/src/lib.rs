@@ -590,30 +590,6 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
         }
         #[cfg(target_os = "macos")]
         "perm_input" => host::macos::open_privacy_settings(host::macos::PrivacyPane::Accessibility),
-        #[cfg(target_os = "macos")]
-        "upgrade_mac_mic_driver" => {
-            let hub = app.state::<AppState>().hub.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                match host::mic::mac_driver::install(true) {
-                    Ok(st) => info!(state = %st.state, ver = ?st.loaded_version, "upgraded AirhandAudio.driver from tray"),
-                    Err(e) if e.to_string() == "cancelled" => {}
-                    Err(e) => warn!("upgrading AirhandAudio.driver from tray failed: {e:#}"),
-                }
-                hub.send_modify(|_| {});
-            });
-        }
-        #[cfg(target_os = "macos")]
-        "reload_mac_mic_driver" => {
-            let hub = app.state::<AppState>().hub.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                match host::mic::mac_driver::reload() {
-                    Ok(st) => info!(state = %st.state, ver = ?st.loaded_version, "reloaded AirhandAudio.driver from tray"),
-                    Err(e) if e.to_string() == "cancelled" => {}
-                    Err(e) => warn!("reloading AirhandAudio.driver from tray failed: {e:#}"),
-                }
-                hub.send_modify(|_| {});
-            });
-        }
         "copy_code" => {
             if let Some(code) = app.state::<AppState>().hub.borrow().host.code {
                 match clipboard::set_text(&format!("{code:06}")) {
@@ -1015,87 +991,6 @@ async fn send_wol(mac: String) -> Result<(), Problem> {
         .map_err(Problem::failed)?
         .map(|_| ())
         .map_err(Problem::failed)
-}
-
-#[tauri::command]
-fn mac_mic_driver_status() -> Option<serde_json::Value> {
-    #[cfg(target_os = "macos")]
-    {
-        serde_json::to_value(host::mic::mac_driver::status()).ok()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
-}
-
-#[tauri::command]
-async fn install_mac_mic_driver(
-    state: tauri::State<'_, AppState>,
-    restart_coreaudiod: bool,
-) -> Result<serde_json::Value, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let hub = state.hub.clone();
-        let res = tauri::async_runtime::spawn_blocking(move || {
-            host::mic::mac_driver::install(restart_coreaudiod)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        hub.send_modify(|_| {});
-        let st = res.map_err(|e| format!("{e:#}"))?;
-        serde_json::to_value(st).map_err(|e| e.to_string())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (state, restart_coreaudiod);
-        Err("macOS only".into())
-    }
-}
-
-#[tauri::command]
-async fn reload_mac_mic_driver(
-    state: tauri::State<'_, AppState>,
-) -> Result<serde_json::Value, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let hub = state.hub.clone();
-        let res = tauri::async_runtime::spawn_blocking(host::mic::mac_driver::reload)
-            .await
-            .map_err(|e| e.to_string())?;
-        hub.send_modify(|_| {});
-        let st = res.map_err(|e| format!("{e:#}"))?;
-        serde_json::to_value(st).map_err(|e| e.to_string())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = state;
-        Err("macOS only".into())
-    }
-}
-
-#[tauri::command]
-async fn uninstall_mac_mic_driver(
-    state: tauri::State<'_, AppState>,
-    restart_coreaudiod: bool,
-) -> Result<serde_json::Value, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let hub = state.hub.clone();
-        let res = tauri::async_runtime::spawn_blocking(move || {
-            host::mic::mac_driver::uninstall(restart_coreaudiod)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        hub.send_modify(|_| {});
-        let st = res.map_err(|e| format!("{e:#}"))?;
-        serde_json::to_value(st).map_err(|e| e.to_string())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (state, restart_coreaudiod);
-        Err("macOS only".into())
-    }
 }
 
 #[tauri::command]
@@ -1847,10 +1742,6 @@ pub fn run() {
             ipad_display::ipad_display_reset_token,
             ipad_display::ipad_display_set_modal_open,
             ipad_display_set_autostart,
-            mac_mic_driver_status,
-            install_mac_mic_driver,
-            reload_mac_mic_driver,
-            uninstall_mac_mic_driver,
             standby_status,
             set_secondary_standby,
             set_secondary_borrow_active,

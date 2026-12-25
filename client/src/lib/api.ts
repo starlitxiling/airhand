@@ -887,11 +887,6 @@ export interface Backend {
   unlockSecretDelete?(code: string): Promise<boolean>;
   checkApplicationLock?(sid: number, code: string, platform: Platform): Promise<UnlockResult>;
   unlockSession?(sid: number, code: string, platform: Platform, manual?: string): Promise<UnlockResult>;
-  /** macOS system-level virtual microphone HAL driver (AirhandAudio.driver) management */
-  macMicDriverStatus?(): Promise<MacMicDriverStatus | null>;
-  installMacMicDriver?(restartCoreAudio: boolean): Promise<MacMicDriverStatus>;
-  reloadMacMicDriver?(): Promise<MacMicDriverStatus>;
-  uninstallMacMicDriver?(restartCoreAudio: boolean): Promise<MacMicDriverStatus>;
   /** 防窥隐私屏背景画廊（桌面版支持；网页版返回 supported: false） */
   getPrivacyWallpapers(): Promise<PrivacyWallpaperGallery>;
   selectPrivacyWallpaper(path: string | null): Promise<PrivacyWallpaperGallery>;
@@ -904,16 +899,6 @@ export interface Backend {
   reconnectConsole?(forceReopen?: boolean): void;
   /** 桌面版的无边框窗口（标题栏和窗口按钮由界面自己画）；网页版在浏览器里，为 null */
   readonly frame: WindowFrame | null;
-}
-
-export interface MacMicDriverStatus {
-  state: "ready" | "missing" | "outdated" | "pending_restart";
-  bundledVersion: string | null;
-  installedVersion: string | null;
-  loadedVersion: string | null;
-  canInstall: boolean;
-  micActive: boolean;
-  reason: string | null;
 }
 
 /** 无边框窗口的操作。拖动和双击最大化由 Tauri 按 data-tauri-drag-region 处理 */

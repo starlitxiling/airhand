@@ -56,7 +56,8 @@ function buildSessionSandbox() {
     "\nglobalThis.RemoteSession = RemoteSession;" +
     "\nglobalThis.micHint = micHint;" +
     "\nglobalThis.micProblem = micProblem;" +
-    "\nglobalThis.macMicDriverNeedsWarning = macMicDriverNeedsWarning;";
+    "\nglobalThis.macMicDriverNeedsWarning = macMicDriverNeedsWarning;" +
+    "\nglobalThis.macMicDriverView = macMicDriverView;";
 
   const calls: unknown[] = [];
   const capture: string[] = [];
@@ -171,16 +172,32 @@ function buildSessionSandbox() {
     capture,
     micHint: sandbox.micHint as (s: any) => string,
     macMicDriverNeedsWarning: sandbox.macMicDriverNeedsWarning as (s: any) => boolean,
+    macMicDriverView: sandbox.macMicDriverView as (s: any) => {
+      state: "ready" | "outdated" | "pending_reload" | "not_installed";
+      title: string;
+      badgeText: string;
+      badgeTone: "ready" | "warn" | "muted";
+      note: string | null;
+      errText: string | null;
+      actionLabel: string | null;
+      actionTitle: string | null;
+      working: boolean;
+      disabled: boolean;
+    } | null,
   };
 }
 
-test("macOS micHint & warning dot never falsely claim auto-switch unless micDriverState === 'ready'", () => {
+test("macOS micHint, unified driver section view, and warning dot cover ready/outdated/pending_reload/not_installed/viewOnly", () => {
   const prevLang = getLang();
   setLang("zh");
   try {
-    const { session: s, micHint, macMicDriverNeedsWarning } = buildSessionSandbox();
+    const { session: s, micHint, macMicDriverNeedsWarning, macMicDriverView } = buildSessionSandbox();
 
-    // Outdated v1.0.0 driver running on CATap fallback: must NOT show liveAuto/readyAuto, MUST show warning dot.
+    // Before first mic event (driverState === null): no driver section, no warning dot.
+    assert.equal(macMicDriverView(s), null);
+    assert.equal(macMicDriverNeedsWarning(s), false);
+
+    // Outdated v1.0.0 driver running on CATap fallback: must NOT show liveAuto/readyAuto, MUST show warning dot + "升级并启用".
     s.onEvent({
       type: "mic",
       state: "ready",
@@ -196,8 +213,21 @@ test("macOS micHint & warning dot never falsely claim auto-switch unless micDriv
       `outdated CATap fallback must not claim auto-switch: ${micHint(s)}`,
     );
     assert.ok(!micHint(s).includes("自动将对方默认输入切到"));
+    const outdatedZh = macMicDriverView(s);
+    assert.ok(outdatedZh);
+    assert.equal(outdatedZh.title, "虚拟麦克风驱动");
+    assert.equal(outdatedZh.badgeText, "需升级");
+    assert.equal(outdatedZh.badgeTone, "warn");
+    assert.ok(outdatedZh.note && outdatedZh.note.length > 0);
+    assert.equal(outdatedZh.actionLabel, "升级并启用");
+    assert.equal(outdatedZh.disabled, false);
 
-    // Live audio on CATap fallback (not_installed): truthful manual-selection hint, no warning dot.
+    // View-only mode suppresses action button while keeping status badge & explanation.
+    s.viewOnly = true;
+    assert.equal(macMicDriverView(s)?.actionLabel, null);
+    s.viewOnly = false;
+
+    // Live audio on CATap fallback (not_installed): warning dot ON, muted badge "未安装", "安装并启用" when installable.
     s.micCapturingReady = true;
     s.onEvent({
       type: "mic",
@@ -206,14 +236,31 @@ test("macOS micHint & warning dot never falsely claim auto-switch unless micDriv
       driverState: "not_installed",
       canInstallDriver: true,
     });
-    assert.equal(macMicDriverNeedsWarning(s), false);
+    assert.equal(macMicDriverNeedsWarning(s), true);
     assert.ok(
       micHint(s).includes("请在对方的程序里选择 Airhand Microphone 录音"),
       `not_installed live hint must be truthful: ${micHint(s)}`,
     );
     assert.ok(!micHint(s).includes("已尝试自动切到"));
+    const missingZh = macMicDriverView(s);
+    assert.ok(missingZh);
+    assert.equal(missingZh.badgeText, "未安装");
+    assert.equal(missingZh.badgeTone, "muted");
+    assert.ok(missingZh.note && missingZh.note.length > 0);
+    assert.equal(missingZh.actionLabel, "安装并启用");
 
-    // Pending reload: warning dot ON, manual-selection hint.
+    // Unsigned dev host (canInstallDriver: false, not_installed): badge & note shown, action button hidden.
+    s.onEvent({
+      type: "mic",
+      state: "ready",
+      detail: null,
+      driverState: "not_installed",
+      canInstallDriver: false,
+    });
+    assert.equal(macMicDriverNeedsWarning(s), true);
+    assert.equal(macMicDriverView(s)?.actionLabel, null);
+
+    // Pending reload (even when canInstallDriver is false): warning dot ON, amber badge "待启用", button "立即启用".
     s.onEvent({
       type: "mic",
       state: "ready",
@@ -223,8 +270,31 @@ test("macOS micHint & warning dot never falsely claim auto-switch unless micDriv
     });
     assert.equal(macMicDriverNeedsWarning(s), true);
     assert.ok(!micHint(s).includes("已尝试自动切到"));
+    const pendingZh = macMicDriverView(s);
+    assert.ok(pendingZh);
+    assert.equal(pendingZh.badgeText, "待启用");
+    assert.equal(pendingZh.badgeTone, "warn");
+    assert.equal(pendingZh.actionLabel, "立即启用");
+    s.viewOnly = true;
+    assert.equal(macMicDriverView(s)?.actionLabel, null);
+    s.viewOnly = false;
 
-    // Upgraded to v1.0.1 ready: warning dot OFF, auto-switch hint enabled!
+    // English labels check across outdated / not_installed / pending_reload / busy / ready.
+    setLang("en");
+    assert.equal(macMicDriverView(s)?.title, "Virtual Mic Driver");
+    assert.equal(macMicDriverView(s)?.badgeText, "Pending");
+    assert.equal(macMicDriverView(s)?.actionLabel, "Enable Now");
+
+    s.onEvent({ type: "mic", state: "ready", detail: null, driverState: "outdated", canInstallDriver: true });
+    assert.equal(macMicDriverView(s)?.badgeText, "Update");
+    assert.equal(macMicDriverView(s)?.actionLabel, "Upgrade & Enable");
+
+    s.onEvent({ type: "mic", state: "ready", detail: null, driverState: "not_installed", canInstallDriver: true });
+    assert.equal(macMicDriverView(s)?.badgeText, "Not Installed");
+    assert.equal(macMicDriverView(s)?.actionLabel, "Install & Enable");
+
+    // Upgraded to v1.0.1 ready: warning dot OFF, compact single-line header ONLY (no note, no error, no button).
+    setLang("zh");
     s.onEvent({
       type: "mic",
       state: "ready",
@@ -237,23 +307,57 @@ test("macOS micHint & warning dot never falsely claim auto-switch unless micDriv
       micHint(s).includes("已尝试自动切到 Airhand Microphone"),
       `ready HAL driver should advertise auto-switch: ${micHint(s)}`,
     );
+    const readyZh = macMicDriverView(s);
+    assert.deepEqual(JSON.parse(JSON.stringify(readyZh)), {
+      state: "ready",
+      title: "虚拟麦克风驱动",
+      badgeText: "已就绪",
+      badgeTone: "ready",
+      note: null,
+      errText: null,
+      actionLabel: null,
+      actionTitle: null,
+      working: false,
+      disabled: false,
+    });
+    setLang("en");
+    assert.equal(macMicDriverView(s)?.badgeText, "Ready");
+    assert.equal(macMicDriverView(s)?.note, null);
+    assert.equal(macMicDriverView(s)?.actionLabel, null);
 
-    // Windows continues to advertise auto-switch without macOS HAL metadata.
+    // Windows continues to advertise auto-switch without macOS HAL driver section.
+    setLang("zh");
     s.hostPlatform = "windows";
     s.onEvent({ type: "mic", state: "ready", detail: null });
     assert.equal(s.micDriverState, null);
     assert.equal(macMicDriverNeedsWarning(s), false);
+    assert.equal(macMicDriverView(s), null);
     assert.ok(micHint(s).includes("已尝试自动切到 Steam Streaming Microphone"));
   } finally {
     setLang(prevLang);
   }
 });
 
+test("legacy duplicate macOS driver UI is removed from AppMenu, tray, and styles", () => {
+  const appMenuSrc = fs.readFileSync(new URL("../src/components/AppMenu.tsx", import.meta.url), "utf8");
+  assert.ok(!appMenuSrc.includes("MacMicDriverCard"), "AppMenu must no longer expose MacMicDriverCard");
+  assert.ok(!appMenuSrc.includes("am-driver-card"), "AppMenu must not render legacy .am-driver-card");
+  assert.ok(!appMenuSrc.includes("macMicDriverStatus"), "AppMenu must not call local macMicDriverStatus");
+
+  const stylesSrc = fs.readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  assert.ok(!stylesSrc.includes(".am-driver-card"), "styles.css must drop unused .am-driver-* rules");
+  assert.ok(!stylesSrc.includes("#d97706") && !stylesSrc.includes("#b45309"), "styles.css must not use bright orange driver gradient");
+
+  const traySrc = fs.readFileSync(new URL("../src-tauri/src/tray.rs", import.meta.url), "utf8");
+  assert.ok(!traySrc.includes("tray_hint"), "tray.rs must not render legacy mac_driver::tray_hint items");
+  assert.ok(!traySrc.includes("upgrade_mac_mic_driver"), "tray.rs must not expose upgrade_mac_mic_driver");
+});
+
 test("setupRemoteMicDriver seamlessly pauses active capture during upgrade and resumes on v1.0.1 ready or fallback", async () => {
   const prevLang = getLang();
   setLang("zh");
   try {
-    const { session: s, calls, capture, micHint } = buildSessionSandbox();
+    const { session: s, calls, capture, micHint, macMicDriverView } = buildSessionSandbox();
     const settle = () => new Promise((r) => setTimeout(r, 0));
 
     // User opens mic while remote Mac has outdated v1.0.0 driver (CATap active).
@@ -278,6 +382,12 @@ test("setupRemoteMicDriver seamlessly pauses active capture during upgrade and r
     // 1-click upgrade WITHOUT manually turning off microphone:
     s.setupRemoteMicDriver();
     assert.equal(s.micDriverBusy, true);
+    assert.equal(macMicDriverView(s)?.actionLabel, "正在对方电脑处理…");
+    assert.equal(macMicDriverView(s)?.working, true);
+    assert.equal(macMicDriverView(s)?.disabled, true);
+    setLang("en");
+    assert.equal(macMicDriverView(s)?.actionLabel, "Applying on remote Mac…");
+    setLang("zh");
     // Duplicate click while busy is ignored.
     s.setupRemoteMicDriver();
     assert.deepEqual(
@@ -308,6 +418,7 @@ test("setupRemoteMicDriver seamlessly pauses active capture during upgrade and r
     assert.equal(s.micDriverError, "cancelled");
     assert.ok(micHint(s).includes("已取消对方电脑的驱动授权"));
     assert.ok(!micHint(s).includes("Steam"));
+    assert.equal(macMicDriverView(s)?.errText, null);
 
     // Host automatically restores CATap ready -> local capture resumes immediately, error stays recorded until retry/ready.
     s.onEvent({
@@ -320,11 +431,13 @@ test("setupRemoteMicDriver seamlessly pauses active capture during upgrade and r
     await settle();
     assert.equal(s.micLive, true);
     assert.equal(s.micDriverError, "cancelled");
+    assert.ok(macMicDriverView(s)?.errText?.includes("已取消对方电脑的驱动授权"));
     assert.deepEqual(capture, ["start", "stop", "start"]);
 
     // Case B: User clicks upgrade again and approves -> host reloads v1.0.1 and reopens HAL ready!
     s.setupRemoteMicDriver();
     assert.equal(s.micDriverError, null);
+    assert.equal(macMicDriverView(s)?.errText, null);
     s.onEvent({
       type: "mic",
       state: "preparing",
@@ -343,6 +456,8 @@ test("setupRemoteMicDriver seamlessly pauses active capture during upgrade and r
     assert.equal(s.micDriverBusy, false);
     assert.equal(s.micDriverState, "ready");
     assert.equal(s.micDriverError, null);
+    assert.equal(macMicDriverView(s)?.badgeText, "已就绪");
+    assert.equal(macMicDriverView(s)?.actionLabel, null);
     assert.equal(s.micLive, true);
     assert.deepEqual(capture, ["start", "stop", "start", "stop", "start"]);
   } finally {

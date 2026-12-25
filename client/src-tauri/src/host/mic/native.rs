@@ -129,7 +129,7 @@ pub(crate) fn invalidate_hal_cache() {
     if let Ok(mut g) = HAL_ELIGIBLE_CACHE.lock() {
         *g = None;
     }
-    super::mac_driver::invalidate_tray_cache();
+    super::mac_driver::invalidate_driver_cache();
 }
 
 #[cfg(all(test, target_os = "macos"))]

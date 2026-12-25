@@ -2214,8 +2214,82 @@ function micProblem(s: RemoteSession): boolean {
 function macMicDriverNeedsWarning(s: RemoteSession): boolean {
   return (
     s.hostPlatform === "mac" &&
-    (s.micDriverState === "outdated" || s.micDriverState === "pending_reload" || s.micState === "setupFailed")
+    (s.micDriverState === "outdated" ||
+      s.micDriverState === "pending_reload" ||
+      s.micDriverState === "not_installed" ||
+      s.micState === "setupFailed")
   );
+}
+
+function macMicDriverView(s: RemoteSession): {
+  state: "ready" | "outdated" | "pending_reload" | "not_installed";
+  title: string;
+  badgeText: string;
+  badgeTone: "ready" | "warn" | "muted";
+  note: string | null;
+  errText: string | null;
+  actionLabel: string | null;
+  actionTitle: string | null;
+  working: boolean;
+  disabled: boolean;
+} | null {
+  if (s.hostPlatform !== "mac" || s.micDriverState === null) return null;
+  const title = t("mic.driverTitle");
+  if (s.micDriverState === "ready") {
+    return {
+      state: "ready",
+      title,
+      badgeText: t("mic.driverBadgeReady"),
+      badgeTone: "ready",
+      note: null,
+      errText: null,
+      actionLabel: null,
+      actionTitle: null,
+      working: false,
+      disabled: false,
+    };
+  }
+  const state = s.micDriverState;
+  const badgeText =
+    state === "outdated"
+      ? t("mic.driverBadgeOutdated")
+      : state === "pending_reload"
+        ? t("mic.driverBadgePending")
+        : t("mic.driverBadgeNotInstalled");
+  const badgeTone = state === "not_installed" ? "muted" : "warn";
+  const note =
+    state === "outdated"
+      ? t("mic.driverOutdated")
+      : state === "pending_reload"
+        ? t("mic.driverPendingReload")
+        : t("mic.driverNotInstalled");
+  const errText =
+    s.micDriverError && s.micState !== "setupFailed"
+      ? s.micDriverError === "cancelled"
+        ? t("mic.setupCancelledMac")
+        : t("mic.setupFailedMac", { detail: s.micDriverError })
+      : null;
+  const canSetup = !s.viewOnly && (s.canInstallMicDriver || state === "pending_reload");
+  const working = Boolean(s.micDriverBusy);
+  const disabled = working || s.micState === "preparing";
+  const idleActionLabel =
+    state === "outdated"
+      ? t("mic.driverUpgradeBtn")
+      : state === "pending_reload"
+        ? t("mic.driverReloadBtn")
+        : t("mic.driverInstallBtn");
+  return {
+    state,
+    title,
+    badgeText,
+    badgeTone,
+    note,
+    errText,
+    actionLabel: canSetup ? (working ? t("mic.driverWorkingBtn") : idleActionLabel) : null,
+    actionTitle: canSetup ? t("mic.driverPromptHint") : null,
+    working,
+    disabled,
+  };
 }
 
 function privacyTitle(s: RemoteSession): string {
@@ -2345,36 +2419,7 @@ function MicMenuContent({ session: s }: { session: RemoteSession }) {
       ? t("mic.levelActive")
       : t("mic.levelQuiet");
 
-  const macDriverIssue =
-    s.hostPlatform === "mac" &&
-    (s.micDriverState === "outdated" ||
-      s.micDriverState === "not_installed" ||
-      s.micDriverState === "pending_reload")
-      ? s.micDriverState
-      : null;
-  const canSetupMacDriver =
-    macDriverIssue !== null && !s.viewOnly && (s.canInstallMicDriver || macDriverIssue === "pending_reload");
-  const macDriverBusy = s.micState === "preparing" || s.micDriverBusy;
-  const macDriverNote =
-    macDriverIssue === "outdated"
-      ? t("mic.driverOutdated")
-      : macDriverIssue === "pending_reload"
-        ? t("mic.driverPendingReload")
-        : macDriverIssue === "not_installed"
-          ? t("mic.driverNotInstalled")
-          : null;
-  const macDriverActionLabel =
-    macDriverIssue === "outdated"
-      ? t("mic.driverUpgradeBtn")
-      : macDriverIssue === "pending_reload"
-        ? t("mic.driverReloadBtn")
-        : t("mic.driverInstallBtn");
-  const macDriverErrText =
-    s.micDriverError && s.micState !== "setupFailed"
-      ? s.micDriverError === "cancelled"
-        ? t("mic.setupCancelledMac")
-        : t("mic.setupFailedMac", { detail: s.micDriverError })
-      : null;
+  const driverView = macMicDriverView(s);
 
   return (
     <>
@@ -2390,25 +2435,30 @@ function MicMenuContent({ session: s }: { session: RemoteSession }) {
           onChange={(e) => s.setMicEnabled(e.target.checked)}
         />
       </label>
-      {macDriverIssue !== null && macDriverNote !== null && (
-        <div className={`mic-driver-card ${macDriverIssue === "not_installed" ? "info" : "warn"}`}>
-          <span>{macDriverNote}</span>
-          {macDriverErrText && <span className="mic-driver-err">{macDriverErrText}</span>}
-          {canSetupMacDriver && (
-            <>
+      {driverView !== null && (
+        <>
+          <div className="dd-sep" />
+          <div className="mic-section mic-driver-section">
+            <div className="mic-section-head">
+              <span className="mic-label">{driverView.title}</span>
+              <span className={`mic-driver-badge ${driverView.badgeTone}`}>{driverView.badgeText}</span>
+            </div>
+            {driverView.note && <div className="mic-driver-note">{driverView.note}</div>}
+            {driverView.errText && <div className="mic-driver-err">{driverView.errText}</div>}
+            {driverView.actionLabel && (
               <button
                 type="button"
-                className="mic-driver-btn"
-                disabled={macDriverBusy}
+                className="chip-btn primary mic-driver-action-btn"
+                title={driverView.actionTitle ?? undefined}
+                disabled={driverView.disabled}
                 onClick={() => s.setupRemoteMicDriver()}
               >
-                {macDriverBusy && <span className="mic-driver-spinner" aria-hidden />}
-                <span>{macDriverBusy ? t("mic.driverWorkingBtn") : macDriverActionLabel}</span>
+                {driverView.working && <span className="mic-driver-spinner" aria-hidden />}
+                <span>{driverView.actionLabel}</span>
               </button>
-              <span className="mic-driver-sub">{t("mic.driverPromptHint")}</span>
-            </>
-          )}
-        </div>
+            )}
+          </div>
+        </>
       )}
       <div className="dd-sep" />
       <div className="mic-section">

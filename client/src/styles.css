@@ -559,6 +559,14 @@ html.os-web .title-actions {
 .chip-btn.done {
   color: var(--good);
 }
+.chip-btn.primary {
+  background: rgba(96, 130, 255, 0.22);
+  border-color: rgba(124, 149, 255, 0.45);
+  color: #e8eeff;
+}
+.chip-btn.primary:hover:not(:disabled) {
+  background: rgba(96, 130, 255, 0.34);
+}
 .am-actions {
   display: flex;
   flex-direction: column;
@@ -1254,59 +1262,51 @@ kbd {
 .mic-note-btn:hover {
   background: rgba(252, 211, 77, 0.22);
 }
-.mic-driver-card {
-  margin: 4px 10px 6px;
-  padding: 8px 10px;
-  border-radius: 8px;
+.mic-driver-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.4;
+  padding: 1.5px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+  user-select: none;
+}
+.mic-driver-badge.ready {
+  color: var(--good);
+  background: rgba(53, 212, 154, 0.14);
+  border-color: rgba(53, 212, 154, 0.26);
+}
+.mic-driver-badge.warn {
+  color: var(--ok);
+  background: rgba(245, 184, 74, 0.14);
+  border-color: rgba(245, 184, 74, 0.28);
+}
+.mic-driver-badge.muted {
+  color: var(--text-2);
+  background: var(--glass-2);
+  border-color: var(--edge);
+}
+.mic-driver-note {
   font-size: 11.5px;
   line-height: 1.45;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-.mic-driver-card.warn {
-  color: #fde68a;
-  background: rgba(245, 158, 11, 0.14);
-  border: 1px solid rgba(245, 158, 11, 0.34);
-}
-.mic-driver-card.info {
   color: var(--text-2);
-  background: rgba(91, 124, 255, 0.11);
-  border: 1px solid rgba(91, 124, 255, 0.28);
 }
-.mic-driver-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  width: 100%;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 6px;
+.mic-driver-action-btn {
+  align-self: flex-start;
+  height: 27px;
+  padding: 0 11px;
+  border-radius: 8px;
   font-size: 12px;
-  font-weight: 600;
-  color: #fff;
-  background: var(--accent);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  cursor: pointer;
-  transition: filter 0.12s, opacity 0.12s;
-}
-.mic-driver-card.warn .mic-driver-btn {
-  background: linear-gradient(180deg, #d97706, #b45309);
-}
-.mic-driver-btn:hover:not(:disabled) {
-  filter: brightness(1.08);
-}
-.mic-driver-btn:disabled {
-  opacity: 0.68;
-  cursor: default;
+  font-weight: 550;
 }
 .mic-driver-spinner {
-  width: 12px;
-  height: 12px;
+  width: 11px;
+  height: 11px;
   border-radius: 50%;
-  border: 1.8px solid rgba(255, 255, 255, 0.32);
-  border-top-color: #fff;
+  border: 1.7px solid rgba(232, 238, 255, 0.32);
+  border-top-color: #e8eeff;
   animation: mic-spin 0.75s linear infinite;
   flex-shrink: 0;
 }
@@ -1315,14 +1315,9 @@ kbd {
     transform: rotate(360deg);
   }
 }
-.mic-driver-sub {
-  font-size: 10.5px;
-  line-height: 1.35;
-  opacity: 0.82;
-}
 .mic-driver-err {
-  font-size: 11px;
-  line-height: 1.35;
+  font-size: 11.5px;
+  line-height: 1.38;
   color: #fca5a5;
 }
 /* 鼠标菜单：三种模式（图标 + 名称 + 说明）、本机光标的开关、怎么放开鼠标 */
@@ -5400,68 +5395,6 @@ html.os-web .app:not(.immersive) {
   width: 12px;
   height: 12px;
   border-width: 1.8px;
-}
-
-/* macOS AirhandAudio.driver system virtual microphone card inside AppMenu */
-.am-driver-card {
-  margin-top: 8px;
-  padding: 10px 11px;
-  border-radius: 10px;
-  background: var(--glass-1);
-  border: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.am-driver-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text);
-}
-.am-driver-badge {
-  font-size: 11px;
-  font-weight: 550;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
-  color: var(--text-2);
-}
-.am-driver-badge.ready {
-  background: rgba(46, 204, 113, 0.16);
-  color: #5ee69c;
-}
-.am-driver-badge.pending_restart,
-.am-driver-badge.outdated {
-  background: rgba(245, 166, 35, 0.16);
-  color: #f7c36a;
-}
-.am-driver-hint {
-  line-height: 1.4;
-}
-.am-driver-warn {
-  font-size: 11.5px;
-  color: #f7c36a;
-  line-height: 1.35;
-}
-.am-driver-err {
-  font-size: 11.5px;
-  color: var(--bad);
-  line-height: 1.35;
-  word-break: break-word;
-}
-.am-driver-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 2px;
-}
-.chip-btn.primary {
-  background: rgba(96, 130, 255, 0.22);
-  border-color: rgba(124, 149, 255, 0.45);
-  color: #e8eeff;
-}
-.chip-btn.primary:hover:not(:disabled) {
-  background: rgba(96, 130, 255, 0.34);
 }
 
 /* UU 远程风格：防窥隐私屏视觉壁纸画廊弹窗 */

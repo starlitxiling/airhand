@@ -16,7 +16,7 @@ mod default_input;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native;
 #[cfg(target_os = "macos")]
-pub(crate) mod mac_driver;
+mod mac_driver;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(crate) mod unix_recorder;
 #[cfg(target_os = "macos")]
@@ -122,14 +122,6 @@ static WORKERS: Mutex<Workers> = Mutex::new(Workers {
 /// controller request. Session IDs start at 1 and never reach `u64::MAX`.
 #[cfg(target_os = "macos")]
 const MAINTENANCE_OWNER_ID: u64 = u64::MAX;
-
-#[cfg(target_os = "macos")]
-pub(super) fn has_active_mic_session() -> bool {
-    has_active_worker()
-        || OWNER
-            .borrow()
-            .is_some_and(|o| o != MAINTENANCE_OWNER_ID)
-}
 
 #[cfg(target_os = "macos")]
 fn is_driver_maintenance() -> bool {
@@ -515,10 +507,10 @@ pub(super) fn setup_driver() -> Result<()> {
     let (state, _) = mac_driver::session_driver_info();
     let res = match state {
         airhand_proto::session::MicDriverState::Ready => Ok(()),
-        airhand_proto::session::MicDriverState::PendingReload => mac_driver::reload().map(|_| ()),
+        airhand_proto::session::MicDriverState::PendingReload => mac_driver::reload(),
         airhand_proto::session::MicDriverState::NotInstalled
         | airhand_proto::session::MicDriverState::Outdated
-        | airhand_proto::session::MicDriverState::Unknown(_) => mac_driver::install(true).map(|_| ()),
+        | airhand_proto::session::MicDriverState::Unknown(_) => mac_driver::install(true),
     };
     native::invalidate_hal_cache();
     res

@@ -14,7 +14,6 @@ import type {
   FlowStateEvent,
   FlowStatus,
   IpadDisplayStatus,
-  MacMicDriverStatus,
   NativeKeyEvent,
   Platform,
   PopoutFrames,
@@ -310,26 +309,6 @@ class DesktopConsole extends ConsoleLink implements Backend {
 
   setMatchPrimaryDpi(enabled: boolean) {
     return invoke<DisplayArrangementInfo>("set_match_primary_dpi", { enabled });
-  }
-
-  macMicDriverStatus() {
-    return invoke<MacMicDriverStatus | null>("mac_mic_driver_status");
-  }
-
-  installMacMicDriver(restartCoreAudio: boolean) {
-    return invoke<MacMicDriverStatus>("install_mac_mic_driver", {
-      restartCoreaudiod: restartCoreAudio,
-    });
-  }
-
-  reloadMacMicDriver() {
-    return invoke<MacMicDriverStatus>("reload_mac_mic_driver");
-  }
-
-  uninstallMacMicDriver(restartCoreAudio: boolean) {
-    return invoke<MacMicDriverStatus>("uninstall_mac_mic_driver", {
-      restartCoreaudiod: restartCoreAudio,
-    });
   }
 
   unlockSecretHas(code: string) {
