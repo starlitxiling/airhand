@@ -19,7 +19,7 @@
 #include <pthread.h>
 #include <string.h>
 
-#define AH_DRIVER_VERSION_STR "1.0.1"
+#define AH_DRIVER_VERSION_STR "1.0.2"
 #define AH_RING_PERIOD_FRAMES 512u
 #define AH_SAFETY_OFFSET      64u
 #define AH_PROP_DRIVER_VER    ((AudioObjectPropertySelector)'ahdv')
@@ -728,7 +728,14 @@ static OSStatus ah_get_property_data(
             }
             case kAudioDevicePropertyTransportType:
                 if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-                *(UInt32 *)outData = kAudioDeviceTransportTypeVirtual;
+                // Report USB transport on the user-facing Airhand Microphone (`AH_OBJ_MIC_DEV`) so
+                // macOS Dictation / Siri / Voice Control (`DictationServices` SOAudioDeviceManager)
+                // scores `app.airhand.audio.mic` at suitabilityScore = 151 (>= 100 "Automatic"
+                // threshold) instead of blacklisting `kAudioDeviceTransportTypeVirtual` ('virt' ->
+                // suitabilityScore = 1 <= 49). Keep hidden feed (`AH_OBJ_FEED_DEV`) as Virtual.
+                *(UInt32 *)outData = is_feed
+                    ? kAudioDeviceTransportTypeVirtual
+                    : kAudioDeviceTransportTypeUSB;
                 *outDataSize = sizeof(UInt32);
                 return kAudioHardwareNoError;
             case kAudioDevicePropertyClockDomain:

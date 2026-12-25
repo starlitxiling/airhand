@@ -2364,6 +2364,7 @@ function micHint(s: RemoteSession): string {
 function MicMenuContent({ session: s }: { session: RemoteSession }) {
   const [devices, setDevices] = useState<MicDevice[]>([]);
   const [level, setLevel] = useState(0);
+  const [voiceActive, setVoiceActive] = useState(false);
   const [silentWarn, setSilentWarn] = useState(false);
 
   // Refresh local input device list on open, after permission grant, and on hot-plug.
@@ -2391,17 +2392,20 @@ function MicMenuContent({ session: s }: { session: RemoteSession }) {
   useEffect(() => {
     if (!s.micLive) {
       setLevel(0);
+      setVoiceActive(false);
       setSilentWarn(false);
       return;
     }
     const tracker = new MicLevelTracker(performance.now());
+    setVoiceActive(false);
     setSilentWarn(false);
-    const apply = (st: { level: number; silentWarn: boolean }) => {
+    const apply = (st: { level: number; voiceActive: boolean; silentWarn: boolean }) => {
       setLevel(st.level);
+      setVoiceActive(st.voiceActive);
       setSilentWarn(st.silentWarn);
     };
     const unsub = s.subscribeMicLevel((v) => apply(tracker.onLevel(v, performance.now())));
-    const timer = window.setInterval(() => apply(tracker.onTick(performance.now())), 500);
+    const timer = window.setInterval(() => apply(tracker.onTick(performance.now())), 120);
     return () => {
       window.clearInterval(timer);
       unsub();
@@ -2420,7 +2424,7 @@ function MicMenuContent({ session: s }: { session: RemoteSession }) {
   const pct = Math.round(level * 100);
   const meterStatus = !s.micLive
     ? t("mic.levelStarting")
-    : level >= 0.02
+    : voiceActive
       ? t("mic.levelActive")
       : t("mic.levelQuiet");
 
@@ -2511,7 +2515,7 @@ function MicMenuContent({ session: s }: { session: RemoteSession }) {
         <div className="mic-section mic-meter-block">
           <div className="mic-section-head">
             <span className="mic-label">{t("mic.inputLevel")}</span>
-            <span className={`mic-level-tag ${s.micLive && level >= 0.02 ? "active" : ""}`}>
+            <span className={`mic-level-tag ${s.micLive && voiceActive ? "active" : ""}`}>
               {meterStatus}
             </span>
           </div>

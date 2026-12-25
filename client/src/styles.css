@@ -1238,7 +1238,8 @@ kbd {
   height: 100%;
   border-radius: 999px;
   background: linear-gradient(90deg, #22c55e, #4ade80);
-  transition: width 60ms ease-out;
+  transition: width 110ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: width;
 }
 .mic-meter-fill.hot {
   background: linear-gradient(90deg, #22c55e 0%, #eab308 75%, #f97316 100%);

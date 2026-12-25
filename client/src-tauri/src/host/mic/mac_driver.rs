@@ -1151,6 +1151,16 @@ mod tests {
             .0,
             "outdated"
         );
+        // Bundled v1.0.2 (USB transport for macOS Dictation Automatic mode) over installed v1.0.1 -> outdated.
+        assert_eq!(
+            derive_driver_state(
+                Some("1.0.2"),
+                Some("1.0.1"),
+                &HalLoadState::Loaded("1.0.1".into())
+            )
+            .0,
+            "outdated"
+        );
         assert_eq!(
             derive_driver_state(
                 Some("1.1.0"),
@@ -2288,6 +2298,39 @@ mod tests {
                 true,
             ),
             MicDriverState::PendingReload
+        );
+        // Signed client bundling 1.0.2 against compatible 1.0.1 host -> Outdated (offers 1-click upgrade)
+        assert_eq!(
+            derive_session_driver_state(
+                Some("1.0.2"),
+                true,
+                Some("1.0.1"),
+                &HalLoadState::Loaded("1.0.1".into()),
+                true,
+            ),
+            MicDriverState::Outdated
+        );
+        // 1.0.2 written on disk while coreaudiod still runs 1.0.1 -> PendingReload
+        assert_eq!(
+            derive_session_driver_state(
+                Some("1.0.2"),
+                true,
+                Some("1.0.2"),
+                &HalLoadState::Loaded("1.0.1".into()),
+                true,
+            ),
+            MicDriverState::PendingReload
+        );
+        // Upgraded and reloaded 1.0.2 -> Ready
+        assert_eq!(
+            derive_session_driver_state(
+                Some("1.0.2"),
+                true,
+                Some("1.0.2"),
+                &HalLoadState::Loaded("1.0.2".into()),
+                true,
+            ),
+            MicDriverState::Ready
         );
     }
 }

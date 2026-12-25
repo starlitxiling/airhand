@@ -76,26 +76,79 @@ test("normalizeMicLevel handles non-finite inputs, noise floor, and monotonic gr
   assert.ok(low >= 0.04 && low < high && high <= 1, `low=${low} high=${high}`);
 });
 
-test("MicLevelTracker decays stalled meters after 500ms and flags 3s silence or zero-frame stalls", () => {
+test("MicLevelTracker applies 40ms/280ms VU ballistics, 450ms voiceActive hold, 500ms stall reset, and 3s silence warning", () => {
   const t0 = 1000;
   const tracker = new MicLevelTracker(t0);
 
-  // Zero frames for 3 seconds triggers silentWarn.
-  assert.deepEqual(tracker.onTick(t0 + 2500), { level: 0, silentWarn: false });
-  assert.deepEqual(tracker.onTick(t0 + 3000), { level: 0, silentWarn: true });
+  // Zero frames for 3 seconds triggers silentWarn while keeping level=0 and voiceActive=false.
+  assert.deepEqual(tracker.onTick(t0 + 2500), { level: 0, voiceActive: false, silentWarn: false });
+  assert.deepEqual(tracker.onTick(t0 + 3000), { level: 0, voiceActive: false, silentWarn: true });
 
-  // Active speech clears silentWarn and updates level.
-  assert.deepEqual(tracker.onLevel(0.65, t0 + 3100), { level: 0.65, silentWarn: false });
+  // Fast attack (tau=40ms): first 60ms frame from 0 -> 0.65 reaches ~77.7% (~0.505) immediately,
+  // clears silentWarn, and latches voiceActive=true.
+  const attack1 = tracker.onLevel(0.65, t0 + 3100);
+  assert.equal(attack1.silentWarn, false);
+  assert.equal(attack1.voiceActive, true);
+  assert.ok(attack1.level > 0.49 && attack1.level < 0.52, `attack1.level=${attack1.level}`);
 
-  // If worklet frames stall mid-stream, meter decays back to 0 after 500ms and warns at +3000ms.
-  assert.deepEqual(tracker.onTick(t0 + 3500), { level: 0.65, silentWarn: false });
-  assert.deepEqual(tracker.onTick(t0 + 3600), { level: 0, silentWarn: false });
-  assert.deepEqual(tracker.onTick(t0 + 6100), { level: 0, silentWarn: true });
+  const attack2 = tracker.onLevel(0.65, t0 + 3160);
+  assert.ok(attack2.level > 0.6 && attack2.level <= 0.65, `attack2.level=${attack2.level}`);
 
-  // Continuous low-level frames also trigger silentWarn at 3s and clear immediately on speech.
-  assert.deepEqual(tracker.onLevel(0.4, t0 + 6200), { level: 0.4, silentWarn: false });
-  assert.deepEqual(tracker.onLevel(0, t0 + 9199), { level: 0, silentWarn: false });
-  assert.deepEqual(tracker.onLevel(0, t0 + 9200), { level: 0, silentWarn: true });
+  // Smooth exponential release (tau=280ms) + 450ms voiceActive hold across inter-syllable gaps:
+  // 3 zero frames (180ms gap) glide down monotonically instead of slamming to 0%, and voiceActive
+  // stays true without flickering between syllables.
+  const rel1 = tracker.onLevel(0, t0 + 3220);
+  const rel2 = tracker.onLevel(0, t0 + 3280);
+  const rel3 = tracker.onLevel(0, t0 + 3340);
+  assert.ok(
+    attack2.level > rel1.level && rel1.level > rel2.level && rel2.level > rel3.level && rel3.level > 0.25,
+    `expected smooth release decay: ${attack2.level} -> ${rel1.level} -> ${rel2.level} -> ${rel3.level}`,
+  );
+  assert.equal(rel1.voiceActive, true);
+  assert.equal(rel2.voiceActive, true);
+  assert.equal(rel3.voiceActive, true);
+
+  // Next syllable recovers smoothly without dropping voiceActive.
+  const resume = tracker.onLevel(0.65, t0 + 3400);
+  assert.equal(resume.voiceActive, true);
+  assert.ok(resume.level > rel3.level && resume.level > 0.55, `resume.level=${resume.level}`);
+
+  // If worklet frames stall mid-stream, meter holds <500ms, resets to 0 & clears voiceActive at +500ms,
+  // and flags silentWarn at +3000ms.
+  const holdTick = tracker.onTick(t0 + 3800);
+  assert.equal(holdTick.level, resume.level);
+  assert.equal(holdTick.voiceActive, true);
+  assert.equal(holdTick.silentWarn, false);
+
+  assert.deepEqual(tracker.onTick(t0 + 3860), {
+    level: resume.level,
+    voiceActive: false, // 460ms >= 450ms hold expired, <500ms stall
+    silentWarn: false,
+  });
+  assert.deepEqual(tracker.onTick(t0 + 3900), { level: 0, voiceActive: false, silentWarn: false });
+  assert.deepEqual(tracker.onTick(t0 + 6400), { level: 0, voiceActive: false, silentWarn: true });
+
+  // Continuous zero-level frames after speech: hold expires at +450ms, level snaps <0.005 cleanly to 0,
+  // and silentWarn triggers at exactly +3000ms.
+  const speech = tracker.onLevel(0.4, t0 + 6500);
+  assert.equal(speech.voiceActive, true);
+  assert.equal(speech.silentWarn, false);
+
+  let cur = t0 + 6500;
+  let state = speech;
+  while (cur < t0 + 9440) {
+    cur += 60;
+    state = tracker.onLevel(0, cur);
+    if (cur < t0 + 6950) {
+      assert.equal(state.voiceActive, true, `expected hold active at +${cur - (t0 + 6500)}ms`);
+    } else {
+      assert.equal(state.voiceActive, false, `expected hold expired at +${cur - (t0 + 6500)}ms`);
+    }
+    assert.equal(state.silentWarn, false);
+  }
+  assert.equal(state.level, 0, "expected decayed level to snap cleanly to 0");
+  assert.deepEqual(tracker.onLevel(0, t0 + 9499), { level: 0, voiceActive: false, silentWarn: false });
+  assert.deepEqual(tracker.onLevel(0, t0 + 9500), { level: 0, voiceActive: false, silentWarn: true });
 });
 
 test("applyMicCaptureCompleted guards stale/cancelled completions and maps active device & fallback state", () => {

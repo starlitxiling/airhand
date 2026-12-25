@@ -61,8 +61,18 @@ export function normalizeMicLevel(msg: MicLevel): number {
 
 export type MicMeterState = {
   level: number;
+  voiceActive: boolean;
   silentWarn: boolean;
 };
+
+const VOICE_ACTIVE_THRESHOLD = 0.02;
+const METER_SNAP_ZERO = 0.005;
+const ATTACK_TAU_MS = 40;
+const RELEASE_TAU_MS = 280;
+const VOICE_HOLD_MS = 450;
+const STALL_RESET_MS = 500;
+const SILENT_WARN_MS = 3000;
+const DEFAULT_FRAME_DT_MS = 60;
 
 /**
  * Tracks real-time microphone meter decay and 3-second silence/zero-frame diagnostics using
@@ -146,6 +156,7 @@ export class MicResamplerMeter {
 export class MicLevelTracker {
   private lastFrameAt = 0;
   private lastVoiceAt: number;
+  private voiceHoldUntil = 0;
   private level = 0;
   private silentWarn = false;
 
@@ -153,25 +164,49 @@ export class MicLevelTracker {
     this.lastVoiceAt = startedAtMs;
   }
 
-  onLevel(level: number, nowMs: number): MicMeterState {
+  onLevel(rawLevel: number, nowMs: number): MicMeterState {
+    const raw = Number.isFinite(rawLevel) ? Math.max(0, Math.min(1, rawLevel)) : 0;
+    const rawGap = this.lastFrameAt > 0 ? nowMs - this.lastFrameAt : DEFAULT_FRAME_DT_MS;
+    const dt =
+      this.lastFrameAt === 0 || rawGap >= STALL_RESET_MS
+        ? DEFAULT_FRAME_DT_MS
+        : Math.max(0, rawGap);
+    if (this.lastFrameAt > 0 && rawGap >= STALL_RESET_MS) {
+      this.level = 0;
+    }
     this.lastFrameAt = nowMs;
-    this.level = level;
-    if (level >= 0.02) {
+
+    if (raw >= this.level) {
+      const alpha = dt <= 0 ? 1 : 1 - Math.exp(-dt / ATTACK_TAU_MS);
+      this.level += (raw - this.level) * alpha;
+    } else {
+      const decay = dt <= 0 ? 1 : Math.exp(-dt / RELEASE_TAU_MS);
+      this.level = raw + (this.level - raw) * decay;
+    }
+    if (this.level < METER_SNAP_ZERO) {
+      this.level = 0;
+    }
+
+    if (raw >= VOICE_ACTIVE_THRESHOLD) {
       this.lastVoiceAt = nowMs;
+      this.voiceHoldUntil = nowMs + VOICE_HOLD_MS;
       this.silentWarn = false;
-    } else if (nowMs - this.lastVoiceAt >= 3000) {
+    } else if (nowMs - this.lastVoiceAt >= SILENT_WARN_MS) {
       this.silentWarn = true;
     }
-    return { level: this.level, silentWarn: this.silentWarn };
+    const voiceActive = raw >= VOICE_ACTIVE_THRESHOLD || (this.voiceHoldUntil > 0 && nowMs < this.voiceHoldUntil);
+    return { level: this.level, voiceActive, silentWarn: this.silentWarn };
   }
 
   onTick(nowMs: number): MicMeterState {
-    if (this.lastFrameAt > 0 && nowMs - this.lastFrameAt >= 500) {
+    if (this.lastFrameAt > 0 && nowMs - this.lastFrameAt >= STALL_RESET_MS) {
       this.level = 0;
+      this.voiceHoldUntil = 0;
     }
-    if (nowMs - this.lastVoiceAt >= 3000) {
+    if (nowMs - this.lastVoiceAt >= SILENT_WARN_MS) {
       this.silentWarn = true;
     }
-    return { level: this.level, silentWarn: this.silentWarn };
+    const voiceActive = this.voiceHoldUntil > 0 && nowMs < this.voiceHoldUntil;
+    return { level: this.level, voiceActive, silentWarn: this.silentWarn };
   }
 }
