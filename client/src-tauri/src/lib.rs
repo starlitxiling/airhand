@@ -335,6 +335,7 @@ fn open_console(app: &AppHandle) {
                         let Some(wk) = wv.inner().cast::<AnyObject>().as_ref() else {
                             return;
                         };
+                        let _: () = msg_send![wk, setAllowsLinkPreview: Bool::NO];
                         let cfg: *mut AnyObject = msg_send![wk, configuration];
                         if cfg.is_null() {
                             return;

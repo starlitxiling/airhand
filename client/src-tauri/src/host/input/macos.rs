@@ -5,7 +5,7 @@
 //! * 滚轮按像素发送（触控板的平滑滚动也能还原），120 = 一格 ≈ 3 行；
 //! * 坐标：显示器内的归一化坐标 → 全局坐标（点）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use airhand_proto::session::{DisplayInfo, InputEvent, MouseButton, StylusPhase};
@@ -33,6 +33,36 @@ const DISPLAY_CACHE: Duration = Duration::from_secs(2);
 const TEXT_CHUNK: usize = 20;
 /// 检查"辅助功能"权限的间隔（检查要和系统服务通信，不能每个事件都查）
 const PERMISSION_CHECK: Duration = Duration::from_secs(10);
+/// 鼠标/键盘按下到抬起的最小驻留时长：跨 `InjectorThread` 单事件 `handle` 调用持久化追踪，
+/// 防止触控板轻点（Tap-to-Click）或同批点击在 WindowServer 中瞬间把全局 `+[NSEvent pressedMouseButtons]` 清零，
+/// 导致 Chromium/WebKit 读到 `buttons = 0` 而拒绝 `setPointerCapture`。
+const MIN_BUTTON_HOLD: Duration = Duration::from_millis(28);
+const MIN_KEY_HOLD: Duration = Duration::from_millis(28);
+/// 末次真实 `MouseDragged` 到 `MouseUp` 的最小排空窗口（约 1 帧）：
+/// Chromium (`blink::WebMouseEventBuilder::Build`) 与 WebKit 在目标进程主线程出队 `LeftMouseDragged` 时实时读取
+/// WindowServer 全局 `+[NSEvent pressedMouseButtons]`；若紧随其后的 `LeftMouseUp` 在数微秒内先把全局按键位清零，
+/// 尾随拖拽帧会被构造成 `buttons = 0`，在 Blink 中先于 `pointerup` 触发 `lostpointercapture`（如 Codex 思考强度滑块弹回）。
+const MIN_DRAG_RELEASE_SETTLE: Duration = Duration::from_millis(16);
+const SAME_POINT_EPSILON: f64 = 0.01;
+
+pub(super) fn same_point(a: CGPoint, b: CGPoint) -> bool {
+    (a.x - b.x).abs() < SAME_POINT_EPSILON && (a.y - b.y).abs() < SAME_POINT_EPSILON
+}
+
+pub(super) fn button_release_dwell(
+    pressed_at: Option<Instant>,
+    last_drag_at: Option<Instant>,
+    min_hold: Duration,
+    now: Instant,
+) -> Duration {
+    let hold_rem = pressed_at.map_or(Duration::ZERO, |t| {
+        min_hold.saturating_sub(now.saturating_duration_since(t))
+    });
+    let drag_rem = last_drag_at.map_or(Duration::ZERO, |t| {
+        MIN_DRAG_RELEASE_SETTLE.saturating_sub(now.saturating_duration_since(t))
+    });
+    hold_rem.max(drag_rem)
+}
 
 // 设备无关的修饰键标志（`kCGEventFlagMask*`）和左右键的设备相关位（`NX_DEVICE*KEYMASK`）
 const FLAG_SHIFT: u64 = 0x0002_0000;
@@ -187,7 +217,10 @@ pub struct MacInjector {
     source: Option<Source>,
     /// 按下的键（虚拟键码）
     keys: HashSet<u16>,
+    key_down_at: HashMap<u16, Instant>,
     buttons: HashSet<MouseButton>,
+    button_down_at: HashMap<MouseButton, Instant>,
+    last_drag_at: Option<Instant>,
     /// Caps Lock 短按（中/英输入法切换）与长按（真·大写锁定）状态机
     caps: CapsTracker,
     /// Apple Pencil / 压感笔近场与笔触状态机
@@ -207,8 +240,6 @@ pub struct MacInjector {
 impl MacInjector {
     pub fn handle(&mut self, events: &[InputEvent], display: &DisplayInfo) {
         self.check_permission();
-        let mut buttons_down_in_batch: HashSet<MouseButton> = HashSet::new();
-        let mut keys_down_in_batch: HashSet<u16> = HashSet::new();
         for ev in events {
             match ev {
                 InputEvent::MouseMove { x, y, .. } => {
@@ -223,11 +254,23 @@ impl MacInjector {
                     }
                     if *down {
                         self.buttons.insert(*button);
-                        buttons_down_in_batch.insert(*button);
+                        self.button_down_at.insert(*button, Instant::now());
                     } else if !self.buttons.remove(button) {
+                        self.button_down_at.remove(button);
                         continue;
-                    } else if buttons_down_in_batch.remove(button) {
-                        std::thread::sleep(Duration::from_millis(28));
+                    } else {
+                        let now = Instant::now();
+                        let pressed_at = self.button_down_at.remove(button);
+                        let drag_at = if self.buttons.is_empty() {
+                            self.last_drag_at.take()
+                        } else {
+                            self.last_drag_at
+                        };
+                        let dwell =
+                            button_release_dwell(pressed_at, drag_at, MIN_BUTTON_HOLD, now);
+                        if !dwell.is_zero() {
+                            std::thread::sleep(dwell);
+                        }
                     }
                     self.mouse_button(*button, *down);
                 }
@@ -251,15 +294,24 @@ impl MacInjector {
                         continue;
                     }
                     let repeat = if *down {
-                        keys_down_in_batch.insert(kc);
-                        !self.keys.insert(kc)
+                        let inserted = self.keys.insert(kc);
+                        if inserted {
+                            self.key_down_at.insert(kc, Instant::now());
+                        }
+                        !inserted
                     } else if self.keys.remove(&kc) {
-                        if keys_down_in_batch.remove(&kc) {
-                            std::thread::sleep(Duration::from_millis(28));
+                        let now = Instant::now();
+                        if let Some(t) = self.key_down_at.remove(&kc) {
+                            let dwell =
+                                MIN_KEY_HOLD.saturating_sub(now.saturating_duration_since(t));
+                            if !dwell.is_zero() {
+                                std::thread::sleep(dwell);
+                            }
                         }
                         false
                     } else {
                         // 没按下过的键不发送抬起，避免干扰本地用户
+                        self.key_down_at.remove(&kc);
                         continue;
                     };
                     self.key(kc, *down, repeat);
@@ -307,6 +359,9 @@ impl MacInjector {
         self.release_stylus();
         self.caps.reset();
         self.keys.remove(&0x39);
+        self.key_down_at.clear();
+        self.button_down_at.clear();
+        self.last_drag_at = None;
         // 先抬起普通键，再抬起修饰键（修饰键抬起时 flags 跟着清掉）
         let mut keys: Vec<u16> = self.keys.iter().copied().collect();
         keys.sort_by_key(|&k| mackeys::modifier(k).is_some());
@@ -564,6 +619,12 @@ impl MacInjector {
     }
 
     fn mouse_move(&mut self, p: CGPoint) {
+        // 按住鼠标键且目标点与上一次注入点重合时（例如 pointerup 同批附带的原地坐标），
+        // 不再重复发送零位移的 LeftMouseDragged，避免紧跟的 LeftMouseUp 先清零 WindowServer 按键位、
+        // 让目标应用把这帧冗余 Dragged 读成 buttons=0 而提前丢失 pointer capture。
+        if !self.buttons.is_empty() && self.pos.is_some_and(|prev| same_point(prev, p)) {
+            return;
+        }
         let prev = self.cursor();
         self.pos = Some(p);
         // 相对移动量（游戏等程序用它）
@@ -574,6 +635,9 @@ impl MacInjector {
     /// 相对移动（被控端光标隐藏时，见 `airhand_proto::session` 的模块说明）：从光标现在真正所在的位置移过去，
     /// 事件里的移动量就是控制端给的。游戏读的是移动量，光标被游戏固定住时也照样有
     fn mouse_delta(&mut self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 && !self.buttons.is_empty() {
+            return;
+        }
         // 之后的移动、点击都从光标真正所在的位置算（系统会把光标限制在屏幕里，游戏也会把它拉回去）
         self.pos = None;
         let cur = self.cursor();
@@ -583,6 +647,7 @@ impl MacInjector {
 
     /// 发一个移动事件（按住键时是拖动），带上移动量
     fn post_move(&mut self, p: CGPoint, dx: i64, dy: i64) {
+        let is_drag = !self.buttons.is_empty();
         // 按住某个键移动 = 拖动（按住多个键时以左键为准）
         let (ty, button) = if self.buttons.contains(&MouseButton::Left) {
             (CGEventType::LeftMouseDragged, CGMouseButton::Left)
@@ -601,6 +666,9 @@ impl MacInjector {
         CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventDeltaX, dx);
         CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventDeltaY, dy);
         self.post(&ev, flags);
+        if is_drag {
+            self.last_drag_at = Some(Instant::now());
+        }
     }
 
     fn mouse_button(&mut self, b: MouseButton, down: bool) {
@@ -887,6 +955,57 @@ mod tests {
         assert_eq!(r.point_event, Some(StylusPointKind::Up));
         assert_eq!(r.leave_after, Some((false, 2)));
         assert!(!st.in_proximity && !st.pen_down);
+    }
+
+    #[test]
+    fn button_release_dwell_protects_cross_slice_taps_and_trailing_drag_frames() {
+        let t0 = Instant::now();
+
+        // 1. Instantaneous tap across split 1-event handle() calls gets full 28ms hold padding.
+        assert_eq!(
+            button_release_dwell(
+                Some(t0),
+                None,
+                MIN_BUTTON_HOLD,
+                t0 + Duration::from_millis(2)
+            ),
+            Duration::from_millis(26)
+        );
+
+        // 2. Long drag (held 400ms) whose final LeftMouseDragged arrived 1ms before LeftMouseUp
+        //    (e.g. coalesced in the pointerup packet) waits 15ms so Chromium/WebKit dequeues
+        //    LeftMouseDragged while WindowServer still reports pressedMouseButtons != 0.
+        assert_eq!(
+            button_release_dwell(
+                Some(t0),
+                Some(t0 + Duration::from_millis(399)),
+                MIN_BUTTON_HOLD,
+                t0 + Duration::from_millis(400),
+            ),
+            Duration::from_millis(15)
+        );
+
+        // 3. Normal drag where the pointer paused >= 16ms at the target tick before release
+        //    adds zero release latency.
+        assert_eq!(
+            button_release_dwell(
+                Some(t0),
+                Some(t0 + Duration::from_millis(350)),
+                MIN_BUTTON_HOLD,
+                t0 + Duration::from_millis(400),
+            ),
+            Duration::ZERO
+        );
+
+        // 4. Stationary redundant drag point matching previous injected point within epsilon is detected.
+        assert!(same_point(
+            CGPoint::new(420.0, 680.0),
+            CGPoint::new(420.004, 679.996)
+        ));
+        assert!(!same_point(
+            CGPoint::new(420.0, 680.0),
+            CGPoint::new(421.0, 680.0)
+        ));
     }
 
     /// 需要"辅助功能"权限：把鼠标移到主显示器中心，然后恢复原位置。

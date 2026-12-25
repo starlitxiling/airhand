@@ -1044,3 +1044,73 @@ test("单应用会话（allowGame=false）收到远端光标隐藏时绝不切�
     cleanupDoc();
   }
 });
+
+test("macOS WKWebView 触控板轻点与滑块拖拽松手：兼容 buttons=0 竞态、拦截 Force Click 抢占并消除 pointerup 原地冗余移动", async () => {
+  let capturedId: number | null = null;
+  const { canvas, fire } = fakeCanvas();
+  canvas.setPointerCapture = (id: number) => { capturedId = id; };
+  canvas.hasPointerCapture = (id: number) => capturedId === id;
+
+  const batches: any[][] = [];
+  const input = new RemoteInput(canvas, () => true, (events) => batches.push(events));
+  input.interactive = true;
+
+  // 1. Force Click 第二段压感预备事件与原生 dragstart 必须被 preventDefault 拦截，避免触发 pointercancel 打断滑块拖拽
+  let forcePrevented = false;
+  let dragPrevented = false;
+  fire("webkitmouseforcewillbegin", { preventDefault() { forcePrevented = true; } });
+  fire("dragstart", { preventDefault() { dragPrevented = true; } });
+  assert.equal(forcePrevented, true);
+  assert.equal(dragPrevented, true);
+
+  // 2. macOS 触控板轻点（Tap-to-Click）：WKWebView 处理 mouseDown 时物理按键已抬起，pointerdown 的 button=0 但 buttons=0
+  fire("pointerdown", { pointerType: "mouse", pointerId: 1, button: 0, buttons: 0, clientX: 30, clientY: 40 });
+  capturedId = null;
+  fire("pointerup", { pointerType: "mouse", pointerId: 1, button: 0, buttons: 0, clientX: 30, clientY: 40 });
+  await Promise.resolve();
+  assert.deepEqual(batches.splice(0).flat(), [
+    { type: "mouseMove", x: 0.3, y: 0.4 },
+    { type: "mouseButton", button: "left", down: true },
+    { type: "mouseButton", button: "left", down: false },
+  ]);
+
+  // 3. 拖拽滑块后松手：
+  //    a) 持有 pointer capture 期间若尾部 LeftMouseDragged 在抬手后才反序列化（pointermove 带 button=-1, buttons=0），
+  //       不得提前在半途坐标发 mouseButton(down:false)；
+  //    b) 到达最终刻度并停稳后的 pointerup 不得在 mouseButton(down:false) 前重复附带原地冗余 mouseMove。
+  fire("pointerdown", { pointerType: "mouse", pointerId: 2, button: 0, buttons: 1, clientX: 80, clientY: 50 });
+  await Promise.resolve();
+  batches.length = 0;
+
+  fire("pointermove", { pointerType: "mouse", pointerId: 2, button: -1, buttons: 1, clientX: 55, clientY: 50 });
+  await new Promise((r) => setTimeout(r, 15));
+  // 模拟 WKWebView 抬手竞态：排在队列里的最后一帧拖拽移动读到 pressedMouseButtons=0，但仍在 pointerup 之前且持有 capture
+  fire("pointermove", { pointerType: "mouse", pointerId: 2, button: -1, buttons: 0, clientX: 40, clientY: 50 });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(
+    batches.splice(0).flat(),
+    [
+      { type: "mouseMove", x: 0.55, y: 0.5 },
+      { type: "mouseMove", x: 0.4, y: 0.5 },
+    ],
+    "captured trailing drag move with buttons=0 must not prematurely release left button",
+  );
+
+  // 真正 pointerup 落在同一坐标 (40, 50)：只发干净的 mouseButton(down:false)，不夹带零位移 mouseMove
+  fire("pointerup", { pointerType: "mouse", pointerId: 2, button: 0, buttons: 0, clientX: 40, clientY: 50 });
+  capturedId = null;
+  fire("lostpointercapture", { pointerType: "mouse", pointerId: 2, button: -1, buttons: 0, clientX: 40, clientY: 50 });
+  await Promise.resolve();
+  assert.deepEqual(batches.splice(0), [[{ type: "mouseButton", button: "left", down: false }]]);
+
+  // 4. 若浏览器在未派发 pointerup 的异常情况下直接丢失 pointer capture（buttons=0），lostpointercapture 仍兜底释放按键不卡键
+  fire("pointerdown", { pointerType: "mouse", pointerId: 3, button: 0, buttons: 1, clientX: 60, clientY: 50 });
+  await Promise.resolve();
+  batches.length = 0;
+  capturedId = null;
+  fire("lostpointercapture", { pointerType: "mouse", pointerId: 3, button: -1, buttons: 0, clientX: 60, clientY: 50 });
+  await Promise.resolve();
+  assert.deepEqual(batches.splice(0), [[{ type: "mouseButton", button: "left", down: false }]]);
+
+  input.dispose();
+});

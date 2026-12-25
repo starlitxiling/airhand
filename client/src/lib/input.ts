@@ -59,6 +59,18 @@ const ARROW_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]);
 const MODIFIERS = new Set(["ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight", "CapsLock", "Fn"]);
 /** PointerEvent.buttons 的位 → 鼠标键 */
 const BUTTON_BITS: [number, MouseButton][] = [[1, "left"], [2, "right"], [4, "middle"], [8, "back"], [16, "forward"]];
+
+/** W3C PointerEvent.button（0=左、1=中、2=右、3=后退、4=前进）→ PointerEvent.buttons 位掩码 */
+function pointerButtonBit(button: number | undefined): number {
+  switch (button) {
+    case 0: return 1;
+    case 1: return 4;
+    case 2: return 2;
+    case 3: return 8;
+    case 4: return 16;
+    default: return 0;
+  }
+}
 /** 被控端光标隐藏着、只是移动（没按键）时，持续这么久光标还是隐藏的才锁定（见文件开头） */
 const AUTO_LOCK_AFTER_MS = 300;
 /**
@@ -129,6 +141,8 @@ export class RemoteInput {
   private wheel = { x: 0, y: 0 };
   /** 上一次发绝对坐标时指针的位置（网页坐标），见 repoint */
   private lastPointer: Point | null = null;
+  /** 上一次发出的归一化绝对坐标（用于跳过 pointerup 上原地零位移的冗余 mouseMove） */
+  private lastAbsPos: { x: number; y: number; stream?: number } | null = null;
   /** 当前按下的物理键 → 实际发给被控端的键码（防止组合途中豁免切换后松开错键而卡键） */
   private pressed = new Map<string, string>();
   shouldSwapCtrlCommand: (() => boolean) | null = null;
@@ -352,6 +366,7 @@ export class RemoteInput {
     this.buttons = 0;
     this.wheel = { x: 0, y: 0 };
     this.lastPointer = null;
+    this.lastAbsPos = null;
     this.frac = { x: 0, y: 0 };
     this.remoteHidden = false;
     this.remoteHiddenNow = false;
@@ -373,6 +388,7 @@ export class RemoteInput {
     this.pressed.clear();
     this.chordUsedNonExempt = false;
     this.buttons = 0;
+    this.lastAbsPos = null;
     if (this.penInRange || this.penDown) {
       const p = this.penLastPos ?? { x: 0.5, y: 0.5 };
       this.enqueue(
@@ -404,7 +420,9 @@ export class RemoteInput {
   repoint(at?: Point) {
     if (at) this.lastPointer = { clientX: at.clientX, clientY: at.clientY };
     if (!this._interactive || this.relative || this.gamePaused || !this.lastPointer) return;
-    this.enqueue([{ type: "mouseMove", ...this.pos(this.lastPointer) }], false);
+    const p = this.pos(this.lastPointer);
+    this.lastAbsPos = p;
+    this.enqueue([{ type: "mouseMove", ...p }], false);
   }
 
   enqueue(events: InputEvent[], urgent: boolean) {
@@ -590,20 +608,47 @@ export class RemoteInput {
     return out;
   }
 
+  private hasPointerCapture(pointerId: number): boolean {
+    if (typeof pointerId !== "number") return false;
+    const c = this.canvas as HTMLElement & { hasPointerCapture?: (id: number) => boolean };
+    if (typeof c.hasPointerCapture !== "function") return false;
+    try {
+      return c.hasPointerCapture(pointerId);
+    } catch {
+      return false;
+    }
+  }
+
   /**
-   * 这个指针事件之后按着哪些键（PointerEvent.buttons 的位）。`move`：是 pointermove。
+   * 这个指针事件之后按着哪些键（PointerEvent.buttons 的位）。`kind`：事件阶段。
    *
-   * 锁定时单纯的移动（button 是 -1 的 pointermove）不改按键状态：Windows 上的 Chromium / WebView2 按
-   * unadjustedMovement 锁定之后，移动改从 Raw Input（WM_INPUT）拿，而 Raw Input 只有按下 / 松开的变化、
-   * 没有"现在按着哪些键"，这些 pointermove 的 buttons 是 0（新版 Chromium 自己记了按键状态，可锁定之前就按着的键
-   * 它还是不知道）。游戏里按着右键转视角正好是先按下、光标隐藏了才锁定：把这个 0 当成松开，就会给对方发右键松开，
-   * 游戏退出转视角、光标出现、解除锁定，下一次移动又按下、又锁定……一秒钟好几次，每次都提示"按 Esc 显示光标"，
-   * 视角走走停停。按下 / 松开（pointerdown / pointerup，同时按几个键时 button 不是 -1 的 pointermove）
-   * 来自普通的鼠标消息，它们的 buttons 是对的
+   * 1. 锁定时单纯的移动（button 是 -1 的 pointermove）不改按键状态：Windows 上的 Chromium / WebView2 按
+   *    unadjustedMovement 锁定之后，移动改从 Raw Input（WM_INPUT）拿，而 Raw Input 只有按下 / 松开的变化、
+   *    没有"现在按着哪些键"，这些 pointermove 的 buttons 是 0（新版 Chromium 自己记了按键状态，可锁定之前就按着的键
+   *    它还是不知道）。游戏里按着右键转视角正好是先按下、光标隐藏了才锁定：把这个 0 当成松开，就会给对方发右键松开，
+   *    游戏退出转视角、光标出现、解除锁定，下一次移动又按下、又锁定……一秒钟好几次，每次都提示"按 Esc 显示光标"，
+   *    视角走走停停。
+   * 2. macOS 的 WKWebView 从 WindowServer 实时查询 `+[NSEvent pressedMouseButtons]` 填充 `PointerEvent.buttons`：
+   *    - 触控板轻点（Tap-to-Click）或极快点击时，`pointerdown` 到达 WebKit 时物理按键已经松开，`e.button` 是 0 但 `e.buttons`
+   *      已经是 0；若只看 `e.buttons` 会把整个点击丢掉，因此 `down` 必须合并 `pointerButtonBit(e.button)`，`up` 必须清除该位。
+   *    - 拖拽松手瞬间排在队列尾部的 `LeftMouseDragged` 可能在物理抬手后才被反序列化，表现为持有 pointer capture 期间先收到
+   *      `button === -1, buttons === 0` 的 `pointermove`、紧接着才收到最终坐标上的 `pointerup`；持有捕获期间保持当前按键直到
+   *      `pointerup` / `pointercancel` / `lostpointercapture`。
    */
-  private buttonsAfter(e: PointerEvent, move: boolean): number {
-    if (move && this.locked && !(e.button >= 0)) return this.buttons;
-    const raw = e.buttons;
+  private buttonsAfter(e: PointerEvent, kind: "down" | "move" | "up"): number {
+    if (kind === "move" && !(e.button >= 0)) {
+      if (this.locked) return this.buttons;
+      if (e.buttons === 0 && this.buttons !== 0 && this.hasPointerCapture(e.pointerId)) {
+        return this.buttons;
+      }
+    }
+    const bit = pointerButtonBit(e.button);
+    const raw =
+      kind === "down"
+        ? (e.buttons ?? 0) | bit
+        : kind === "up"
+          ? (e.buttons ?? 0) & ~bit
+          : (e.buttons ?? 0);
     // 控 Android 手机时屏蔽右键(2)/中键(4)/侧退键(8)，避免混入 this.buttons 或触发 Android InputService 默认返回/主页
     if (this.androidShortcuts?.() !== null && this.androidShortcuts?.() !== undefined) {
       return raw & ~(2 | 4 | 8);
@@ -611,14 +656,15 @@ export class RemoteInput {
     return raw;
   }
 
-  /** 一个指针事件：位置（绝对坐标时）+ 按键变化。`move`：是 pointermove */
-  private pointer(e: PointerEvent, urgent: boolean, move = false) {
+  /** 一个指针事件：位置（绝对坐标时）+ 按键变化。 */
+  private pointer(e: PointerEvent, urgent: boolean, kind: "down" | "move" | "up") {
     // 游戏模式没锁定：什么也不发（不发绝对坐标，对方的光标留在原处）；点画面重新锁定的那一下也不发
     if (this.gamePaused || this.swallowing) return;
-    const buttons = this.buttonEvents(this.buttonsAfter(e, move));
+    const buttons = this.buttonEvents(this.buttonsAfter(e, kind));
     if (this.relative) {
+      this.lastAbsPos = null;
       this.moveBy(e);
-      if (this._mode === "auto" && !this.locked && this.remoteHidden && !this.userUnlocked && move) {
+      if (this._mode === "auto" && !this.locked && this.remoteHidden && !this.userUnlocked && kind === "move") {
         // 光标隐藏着一直在移动（第一人称游戏）：锁定，指针才不会碰到屏幕边就停下。刚被拒绝过就等一会儿再试
         const now = performance.now();
         if (this.hiddenMoveSince === null) this.hiddenMoveSince = now;
@@ -626,9 +672,19 @@ export class RemoteInput {
       }
       if (buttons.length) this.enqueue(buttons, true);
     } else {
-      // 绝对坐标：先移到按下 / 松开的位置
+      // 绝对坐标：按下/移动先移到当前位置；松开时若与上次已发绝对坐标完全重合则不重复带原地 mouseMove，
+      // 避免被控端在 MouseUp 前几微秒多注入一帧零位移的 LeftMouseDragged。
       this.lastPointer = { clientX: e.clientX, clientY: e.clientY };
-      this.enqueue([{ type: "mouseMove", ...this.pos(e) }, ...buttons], urgent || buttons.length > 0);
+      const p = this.pos(e);
+      const skipRedundantUpMove =
+        kind === "up" &&
+        this.lastAbsPos !== null &&
+        this.lastAbsPos.x === p.x &&
+        this.lastAbsPos.y === p.y &&
+        (this.lastAbsPos.stream ?? 0) === (p.stream ?? 0);
+      this.lastAbsPos = p;
+      const batch: InputEvent[] = skipRedundantUpMove ? buttons : [{ type: "mouseMove", ...p }, ...buttons];
+      if (batch.length) this.enqueue(batch, urgent || buttons.length > 0);
     }
     // 松开最后一个键（照上面的方式发出去之后）：按着键期间光标出现了的，现在解除
     if (buttons.length) this.settleRemoteCursor();
@@ -668,7 +724,7 @@ export class RemoteInput {
         }
         return this.handleTouchMove(e);
       }
-      this.pointer(e, false, true);
+      this.pointer(e, false, "move");
     });
     on("pointerdown", e => {
       if (!this._interactive) return;
@@ -700,7 +756,7 @@ export class RemoteInput {
       // 点一下：Esc 之后暂停的自动锁定恢复；被控端光标隐藏着就锁定（这次按下就是用户操作）
       if (this.userUnlocked) { this.userUnlocked = false; this.onModeChange?.(); }
       if (this.allowGame && this._mode === "auto" && this.remoteHidden) this.lock();
-      this.pointer(e, true);
+      this.pointer(e, true, "down");
     });
     on("pointerup", e => {
       if (!this._interactive) return;
@@ -728,8 +784,23 @@ export class RemoteInput {
         if (e.buttons === 0) this.swallowing = false;
         return;
       }
-      this.pointer(e, true);
+      this.pointer(e, true, "up");
     });
+    on("lostpointercapture", e => {
+      if (!this.locked && !this.lockPending && this.buttons !== 0 && e.buttons === 0) {
+        const buttons = this.buttonEvents(0);
+        if (buttons.length) {
+          this.enqueue(buttons, true);
+          this.settleRemoteCursor();
+        }
+      }
+    });
+    // macOS WKWebView 触控板第二段用力点按（Force Click / 查词预览）会抢占指针并触发 pointercancel，
+    // 导致远端滑块拖拽或长按锁定（如 Codex 思考强度滑块）中途断流弹回。
+    on("webkitmouseforcewillbegin" as keyof HTMLElementEventMap, e => {
+      if (this._interactive) e.preventDefault();
+    });
+    on("dragstart", e => e.preventDefault());
     on("pointerleave", e => {
       if (e.pointerType === "pen" && this.penInRange && !this.penDown) {
         this.handlePenCancel(e);
@@ -1061,7 +1132,9 @@ export class RemoteInput {
         this.enqueue([{ type: "mouseButton", button: "left", down: true }], true);
       }
       if (this.touchMode === "dragging") {
-        this.enqueue([{ type: "mouseMove", ...this.pos(e) }], false);
+        const p = this.pos(e);
+        this.lastAbsPos = p;
+        this.enqueue([{ type: "mouseMove", ...p }], false);
       }
     }
   }
@@ -1087,10 +1160,21 @@ export class RemoteInput {
 
     if (this.touchMode === "dragging" && this.touches.size === 0) {
       const p = this.pos(e);
-      this.enqueue([
-        { type: "mouseMove", ...p },
-        { type: "mouseButton", button: "left", down: false },
-      ], true);
+      const samePos =
+        this.lastAbsPos !== null &&
+        this.lastAbsPos.x === p.x &&
+        this.lastAbsPos.y === p.y &&
+        (this.lastAbsPos.stream ?? 0) === (p.stream ?? 0);
+      this.lastAbsPos = p;
+      this.enqueue(
+        samePos
+          ? [{ type: "mouseButton", button: "left", down: false }]
+          : [
+              { type: "mouseMove", ...p },
+              { type: "mouseButton", button: "left", down: false },
+            ],
+        true,
+      );
       this.touchMode = "idle";
       return;
     }

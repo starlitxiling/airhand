@@ -18,7 +18,7 @@ use tracing::warn;
 
 use super::mac_caps::{self, CapsTracker};
 use super::mackeys;
-use super::macos::{FLAG_CAPS, cg_button, modifier_flags};
+use super::macos::{FLAG_CAPS, button_release_dwell, cg_button, modifier_flags, same_point};
 use super::thread::Inject;
 use crate::host::capture::window::{LogicalRect, ResolvedPoint, Target};
 use crate::host::macos;
@@ -90,10 +90,17 @@ impl ClickTracker {
 
 const MIN_TAP_HOLD: Duration = Duration::from_millis(20);
 
+#[cfg(test)]
 fn remaining_tap_dwell(pressed_at: Option<Instant>, now: Instant) -> Duration {
-    pressed_at.map_or(Duration::ZERO, |t| {
-        MIN_TAP_HOLD.saturating_sub(now.saturating_duration_since(t))
-    })
+    button_release_dwell(pressed_at, None, MIN_TAP_HOLD, now)
+}
+
+fn remaining_release_dwell(
+    pressed_at: Option<Instant>,
+    last_drag_at: Option<Instant>,
+    now: Instant,
+) -> Duration {
+    button_release_dwell(pressed_at, last_drag_at, MIN_TAP_HOLD, now)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -268,6 +275,7 @@ pub(crate) struct WindowInput {
     drag_origin: Option<LogicalRect>,
     clicks: ClickTracker,
     button_down_at: std::collections::HashMap<MouseButton, Instant>,
+    last_drag_at: Option<Instant>,
     pressed_window_id: Option<u32>,
     wheel: (f64, f64),
     permission_checked: Option<Instant>,
@@ -286,6 +294,7 @@ impl WindowInput {
             drag_origin: None,
             clicks: ClickTracker::default(),
             button_down_at: std::collections::HashMap::new(),
+            last_drag_at: None,
             pressed_window_id: None,
             wheel: (0.0, 0.0),
             permission_checked: None,
@@ -375,6 +384,9 @@ impl WindowInput {
         } else {
             self.target.point_fast(x, y)?
         };
+        if dragging && self.last_point.is_some_and(|prev| same_point(prev, resolved.point)) {
+            return Some(resolved);
+        }
         let prev = self.cursor_point();
         self.last_point = Some(resolved.point);
         let (dx, dy) = (
@@ -386,6 +398,7 @@ impl WindowInput {
     }
 
     fn post_move(&mut self, p: CGPoint, dx: i64, dy: i64) {
+        let is_drag = self.held.any_button().is_some();
         let (ty, button) = if self.held.contains_button(MouseButton::Left) {
             (CGEventType::LeftMouseDragged, CGMouseButton::Left)
         } else if self.held.contains_button(MouseButton::Right) {
@@ -403,6 +416,9 @@ impl WindowInput {
         CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventDeltaX, dx);
         CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventDeltaY, dy);
         self.post(&ev, flags);
+        if is_drag {
+            self.last_drag_at = Some(Instant::now());
+        }
     }
 
     fn post_mouse_button(
@@ -420,7 +436,12 @@ impl WindowInput {
             active
         } else {
             let pressed_at = self.button_down_at.remove(&b);
-            let dwell = remaining_tap_dwell(pressed_at, now);
+            let drag_at = if self.held.any_button().is_none() {
+                self.last_drag_at.take()
+            } else {
+                self.last_drag_at
+            };
+            let dwell = remaining_release_dwell(pressed_at, drag_at, now);
             if !dwell.is_zero() {
                 std::thread::sleep(dwell);
             }
@@ -552,6 +573,7 @@ impl WindowInput {
     fn release_controls(&mut self) {
         self.drag_origin = None;
         self.button_down_at.clear();
+        self.last_drag_at = None;
         self.pressed_window_id = None;
         self.caps.reset();
         let to_release = self.held.drain_release_order();
@@ -1075,5 +1097,21 @@ mod tests {
             Duration::ZERO
         );
         assert_eq!(remaining_tap_dwell(None, t0), Duration::ZERO);
+        assert_eq!(
+            remaining_release_dwell(
+                Some(t0),
+                Some(t0 + Duration::from_millis(299)),
+                t0 + Duration::from_millis(300),
+            ),
+            Duration::from_millis(15)
+        );
+        assert_eq!(
+            remaining_release_dwell(
+                Some(t0),
+                Some(t0 + Duration::from_millis(260)),
+                t0 + Duration::from_millis(300),
+            ),
+            Duration::ZERO
+        );
     }
 }

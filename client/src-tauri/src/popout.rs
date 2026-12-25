@@ -107,6 +107,19 @@ pub fn on_new_window(
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
+            {
+                let w2 = window.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = w2.with_webview(|wv| unsafe {
+                        use objc2::msg_send;
+                        use objc2::runtime::{AnyObject, Bool};
+                        if let Some(wk) = wv.inner().cast::<AnyObject>().as_ref() {
+                            let _: () = msg_send![wk, setAllowsLinkPreview: Bool::NO];
+                        }
+                    });
+                });
+            }
             if is_phone {
                 place_phone(app, &window);
             } else {

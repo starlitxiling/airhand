@@ -2123,6 +2123,9 @@ kbd {
   flex-shrink: 0;
   outline: none;
   touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-user-drag: none;
 }
 .remote-canvas {
   display: block;
