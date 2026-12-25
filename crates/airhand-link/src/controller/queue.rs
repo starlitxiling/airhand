@@ -68,7 +68,7 @@ struct Meta {
 }
 
 /// 按着的手柄隔这么久再告诉被控端一次（见 [`Pads`]）：网络卡过之后，最多这么久被控端就又知道它按着了
-pub(super) const PAD_REFRESH: Duration = Duration::from_millis(500);
+pub(crate) const PAD_REFRESH: Duration = Duration::from_millis(500);
 
 /// 界面最近说的每个手柄现在的样子（`InputEvent::Gamepad`；没有、拔掉了的是 `None`）。
 ///
@@ -153,10 +153,10 @@ struct Shared {
 }
 
 #[derive(Clone)]
-pub(super) struct Sender(Arc<Shared>);
-pub(super) struct Receiver(Arc<Shared>);
+pub(crate) struct Sender(Arc<Shared>);
+pub(crate) struct Receiver(Arc<Shared>);
 
-pub(super) fn channel() -> (Sender, Receiver) {
+pub(crate) fn channel() -> (Sender, Receiver) {
     let shared = Arc::new(Shared {
         mail: Mailbox::new(SLOTS),
         failed: AtomicBool::new(false),
@@ -180,7 +180,7 @@ fn encode(msg: &ControllerMsg) -> Result<Bytes, Problem> {
 }
 
 /// 一批输入，`t` 是现在（界面的输入都从这里进来）
-pub(super) fn input(events: Vec<InputEvent>) -> ControllerMsg {
+pub(crate) fn input(events: Vec<InputEvent>) -> ControllerMsg {
     ControllerMsg::Input {
         t: now_us(),
         events,
@@ -423,6 +423,11 @@ impl Sender {
             self.0.pads.lock().unwrap().saw(events);
         }
         Ok(())
+    }
+
+    /// 标记不再入队新命令：排着的命令（例如 `ReleaseAll`）发完后 `Receiver::recv` 正常返回 `None`。
+    pub(crate) fn finish(&self) {
+        self.0.mail.finish();
     }
 }
 

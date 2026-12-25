@@ -258,9 +258,9 @@ impl Feedback {
 /// 画面一直在来时每帧都有新的确认，不补发。确认是累积的：比发过的还旧的（界面晚到的确认）不用发。
 /// 一路画面一个
 #[derive(Default)]
-struct AckState {
+pub(crate) struct AckState {
     /// 第几路
-    stream: u8,
+    pub(crate) stream: u8,
     last: Option<LastAck>,
     /// 客户端时钟与控制端本地时钟的基线偏移（`client_us - controller_us`，微秒），
     /// 确保开启客户端时间戳后，`Video::Skipped` 或偶发无时间戳确认仍落在同一时钟域。
@@ -289,13 +289,21 @@ impl LastAck {
 }
 
 impl AckState {
+    pub(crate) fn new(stream: u8) -> Self {
+        Self {
+            stream,
+            last: None,
+            client_offset_us: None,
+        }
+    }
+
     /// 第 `seq` 帧到了：要发的确认（不比发过的新就不发）
     #[cfg(test)]
     fn ack(&mut self, seq: u32, arrived: u64, now: Instant) -> Option<ControllerDatagram> {
         self.ack_at(seq, arrived, None, now)
     }
 
-    fn ack_at(
+    pub(crate) fn ack_at(
         &mut self,
         seq: u32,
         controller_arrived: u64,
@@ -360,6 +368,15 @@ pub trait SessionUi: Send + Sync + 'static {
     /// 画面 / 光标 / 声音包（[`airhand_proto::media`] 的格式：头 + 数据）。
     /// 界面收到画面包后确认（[`super::Command::Ack`]），被控端的在途帧控制因此把界面这一段也算进去
     fn packet(&self, packet: Vec<u8>) -> Result<(), UiClosed>;
+    /// 已预留 4 字节前导槽位的媒体包（例如 [`airhand_proto::media::frame`] 产出的 `[len: u32 LE | 头 | 负载]`）。
+    /// `ConsoleUi` 直接原地覆写前 4 字节为 `ch.to_le_bytes()`（零分配、零 `copy_within` 移位）；
+    /// 其余界面默认取后段回退到 [`SessionUi::packet`]。
+    fn framed_packet(&self, framed: Bytes) -> Result<(), UiClosed> {
+        if framed.len() < 4 {
+            return Ok(());
+        }
+        self.packet(framed[4..].to_vec())
+    }
     /// 会话事件（控制台那边是 JSON）
     fn event(&self, event: SessionEvent) -> Result<(), UiClosed>;
     /// 被控端发来的 MCP 扩展消息（默认忽略，WebView / 浏览器 / Android 无需实现）
@@ -599,7 +616,7 @@ impl Default for Stats {
 }
 
 /// 每一路画面的 [`Arrivals`]（第 `i` 项是第 `i` 路）
-pub(super) fn arrivals() -> Vec<Arrivals> {
+pub(crate) fn arrivals() -> Vec<Arrivals> {
     (0..MAX_STREAMS).map(|_| Arrivals::default()).collect()
 }
 
@@ -607,7 +624,7 @@ pub(super) fn arrivals() -> Vec<Arrivals> {
 /// （`ControllerDatagram::Ack::arrived`）。确认是累积的：确认了一帧，它和它前面的都不用记了。
 /// 在途的帧不超过 `flow::MAX_WINDOW` 个，最多记 [`Arrivals::MAX`] 个就够了
 #[derive(Default)]
-pub(super) struct Arrivals {
+pub(crate) struct Arrivals {
     pending: VecDeque<(u32, u64)>,
     /// 交给界面的最后一帧
     last: u32,
@@ -616,7 +633,7 @@ pub(super) struct Arrivals {
 impl Arrivals {
     const MAX: usize = 128;
 
-    fn record(&mut self, seq: u32, at: u64) {
+    pub(crate) fn record(&mut self, seq: u32, at: u64) {
         if self.pending.len() == Self::MAX {
             self.pending.pop_front();
         }
@@ -625,14 +642,14 @@ impl Arrivals {
     }
 
     /// 界面确认了第 `seq` 帧：它的到达时刻（不是交给过界面的帧、已经确认过的为 `None`）
-    pub(super) fn take(&mut self, seq: u32) -> Option<u64> {
+    pub(crate) fn take(&mut self, seq: u32) -> Option<u64> {
         let at = self.pending.iter().find(|(s, _)| *s == seq)?.1;
         self.pending.retain(|(s, _)| s.wrapping_sub(seq) as i32 > 0);
         Some(at)
     }
 
     /// 交给界面的最后一帧的序号（还没有时为 0）：要关键帧时告诉被控端（见 `ControllerMsg::RequestKeyframe`）
-    pub(super) fn last(&self) -> u32 {
+    pub(crate) fn last(&self) -> u32 {
         self.last
     }
 }
@@ -896,305 +913,23 @@ pub(super) async fn run(
                 FromHost::Control(m) => m,
             };
             st.lock().unwrap().last_msg = Instant::now();
-            match msg {
-                HostMsg::Hello(h) => {
-                    let max_streams = h.max_streams();
-                    let platform = h.platform.or_linux();
-                    if application && !application_hello_supported(platform, &h, max_streams) {
-                        return Err(Problem::ApplicationUnavailable.into());
-                    }
-                    let shown = if application {
-                        h.shown
-                    } else {
-                        shown_or_current(h.shown, h.current_display)
-                    };
-                    // 对方版本新增的编码格式、系统操作这里用不了；新的平台当作一台普通的电脑
-                    let _ = out.event(SessionEvent::Hello {
-                        hostname: h.hostname,
-                        os: h.os,
-                        version: h.version,
-                        displays: h.displays,
-                        current: h.current_display,
-                        shown,
-                        max_streams,
-                        codecs: h.codecs.into_iter().filter(|c| c.is_known()).collect(),
-                        platform,
-                        touch: h.touch,
-                        actions: h.actions.into_iter().filter(|a| a.is_known()).collect(),
-                        mac: h.mac,
-                        chroma_444: h.chroma_444,
-                        stylus: h.stylus,
-                        cursor_pos: h.cursor_pos,
-                    });
-                }
-                HostMsg::Displays {
-                    displays,
-                    current,
-                    shown,
-                } => {
-                    if application {
-                        return Err(Problem::ApplicationUnavailable.into());
-                    }
-                    let shown = shown_or_current(shown, current);
-                    let _ = out.event(SessionEvent::Displays {
-                        displays,
-                        current,
-                        shown,
-                    });
-                }
-                HostMsg::Applications {
-                    state,
-                    windows,
-                    first_seq,
-                    supports_dedicated,
-                } => {
-                    let known_state = if state.is_known() {
-                        state
-                    } else {
-                        ApplicationState::Failed
-                    };
-                    let has_selected_window = matches!(
-                        known_state,
-                        ApplicationState::Active
-                            | ApplicationState::Inactive
-                            | ApplicationState::Minimized
-                    );
-                    let was_active = app_window_in.swap(has_selected_window, Ordering::Relaxed);
-                    if was_active && !has_selected_window {
-                        files_in.withdraw();
-                    }
-                    let _ = out.event(SessionEvent::Applications {
-                        supports_dedicated: supports_dedicated.unwrap_or(false),
-                        state: known_state,
-                        windows,
-                        first_seq,
-                    });
-                }
-                HostMsg::Notice(Some(n)) => {
-                    let _ = out.event(SessionEvent::Notice { notice: n.into() });
-                }
-                // 对方版本新增的提示：不显示
-                HostMsg::Notice(None) => debug!(sid, "skipping a notice from a newer host"),
-                HostMsg::Clipboard { text } => {
-                    // 文字取代被控端之前公告的文件
-                    files_in.remote_cleared();
-                    if !app_window_in.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    match &clip_in {
-                        Some((clip, enabled)) => {
-                            if enabled.load(Ordering::Relaxed) {
-                                clip.lock().unwrap().apply(text);
-                            }
-                        }
-                        None => {
-                            let _ = out.event(SessionEvent::Clipboard { text });
-                        }
-                    }
-                }
-                HostMsg::Files(Some(m)) => {
-                    if let Some(offer) = files_in.handle(m) {
-                        if !app_window_in.load(Ordering::Relaxed) {
-                            if !offer.is_image() {
-                                offer.ready();
-                            }
-                            continue;
-                        }
-                        if offer.is_image() {
-                            if let Some((clip, enabled)) = &clip_in
-                                && enabled.load(Ordering::Relaxed)
-                            {
-                                clip.lock().unwrap().apply_image(offer);
-                            }
-                        } else {
-                            *remote.lock().unwrap() = Some(offer.clone());
-                            match &clip_in {
-                                Some((clip, enabled)) => {
-                                    if enabled.load(Ordering::Relaxed) {
-                                        clip.lock().unwrap().apply_files(offer);
-                                    } else {
-                                        // 不同步剪贴板：不放进本机剪贴板，但别让被控端一直等
-                                        offer.ready();
-                                    }
-                                }
-                                None => {
-                                    let _ = out.event(SessionEvent::ClipboardFiles {
-                                        clip: offer.clip(),
-                                        items: offer.items().to_vec(),
-                                    });
-                                    offer.ready();
-                                }
-                            }
-                        }
-                    }
-                }
-                // 对方版本新增的文件消息：跳过
-                HostMsg::Files(None) => {}
-                HostMsg::Bye(reason) => {
-                    if let ByeReason::Unknown(n) = reason {
-                        info!(
-                            sid,
-                            reason = n,
-                            "the host ended the session for a reason this version doesn't know"
-                        );
-                    }
-                    return Err(Problem::from(reason).into());
-                }
-                HostMsg::Cursor { visibility, shape } => {
-                    let state = cursor.update(visibility, shape);
-                    out.packet(media::cursor_packet(&state))
-                        .map_err(|_| ui_closed())?;
-                }
-                HostMsg::CursorImage { reference, image } => {
-                    if let Some(state) = cursor.image(reference, image) {
-                        out.packet(media::cursor_packet(&state))
-                            .map_err(|_| ui_closed())?;
-                    }
-                }
-                HostMsg::Encoder(e) => {
-                    let _ = out.event(SessionEvent::Encoder {
-                        stream: e.stream,
-                        codec: e.codec,
-                        name: e.name,
-                        hardware: e.hardware,
-                        width: e.width,
-                        height: e.height,
-                        chroma_444: e.chroma_444,
-                    });
-                }
-                // 直连的候选地址：交给直连任务
-                HostMsg::Direct(offer) => {
-                    let _ = offers.try_send(offer);
-                }
-                HostMsg::Mic {
-                    state,
-                    detail,
-                    driver_state,
-                    can_install_driver,
-                } => {
-                    // 对方版本新增的状态：不知道能不能接，当作不支持（界面不显示麦克风）
-                    let state = if state.is_known() {
-                        state
-                    } else {
-                        MicState::Unsupported
-                    };
-                    let driver_state = driver_state.filter(|d| d.is_known());
-                    let _ = out.event(SessionEvent::Mic {
-                        state,
-                        detail,
-                        driver_state,
-                        can_install_driver,
-                    });
-                }
-                HostMsg::Privacy { state, detail } => {
-                    // 对方版本新增的状态：当作不支持
-                    let state = if state.is_known() {
-                        state
-                    } else {
-                        PrivacyState::Unsupported
-                    };
-                    let _ = out.event(SessionEvent::Privacy { state, detail });
-                }
-                HostMsg::HostMute { state, detail } => {
-                    let state = if state.is_known() {
-                        state
-                    } else {
-                        HostMuteState::Unsupported
-                    };
-                    let _ = out.event(SessionEvent::HostMute { state, detail });
-                }
-                HostMsg::Gamepad { state, detail } => {
-                    // 对方版本新增的状态：不知道能不能接，当作不支持（界面不发手柄的输入）
-                    let state = if state.is_known() {
-                        state
-                    } else {
-                        GamepadSupport::Unsupported
-                    };
-                    let _ = out.event(SessionEvent::Gamepad { state, detail });
-                }
-                HostMsg::Rumble { pad, large, small } if pad < MAX_GAMEPADS => {
-                    let _ = out.event(SessionEvent::Rumble { pad, large, small });
-                }
-                HostMsg::Rumble { pad, .. } => {
-                    debug!(sid, pad, "ignoring rumble for an unknown pad")
-                }
-                HostMsg::VirtualDisplay(rep) => {
-                    let state = if rep.state.is_known() {
-                        rep.state
-                    } else {
-                        VirtualDisplayState::Unsupported
-                    };
-                    let _ = out.event(SessionEvent::VirtualDisplay {
-                        state,
-                        display_index: rep.display_index,
-                        width: rep.width,
-                        height: rep.height,
-                        hi_dpi: rep.hi_dpi,
-                        detail: rep.detail,
-                    });
-                }
-                HostMsg::Term(Some(m)) => match m {
-                    TermHostMsg::Opened {
-                        term_id,
-                        ok,
-                        shell,
-                        detail,
-                        admin,
-                    } => {
-                        let _ = out.event(SessionEvent::TermOpened {
-                            term_id,
-                            ok,
-                            shell,
-                            detail,
-                            admin,
-                        });
-                    }
-                    TermHostMsg::Output { term_id, data } => {
-                        if !data.is_empty() {
-                            let _ = out.event(SessionEvent::TermOutput {
-                                term_id,
-                                data_b64: crate::b64::encode(&data),
-                            });
-                        }
-                    }
-                    TermHostMsg::Exited { term_id, exit_code } => {
-                        let _ = out.event(SessionEvent::TermExited { term_id, exit_code });
-                    }
+            dispatch_host_msg(
+                sid,
+                msg,
+                &mut HostMsgDispatch {
+                    application,
+                    app_window_active: &app_window_in,
+                    out: &*out,
+                    cursor: &mut cursor,
+                    clip_in: clip_in.as_ref(),
+                    files_in: Some(&files_in),
+                    remote: &remote,
+                    offers: Some(&offers),
+                    tunnels: &tunnels_in,
+                    fs_pending: &fs_pending_in,
+                    status_pending: &status_pending_in,
                 },
-                HostMsg::Tunnel(Some(m)) => {
-                    tunnels_in.handle_host_msg(m);
-                }
-                HostMsg::Fs(Some(m)) => {
-                    let req_id = match &m {
-                        FsHostMsg::Roots { req_id, .. }
-                        | FsHostMsg::Dir { req_id, .. }
-                        | FsHostMsg::OpResult { req_id, .. }
-                        | FsHostMsg::ReadResult { req_id, .. } => *req_id,
-                    };
-                    if let Some(tx) = fs_pending_in.lock().unwrap().remove(&req_id) {
-                        let _ = tx.send(m);
-                    }
-                }
-                HostMsg::Term(None) | HostMsg::Tunnel(None) | HostMsg::Fs(None) => {}
-                HostMsg::SystemStatus(rep) => {
-                    if let Some(tx) = status_pending_in.lock().unwrap().remove(&rep.req_id) {
-                        let _ = tx.send(rep.clone());
-                    }
-                    let _ = out.event(SessionEvent::SystemStatus(rep.clone()));
-                    out.host_reply(HostMsg::SystemStatus(rep))
-                        .map_err(|_| ui_closed())?;
-                }
-                HostMsg::McpReady { .. }
-                | HostMsg::Screenshot(_)
-                | HostMsg::WindowsList { .. }
-                | HostMsg::FocusWindowResult { .. }
-                | HostMsg::ClipboardContent { .. }
-                | HostMsg::McpInterrupt { .. }
-                | HostMsg::AnnotateResult { .. }
-                | HostMsg::UiTree(_) => {
-                    out.host_reply(msg).map_err(|_| ui_closed())?;
-                }
-            }
+            )?;
         }
         #[allow(unreachable_code)]
         anyhow::Ok(())
@@ -1391,7 +1126,7 @@ pub(super) async fn run(
 }
 
 #[derive(Debug)]
-struct UiClosedError;
+pub(crate) struct UiClosedError;
 
 impl std::fmt::Display for UiClosedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1402,8 +1137,339 @@ impl std::fmt::Display for UiClosedError {
 impl std::error::Error for UiClosedError {}
 
 /// 控制台已经关了（窗口关闭 / 浏览器断开），会话也就没必要继续了
-fn ui_closed() -> anyhow::Error {
+pub(crate) fn ui_closed() -> anyhow::Error {
     UiClosedError.into()
+}
+
+pub(crate) type LocalClipSlot = (
+    Arc<std::sync::Mutex<Box<dyn ClipboardSync>>>,
+    Arc<AtomicBool>,
+);
+
+pub(crate) struct HostMsgDispatch<'a> {
+    pub application: bool,
+    pub app_window_active: &'a AtomicBool,
+    pub out: &'a dyn SessionUi,
+    pub cursor: &'a mut super::cursor::CursorReceiver,
+    pub clip_in: Option<&'a LocalClipSlot>,
+    pub files_in: Option<&'a Files>,
+    pub remote: &'a std::sync::Mutex<Option<RemoteOffer>>,
+    pub offers: Option<&'a mpsc::Sender<DirectOffer>>,
+    pub tunnels: &'a crate::tunnel::ControllerTunnels,
+    pub fs_pending: &'a std::sync::Mutex<
+        std::collections::HashMap<u32, tokio::sync::oneshot::Sender<FsHostMsg>>,
+    >,
+    pub status_pending: &'a std::sync::Mutex<
+        std::collections::HashMap<u32, tokio::sync::oneshot::Sender<SystemStatusReply>>,
+    >,
+}
+
+/// 单一真源 `HostMsg -> SessionUi` 分发器，由 QUIC 控制端会话与进程内零回环会话（[`crate::inproc`]）共享。
+pub(crate) fn dispatch_host_msg(
+    sid: u32,
+    msg: HostMsg,
+    ctx: &mut HostMsgDispatch<'_>,
+) -> Result<()> {
+    let out = ctx.out;
+    match msg {
+        HostMsg::Hello(h) => {
+            let max_streams = h.max_streams();
+            let platform = h.platform.or_linux();
+            if ctx.application && !application_hello_supported(platform, &h, max_streams) {
+                return Err(Problem::ApplicationUnavailable.into());
+            }
+            let shown = if ctx.application {
+                h.shown
+            } else {
+                shown_or_current(h.shown, h.current_display)
+            };
+            let _ = out.event(SessionEvent::Hello {
+                hostname: h.hostname,
+                os: h.os,
+                version: h.version,
+                displays: h.displays,
+                current: h.current_display,
+                shown,
+                max_streams,
+                codecs: h.codecs.into_iter().filter(|c| c.is_known()).collect(),
+                platform,
+                touch: h.touch,
+                actions: h.actions.into_iter().filter(|a| a.is_known()).collect(),
+                mac: h.mac,
+                chroma_444: h.chroma_444,
+                stylus: h.stylus,
+                cursor_pos: h.cursor_pos,
+            });
+        }
+        HostMsg::Displays {
+            displays,
+            current,
+            shown,
+        } => {
+            if ctx.application {
+                return Err(Problem::ApplicationUnavailable.into());
+            }
+            let shown = shown_or_current(shown, current);
+            let _ = out.event(SessionEvent::Displays {
+                displays,
+                current,
+                shown,
+            });
+        }
+        HostMsg::Applications {
+            state,
+            windows,
+            first_seq,
+            supports_dedicated,
+        } => {
+            let known_state = if state.is_known() {
+                state
+            } else {
+                ApplicationState::Failed
+            };
+            let has_selected_window = matches!(
+                known_state,
+                ApplicationState::Active | ApplicationState::Inactive | ApplicationState::Minimized
+            );
+            let was_active = ctx
+                .app_window_active
+                .swap(has_selected_window, Ordering::Relaxed);
+            if was_active && !has_selected_window
+                && let Some(files) = ctx.files_in
+            {
+                files.withdraw();
+            }
+            let _ = out.event(SessionEvent::Applications {
+                supports_dedicated: supports_dedicated.unwrap_or(false),
+                state: known_state,
+                windows,
+                first_seq,
+            });
+        }
+        HostMsg::Notice(Some(n)) => {
+            let _ = out.event(SessionEvent::Notice { notice: n.into() });
+        }
+        HostMsg::Notice(None) => debug!(sid, "skipping a notice from a newer host"),
+        HostMsg::Clipboard { text } => {
+            if let Some(files) = ctx.files_in {
+                files.remote_cleared();
+            }
+            if !ctx.app_window_active.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            match ctx.clip_in {
+                Some((clip, enabled)) => {
+                    if enabled.load(Ordering::Relaxed) {
+                        clip.lock().unwrap().apply(text);
+                    }
+                }
+                None => {
+                    let _ = out.event(SessionEvent::Clipboard { text });
+                }
+            }
+        }
+        HostMsg::Files(Some(m)) => {
+            if let Some(files) = ctx.files_in
+                && let Some(offer) = files.handle(m)
+            {
+                if !ctx.app_window_active.load(Ordering::Relaxed) {
+                    if !offer.is_image() {
+                        offer.ready();
+                    }
+                    return Ok(());
+                }
+                if offer.is_image() {
+                    if let Some((clip, enabled)) = ctx.clip_in
+                        && enabled.load(Ordering::Relaxed)
+                    {
+                        clip.lock().unwrap().apply_image(offer);
+                    }
+                } else {
+                    *ctx.remote.lock().unwrap() = Some(offer.clone());
+                    match ctx.clip_in {
+                        Some((clip, enabled)) => {
+                            if enabled.load(Ordering::Relaxed) {
+                                clip.lock().unwrap().apply_files(offer);
+                            } else {
+                                offer.ready();
+                            }
+                        }
+                        None => {
+                            let _ = out.event(SessionEvent::ClipboardFiles {
+                                clip: offer.clip(),
+                                items: offer.items().to_vec(),
+                            });
+                            offer.ready();
+                        }
+                    }
+                }
+            }
+        }
+        HostMsg::Files(None) => {}
+        HostMsg::Bye(reason) => {
+            if let ByeReason::Unknown(n) = reason {
+                info!(
+                    sid,
+                    reason = n,
+                    "the host ended the session for a reason this version doesn't know"
+                );
+            }
+            return Err(Problem::from(reason).into());
+        }
+        HostMsg::Cursor { visibility, shape } => {
+            let state = ctx.cursor.update(visibility, shape);
+            out.packet(media::cursor_packet(&state))
+                .map_err(|_| ui_closed())?;
+        }
+        HostMsg::CursorImage { reference, image } => {
+            if let Some(state) = ctx.cursor.image(reference, image) {
+                out.packet(media::cursor_packet(&state))
+                    .map_err(|_| ui_closed())?;
+            }
+        }
+        HostMsg::Encoder(e) => {
+            let _ = out.event(SessionEvent::Encoder {
+                stream: e.stream,
+                codec: e.codec,
+                name: e.name,
+                hardware: e.hardware,
+                width: e.width,
+                height: e.height,
+                chroma_444: e.chroma_444,
+            });
+        }
+        HostMsg::Direct(offer) => {
+            if let Some(offers) = ctx.offers {
+                let _ = offers.try_send(offer);
+            }
+        }
+        HostMsg::Mic {
+            state,
+            detail,
+            driver_state,
+            can_install_driver,
+        } => {
+            let state = if state.is_known() {
+                state
+            } else {
+                MicState::Unsupported
+            };
+            let driver_state = driver_state.filter(|d| d.is_known());
+            let _ = out.event(SessionEvent::Mic {
+                state,
+                detail,
+                driver_state,
+                can_install_driver,
+            });
+        }
+        HostMsg::Privacy { state, detail } => {
+            let state = if state.is_known() {
+                state
+            } else {
+                PrivacyState::Unsupported
+            };
+            let _ = out.event(SessionEvent::Privacy { state, detail });
+        }
+        HostMsg::HostMute { state, detail } => {
+            let state = if state.is_known() {
+                state
+            } else {
+                HostMuteState::Unsupported
+            };
+            let _ = out.event(SessionEvent::HostMute { state, detail });
+        }
+        HostMsg::Gamepad { state, detail } => {
+            let state = if state.is_known() {
+                state
+            } else {
+                GamepadSupport::Unsupported
+            };
+            let _ = out.event(SessionEvent::Gamepad { state, detail });
+        }
+        HostMsg::Rumble { pad, large, small } if pad < MAX_GAMEPADS => {
+            let _ = out.event(SessionEvent::Rumble { pad, large, small });
+        }
+        HostMsg::Rumble { pad, .. } => {
+            debug!(sid, pad, "ignoring rumble for an unknown pad")
+        }
+        HostMsg::VirtualDisplay(rep) => {
+            let state = if rep.state.is_known() {
+                rep.state
+            } else {
+                VirtualDisplayState::Unsupported
+            };
+            let _ = out.event(SessionEvent::VirtualDisplay {
+                state,
+                display_index: rep.display_index,
+                width: rep.width,
+                height: rep.height,
+                hi_dpi: rep.hi_dpi,
+                detail: rep.detail,
+            });
+        }
+        HostMsg::Term(Some(m)) => match m {
+            TermHostMsg::Opened {
+                term_id,
+                ok,
+                shell,
+                detail,
+                admin,
+            } => {
+                let _ = out.event(SessionEvent::TermOpened {
+                    term_id,
+                    ok,
+                    shell,
+                    detail,
+                    admin,
+                });
+            }
+            TermHostMsg::Output { term_id, data } => {
+                if !data.is_empty() {
+                    let _ = out.event(SessionEvent::TermOutput {
+                        term_id,
+                        data_b64: crate::b64::encode(&data),
+                    });
+                }
+            }
+            TermHostMsg::Exited { term_id, exit_code } => {
+                let _ = out.event(SessionEvent::TermExited { term_id, exit_code });
+            }
+        },
+        HostMsg::Tunnel(Some(m)) => {
+            ctx.tunnels.handle_host_msg(m);
+        }
+        HostMsg::Fs(Some(m)) => {
+            let req_id = match &m {
+                FsHostMsg::Roots { req_id, .. }
+                | FsHostMsg::Dir { req_id, .. }
+                | FsHostMsg::OpResult { req_id, .. }
+                | FsHostMsg::ReadResult { req_id, .. } => *req_id,
+            };
+            if let Some(tx) = ctx.fs_pending.lock().unwrap().remove(&req_id) {
+                let _ = tx.send(m);
+            }
+        }
+        HostMsg::Term(None) | HostMsg::Tunnel(None) | HostMsg::Fs(None) => {}
+        HostMsg::SystemStatus(rep) => {
+            if let Some(tx) = ctx.status_pending.lock().unwrap().remove(&rep.req_id) {
+                let _ = tx.send(rep.clone());
+            }
+            let _ = out.event(SessionEvent::SystemStatus(rep.clone()));
+            out.host_reply(HostMsg::SystemStatus(rep))
+                .map_err(|_| ui_closed())?;
+        }
+        HostMsg::McpReady { .. }
+        | HostMsg::Screenshot(_)
+        | HostMsg::WindowsList { .. }
+        | HostMsg::FocusWindowResult { .. }
+        | HostMsg::ClipboardContent { .. }
+        | HostMsg::McpInterrupt { .. }
+        | HostMsg::AnnotateResult { .. }
+        | HostMsg::UiTree(_) => {
+            out.host_reply(msg).map_err(|_| ui_closed())?;
+        }
+    }
+    Ok(())
 }
 
 /// 校验远程应用会话收到的 `HostMsg::Hello`：仅允许 Windows / macOS 被控端，

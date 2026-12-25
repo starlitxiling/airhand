@@ -68,6 +68,11 @@ pub trait Acks: Send + Sync + 'static {
     fn feedback(&self, stream: u8, fb: airhand_proto::session::VideoReport) {
         let _ = (stream, fb);
     }
+
+    /// 绑定或清除本会话的传输层（WebSocket Outbox + TCP `SO_NWRITE`）未发积压探针。
+    fn set_transport_backlog(&self, probe: Option<crate::flow::BacklogProbe>) {
+        let _ = probe;
+    }
 }
 
 /// 每一路画面一个在途控制和码率（[`crate::flow::Flow`]，桌面版的 [`Acks`]）：一共 `airhand_proto::MAX_STREAMS` 个，
@@ -122,6 +127,12 @@ impl Acks for Flows {
     fn feedback(&self, stream: u8, fb: airhand_proto::session::VideoReport) {
         if let Some(f) = self.get(stream) {
             f.feedback(fb);
+        }
+    }
+
+    fn set_transport_backlog(&self, probe: Option<crate::flow::BacklogProbe>) {
+        for f in self.iter() {
+            f.set_transport_backlog(probe.clone());
         }
     }
 }
@@ -251,16 +262,34 @@ pub struct Start {
 
 /// 向支持独立光标坐标的控制端发送宿主物理光标位置（仅当控制端在握手声明 `cursor_pos: true` 时提供）。
 #[derive(Clone)]
-pub struct CursorPosSender(crate::paths::DatagramSender);
+pub struct CursorPosSender(CursorPosTarget);
+
+#[derive(Clone)]
+enum CursorPosTarget {
+    Datagram(crate::paths::DatagramSender),
+    Direct(Arc<dyn Fn(u8, u16, u16, bool) + Send + Sync>),
+}
 
 impl CursorPosSender {
+    pub(crate) fn new_datagram(tx: crate::paths::DatagramSender) -> Self {
+        Self(CursorPosTarget::Datagram(tx))
+    }
+
+    /// 进程内零回环会话专用：直接回调传递归一化光标坐标，免去 QUIC 数据报序列化与 AEAD 加解密。
+    pub fn new_direct(f: impl Fn(u8, u16, u16, bool) + Send + Sync + 'static) -> Self {
+        Self(CursorPosTarget::Direct(Arc::new(f)))
+    }
+
     pub fn send(&self, display: u8, x: u16, y: u16, inside: bool) {
-        self.0.send_best(&HostDatagram::CursorPos {
-            display,
-            x,
-            y,
-            inside,
-        });
+        match &self.0 {
+            CursorPosTarget::Datagram(tx) => tx.send_best(&HostDatagram::CursorPos {
+                display,
+                x,
+                y,
+                inside,
+            }),
+            CursorPosTarget::Direct(f) => f(display, x, y, inside),
+        }
     }
 }
 
@@ -406,6 +435,13 @@ pub struct SessionLifetime {
 }
 
 impl SessionLifetime {
+    pub(crate) fn new(
+        kick: watch::Receiver<ByeReason>,
+        reader: tokio::task::AbortHandle,
+    ) -> Self {
+        Self { kick, reader }
+    }
+
     pub fn ended(&self) -> bool {
         self.kick.has_changed().unwrap_or(true) || self.reader.is_finished()
     }
@@ -469,9 +505,9 @@ where
             files: io.files.clone(),
             cursor_pos: admitted
                 .cursor_pos
-                .then(|| CursorPosSender(io.datagrams.clone())),
+                .then(|| CursorPosSender::new_datagram(io.datagrams.clone())),
         },
-        SessionLifetime { kick: kick.clone(), reader: io.reader.0.abort_handle() },
+        SessionLifetime::new(kick.clone(), io.reader.0.abort_handle()),
     );
     let result = drive(
         session_id,
@@ -493,7 +529,7 @@ where
 /// 会话的主循环（见模块说明）。正常结束（控制端断开、发了 Bye）时为 `Ok`。
 /// `started`：会话开始了（发了 Hello）之后调用：这时才开始建直连（见 [`crate::direct`]）
 #[allow(clippy::too_many_arguments)]
-async fn drive<P: Platform>(
+pub(crate) async fn drive<P: Platform>(
     session_id: u64,
     admitted: &Admitted,
     platform: &mut P,

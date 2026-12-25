@@ -43,7 +43,7 @@ use crate::config;
 use airhand_link::controller::Clip;
 
 /// 画面的发送队列：在途帧控制之下最多一两帧，多了宁可让编码器等着
-const VIDEO_QUEUE: usize = 2;
+pub(super) const VIDEO_QUEUE: usize = 2;
 
 /// 告诉控制端的平台（控制端据此选快捷键、提示的说法）
 #[cfg(windows)]
@@ -233,49 +233,64 @@ fn ticker(period: Duration) -> Interval {
     t
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) type HostSessionPlatform =
+    airhand_link::host::Either<Desktop, super::application::Application>;
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(super) type HostSessionPlatform = Desktop;
+
+pub(super) fn build_platform(
+    session_id: u64,
+    ip: std::net::IpAddr,
+    gate: Arc<DesktopGate>,
+    admitted: &airhand_link::host::Admitted,
+    senders: Senders,
+    _lifetime: airhand_link::host::session::SessionLifetime,
+) -> HostSessionPlatform {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        use airhand_link::host::Either;
+        use airhand_proto::handshake::SessionMode;
+        if admitted.mode == SessionMode::Application {
+            return Either::Right(super::application::Application::new(
+                session_id,
+                #[cfg(target_os = "macos")]
+                _lifetime,
+                gate,
+                ip,
+                admitted.clone(),
+                senders,
+            ));
+        }
+        let is_mcp = DesktopGate::is_mcp_name(&admitted.name);
+        gate.register_early(session_id, &admitted.name);
+        let mut desktop = Desktop::new(session_id, gate, is_mcp, senders, admitted.key);
+        desktop.identity = Some((ip, admitted.clone()));
+        Either::Left(desktop)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let is_mcp = DesktopGate::is_mcp_name(&admitted.name);
+        gate.register_early(session_id, &admitted.name);
+        let mut desktop = Desktop::new(session_id, gate, is_mcp, senders, admitted.key);
+        desktop.identity = Some((ip, admitted.clone()));
+        desktop
+    }
+}
+
 pub async fn run(inc: Incoming, gate: Arc<DesktopGate>) -> Result<()> {
     let session_id = inc.session_id;
     let ip = inc.peer.ip;
     // 端到端握手：没配对过、又没有配对码的控制端，在这里就被拒绝了（见 gate）。
     // 握手通过就开始采集（不等控制端的确认，省一个往返），确认了才在托盘里显示它（见 Platform::confirmed）
-    #[cfg(any(windows, target_os = "macos"))]
-    let result = {
-        use airhand_link::host::Either;
-        use airhand_proto::handshake::SessionMode;
-        serve(inc, &*gate, VIDEO_QUEUE, audio::QUEUE, |admitted, senders, _lifetime| {
-            if admitted.mode == SessionMode::Application {
-                return Either::Right(super::application::Application::new(
-                    session_id,
-                    #[cfg(target_os = "macos")]
-                    _lifetime,
-                    gate.clone(),
-                    ip,
-                    admitted.clone(),
-                    senders,
-                ));
-            }
-            let is_mcp = DesktopGate::is_mcp_name(&admitted.name);
-            gate.register_early(session_id, &admitted.name);
-            let mut desktop =
-                Desktop::new(session_id, gate.clone(), is_mcp, senders, admitted.key);
-            desktop.identity = Some((ip, admitted.clone()));
-            Either::Left(desktop)
-        })
-        .await
-    };
-    #[cfg(not(any(windows, target_os = "macos")))]
+    let gate_for_build = gate.clone();
     let result = serve(
         inc,
         &*gate,
         VIDEO_QUEUE,
         audio::QUEUE,
-        |admitted, senders, _lifetime| {
-            let is_mcp = DesktopGate::is_mcp_name(&admitted.name);
-            gate.register_early(session_id, &admitted.name);
-            let mut desktop =
-                Desktop::new(session_id, gate.clone(), is_mcp, senders, admitted.key);
-            desktop.identity = Some((ip, admitted.clone()));
-            desktop
+        move |admitted, senders, lifetime| {
+            build_platform(session_id, ip, gate_for_build, admitted, senders, lifetime)
         },
     )
     .await;
@@ -285,7 +300,7 @@ pub async fn run(inc: Incoming, gate: Arc<DesktopGate>) -> Result<()> {
 }
 
 /// 桌面版一个会话里的东西
-struct Desktop {
+pub(super) struct Desktop {
     session_id: u64,
     gate: Arc<DesktopGate>,
     /// 认证完成后暂存，控制端确认了握手（[`Platform::confirmed`]）才发布为活动控制端。
@@ -590,7 +605,7 @@ impl Mic {
 }
 
 /// 会话开始之后定时要做的事
-enum Tick {
+pub(super) enum Tick {
     Clipboard,
     /// 声音采集打不开（`Some`）/ 恢复了
     Audio(Option<String>),

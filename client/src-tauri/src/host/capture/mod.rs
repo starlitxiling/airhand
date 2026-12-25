@@ -465,6 +465,16 @@ impl FrameSlot {
             None
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        Self::new()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_for_test(&self, u: CaptureUpdate) {
+        self.publish(u);
+    }
 }
 
 impl SlotState {

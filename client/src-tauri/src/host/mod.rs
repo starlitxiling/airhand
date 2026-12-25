@@ -118,6 +118,7 @@ pub struct HostService {
     task: JoinHandle<()>,
     cmd: mpsc::UnboundedSender<HostCmd>,
     gate: Arc<DesktopGate>,
+    local_connector: Arc<dyn airhand_link::inproc::LocalHostConnector>,
 }
 
 impl HostService {
@@ -135,9 +136,64 @@ impl HostService {
                 let _ = encoder::supports_chroma_444();
             });
         let gate = DesktopGate::load(hub.clone());
+        let reclaim = config::settings().code();
+        let initial_code = hub
+            .borrow()
+            .host
+            .code
+            .or_else(|| reclaim.map(|r| r.code))
+            .map(|c| format!("{c:06}"))
+            .unwrap_or_default();
+        let (code_tx, code_rx) = tokio::sync::watch::channel(initial_code);
+        let (lan_kick_tx, lan_kick_rx) =
+            tokio::sync::watch::channel(airhand_proto::session::ByeReason::Kicked);
+        let (hostname, os) = crate::sysinfo::host_identity();
+        let end_hub = hub.clone();
+        let end_gate = gate.clone();
+        let inproc_gate = gate.clone();
+        let local_connector: Arc<dyn airhand_link::inproc::LocalHostConnector> =
+            Arc::new(airhand_link::inproc::InProcHost::new(
+                gate.clone(),
+                hostname,
+                os,
+                code_rx,
+                lan_kick_rx.clone(),
+                Arc::new(move |session_id, clean| {
+                    end_gate.session_ended(session_id);
+                    end_hub.send_modify(|s| {
+                        s.host.controllers.retain(|c| c.session_id != session_id)
+                    });
+                    gamepad::ended(session_id, clean);
+                }),
+                session::VIDEO_QUEUE,
+                audio::QUEUE,
+                move |session_id, ip, admitted, senders, lifetime| {
+                    session::build_platform(
+                        session_id,
+                        ip,
+                        inproc_gate.clone(),
+                        &admitted,
+                        senders,
+                        lifetime,
+                    )
+                },
+            ));
         let (cmd, rx) = mpsc::unbounded_channel();
-        let task = tauri::async_runtime::spawn(run(hub, gate.clone(), rx));
-        Self { task, cmd, gate }
+        let task = tauri::async_runtime::spawn(run(
+            hub,
+            gate.clone(),
+            reclaim,
+            rx,
+            code_tx,
+            lan_kick_tx,
+            lan_kick_rx,
+        ));
+        Self {
+            task,
+            cmd,
+            gate,
+            local_connector,
+        }
     }
 
     pub fn send(&self, c: HostCmd) {
@@ -147,6 +203,11 @@ impl HostService {
     /// 本机的身份、配对码、配对过的控制端（托盘菜单里换配对码、忘掉配对过的控制端）
     pub fn gate(&self) -> &Arc<DesktopGate> {
         &self.gate
+    }
+
+    /// 本进程内的零回环被控端连接器（供 `:18443` iPad 扩展副屏免 QUIC、免双重加解密直连）。
+    pub fn local_connector(&self) -> Arc<dyn airhand_link::inproc::LocalHostConnector> {
+        self.local_connector.clone()
     }
 
     /// 向被控端发命令的另一个入口（系统服务里的被控端经命名管道收到托盘的命令）
@@ -163,21 +224,28 @@ impl Drop for HostService {
     }
 }
 
-async fn run(hub: StatusHub, gate: Arc<DesktopGate>, mut cmds: mpsc::UnboundedReceiver<HostCmd>) {
-    // 保存过的控制码（config.toml）：第一次连接就取回它
-    let reclaim = config::settings().code();
-    let events = Arc::new(TrayStatus(hub.clone(), gate.clone()));
+async fn run(
+    hub: StatusHub,
+    gate: Arc<DesktopGate>,
+    reclaim: Option<Reclaim>,
+    mut cmds: mpsc::UnboundedReceiver<HostCmd>,
+    code_tx: tokio::sync::watch::Sender<String>,
+    lan_kick_tx: tokio::sync::watch::Sender<airhand_proto::session::ByeReason>,
+    lan_kick_rx: tokio::sync::watch::Receiver<airhand_proto::session::ByeReason>,
+) {
+    let events = Arc::new(TrayStatus(hub.clone(), gate.clone(), code_tx.clone()));
 
     // Single unified command router shared by both `HostService::send` and Windows service
     // `HostService::commands` (`winsvc/agent.rs`), ensuring KickAll/NewCode always kicks
-    // active LAN direct sessions and handles offline `NewCode` gate resets consistently.
-    let (lan_kick_tx, lan_kick_rx) =
-        tokio::sync::watch::channel(airhand_proto::session::ByeReason::Kicked);
+    // active LAN & in-process sessions and handles offline `NewCode` gate resets consistently.
     let (relay_tx, relay_rx) = mpsc::unbounded_channel();
     let cmd_hub = hub.clone();
     let cmd_gate = gate.clone();
     let _cmd_router = airhand_link::tasks::OwnedTask(tokio::spawn(async move {
         while let Some(c) = cmds.recv().await {
+            if c == HostCmd::NewCode {
+                code_tx.send_replace(String::new());
+            }
             let _ = lan_kick_tx.send(c.reason());
             if c == HostCmd::NewCode && cmd_hub.borrow().host.server != ServerState::Connected {
                 cmd_gate.reset();
@@ -221,7 +289,11 @@ async fn run(hub: StatusHub, gate: Arc<DesktopGate>, mut cmds: mpsc::UnboundedRe
 }
 
 /// 被控端的状态写进托盘的 [`StatusHub`]，控制码保存在 config.toml 里
-struct TrayStatus(StatusHub, Arc<DesktopGate>);
+struct TrayStatus(
+    StatusHub,
+    Arc<DesktopGate>,
+    tokio::sync::watch::Sender<String>,
+);
 
 /// 保存控制码（找不到配置文件的位置时什么也不做）。写不进去只是下次启动时换一个控制码，不影响这次运行
 async fn save_code(code: Option<Reclaim>) {
@@ -244,10 +316,12 @@ impl HostEvents for TrayStatus {
         if changed {
             save_code(Some(code)).await;
         }
+        self.2.send_replace(format!("{:06}", code.code));
         self.0.send_modify(|s| s.host.code = Some(code.code));
     }
 
     async fn released(&self) {
+        self.2.send_replace(String::new());
         save_code(None).await;
     }
 

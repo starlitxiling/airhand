@@ -9,7 +9,7 @@ struct Image {
     delivered: bool,
 }
 
-pub(super) struct CursorReceiver {
+pub(crate) struct CursorReceiver {
     visibility: CursorVisibility,
     wanted: Option<CursorRef>,
     slots: Vec<Option<Image>>,

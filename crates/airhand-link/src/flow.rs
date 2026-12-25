@@ -54,12 +54,32 @@
 //! 在途的帧都作废，不再算在途（确认不会来了，它们的流也被放弃了）；下一帧怎么编见 [`crate::refs`]。
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use airhand_proto::session::{QualitySettings, VideoReport};
 
 use crate::refs::{LtrReport, Plan, Refs};
+
+/// 传输层（WebSocket Outbox + 内核 TCP 发送缓冲未发字节）实时积压探针
+pub type BacklogProbe = Arc<dyn Fn() -> usize + Send + Sync>;
+
+/// 默认传输层积压预算（尚未预热 EWMA 帧大小之前，160 KiB）
+pub const DEFAULT_TRANSPORT_BACKLOG_BUDGET_BYTES: usize = 160 * 1024;
+/// 传输层积压预算下界（96 KiB）
+pub const MIN_TRANSPORT_BACKLOG_BUDGET_BYTES: usize = 96 * 1024;
+/// 传输层积压预算上界（384 KiB）
+pub const MAX_TRANSPORT_BACKLOG_BUDGET_BYTES: usize = 384 * 1024;
+/// 编码前传输积压节流的单步等待时长（2 ms）
+pub const BACKLOG_PACE_STEP: Duration = Duration::from_millis(2);
+/// 编码前传输积压节流的最大等待上限（18 ms，落在 16–20 ms 窗口内，保证画面绝不冻结）
+pub const BACKLOG_PACE_MAX_HOLD: Duration = Duration::from_millis(18);
+/// 连续多少帧在节流后仍积压超标才对码率施加温和修剪（吸收短时 Wi-Fi 微抖动）
+const BACKLOG_CONGESTION_STREAK: u8 = 3;
+/// 相邻两次因传输积压修剪码率的最小冷却间隔
+const BACKLOG_TRIM_COOLDOWN: Duration = Duration::from_millis(150);
+/// 传输积压清空后的温和 AIMD 恢复步长周期
+const BACKLOG_RECOVER_STEP: Duration = Duration::from_millis(100);
 
 /// 在途帧数的上限（Android 的画面队列、控制端记到达时刻的环形缓冲都按它定大小）
 pub const MAX_WINDOW: u32 = 32;
@@ -193,6 +213,14 @@ pub struct FlowState {
     /// 每帧的估计包数和上一个报告，用于从帧停顿率估计丢包。
     packets_per_frame: f64,
     last_report: Option<(Instant, VideoReport)>,
+    /// 连续多少帧在编码前节流后传输层积压仍高于低延迟预算
+    backlog_over_streak: u8,
+    /// 上次因传输层持续积压温和修剪码率的时刻
+    last_backlog_trim: Option<Instant>,
+    /// 传输层积压清空后 AIMD 爬升恢复的上次步进时刻
+    last_backlog_recover: Option<Instant>,
+    /// 当前是否曾因传输层积压修剪过码率、尚待爬回目标上限
+    backlog_trimmed: bool,
 }
 
 impl Default for FlowState {
@@ -219,6 +247,10 @@ impl Default for FlowState {
             refs: Refs::default(),
             packets_per_frame: 1.0,
             last_report: None,
+            backlog_over_streak: 0,
+            last_backlog_trim: None,
+            last_backlog_recover: None,
+            backlog_trimmed: false,
         }
     }
 }
@@ -403,8 +435,58 @@ impl FlowState {
     pub fn set_target(&mut self, kbps: u32, adaptive: bool) {
         if kbps != self.rate.target {
             self.rate = Rate::new(kbps);
+            self.backlog_over_streak = 0;
+            self.last_backlog_trim = None;
+            self.last_backlog_recover = None;
+            self.backlog_trimmed = false;
         }
         self.adaptive = adaptive;
+    }
+
+    /// 编码前低延迟传输积压预算：预热前默认 160 KiB，预热后按 `2.5 × ewma_frame_bytes` 钳位在 `96 KiB ..= 384 KiB`。
+    pub fn transport_backlog_budget_bytes(&self) -> usize {
+        if self.ewma_frame_bytes <= 0.0 {
+            DEFAULT_TRANSPORT_BACKLOG_BUDGET_BYTES
+        } else {
+            ((self.ewma_frame_bytes * 2.5) as usize).clamp(
+                MIN_TRANSPORT_BACKLOG_BUDGET_BYTES,
+                MAX_TRANSPORT_BACKLOG_BUDGET_BYTES,
+            )
+        }
+    }
+
+    /// 将编码前观测到的传输层（Outbox + TCP `SO_NWRITE`）积压平滑喂入自适应码率控制（绝不触碰分辨率 `maxShort`）。
+    pub fn on_transport_backlog_sample(
+        &mut self,
+        backlog_bytes: usize,
+        budget_bytes: usize,
+        now: Instant,
+    ) {
+        if backlog_bytes > budget_bytes {
+            self.backlog_over_streak = self.backlog_over_streak.saturating_add(1);
+            self.last_backlog_recover = None;
+            if self.adaptive
+                && self.backlog_over_streak >= BACKLOG_CONGESTION_STREAK
+                && self
+                    .last_backlog_trim
+                    .is_none_or(|t| now.saturating_duration_since(t) >= BACKLOG_TRIM_COOLDOWN)
+            {
+                self.last_backlog_trim = Some(now);
+                self.backlog_trimmed = true;
+                self.rate.on_backlog_congestion();
+            }
+        } else {
+            self.backlog_over_streak = 0;
+            let cap = self.effective_target();
+            if self.adaptive && self.backlog_trimmed && backlog_bytes <= budget_bytes / 2 {
+                self.rate
+                    .on_backlog_clear(now, cap, &mut self.last_backlog_recover);
+                if self.rate.applied >= cap {
+                    self.backlog_trimmed = false;
+                    self.last_backlog_recover = None;
+                }
+            }
+        }
     }
 
     /// 当前路径允许的有效目标上限：中转路径硬熔断在 [`MAX_RELAY_BITRATE_KBPS`]，直连解锁至 500 Mbps。
@@ -542,6 +624,10 @@ impl FlowState {
         self.acked = self.sent;
         self.blocked = false;
         self.blocked_streak = 0;
+        self.backlog_over_streak = 0;
+        self.last_backlog_trim = None;
+        self.last_backlog_recover = None;
+        self.backlog_trimmed = false;
     }
 
     /// 画面换了一条路（见模块说明的"换路"）。`lost`：旧路断了，在途的帧不会确认了
@@ -561,6 +647,10 @@ impl FlowState {
         self.packets_per_frame = 1.0;
         self.blocked = false;
         self.blocked_streak = 0;
+        self.backlog_over_streak = 0;
+        self.last_backlog_trim = None;
+        self.last_backlog_recover = None;
+        self.backlog_trimmed = false;
         if lost {
             self.pending.clear();
             self.pending_bytes = 0;
@@ -733,12 +823,45 @@ impl Rate {
             self.applied = e;
         }
     }
+
+    /// 持续传输层积压超标时的温和码率修剪（平滑下调 8%，绝不暴跌）
+    fn on_backlog_congestion(&mut self) {
+        self.raised = None;
+        self.estimate = (self.estimate * 0.92).max(self.floor());
+        self.apply();
+    }
+
+    /// 传输层积压消退后的 AIMD 恢复爬升（当 `Rate::update` 已在近期爬升时自动让路避免叠加）
+    fn on_backlog_clear(&mut self, now: Instant, cap: u32, last_recover: &mut Option<Instant>) {
+        if self.hold.is_some_and(|t| now < t) || self.lossy(now) {
+            *last_recover = None;
+            return;
+        }
+        if self
+            .raised
+            .is_some_and(|t| now.saturating_duration_since(t) < BACKLOG_RECOVER_STEP)
+        {
+            *last_recover = Some(now);
+            return;
+        }
+        match *last_recover {
+            None => *last_recover = Some(now),
+            Some(prev) if now.saturating_duration_since(prev) >= BACKLOG_RECOVER_STEP => {
+                let dt = now.saturating_duration_since(prev).as_secs_f64().min(0.25);
+                *last_recover = Some(now);
+                self.estimate = (self.estimate * (1.0 + 0.18 * dt) + 120.0 * dt).min(cap as f64);
+                self.apply();
+            }
+            Some(_) => {}
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct Flow {
     state: Mutex<FlowState>,
     cv: Condvar,
+    backlog: Mutex<Option<BacklogProbe>>,
 }
 
 impl Flow {
@@ -861,6 +984,65 @@ impl Flow {
     /// 见 [`FlowState::bitrate_kbps`]
     pub fn bitrate_kbps(&self) -> u32 {
         self.state.lock().unwrap().bitrate_kbps()
+    }
+
+    /// 绑定或清除本会话关联的传输层（WebSocket Outbox + 内核 TCP `SO_NWRITE`）积压探针。
+    pub fn set_transport_backlog(&self, probe: Option<BacklogProbe>) {
+        *self.backlog.lock().unwrap() = probe;
+        self.cv.notify_all();
+    }
+
+    /// 读取当前传输层未发积压字节数（未绑定探针时为 0）。
+    pub fn transport_backlog_bytes(&self) -> usize {
+        let probe = self.backlog.lock().unwrap().clone();
+        probe.map_or(0, |p| p())
+    }
+
+    /// 当前低延迟传输积压预算字节数。
+    pub fn transport_backlog_budget_bytes(&self) -> usize {
+        self.state.lock().unwrap().transport_backlog_budget_bytes()
+    }
+
+    /// 编码前传输积压节流：当传输积压超出低延迟预算时，以 `2ms` 步进短等（上限 `18ms`，`stop` 置位时立即唤醒），
+    /// 随后将观测到的积压喂入温和码率自适应。返回 `true` 表示发生了节流等待，调用方应从 `FrameSlot` 拉取最新原始帧再编码。
+    pub fn pace_transport_backlog(&self, stop: &AtomicBool) -> bool {
+        let probe = self.backlog.lock().unwrap().clone();
+        let Some(probe) = probe else {
+            return false;
+        };
+        let budget = self.transport_backlog_budget_bytes();
+        let initial = probe();
+        if initial <= budget {
+            self.state
+                .lock()
+                .unwrap()
+                .on_transport_backlog_sample(initial, budget, Instant::now());
+            return false;
+        }
+        let started = Instant::now();
+        let deadline = started + BACKLOG_PACE_MAX_HOLD;
+        while !stop.load(Ordering::Acquire) {
+            if probe() <= budget {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let slice = (deadline - now).min(BACKLOG_PACE_STEP);
+            let guard = self.state.lock().unwrap();
+            let _ = self
+                .cv
+                .wait_timeout_while(guard, slice, |_| !stop.load(Ordering::Acquire));
+        }
+        if !stop.load(Ordering::Acquire) {
+            let after = probe();
+            self.state
+                .lock()
+                .unwrap()
+                .on_transport_backlog_sample(after, budget, Instant::now());
+        }
+        true
     }
 
     /// 见 [`FlowState::feedback`]
@@ -1809,5 +1991,99 @@ mod tests {
         s.link.kbps = 100_000.0;
         s.run(15.0);
         assert_eq!(s.f.bitrate_kbps(), 25_000);
+    }
+
+    #[test]
+    fn transport_backlog_budget_scales_with_ewma_and_paces_bounded_with_early_wake() {
+        use std::sync::atomic::AtomicUsize;
+
+        let flow = Flow::default();
+        assert_eq!(
+            flow.transport_backlog_budget_bytes(),
+            DEFAULT_TRANSPORT_BACKLOG_BUDGET_BYTES
+        );
+        // EWMA = 20 KB -> 2.5x = 50 KB -> clamped to 96 KiB
+        flow.sent(20 * 1024);
+        assert_eq!(
+            flow.transport_backlog_budget_bytes(),
+            MIN_TRANSPORT_BACKLOG_BUDGET_BYTES
+        );
+        // EWMA -> ~200 KB -> 2.5x = 500 KB -> clamped to 384 KiB
+        for _ in 0..40 {
+            flow.sent(220 * 1024);
+        }
+        assert_eq!(
+            flow.transport_backlog_budget_bytes(),
+            MAX_TRANSPORT_BACKLOG_BUDGET_BYTES
+        );
+
+        let backlog = Arc::new(AtomicUsize::new(0));
+        let b_probe = backlog.clone();
+        flow.set_transport_backlog(Some(Arc::new(move || b_probe.load(Ordering::Acquire))));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        // Clear backlog returns false immediately with 0ms hold
+        assert!(!flow.pace_transport_backlog(&stop));
+
+        // Persistent high backlog caps hold near BACKLOG_PACE_MAX_HOLD (~18ms), never freezing
+        backlog.store(512 * 1024, Ordering::Release);
+        let t0 = Instant::now();
+        assert!(flow.pace_transport_backlog(&stop));
+        let held = t0.elapsed();
+        assert!(
+            held >= Duration::from_millis(12) && held < Duration::from_millis(60),
+            "expected bounded ~18ms hold, got {held:?}"
+        );
+
+        // Stop flag wakes pace_transport_backlog immediately
+        let flow_arc = Arc::new(flow);
+        let f2 = flow_arc.clone();
+        let s2 = stop.clone();
+        let t1 = Instant::now();
+        let waiter = std::thread::spawn(move || f2.pace_transport_backlog(&s2));
+        std::thread::sleep(Duration::from_millis(2));
+        stop.store(true, Ordering::Release);
+        flow_arc.wake();
+        assert!(waiter.join().unwrap());
+        assert!(t1.elapsed() < Duration::from_millis(15));
+    }
+
+    #[test]
+    fn persistent_transport_backlog_gently_trims_bitrate_and_recovers_via_aimd() {
+        use crate::lanes::Via;
+
+        let mut f = FlowState::default();
+        f.path_changed_via(Via::Direct, false);
+        f.set_target(25_000, true);
+        let budget = f.transport_backlog_budget_bytes();
+        let mut now = f.epoch;
+
+        // 1-2 frames of transient backlog spike do NOT trim bitrate
+        f.on_transport_backlog_sample(budget + 64 * 1024, budget, now);
+        now += Duration::from_millis(16);
+        f.on_transport_backlog_sample(budget + 64 * 1024, budget, now);
+        assert_eq!(f.bitrate_kbps(), 25_000);
+
+        // Persistent backlog across >=3 consecutive frames smoothly trims bitrate (~8%)
+        for _ in 0..8 {
+            now += Duration::from_millis(50);
+            f.on_transport_backlog_sample(budget + 64 * 1024, budget, now);
+        }
+        let trimmed = f.bitrate_kbps();
+        assert!(
+            trimmed < 25_000 && trimmed >= 18_000,
+            "expected gentle trim below 25_000 without harsh collapse, got {trimmed}"
+        );
+
+        // Once backlog clears (<= budget / 2), AIMD smoothly ramps bitrate right back to 25_000
+        for _ in 0..40 {
+            now += Duration::from_millis(110);
+            f.on_transport_backlog_sample(0, budget, now);
+        }
+        assert_eq!(
+            f.bitrate_kbps(),
+            25_000,
+            "expected full AIMD recovery back to 25_000 kbps"
+        );
     }
 }

@@ -61,11 +61,11 @@
 //! 在排队时合并；不在原位的手柄每隔一会儿再发一次，丢掉排着的输入时补上每个手柄现在的样子：被控端放回原位之后
 //! 按着不动的不会一直是松开的（见 [`queue`]）。
 
-mod cursor;
+pub(crate) mod cursor;
 mod link;
-mod queue;
+pub(crate) mod queue;
 mod receiver;
-mod session;
+pub(crate) mod session;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -533,6 +533,141 @@ pub struct SessionInfo {
     pub safety: String,
 }
 
+/// 统一的 `Command -> ControllerMsg` 语义分解（由 [`ControllerService::command`] 与 [`crate::inproc`] 共享单一真源）。
+pub(crate) enum CommandAction {
+    Input(Vec<InputEvent>),
+    Control(ControllerMsg),
+    AnyLane(ControllerMsg),
+    Keyframe { stream: u8 },
+    Mic { enabled: bool },
+    Clipboard { text: String },
+    ClipboardSync { enabled: bool },
+    ClipboardCleared,
+    Ack { stream: u8, seq: u32 },
+    ViewOnly { enabled: bool },
+    Disconnect,
+}
+
+pub(crate) fn classify_command(cmd: Command) -> Result<(u32, CommandAction), Problem> {
+    let sid = cmd.sid();
+    let action = match cmd {
+        Command::Input { events, .. } => CommandAction::Input(events),
+        Command::Settings { settings, .. } => {
+            CommandAction::Control(ControllerMsg::Settings(settings.sanitized()))
+        }
+        Command::Keyframe { stream, .. } => CommandAction::Keyframe { stream },
+        Command::Display { index, .. } => CommandAction::Control(ControllerMsg::SelectDisplay { index }),
+        Command::Application {
+            window, dedicated, ..
+        } => CommandAction::Control(ControllerMsg::Application {
+            id: window,
+            dedicated: dedicated.then_some(true),
+        }),
+        Command::CloseApplicationWindow { window, .. } => {
+            CommandAction::Control(ControllerMsg::CloseApplicationWindow { id: window })
+        }
+        Command::View { mut streams, .. } => {
+            streams.truncate(airhand_proto::MAX_STREAMS as usize);
+            CommandAction::Control(ControllerMsg::View { streams })
+        }
+        Command::Audio { enabled, .. } => CommandAction::Control(ControllerMsg::Audio { enabled }),
+        Command::Mic { enabled, .. } => CommandAction::Mic { enabled },
+        Command::SetupMicDriver { .. } => CommandAction::Control(ControllerMsg::SetupMicDriver),
+        Command::Privacy { enabled, .. } => {
+            CommandAction::Control(ControllerMsg::Privacy { enabled })
+        }
+        Command::Power { action, .. } => CommandAction::Control(ControllerMsg::Power { action }),
+        Command::LockOnDisconnect { enabled, .. } => {
+            CommandAction::Control(ControllerMsg::LockOnDisconnect { enabled })
+        }
+        Command::HostMute { enabled, .. } => {
+            CommandAction::Control(ControllerMsg::HostMute { enabled })
+        }
+        Command::Clipboard { text, .. } => CommandAction::Clipboard { text },
+        Command::ClipboardSync { enabled, .. } => CommandAction::ClipboardSync { enabled },
+        Command::ClipboardCleared { .. } => CommandAction::ClipboardCleared,
+        Command::Ack { seq, stream, .. } => CommandAction::Ack { stream, seq },
+        Command::ViewOnly { enabled, .. } => CommandAction::ViewOnly { enabled },
+        Command::VirtualDisplay {
+            enabled,
+            width,
+            height,
+            hi_dpi,
+            refresh_hz,
+            keep_warm,
+            placement,
+            ..
+        } => CommandAction::Control(ControllerMsg::VirtualDisplay(VirtualDisplayReq {
+            enabled,
+            width: width.clamp(640, 7680),
+            height: height.clamp(480, 4320),
+            hi_dpi,
+            refresh_hz: if refresh_hz == 0 {
+                60
+            } else {
+                refresh_hz.clamp(24, 120)
+            },
+            keep_warm,
+            placement,
+        })),
+        Command::TermOpen {
+            term_id,
+            cols,
+            rows,
+            cwd,
+            shell,
+            admin,
+            ..
+        } => CommandAction::Control(ControllerMsg::Term(Some(TermCtrlMsg::Open {
+            term_id,
+            cols: cols.clamp(20, 500),
+            rows: rows.clamp(5, 250),
+            cwd,
+            shell,
+            admin,
+        }))),
+        Command::TermInput {
+            term_id, data_b64, ..
+        } => {
+            let data = crate::b64::decode(&data_b64)?;
+            if data.is_empty() {
+                return Ok((sid, CommandAction::Input(Vec::new())));
+            }
+            if data.len() > MAX_TERM_CHUNK {
+                return Err(Problem::failed("terminal input chunk exceeds 64 KiB"));
+            }
+            CommandAction::AnyLane(ControllerMsg::Term(Some(TermCtrlMsg::Input {
+                term_id,
+                data,
+            })))
+        }
+        Command::TermResize {
+            term_id,
+            cols,
+            rows,
+            ..
+        } => CommandAction::Control(ControllerMsg::Term(Some(TermCtrlMsg::Resize {
+            term_id,
+            cols: cols.clamp(20, 500),
+            rows: rows.clamp(5, 250),
+        }))),
+        Command::TermClose { term_id, .. } => {
+            CommandAction::Control(ControllerMsg::Term(Some(TermCtrlMsg::Close { term_id })))
+        }
+        Command::VideoEnabled { enabled, .. } => {
+            CommandAction::Control(ControllerMsg::SetVideoEnabled { enabled })
+        }
+        Command::HostInternalDisplay { enabled, .. } => {
+            CommandAction::Control(ControllerMsg::HostInternalDisplay { enabled })
+        }
+        Command::QuerySystemStatus { req_id, .. } => {
+            CommandAction::Control(ControllerMsg::QuerySystemStatus { req_id })
+        }
+        Command::Disconnect { .. } => CommandAction::Disconnect,
+    };
+    Ok((sid, action))
+}
+
 impl ControllerService {
     /// 在 `rt` 上启动服务：连接服务器并在掉线后自动重连，连接状态的变化通过 `report` 通知，
     /// 在等的被控端上线了通过 `host_online` 通知。`identity` 是本机的身份（平台保存，见模块说明的"端到端加密"）。
@@ -951,8 +1086,12 @@ impl ControllerService {
 
     /// 执行界面的命令
     pub fn command(&self, cmd: Command) -> Result<(), Problem> {
-        let msg = match cmd {
-            Command::Input { sid, events } => {
+        let (sid, action) = classify_command(cmd)?;
+        match action {
+            CommandAction::Input(events) => {
+                if events.is_empty() {
+                    return Ok(());
+                }
                 let is_vo = self
                     .inner
                     .sessions
@@ -963,15 +1102,13 @@ impl ControllerService {
                 if is_vo {
                     return Ok(());
                 }
-                return self.input(sid, queue::input(events));
+                self.input(sid, queue::input(events))
             }
-            Command::Settings { sid, settings } => {
-                (sid, ControllerMsg::Settings(settings.sanitized()))
-            }
-            Command::Keyframe { sid, stream } => {
+            CommandAction::Control(msg) => self.send(sid, msg),
+            CommandAction::AnyLane(msg) => self.send_any_lane(sid, msg),
+            CommandAction::Keyframe { stream } => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
-                // 没有这一路（界面的毛病）：不要
                 let Some(after) = s
                     .arrivals
                     .lock()
@@ -981,159 +1118,53 @@ impl ControllerService {
                 else {
                     return Ok(());
                 };
-                return s.tx.send(ControllerMsg::RequestKeyframe { after, stream });
+                s.tx.send(ControllerMsg::RequestKeyframe { after, stream })
             }
-            Command::Display { sid, index } => (sid, ControllerMsg::SelectDisplay { index }),
-            Command::Application { sid, window, dedicated } => {
-                (sid, ControllerMsg::Application { id: window, dedicated: dedicated.then_some(true) })
-            }
-            Command::CloseApplicationWindow { sid, window } => {
-                (sid, ControllerMsg::CloseApplicationWindow { id: window })
-            }
-            Command::View { sid, mut streams } => {
-                streams.truncate(airhand_proto::MAX_STREAMS as usize);
-                (sid, ControllerMsg::View { streams })
-            }
-            Command::Audio { sid, enabled } => (sid, ControllerMsg::Audio { enabled }),
-            Command::Mic { sid, enabled } => {
+            CommandAction::Mic { enabled } => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
                 s.mic.on.store(enabled, Ordering::Relaxed);
-                return s.tx.send(ControllerMsg::Mic { enabled });
+                s.tx.send(ControllerMsg::Mic { enabled })
             }
-            Command::SetupMicDriver { sid } => (sid, ControllerMsg::SetupMicDriver),
-            Command::Privacy { sid, enabled } => (sid, ControllerMsg::Privacy { enabled }),
-            Command::Power { sid, action } => (sid, ControllerMsg::Power { action }),
-            Command::LockOnDisconnect { sid, enabled } => {
-                (sid, ControllerMsg::LockOnDisconnect { enabled })
-            }
-            Command::HostMute { sid, enabled } => (sid, ControllerMsg::HostMute { enabled }),
-            Command::Clipboard { sid, text } => {
+            CommandAction::Clipboard { text } => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
                 if s.view_only.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                // 文字取代之前公告的文件
                 s.files.withdraw();
                 send_clipboard(&s.bulk, text);
-                return Ok(());
+                Ok(())
             }
-            Command::ClipboardSync { sid, enabled } => {
+            CommandAction::ClipboardSync { enabled } => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
-                // 网页版、Android 没有这个开关：剪贴板由界面自己决定发不发
                 if let Some(c) = &s.clipboard {
                     c.store(enabled, Ordering::Relaxed);
                 }
                 if !enabled {
                     s.files.withdraw();
                 }
-                return Ok(());
+                Ok(())
             }
-            Command::ClipboardCleared { sid } => {
+            CommandAction::ClipboardCleared => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
                 s.files.withdraw();
-                return Ok(());
+                Ok(())
             }
-            Command::Ack { sid, seq, stream } => return self.ack(sid, stream, seq),
-            Command::ViewOnly { sid, enabled } => {
+            CommandAction::Ack { stream, seq } => self.ack(sid, stream, seq),
+            CommandAction::ViewOnly { enabled } => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
                 s.view_only.store(enabled, Ordering::Relaxed);
-                return s.tx.send(ControllerMsg::SetViewOnly { view_only: enabled });
+                s.tx.send(ControllerMsg::SetViewOnly { view_only: enabled })
             }
-            Command::VirtualDisplay {
-                sid,
-                enabled,
-                width,
-                height,
-                hi_dpi,
-                refresh_hz,
-                keep_warm,
-                placement,
-            } => (
-                sid,
-                ControllerMsg::VirtualDisplay(VirtualDisplayReq {
-                    enabled,
-                    width: width.clamp(640, 7680),
-                    height: height.clamp(480, 4320),
-                    hi_dpi,
-                    refresh_hz: if refresh_hz == 0 {
-                        60
-                    } else {
-                        refresh_hz.clamp(24, 120)
-                    },
-                    keep_warm,
-                    placement,
-                }),
-            ),
-            Command::TermOpen {
-                sid,
-                term_id,
-                cols,
-                rows,
-                cwd,
-                shell,
-                admin,
-            } => (
-                sid,
-                ControllerMsg::Term(Some(TermCtrlMsg::Open {
-                    term_id,
-                    cols: cols.clamp(20, 500),
-                    rows: rows.clamp(5, 250),
-                    cwd,
-                    shell,
-                    admin,
-                })),
-            ),
-            Command::TermInput {
-                sid,
-                term_id,
-                data_b64,
-            } => {
-                let data = crate::b64::decode(&data_b64)?;
-                if data.is_empty() {
-                    return Ok(());
-                }
-                if data.len() > MAX_TERM_CHUNK {
-                    return Err(Problem::failed("terminal input chunk exceeds 64 KiB"));
-                }
-                let msg = ControllerMsg::Term(Some(TermCtrlMsg::Input { term_id, data }));
-                return self.send_any_lane(sid, msg);
-            }
-            Command::TermResize {
-                sid,
-                term_id,
-                cols,
-                rows,
-            } => (
-                sid,
-                ControllerMsg::Term(Some(TermCtrlMsg::Resize {
-                    term_id,
-                    cols: cols.clamp(20, 500),
-                    rows: rows.clamp(5, 250),
-                })),
-            ),
-            Command::TermClose { sid, term_id } => {
-                (sid, ControllerMsg::Term(Some(TermCtrlMsg::Close { term_id })))
-            }
-            Command::VideoEnabled { sid, enabled } => {
-                (sid, ControllerMsg::SetVideoEnabled { enabled })
-            }
-            Command::HostInternalDisplay { sid, enabled } => {
-                (sid, ControllerMsg::HostInternalDisplay { enabled })
-            }
-            Command::QuerySystemStatus { sid, req_id } => {
-                (sid, ControllerMsg::QuerySystemStatus { req_id })
-            }
-            Command::Disconnect { sid } => {
+            CommandAction::Disconnect => {
                 self.disconnect(sid);
-                return Ok(());
+                Ok(())
             }
-        };
-        self.send(msg.0, msg.1)
+        }
     }
 
     fn send_any_lane(&self, sid: u32, msg: ControllerMsg) -> Result<(), Problem> {

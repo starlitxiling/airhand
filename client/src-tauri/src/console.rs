@@ -133,6 +133,8 @@ async fn connection(tcp: TcpStream, gate: Arc<Gate>, app: AppHandle) {
             state.unlock.clone(),
         ))),
         on_service: Some(Arc::new(crate::flow::attach_service)),
+        local_host: None,
+        transport_backlog: None,
     };
     let socket = ws
         .with(|m| future::ready(Ok::<_, tungstenite::Error>(to_tungstenite(m))))

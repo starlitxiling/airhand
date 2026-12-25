@@ -367,8 +367,39 @@ impl crate::files::Peer for HostPeer {
     }
 }
 
+/// 过滤控制通道上的 `ControllerMsg`（含 `InputClock` 过时输入转换为 `ReleaseAll`），转换为平台 [`Request`]。
+/// 由 QUIC 读任务与进程内零回环桥接层（[`crate::inproc`]）共享同一份单一真源实现。
+pub(crate) fn filter_control_msg(
+    m: ControllerMsg,
+    clock: &Mutex<InputClock>,
+    released: &mut bool,
+    session_id: u64,
+    now: Instant,
+) -> Option<Request> {
+    let m = match m {
+        ControllerMsg::Direct(_) => return None,
+        ControllerMsg::Input { t, events } => {
+            let stale = clock.lock().unwrap().stale(t, now);
+            if !stale {
+                *released = false;
+                ControllerMsg::Input { t, events }
+            } else {
+                if !*released {
+                    warn!(session_id, "dropping input that arrived too late");
+                }
+                let late = late_input(events, *released);
+                *released = true;
+                let events = late?;
+                ControllerMsg::Input { t, events }
+            }
+        }
+        m => m,
+    };
+    request(m)
+}
+
 /// 写任务（几条通道一起）
-pub struct Writer(pub(super) OwnedTask<Result<()>>);
+pub struct Writer(pub(crate) OwnedTask<Result<()>>);
 
 impl Writer {
     /// 等到写任务意外结束（可以放在 `select!` 里）
@@ -756,32 +787,14 @@ async fn read_all(r: Readers) -> Result<()> {
         let mut released = false;
         while let Some(m) = next_msg::<ControllerMsg>(&mut control, SessionLane::Control).await? {
             express.heard();
-            let m = match m {
+            if let ControllerMsg::Direct(offer) = m {
                 // 直连任务的事（没有直连时没人收，丢掉就是了）
-                ControllerMsg::Direct(offer) => {
-                    let _ = answers.try_send(offer);
-                    continue;
-                }
-                ControllerMsg::Input { t, events } => {
-                    let stale = clock.lock().unwrap().stale(t, Instant::now());
-                    if !stale {
-                        released = false;
-                        ControllerMsg::Input { t, events }
-                    } else {
-                        if !released {
-                            warn!(session_id, "dropping input that arrived too late");
-                        }
-                        let late = late_input(events, released);
-                        released = true;
-                        let Some(events) = late else { continue };
-                        ControllerMsg::Input { t, events }
-                    }
-                }
-                m => m,
-            };
+                let _ = answers.try_send(offer);
+                continue;
+            }
             let r = match files_msg(&m) {
                 Some(r) => r,
-                None => request(m),
+                None => filter_control_msg(m, &clock, &mut released, session_id, Instant::now()),
             };
             let Some(r) = r else { continue };
             if control_tx.send(r).await.is_err() {

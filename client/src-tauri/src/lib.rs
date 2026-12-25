@@ -114,6 +114,16 @@ enum PairingCmd {
 }
 
 impl Hosting {
+    pub(crate) fn local_connector(
+        &self,
+    ) -> Option<Arc<dyn airhand_link::inproc::LocalHostConnector>> {
+        match self {
+            Hosting::InProcess(h) => Some(h.local_connector()),
+            #[cfg(windows)]
+            Hosting::Service(_) => None,
+        }
+    }
+
     fn send(&self, cmd: HostCmd) {
         match self {
             Hosting::InProcess(h) => h.send(cmd),

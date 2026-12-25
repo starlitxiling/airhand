@@ -205,6 +205,46 @@ impl Drop for Pipeline {
 
 // ───────────────────────────── 编码线程 ─────────────────────────────
 
+/// 编码前传输积压节流与原始帧合并（Zero-Reference-Break Coalescing）：
+///
+/// * **硬性不变量**：绝不在 `e.encode(&frame, force)` 之后丢弃已编码的 H.264/HEVC P 帧（那会打断解码器参考链并触发关键帧闪烁）。
+/// * 当 `!force`（且未在参考帧恢复态）且 `flow.transport_backlog_bytes()` 超过低延迟积压预算时，
+///   在编码**之前**以 `2ms` 步进短等（上限 `18ms`，`stop` 置位立即唤醒），随后从 `FrameSlot` 拉取等待期间到达的**最新**原始 `Frame`！
+///   旧的原始 GPU 帧零成本合并覆盖，编码器只编码一帧参考链 100% 完整的最新增量 P 帧。
+/// * 返回 `(继续运行, 是否替换成了更新的原始帧)`；当 `stop` 在等待期间置位时返回 `(false, false)`。
+#[allow(clippy::too_many_arguments)]
+fn coalesce_before_encode(
+    flow: &Flow,
+    slot: &FrameSlot,
+    stop: &AtomicBool,
+    force_key: &AtomicBool,
+    draw: bool,
+    frame_seq: &mut u64,
+    frame: &mut Arc<Frame>,
+    fresh: &mut bool,
+    force: &mut bool,
+) -> (bool, bool) {
+    if *force || flow.recovering() {
+        return (!stop.load(Ordering::Acquire), false);
+    }
+    let paced = flow.pace_transport_backlog(stop);
+    if stop.load(Ordering::Acquire) {
+        return (false, false);
+    }
+    if !paced {
+        return (true, false);
+    }
+    *force |= force_key.swap(false, Ordering::AcqRel);
+    if let Some((newer_seq, newer_frame)) = slot.try_newer(*frame_seq, draw) {
+        *frame_seq = newer_seq;
+        *frame = newer_frame;
+        *fresh = true;
+        (true, true)
+    } else {
+        (true, false)
+    }
+}
+
 fn send_cancellable(out: &mpsc::Sender<Bytes>, stop: &AtomicBool, mut bytes: Bytes) -> bool {
     loop {
         if stop.load(Ordering::Acquire) {
@@ -433,7 +473,7 @@ fn run(
             }
         }
         // 取等待期间到达的最新一帧；没有的话重新编码上一帧（关键帧、补画质）
-        let (frame, fresh) = match slot.try_newer(frame_seq, draw) {
+        let (mut frame, mut fresh) = match slot.try_newer(frame_seq, draw) {
             Some((s, f)) => {
                 frame_seq = s;
                 first_capture_ms
@@ -445,10 +485,28 @@ fn run(
                 None => continue,
             },
         };
-        let started = Instant::now();
+        let mut started = Instant::now();
         pacer.done(if fresh { frame.captured } else { started });
 
         let mut force = ctrl.force_key.swap(false, Ordering::AcqRel);
+        let (keep_going, coalesced_newer) = coalesce_before_encode(
+            &ctrl.flow,
+            slot,
+            &ctrl.stop,
+            &ctrl.force_key,
+            draw,
+            &mut frame_seq,
+            &mut frame,
+            &mut fresh,
+            &mut force,
+        );
+        if !keep_going {
+            break;
+        }
+        if coalesced_newer {
+            started = Instant::now();
+            pacer.done(frame.captured);
+        }
         if !enc
             .as_ref()
             .is_some_and(|e| e.compatible(&frame, &settings))
@@ -688,5 +746,126 @@ mod tests {
         assert_eq!(encoder_retry_delay(1), Duration::from_millis(150));
         assert_eq!(encoder_retry_delay(2), Duration::from_millis(500));
         assert_eq!(encoder_retry_delay(10), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn pre_encode_backlog_pacing_coalesces_raw_frames_without_breaking_encoded_sequence_chain() {
+        use std::sync::atomic::AtomicUsize;
+
+        let flow = Arc::new(Flow::default());
+        let backlog = Arc::new(AtomicUsize::new(0));
+        let backlog_probe = backlog.clone();
+        flow.set_transport_backlog(Some(Arc::new(move || {
+            backlog_probe.load(Ordering::Acquire)
+        })));
+
+        let slot = Arc::new(FrameSlot::new_for_test());
+        let stop = AtomicBool::new(false);
+        let force_key = AtomicBool::new(false);
+
+        let mk_frame = |tag: u8| {
+            Arc::new(Frame::from_pixels(
+                4,
+                4,
+                vec![tag; 4 * 4 * 4],
+                Instant::now(),
+            ))
+        };
+
+        // 1. Keyframe #1 encoded cleanly -> seq = 1, reference = None
+        slot.publish_for_test(capture::CaptureUpdate {
+            frame: Some(mk_frame(1)),
+            ..Default::default()
+        });
+        let (mut frame_seq, mut frame) = slot.try_newer(0, false).unwrap();
+        let mut fresh = true;
+        let mut force = true;
+
+        // Even when backlog is high, `force = true` bypasses pacing immediately (0ms hold)
+        backlog.store(512 * 1024, Ordering::Release);
+        let t_key = Instant::now();
+        let (ok, coalesced) = coalesce_before_encode(
+            &flow,
+            &slot,
+            &stop,
+            &force_key,
+            false,
+            &mut frame_seq,
+            &mut frame,
+            &mut fresh,
+            &mut force,
+        );
+        assert!(ok && !coalesced);
+        assert!(t_key.elapsed() < Duration::from_millis(10));
+        let plan1 = Plan {
+            key: true,
+            ..Plan::default()
+        };
+        let (seq1, ref1) = flow.sent_frame(40_000, true, plan1, None);
+        assert_eq!((seq1, ref1), (1, None));
+        flow.ack(1, Some(1_000));
+
+        // 2. Now simulate Wi-Fi Send-Q micro-stall (backlog = 300 KiB > budget) while 3 raw frames
+        //    (#2, #3, #4) arrive in `FrameSlot` before TCP drains back below budget.
+        slot.publish_for_test(capture::CaptureUpdate {
+            frame: Some(mk_frame(2)),
+            ..Default::default()
+        });
+        let (s2, f2) = slot.try_newer(frame_seq, false).unwrap();
+        frame_seq = s2;
+        frame = f2;
+        fresh = true;
+        force = false;
+
+        let slot_bg = slot.clone();
+        let backlog_bg = backlog.clone();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(3));
+            slot_bg.publish_for_test(capture::CaptureUpdate {
+                frame: Some(Arc::new(Frame::from_pixels(
+                    4,
+                    4,
+                    vec![3; 64],
+                    Instant::now(),
+                ))),
+                ..Default::default()
+            });
+            std::thread::sleep(Duration::from_millis(3));
+            slot_bg.publish_for_test(capture::CaptureUpdate {
+                frame: Some(Arc::new(Frame::from_pixels(
+                    4,
+                    4,
+                    vec![4; 64],
+                    Instant::now(),
+                ))),
+                ..Default::default()
+            });
+            backlog_bg.store(16 * 1024, Ordering::Release);
+        });
+
+        let (ok, coalesced) = coalesce_before_encode(
+            &flow,
+            &slot,
+            &stop,
+            &force_key,
+            false,
+            &mut frame_seq,
+            &mut frame,
+            &mut fresh,
+            &mut force,
+        );
+        producer.join().unwrap();
+        assert!(ok && coalesced, "must coalesce stale raw frames #2/#3 into newest raw frame #4");
+        assert_eq!(frame_seq, 4);
+        assert_eq!(frame.pixels().unwrap()[0], 4);
+
+        // Encoded P-frame after coalescing gets contiguous seq = 2 and intact reference = Some(1)!
+        let plan2 = flow.plan(0);
+        let (seq2, ref2) = flow.sent_frame(20_000, false, plan2, None);
+        assert_eq!(
+            (seq2, ref2),
+            (2, Some(1)),
+            "raw-frame coalescing must preserve contiguous encoded sequence numbers & P-frame reference chain"
+        );
     }
 }

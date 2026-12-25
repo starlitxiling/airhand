@@ -20,12 +20,12 @@
 //! * 每条服务器连接一个 [`Router`]（控制端的通道、数据报按会话 ID 交给会话）和一个 [`DirectHub`]
 //!   （接受控制端连过来的直连），每个会话一个直连任务（在 [`HostStreams`] 里，见 [`crate::direct`]）。
 
-mod clock;
+pub(crate) mod clock;
 mod cursor;
 pub mod pairing;
 pub mod queue;
 pub mod session;
-mod streams;
+pub(crate) mod streams;
 mod write;
 
 use std::future::Future;

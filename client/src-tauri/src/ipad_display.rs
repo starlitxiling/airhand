@@ -1028,6 +1028,173 @@ async fn accept_loop_with<F>(
     }
 }
 
+/// 为 `/ws` WebSocket 底层 TCP 连接设置低延迟与防缓冲膨胀选项：
+/// * 保持 `TCP_NODELAY = true`；
+/// * 在 macOS / Linux 上尽力设置 `TCP_NOTSENT_LOWAT = 64 KiB`，抑制内核 TCP 发送缓冲过度预排。
+fn tune_ws_tcp_socket(tcp: &TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        const TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+        let lowat: libc::c_int = 64 * 1024;
+        let rc = unsafe {
+            libc::setsockopt(
+                tcp.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                TCP_NOTSENT_LOWAT,
+                (&raw const lowat).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            debug!(
+                err = %std::io::Error::last_os_error(),
+                "TCP_NOTSENT_LOWAT best-effort tuning skipped"
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let lowat: libc::c_int = 64 * 1024;
+        let rc = unsafe {
+            libc::setsockopt(
+                tcp.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                (&raw const lowat).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            debug!(
+                err = %std::io::Error::last_os_error(),
+                "TCP_NOTSENT_LOWAT best-effort tuning skipped"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+type TrackedFd = std::os::fd::RawFd;
+#[cfg(not(unix))]
+type TrackedFd = i32;
+
+/// 线程安全、FD 生命周期安全的内核 TCP 发送缓冲积压探针（macOS `SO_NWRITE`）。
+///
+/// * 绝不 `dup()` 持有延长 TCP `FIN` 的 `OwnedFd`；
+/// * 绝不在 `TcpStream` 关闭后裸调 `getsockopt`（规避 FD 复用串读 bug）；
+/// * 读取期间持 `RwLock` 读锁，[`FdProbeGuard`] 在连接底层流释放**之前**持写锁置为 `None`。
+#[derive(Clone, Default)]
+struct FdProbe {
+    fd: Arc<RwLock<Option<TrackedFd>>>,
+}
+
+struct FdProbeGuard {
+    fd: Arc<RwLock<Option<TrackedFd>>>,
+}
+
+impl FdProbe {
+    fn track_tcp(tcp: &TcpStream) -> (Self, FdProbeGuard) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            Self::track_raw(tcp.as_raw_fd())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tcp;
+            let fd = Arc::new(RwLock::new(None));
+            (Self { fd: fd.clone() }, FdProbeGuard { fd })
+        }
+    }
+
+    #[cfg(any(unix, test))]
+    fn track_raw(raw_fd: TrackedFd) -> (Self, FdProbeGuard) {
+        let fd = Arc::new(RwLock::new(Some(raw_fd)));
+        (Self { fd: fd.clone() }, FdProbeGuard { fd })
+    }
+
+    fn unsent_bytes(&self) -> usize {
+        let guard = self.fd.read().unwrap_or_else(|e| e.into_inner());
+        let Some(fd) = *guard else {
+            return 0;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            const SO_NWRITE: libc::c_int = 0x1024;
+            let mut nwrite: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    SO_NWRITE,
+                    (&raw mut nwrite).cast(),
+                    &raw mut len,
+                )
+            };
+            if rc == 0 && nwrite > 0 {
+                nwrite as usize
+            } else {
+                0
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = fd;
+            0
+        }
+    }
+
+    #[cfg(test)]
+    fn is_active(&self) -> bool {
+        self.fd.read().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+}
+
+impl Drop for FdProbeGuard {
+    fn drop(&mut self) {
+        *self.fd.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// 包装底层流以确保字段 0（`_fd_guard`）严格先于字段 1（`inner`，持有 `TcpStream`）析构：
+/// 在 `TcpStream` 关闭操作系统文件描述符之前，写锁已将 `FdProbe` 原子清零为 `None`。
+struct GuardedStream<S> {
+    _fd_guard: FdProbeGuard,
+    inner: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for GuardedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// 把已预读的 HTTP 请求头字节拼回底层异步流前面，以便直接交给 `tokio_tungstenite::accept_async` 完成标准握手
 struct PrefixedStream<S> {
     prefix: Vec<u8>,
@@ -1477,10 +1644,17 @@ async fn handle_conn(
                 .await;
             return;
         }
+        let tcp_ref = tls_stream.get_ref().0;
+        tune_ws_tcp_socket(tcp_ref);
+        let (fd_probe, fd_guard) = FdProbe::track_tcp(tcp_ref);
+        let guarded_tls = GuardedStream {
+            _fd_guard: fd_guard,
+            inner: tls_stream,
+        };
         let prefixed = PrefixedStream {
             prefix: raw,
             pos: 0,
-            inner: tls_stream,
+            inner: guarded_tls,
         };
         let ws_cfg = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE));
         let Ok(Ok(ws)) = tokio::time::timeout(
@@ -1493,16 +1667,18 @@ async fn handle_conn(
         };
 
         let use_local_id = last_launch.lock().unwrap().use_local_identity;
-        let identity = if use_local_id {
-            LOCAL_IPAD_IDENTITY.clone()
-        } else {
-            app.state::<AppState>()
-                .services
-                .lock()
-                .unwrap()
-                .controller
-                .clone()
-                .unwrap_or_else(|| config::controller_identity().0)
+        let (identity, local_host) = {
+            let st = app.state::<AppState>();
+            let sv = st.services.lock().unwrap();
+            let id = if use_local_id {
+                LOCAL_IPAD_IDENTITY.clone()
+            } else {
+                sv.controller
+                    .clone()
+                    .unwrap_or_else(|| config::controller_identity().0)
+            };
+            let lh = sv.host.as_ref().and_then(crate::Hosting::local_connector);
+            (id, lh)
         };
         let setup = Setup {
             link: config::link(),
@@ -1514,6 +1690,8 @@ async fn handle_conn(
             local_code: None,
             unlock: None,
             on_service: None,
+            local_host,
+            transport_backlog: Some(Arc::new(move || fd_probe.unsent_bytes())),
         };
         let socket = ws
             .with(|m| future::ready(Ok::<_, tungstenite::Error>(to_tungstenite(m))))
@@ -1935,6 +2113,67 @@ mod tests {
                 .await
                 .expect("accept_loop must terminate cleanly on stop_tx.send(true)")
                 .unwrap();
+        });
+    }
+
+    #[test]
+    fn fd_probe_clears_strictly_before_inner_stream_closes_and_reads_macos_so_nwrite() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Verify GuardedStream drops `_fd_guard` (clearing `FdProbe`) strictly BEFORE `inner::drop()` runs!
+        struct DropOrderObserver {
+            probe: FdProbe,
+            was_cleared_before_inner_drop: Arc<AtomicBool>,
+        }
+        impl Drop for DropOrderObserver {
+            fn drop(&mut self) {
+                let cleared = !self.probe.is_active() && self.probe.unsent_bytes() == 0;
+                self.was_cleared_before_inner_drop
+                    .store(cleared, Ordering::SeqCst);
+            }
+        }
+
+        let (probe, guard) = FdProbe::track_raw(42);
+        assert!(probe.is_active());
+        let cleared_before_close = Arc::new(AtomicBool::new(false));
+        let guarded = GuardedStream {
+            _fd_guard: guard,
+            inner: DropOrderObserver {
+                probe: probe.clone(),
+                was_cleared_before_inner_drop: cleared_before_close.clone(),
+            },
+        };
+        drop(guarded);
+        assert!(
+            cleared_before_close.load(Ordering::SeqCst),
+            "FdProbeGuard MUST clear RawFd under write lock before inner TcpStream closes its OS descriptor"
+        );
+        assert!(!probe.is_active());
+        assert_eq!(probe.unsent_bytes(), 0);
+
+        // 2. Verify tune_ws_tcp_socket + live SO_NWRITE probe on a real loopback TcpStream
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client_res, accept_res) =
+                tokio::join!(TcpStream::connect(addr), listener.accept());
+            let _client = client_res.unwrap();
+            let (mut server, _) = accept_res.unwrap();
+            tune_ws_tcp_socket(&server);
+            assert!(server.nodelay().unwrap_or(false));
+
+            let (live_probe, live_guard) = FdProbe::track_tcp(&server);
+            assert_eq!(live_probe.unsent_bytes(), 0);
+            server.write_all(&vec![0x5au8; 32 * 1024]).await.unwrap();
+            let _ = live_probe.unsent_bytes();
+            drop(live_guard);
+            drop(server);
+            assert!(!live_probe.is_active());
+            assert_eq!(live_probe.unsent_bytes(), 0);
         });
     }
 }

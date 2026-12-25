@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -66,6 +66,11 @@ use crate::controller::{
     SessionUi, UiClosed,
 };
 use crate::files::{Provider, RemoteFile};
+use crate::flow::BacklogProbe;
+use crate::inproc::{
+    LOCAL_CONSOLE_SID_BASE, LocalConnectOutcome, LocalConnectRequest, LocalHostConnector,
+    LocalSessionHandle,
+};
 use crate::net::Report;
 use crate::secure::Identity;
 use crate::{LinkConfig, Problem, ServerState};
@@ -150,6 +155,11 @@ pub struct Setup {
     pub unlock: Option<Arc<dyn ConsoleUnlock>>,
     /// 可选回调：控制台服务启动时传入 `Some(svc)`，断开/中止时经 Drop 守卫传入 `None`（供桌面 Flow 2.0 引擎直发输入）
     pub on_service: Option<Arc<dyn Fn(Option<Arc<ControllerService>>) + Send + Sync>>,
+    /// 可选本机进程内被控端连接器（如 `:18443` iPad 副屏）：存在时 `ControllerService` 惰性初始化，
+    /// 命中本机控制码时全程零 UDP 套接字、零 `lo0` 回环包、零双重加密。
+    pub local_host: Option<Arc<dyn LocalHostConnector>>,
+    /// 可选底层套接字未发字节探针（如 macOS `/ws` TCP `SO_NWRITE`），与本连接 `Outbox::queued_bytes()` 合并喂入本机会话 `Flows`。
+    pub transport_backlog: Option<BacklogProbe>,
 }
 
 /// 控制台发来的二进制画面确认：
@@ -412,10 +422,55 @@ where
     S: Stream<Item = Result<WsMessage, E>> + Sink<WsMessage, Error = E> + Send,
     E: std::fmt::Display,
 {
-    serve_with(socket, setup, IDLE_TIMEOUT, |svc, tasks| {
-        svc.active_sessions() > 0 || !tasks.is_empty()
+    serve_with(socket, setup, IDLE_TIMEOUT, |svc, local_count, tasks| {
+        local_count > 0 || svc.is_some_and(|s| s.active_sessions() > 0) || !tasks.is_empty()
     })
     .await
+}
+
+struct LazyController {
+    svc: Mutex<Option<Arc<ControllerService>>>,
+    link: Arc<LinkConfig>,
+    rt: Handle,
+    report: Report,
+    host_online: HostOnline,
+    identity: Identity,
+    on_service: Option<Arc<dyn Fn(Option<Arc<ControllerService>>) + Send + Sync>>,
+}
+
+impl LazyController {
+    fn get_if_started(&self) -> Option<Arc<ControllerService>> {
+        self.svc.lock().unwrap().clone()
+    }
+
+    fn get_or_start(&self) -> Arc<ControllerService> {
+        let mut slot = self.svc.lock().unwrap();
+        if let Some(svc) = slot.as_ref() {
+            return svc.clone();
+        }
+        let svc = Arc::new(ControllerService::start(
+            self.link.clone(),
+            self.rt.clone(),
+            self.report.clone(),
+            self.host_online.clone(),
+            self.identity.clone(),
+        ));
+        if let Some(cb) = &self.on_service {
+            cb(Some(svc.clone()));
+        }
+        *slot = Some(svc.clone());
+        svc
+    }
+}
+
+impl Drop for LazyController {
+    fn drop(&mut self) {
+        if self.svc.lock().unwrap().is_some()
+            && let Some(cb) = &self.on_service
+        {
+            cb(None);
+        }
+    }
 }
 
 async fn serve_with<S, E, F>(
@@ -427,7 +482,7 @@ async fn serve_with<S, E, F>(
 where
     S: Stream<Item = Result<WsMessage, E>> + Sink<WsMessage, Error = E> + Send,
     E: std::fmt::Display,
-    F: Fn(&ControllerService, &JoinSet<()>) -> bool,
+    F: Fn(Option<&ControllerService>, usize, &JoinSet<()>) -> bool,
 {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Queued>(OUTBOX);
@@ -506,27 +561,28 @@ where
             let _ = out.json(&Out::HostOnline { code });
         })
     };
-    let svc = Arc::new(ControllerService::start(
-        setup.link,
-        Handle::current(),
+    let lazy_svc = Arc::new(LazyController {
+        svc: Mutex::new(None),
+        link: setup.link.clone(),
+        rt: Handle::current(),
         report,
         host_online,
-        setup.identity,
-    ));
-    struct ServiceHook(Option<Arc<dyn Fn(Option<Arc<ControllerService>>) + Send + Sync>>);
-    impl Drop for ServiceHook {
-        fn drop(&mut self) {
-            if let Some(cb) = &self.0 {
-                cb(None);
-            }
-        }
+        identity: setup.identity.clone(),
+        on_service: setup.on_service,
+    });
+    // 无本机进程内连接器时（桌面控制台 WebView / web 版）保持原有立即启动行为；
+    // 有 `local_host` 时（如本机 `:18443` iPad 副屏）惰性延后，连本机时零 UDP 套接字与零额外中转连接。
+    if setup.local_host.is_none() {
+        let _ = lazy_svc.get_or_start();
     }
-    if let Some(cb) = &setup.on_service {
-        cb(Some(svc.clone()));
-    }
-    let _service_hook = ServiceHook(setup.on_service);
     let mut console = Console {
-        svc,
+        svc: lazy_svc,
+        link_cfg: setup.link,
+        identity: setup.identity,
+        local_host: setup.local_host,
+        transport_backlog: setup.transport_backlog,
+        local_sessions: Arc::default(),
+        next_local_sid: std::sync::atomic::AtomicU32::new(LOCAL_CONSOLE_SID_BASE + 1),
         local: Arc::new(LocalLink {
             out: out.clone(),
             next: std::sync::atomic::AtomicU32::new(1),
@@ -549,7 +605,9 @@ where
         loop {
             while console.tasks.try_join_next().is_some() {}
             let now = tokio::time::Instant::now();
-            let active = has_activity(&console.svc, &console.tasks);
+            let started_svc = console.svc.get_if_started();
+            let local_cnt = console.local_sessions.lock().unwrap().len();
+            let active = has_activity(started_svc.as_deref(), local_cnt, &console.tasks);
             if active {
                 sessionless_since = None;
             }
@@ -569,7 +627,9 @@ where
                     if now >= transport_deadline {
                         bail!("the console stopped responding");
                     }
-                    if has_activity(&console.svc, &console.tasks) {
+                    let started_svc = console.svc.get_if_started();
+                    let local_cnt = console.local_sessions.lock().unwrap().len();
+                    if has_activity(started_svc.as_deref(), local_cnt, &console.tasks) {
                         sessionless_since = None;
                         continue;
                     }
@@ -596,9 +656,17 @@ where
                 WsMessage::Binary(b) => {
                     sessionless_since = None;
                     if let Some((sid, stream, seq, arrived_us)) = parse_ack(&b) {
-                        let _ = console.svc.ack_at(sid, stream, seq, arrived_us);
+                        if let Some(local) = console.local_session(sid) {
+                            let _ = local.ack_at(stream, seq, arrived_us);
+                        } else if let Some(svc) = console.svc.get_if_started() {
+                            let _ = svc.ack_at(sid, stream, seq, arrived_us);
+                        }
                     } else if let Some((sid, packet)) = parse_mic(&b) {
-                        let _ = console.svc.mic(sid, packet);
+                        if let Some(local) = console.local_session(sid) {
+                            let _ = local.mic(packet);
+                        } else if let Some(svc) = console.svc.get_if_started() {
+                            let _ = svc.mic(sid, packet);
+                        }
                     } else if let Some((req, data)) = parse_file(&b) {
                         console.local.reply(req, Reply::Data(data));
                     }
@@ -623,7 +691,7 @@ struct Queued {
 }
 
 #[derive(Clone)]
-struct Outbox {
+pub struct Outbox {
     tx: mpsc::Sender<Queued>,
     overflow: Arc<Notify>,
     /// 排着的字节数
@@ -659,6 +727,11 @@ impl Outbox {
         }
     }
 
+    /// 当前 WebSocket 发送队列里积压待刷新的总字节数（用于与内核 TCP `SO_NWRITE` 合并喂入 `Flow` 低延迟节流）。
+    pub fn queued_bytes(&self) -> usize {
+        OUTBOX_BYTES.saturating_sub(self.budget.available_permits())
+    }
+
     fn json(&self, v: &impl Serialize) -> Result<(), UiClosed> {
         let text = serde_json::to_string(v).map_err(|_| UiClosed)?;
         self.push(WsMessage::Text(text))
@@ -681,13 +754,31 @@ struct ConsoleUi {
 }
 
 impl SessionUi for ConsoleUi {
-    fn packet(&self, mut packet: Vec<u8>) -> Result<(), UiClosed> {
-        // 解密后原缓冲还留着标签和计数（24 字节）的容量，直接用它放通道号，避免再分配整包
-        let len = packet.len();
-        packet.resize(len + 4, 0);
-        packet.copy_within(..len, 4);
-        packet[..4].copy_from_slice(&self.ch.to_le_bytes());
-        self.out.push(WsMessage::Binary(Bytes::from(packet)))
+    fn packet(&self, packet: Vec<u8>) -> Result<(), UiClosed> {
+        // 单次精确分配 `[ch: u32 LE | header | payload]`，彻底消除 `copy_within` 整帧 4 字节平移
+        let mut buf = BytesMut::with_capacity(4 + packet.len());
+        buf.extend_from_slice(&self.ch.to_le_bytes());
+        buf.extend_from_slice(&packet);
+        self.out.push(WsMessage::Binary(buf.freeze()))
+    }
+
+    fn framed_packet(&self, framed: Bytes) -> Result<(), UiClosed> {
+        if framed.len() < 4 {
+            return Ok(());
+        }
+        // `airhand_proto::media::frame` 已经在 `[..4]` 预留了 4 字节前导槽位：
+        // 独占缓冲原地覆写 `ch`（0 分配、0 拷贝、0 `copy_within`），共享缓冲单遍写出。
+        let bytes = if framed.is_unique() {
+            let mut v = Vec::from(framed);
+            v[..4].copy_from_slice(&self.ch.to_le_bytes());
+            Bytes::from(v)
+        } else {
+            let mut buf = BytesMut::with_capacity(framed.len());
+            buf.extend_from_slice(&self.ch.to_le_bytes());
+            buf.extend_from_slice(&framed[4..]);
+            buf.freeze()
+        };
+        self.out.push(WsMessage::Binary(bytes))
     }
 
     fn event(&self, event: SessionEvent) -> Result<(), UiClosed> {
@@ -699,7 +790,13 @@ impl SessionUi for ConsoleUi {
 }
 
 struct Console {
-    svc: Arc<ControllerService>,
+    svc: Arc<LazyController>,
+    link_cfg: Arc<LinkConfig>,
+    identity: Identity,
+    local_host: Option<Arc<dyn LocalHostConnector>>,
+    transport_backlog: Option<BacklogProbe>,
+    local_sessions: Arc<Mutex<HashMap<u32, Arc<LocalSessionHandle>>>>,
+    next_local_sid: std::sync::atomic::AtomicU32,
     /// 控制台这边复制的文件：被控端来取时问控制台
     local: Arc<LocalLink>,
     /// 控制台在读的被控端复制的文件：(sid, 控制台选的编号) → 文件
@@ -711,6 +808,27 @@ struct Console {
     unlock: Option<Arc<dyn ConsoleUnlock>>,
     /// 进行中的 `connect`；控制台关闭时一起中止
     tasks: JoinSet<()>,
+}
+
+impl Console {
+    fn local_session(&self, sid: u32) -> Option<Arc<LocalSessionHandle>> {
+        self.local_sessions.lock().unwrap().get(&sid).cloned()
+    }
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        let handles: Vec<Arc<LocalSessionHandle>> = self
+            .local_sessions
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, h)| h)
+            .collect();
+        for h in handles {
+            h.close();
+        }
+    }
 }
 
 /// 控制台对服务的请求的回答
@@ -861,12 +979,17 @@ impl Console {
                 generation,
                 devices,
             } => {
-                let out = self.out.clone();
-                self.svc
-                    .watch_devices(generation, devices, move |snapshot| {
-                        let _ = out.json(&Out::DevicePresence(snapshot));
-                    })
-                    .map(|()| Value::Null)
+                if devices.is_empty() && self.svc.get_if_started().is_none() {
+                    Ok(Value::Null)
+                } else {
+                    let out = self.out.clone();
+                    self.svc
+                        .get_or_start()
+                        .watch_devices(generation, devices, move |snapshot| {
+                            let _ = out.json(&Out::DevicePresence(snapshot));
+                        })
+                        .map(|()| Value::Null)
+                }
             }
             Call::Connect {
                 code,
@@ -892,19 +1015,84 @@ impl Console {
                         .reply(req.id, Err(Problem::failed("too many pending connections")));
                     return;
                 }
-                let frontend = match self.clipboard {
+                let clipboard_fn = self.clipboard;
+                let eager_frontend = self.local_host.is_none().then(|| match clipboard_fn {
                     Some(new) => Frontend::Desktop {
                         clipboard: new(),
                         sync: clipboard,
                     },
                     None => Frontend::Browser,
-                };
-                let (svc, out) = (self.svc.clone(), self.out.clone());
+                });
+                let (lazy_svc, out) = (self.svc.clone(), self.out.clone());
+                let local_host = self.local_host.clone();
+                let local_sessions = self.local_sessions.clone();
+                let local_sid = self
+                    .next_local_sid
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let ctrl_id = self.identity.clone();
+                let ctrl_name = self.link_cfg.name.clone();
+                let ctrl_os = self.link_cfg.os.clone();
+                let sock_backlog = self.transport_backlog.clone();
                 self.tasks.spawn(async move {
                     let ui = Arc::new(ConsoleUi {
                         ch,
                         out: out.clone(),
                     });
+                    let mk_frontend = || match clipboard_fn {
+                        Some(new) => Frontend::Desktop {
+                            clipboard: new(),
+                            sync: clipboard,
+                        },
+                        None => Frontend::Browser,
+                    };
+                    if let Some(lh) = local_host {
+                        let out_for_probe = out.clone();
+                        let combined_backlog: BacklogProbe = Arc::new(move || {
+                            out_for_probe
+                                .queued_bytes()
+                                .saturating_add(sock_backlog.as_ref().map_or(0, |p| p()))
+                        });
+                        let sessions_cleanup = local_sessions.clone();
+                        let local_res = lh
+                            .connect(LocalConnectRequest {
+                                sid: local_sid,
+                                code: code.clone(),
+                                opts: opts.clone(),
+                                controller_identity: ctrl_id,
+                                controller_name: ctrl_name,
+                                controller_os: ctrl_os,
+                                peer_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                                ui: ui.clone(),
+                                frontend: mk_frontend(),
+                                transport_backlog: Some(combined_backlog),
+                                on_closed: Some(Arc::new(move |ended_sid| {
+                                    sessions_cleanup.lock().unwrap().remove(&ended_sid);
+                                })),
+                            })
+                            .await;
+                        match local_res {
+                            Ok(LocalConnectOutcome::Connected(info, handle)) => {
+                                {
+                                    let mut map = local_sessions.lock().unwrap();
+                                    if !handle.is_closed() {
+                                        map.insert(info.sid, handle);
+                                    }
+                                }
+                                out.reply(
+                                    req.id,
+                                    serde_json::to_value(info).map_err(Problem::failed),
+                                );
+                                return;
+                            }
+                            Err(err) => {
+                                out.reply(req.id, Err(err));
+                                return;
+                            }
+                            Ok(LocalConnectOutcome::NotLocal) => {}
+                        }
+                    }
+                    let frontend = eager_frontend.unwrap_or_else(mk_frontend);
+                    let svc = lazy_svc.get_or_start();
                     let r = svc.connect(&code, opts, ui, frontend).await;
                     out.reply(
                         req.id,
@@ -921,8 +1109,9 @@ impl Console {
                     return;
                 };
                 while self.tasks.try_join_next().is_some() {}
-                let (svc, out) = (self.svc.clone(), self.out.clone());
+                let (lazy_svc, out) = (self.svc.clone(), self.out.clone());
                 self.tasks.spawn(async move {
+                    let svc = lazy_svc.get_or_start();
                     let r = svc
                         .wake_relay(mac, relays)
                         .await
@@ -932,14 +1121,20 @@ impl Console {
                 return;
             }
             Call::OfferFiles { sid, items } => {
-                let files = ConsoleFiles {
-                    link: self.local.clone(),
-                    items,
-                    known: Mutex::default(),
-                };
-                self.svc
-                    .offer_files(sid, Arc::new(files))
-                    .map(|()| Value::Null)
+                if self.local_session(sid).is_some() {
+                    Err(Problem::failed(
+                        "clipboard file transfer is not supported on local display session",
+                    ))
+                } else if let Some(svc) = self.svc.get_if_started() {
+                    let files = ConsoleFiles {
+                        link: self.local.clone(),
+                        items,
+                        known: Mutex::default(),
+                    };
+                    svc.offer_files(sid, Arc::new(files)).map(|()| Value::Null)
+                } else {
+                    Err(Problem::NoSession)
+                }
             }
             Call::FileListed {
                 req: r,
@@ -961,7 +1156,10 @@ impl Console {
                 path,
                 recursive,
             } => {
-                let offer = match self.svc.remote_files(sid, clip) {
+                let Some(svc) = self.svc.get_if_started() else {
+                    return self.out.reply(req.id, Err(Problem::NoSession));
+                };
+                let offer = match svc.remote_files(sid, clip) {
                     Ok(o) => o,
                     Err(e) => return self.out.reply(req.id, Err(e)),
                 };
@@ -993,11 +1191,15 @@ impl Console {
                     let mut remote = self.remote.lock().unwrap();
                     match remote.get(&(sid, file)) {
                         Some(f) => Ok(f.clone()),
-                        None => self.svc.remote_files(sid, clip).map(|o| {
-                            let f = Arc::new(tokio::sync::Mutex::new(o.open(path, size, mtime)));
-                            remote.insert((sid, file), f.clone());
-                            f
-                        }),
+                        None => match self.svc.get_if_started() {
+                            Some(svc) => svc.remote_files(sid, clip).map(|o| {
+                                let f =
+                                    Arc::new(tokio::sync::Mutex::new(o.open(path, size, mtime)));
+                                remote.insert((sid, file), f.clone());
+                                f
+                            }),
+                            None => Err(Problem::NoSession),
+                        },
                     }
                 };
                 let out = self.out.clone();
@@ -1040,7 +1242,20 @@ impl Console {
                 remote_host,
                 remote_port,
             } => {
-                let (svc, out) = (self.svc.clone(), self.out.clone());
+                let out = self.out.clone();
+                if let Some(local) = self.local_session(sid) {
+                    self.tasks.spawn(async move {
+                        let r = local
+                            .tunnel_add(local_port, remote_host, remote_port)
+                            .await
+                            .and_then(|info| serde_json::to_value(info).map_err(Problem::failed));
+                        out.reply(req.id, r);
+                    });
+                    return;
+                }
+                let Some(svc) = self.svc.get_if_started() else {
+                    return self.out.reply(req.id, Err(Problem::NoSession));
+                };
                 self.tasks.spawn(async move {
                     let r = svc
                         .tunnel_add(sid, local_port, remote_host, remote_port)
@@ -1050,92 +1265,95 @@ impl Console {
                 });
                 return;
             }
-            Call::TunnelList { sid } => self
-                .svc
-                .tunnel_list(sid)
-                .and_then(|list| serde_json::to_value(list).map_err(Problem::failed)),
-            Call::TunnelRemove { sid, id } => self.svc.tunnel_remove(sid, id).map(|()| Value::Null),
+            Call::TunnelList { sid } => {
+                if let Some(local) = self.local_session(sid) {
+                    local
+                        .tunnel_list()
+                        .and_then(|list| serde_json::to_value(list).map_err(Problem::failed))
+                } else if let Some(svc) = self.svc.get_if_started() {
+                    svc.tunnel_list(sid)
+                        .and_then(|list| serde_json::to_value(list).map_err(Problem::failed))
+                } else {
+                    Err(Problem::NoSession)
+                }
+            }
+            Call::TunnelRemove { sid, id } => {
+                if let Some(local) = self.local_session(sid) {
+                    local.tunnel_remove(id).map(|()| Value::Null)
+                } else if let Some(svc) = self.svc.get_if_started() {
+                    svc.tunnel_remove(sid, id).map(|()| Value::Null)
+                } else {
+                    Err(Problem::NoSession)
+                }
+            }
             Call::FsListRoots { sid } => {
-                let (svc, out) = (self.svc.clone(), self.out.clone());
-                self.tasks.spawn(async move {
-                    let r = svc
-                        .fs_request(sid, |req_id| FsCtrlMsg::ListRoots { req_id })
-                        .await
-                        .and_then(|rep| match rep {
-                            FsHostMsg::Roots {
-                                roots,
-                                home,
-                                sep,
-                                error,
-                                ..
-                            } => Ok(serde_json::json!({
-                                "roots": roots,
-                                "home": home,
-                                "sep": sep,
-                                "error": error,
-                            })),
-                            _ => Err(Problem::failed("unexpected fs reply")),
-                        });
-                    out.reply(req.id, r);
+                self.spawn_fs_call(req.id, sid, |req_id| FsCtrlMsg::ListRoots { req_id }, |rep| {
+                    match rep {
+                        FsHostMsg::Roots {
+                            roots,
+                            home,
+                            sep,
+                            error,
+                            ..
+                        } => Ok(serde_json::json!({
+                            "roots": roots,
+                            "home": home,
+                            "sep": sep,
+                            "error": error,
+                        })),
+                        _ => Err(Problem::failed("unexpected fs reply")),
+                    }
                 });
                 return;
             }
             Call::FsListDir { sid, path } => {
-                let (svc, out) = (self.svc.clone(), self.out.clone());
-                self.tasks.spawn(async move {
-                    let r = svc
-                        .fs_request(sid, |req_id| FsCtrlMsg::ListDir { req_id, path })
-                        .await
-                        .and_then(|rep| match rep {
-                            FsHostMsg::Dir {
-                                path,
-                                parent,
-                                items,
-                                error,
-                                ..
-                            } => Ok(serde_json::json!({
-                                "path": path,
-                                "parent": parent,
-                                "items": items,
-                                "error": error,
-                            })),
-                            _ => Err(Problem::failed("unexpected fs reply")),
-                        });
-                    out.reply(req.id, r);
-                });
+                self.spawn_fs_call(
+                    req.id,
+                    sid,
+                    move |req_id| FsCtrlMsg::ListDir { req_id, path },
+                    |rep| match rep {
+                        FsHostMsg::Dir {
+                            path,
+                            parent,
+                            items,
+                            error,
+                            ..
+                        } => Ok(serde_json::json!({
+                            "path": path,
+                            "parent": parent,
+                            "items": items,
+                            "error": error,
+                        })),
+                        _ => Err(Problem::failed("unexpected fs reply")),
+                    },
+                );
                 return;
             }
             Call::FsMkdir { sid, path } => {
-                let (svc, out) = (self.svc.clone(), self.out.clone());
-                self.tasks.spawn(async move {
-                    let r = svc
-                        .fs_request(sid, |req_id| FsCtrlMsg::Mkdir { req_id, path })
-                        .await
-                        .and_then(fs_op_json);
-                    out.reply(req.id, r);
-                });
+                self.spawn_fs_call(
+                    req.id,
+                    sid,
+                    move |req_id| FsCtrlMsg::Mkdir { req_id, path },
+                    fs_op_json,
+                );
                 return;
             }
             Call::FsRename { sid, from, to } => {
-                let (svc, out) = (self.svc.clone(), self.out.clone());
-                self.tasks.spawn(async move {
-                    let r = svc
-                        .fs_request(sid, |req_id| FsCtrlMsg::Rename { req_id, from, to })
-                        .await
-                        .and_then(fs_op_json);
-                    out.reply(req.id, r);
-                });
+                self.spawn_fs_call(
+                    req.id,
+                    sid,
+                    move |req_id| FsCtrlMsg::Rename { req_id, from, to },
+                    fs_op_json,
+                );
                 return;
             }
             Call::FsDelete { sid, path } => {
-                let (svc, out) = (self.svc.clone(), self.out.clone());
-                self.tasks.spawn(async move {
-                    let r = svc
-                        .fs_request(sid, |req_id| FsCtrlMsg::Delete { req_id, path })
-                        .await
-                        .and_then(fs_op_json);
-                    out.reply(req.id, r);
-                });
+                self.spawn_fs_call(
+                    req.id,
+                    sid,
+                    move |req_id| FsCtrlMsg::Delete { req_id, path },
+                    fs_op_json,
+                );
                 return;
             }
             Call::FsReadChunk {
@@ -1145,33 +1363,31 @@ impl Console {
                 len,
             } => {
                 let clamped = len.clamp(1, FS_CHUNK as u32);
-                let (svc, out) = (self.svc.clone(), self.out.clone());
-                self.tasks.spawn(async move {
-                    let r = svc
-                        .fs_request(sid, |req_id| FsCtrlMsg::ReadChunk {
-                            req_id,
-                            path,
-                            offset,
-                            len: clamped,
-                        })
-                        .await
-                        .and_then(|rep| match rep {
-                            FsHostMsg::ReadResult {
-                                data,
-                                eof,
-                                total_size,
-                                error,
-                                ..
-                            } => Ok(serde_json::json!({
-                                "dataB64": crate::b64::encode(&data),
-                                "eof": eof,
-                                "totalSize": total_size,
-                                "error": error,
-                            })),
-                            _ => Err(Problem::failed("unexpected fs read reply")),
-                        });
-                    out.reply(req.id, r);
-                });
+                self.spawn_fs_call(
+                    req.id,
+                    sid,
+                    move |req_id| FsCtrlMsg::ReadChunk {
+                        req_id,
+                        path,
+                        offset,
+                        len: clamped,
+                    },
+                    |rep| match rep {
+                        FsHostMsg::ReadResult {
+                            data,
+                            eof,
+                            total_size,
+                            error,
+                            ..
+                        } => Ok(serde_json::json!({
+                            "dataB64": crate::b64::encode(&data),
+                            "eof": eof,
+                            "totalSize": total_size,
+                            "error": error,
+                        })),
+                        _ => Err(Problem::failed("unexpected fs read reply")),
+                    },
+                );
                 return;
             }
             Call::FsWriteChunk {
@@ -1190,20 +1406,18 @@ impl Console {
                     }
                     Err(e) => return self.out.reply(req.id, Err(e)),
                 };
-                let (svc, out) = (self.svc.clone(), self.out.clone());
-                self.tasks.spawn(async move {
-                    let r = svc
-                        .fs_request(sid, |req_id| FsCtrlMsg::WriteChunk {
-                            req_id,
-                            path,
-                            offset,
-                            truncate,
-                            data,
-                        })
-                        .await
-                        .and_then(fs_op_json);
-                    out.reply(req.id, r);
-                });
+                self.spawn_fs_call(
+                    req.id,
+                    sid,
+                    move |req_id| FsCtrlMsg::WriteChunk {
+                        req_id,
+                        path,
+                        offset,
+                        truncate,
+                        data,
+                    },
+                    fs_op_json,
+                );
                 return;
             }
             call @ (Call::UnlockSession { .. } | Call::CheckApplicationLock { .. }) => {
@@ -1224,22 +1438,58 @@ impl Console {
                     );
                     return;
                 };
+                let Some(svc) = self.svc.get_if_started() else {
+                    self.out.reply(req.id, Err(Problem::failed("unlock requires a matching session")));
+                    return;
+                };
                 let manual = matches!(action, UnlockAction::Manual(_));
-                if !self.svc.matches_device(sid, &code, manual)
+                if !svc.matches_device(sid, &code, manual)
                     || (!matches!(action, UnlockAction::Saved) && !matches!(platform, Platform::Mac | Platform::Windows)) {
                     self.out.reply(req.id, Err(Problem::failed("unlock requires a matching session")));
                     return;
                 }
-                let (svc, out) = (self.svc.clone(), self.out.clone());
+                let out = self.out.clone();
                 self.tasks.spawn(async move {
                     let r = unlock.unlock_session(svc, sid, code, platform, action).await;
                     out.reply(req.id, r);
                 });
                 return;
             }
-            Call::Session(c) => self.svc.command(c).map(|()| Value::Null),
+            Call::Session(c) => {
+                let sid = c.sid();
+                if let Some(local) = self.local_session(sid) {
+                    local.command(c).map(|()| Value::Null)
+                } else if let Some(svc) = self.svc.get_if_started() {
+                    svc.command(c).map(|()| Value::Null)
+                } else {
+                    Err(Problem::NoSession)
+                }
+            }
         };
         self.out.reply(req.id, result);
+    }
+
+    fn spawn_fs_call<B, M>(&mut self, id: Option<u32>, sid: u32, build: B, map_rep: M)
+    where
+        B: FnOnce(u32) -> FsCtrlMsg + Send + 'static,
+        M: FnOnce(FsHostMsg) -> Result<Value, Problem> + Send + 'static,
+    {
+        let out = self.out.clone();
+        if let Some(local) = self.local_session(sid) {
+            self.tasks.spawn(async move {
+                let r = local.fs_request(build).await.and_then(map_rep);
+                out.reply(id, r);
+            });
+            return;
+        }
+        let Some(svc) = self.svc.get_if_started() else {
+            self.out.reply(id, Err(Problem::NoSession));
+            return;
+        };
+        self.tasks.spawn(async move {
+            let r = svc.fs_request(sid, build).await.and_then(map_rep);
+            out.reply(id, r);
+        });
     }
 }
 
@@ -1494,18 +1744,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn media_envelope_reuses_the_decrypted_buffer() {
-        let (out, mut rx) = outbox(1, 1024);
-        let ui = ConsoleUi { ch: 7, out };
-        let mut packet = Vec::with_capacity(3 + airhand_proto::handshake::SEAL_OVERHEAD);
-        packet.extend_from_slice(&[1, 2, 3]);
-        let ptr = packet.as_ptr();
-        ui.packet(packet).unwrap();
-        let WsMessage::Binary(bytes) = rx.recv().await.unwrap().message else {
+    async fn zero_shift_media_envelope_and_in_place_framed_packet() {
+        let (out, mut rx) = outbox(4, OUTBOX_BYTES);
+        assert_eq!(out.queued_bytes(), 0);
+        let ui = ConsoleUi {
+            ch: 7,
+            out: out.clone(),
+        };
+
+        // 1. `ConsoleUi::packet`: single-pass `[ch: u32 LE | payload]` without `copy_within`
+        ui.packet(vec![1, 2, 3]).unwrap();
+        assert_eq!(out.queued_bytes(), 7);
+        let q1 = rx.recv().await.unwrap();
+        let WsMessage::Binary(bytes) = q1.message else {
             panic!()
         };
         assert_eq!(bytes.as_ref(), &[7, 0, 0, 0, 1, 2, 3]);
-        assert_eq!(bytes.as_ptr(), ptr);
+        drop(q1.permit);
+        assert_eq!(out.queued_bytes(), 0);
+
+        // 2. `ConsoleUi::framed_packet` on unique `media::frame` buffer: 0 allocations, 0 copies!
+        let vh = airhand_proto::media::VideoHeader {
+            seq: 5,
+            stream: 0,
+            key: true,
+            codec: Codec::H265,
+            width: 2160,
+            height: 1620,
+            capture_us: 42,
+            reference: None,
+        };
+        let wire = airhand_proto::media::frame(&vh.encode(), &[&[0xab; 128]]);
+        let orig_ptr = wire.as_ptr();
+        let expected_len = wire.len();
+        ui.framed_packet(Bytes::from(wire)).unwrap();
+        assert_eq!(out.queued_bytes(), expected_len);
+        let q2 = rx.recv().await.unwrap();
+        let WsMessage::Binary(framed_out) = q2.message else {
+            panic!()
+        };
+        assert_eq!(
+            framed_out.as_ptr(),
+            orig_ptr,
+            "unique framed_packet must overwrite 4-byte channel prefix in place with 0 reallocations"
+        );
+        assert_eq!(&framed_out[..4], &7u32.to_le_bytes());
+        assert_eq!(
+            airhand_proto::media::VideoHeader::decode(&framed_out[4..]),
+            Some(vh)
+        );
+        drop(q2.permit);
+        assert_eq!(out.queued_bytes(), 0);
+
+        // 3. `ConsoleUi::framed_packet` on shared `Bytes` (e.g. multi-subscriber audio): single-pass fallback
+        let shared = Bytes::from(airhand_proto::media::frame(&vh.encode(), &[&[0xcd; 32]]));
+        let _keep = shared.clone();
+        ui.framed_packet(shared).unwrap();
+        let WsMessage::Binary(shared_out) = rx.recv().await.unwrap().message else {
+            panic!()
+        };
+        assert_eq!(&shared_out[..4], &7u32.to_le_bytes());
+        assert_eq!(
+            airhand_proto::media::VideoHeader::decode(&shared_out[4..]),
+            Some(vh)
+        );
     }
 
     #[tokio::test]
@@ -1729,6 +2031,8 @@ mod tests {
             local_code: None,
             unlock: None,
             on_service: None,
+            local_host: None,
+            transport_backlog: None,
         };
         let served = tokio::spawn(serve(pipe, setup));
         let mut next = async || match from_service.recv().await.unwrap() {
@@ -1803,6 +2107,8 @@ mod tests {
             local_code: None,
             unlock: None,
             on_service: None,
+            local_host: None,
+            transport_backlog: None,
         }
     }
 
@@ -1849,9 +2155,10 @@ mod tests {
         };
         let active = Arc::new(AtomicBool::new(true));
         let active_check = active.clone();
-        let mut served = tokio::spawn(serve_with(pipe, test_setup(), IDLE_TIMEOUT, move |_, _| {
-            active_check.load(Ordering::Acquire)
-        }));
+        let mut served =
+            tokio::spawn(serve_with(pipe, test_setup(), IDLE_TIMEOUT, move |_, _, _| {
+                active_check.load(Ordering::Acquire)
+            }));
 
         // 连续 3 分钟（4×IDLE_TIMEOUT）无任何应用层消息，仅有 15s 一次的 WS Pong：绝不能断开
         for _ in 0..12 {
@@ -1965,6 +2272,215 @@ mod tests {
             flushes_used >= 1 && flushes_used < 6,
             "expected batched flushes (< 6 for 6 burst replies), got {flushes_used}"
         );
+        to_service.send(WsMessage::Close).unwrap();
+        served.await.unwrap().unwrap();
+    }
+
+    /// 当注入了 `local_host` 时，`console::serve` 在本机会话全程保持 `ControllerService` 未初始化
+    /// （0 个控制端服务实例、0 个 UDP 套接字、0 条额外中转连接），并支持组合 `Outbox + socket` 积压探针；
+    /// 仅当请求非本机控制码返回 `NotLocal` 时才惰性初始化 `ControllerService`。
+    #[tokio::test]
+    async fn local_host_keeps_controller_service_lazy_and_wires_combined_backlog() {
+        use crate::host::{Acks, Flows, Gate, Pairing, PairingStore, Platform as HostPlatform, Request as HostReq, Senders, Start};
+        use crate::inproc::InProcHost;
+        use airhand_proto::session::{ByeReason, HostHello, HostMsg, Platform as ProtoPlatform};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::watch;
+
+        struct MemStore;
+        impl PairingStore for MemStore {
+            fn changed(&self, _: &crate::host::PairingState) {}
+        }
+        struct SimpleGate {
+            id: Identity,
+            pairing: Pairing,
+        }
+        impl Gate for SimpleGate {
+            fn identity(&self) -> Identity {
+                self.id.clone()
+            }
+            fn begin_pairing(&self) -> Option<Box<dyn crate::secure::PairingAttempt + '_>> {
+                self.pairing.begin()
+            }
+            fn is_known(&self, key: &[u8; 32]) -> bool {
+                self.pairing.is_known(key)
+            }
+        }
+        struct MiniPlatform {
+            flows: Arc<Flows>,
+            senders: Senders,
+        }
+        impl HostPlatform for MiniPlatform {
+            type Event = ();
+            fn acks(&self) -> Arc<dyn Acks> {
+                self.flows.clone()
+            }
+            async fn start(&mut self, _: Start) -> Result<()> {
+                self.senders.out.send(&HostMsg::Hello(HostHello {
+                    hostname: "mac-local".into(),
+                    os: "macOS".into(),
+                    version: "0.5.22".into(),
+                    displays: Vec::new(),
+                    current_display: 0,
+                    codecs: vec![Codec::H265],
+                    platform: ProtoPlatform::Mac,
+                    touch: false,
+                    actions: Vec::new(),
+                    shown: Vec::new(),
+                    streams: 1,
+                    mac: None,
+                    chroma_444: false,
+                    stylus: true,
+                    cursor_pos: true,
+                }))?;
+                Ok(())
+            }
+            async fn request(&mut self, _: HostReq) -> Result<()> {
+                Ok(())
+            }
+            async fn next_event(&mut self) {
+                std::future::pending().await
+            }
+            async fn event(&mut self, (): ()) -> Result<()> {
+                Ok(())
+            }
+            async fn stop(self) {}
+        }
+
+        let gate = Arc::new(SimpleGate {
+            id: Identity::generate(),
+            pairing: Pairing::new(None, MemStore),
+        });
+        let ipad_id = Identity::generate();
+        let pin = gate.pairing.state().code;
+        let host_key_hex = crate::secure::hex(gate.id.public());
+        let (_code_tx, code_rx) = watch::channel("931258".to_string());
+        let (_kick_tx, kick_rx) = watch::channel(ByeReason::Kicked);
+        let flows = Arc::new(Flows::default());
+        let flows_c = flows.clone();
+        let local_connector = Arc::new(InProcHost::new(
+            gate,
+            "mac-local".into(),
+            "macOS".into(),
+            code_rx,
+            kick_rx,
+            Arc::new(|_, _| {}),
+            2,
+            16,
+            move |_sid, _ip, _adm, senders, _lt| MiniPlatform {
+                flows: flows_c.clone(),
+                senders,
+            },
+        ));
+
+        let svc_starts = Arc::new(AtomicUsize::new(0));
+        let svc_starts_c = svc_starts.clone();
+        let sock_unsent = Arc::new(AtomicUsize::new(49_152));
+        let sock_unsent_c = sock_unsent.clone();
+
+        let (to_console, mut from_service) = mpsc::unbounded_channel();
+        let (to_service, from_console) = mpsc::unbounded_channel();
+        let pipe = Pipe {
+            rx: from_console,
+            tx: to_console,
+        };
+        let mut setup = test_setup();
+        setup.identity = ipad_id;
+        setup.local_host = Some(local_connector);
+        setup.transport_backlog = Some(Arc::new(move || sock_unsent_c.load(Ordering::Acquire)));
+        setup.on_service = Some(Arc::new(move |s| {
+            if s.is_some() {
+                svc_starts_c.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+
+        let served = tokio::spawn(serve(pipe, setup));
+
+        // Empty watchDevices unsubscribe must NOT wake lazy ControllerService
+        to_service
+            .send(WsMessage::Text(
+                r#"{"id":1,"cmd":"watchDevices","generation":1,"devices":[]}"#.into(),
+            ))
+            .unwrap();
+        // Local connect to 931258 must route through InProcHost with 0 ControllerService starts
+        to_service
+            .send(WsMessage::Text(
+                json!({
+                    "id": 2,
+                    "cmd": "connect",
+                    "code": "931 258",
+                    "ch": 5,
+                    "pairing": pin,
+                    "hostKey": host_key_hex,
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let mut local_sid = None;
+        let mut saw_hello = false;
+        while local_sid.is_none() || !saw_hello {
+            if let WsMessage::Text(t) = from_service.recv().await.unwrap() {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "reply" && v["id"] == 2 {
+                    local_sid = Some(v["ok"]["sid"].as_u64().unwrap() as u32);
+                } else if v["type"] == "event" && v["ch"] == 5 && v["event"]["type"] == "hello" {
+                    saw_hello = true;
+                }
+            }
+        }
+        assert!(local_sid.unwrap() > LOCAL_CONSOLE_SID_BASE);
+        assert_eq!(
+            svc_starts.load(Ordering::SeqCst),
+            0,
+            "local iPad session must NEVER instantiate ControllerService (0 UDP sockets)"
+        );
+        assert!(
+            flows.get(0).unwrap().transport_backlog_bytes() >= 49_152,
+            "Flows must observe live socket SO_NWRITE + Outbox combined backlog"
+        );
+
+        // Disconnect local session -> backlog probe cleared
+        to_service
+            .send(WsMessage::Text(
+                json!({ "id": 3, "cmd": "disconnect", "sid": local_sid.unwrap() }).to_string(),
+            ))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let WsMessage::Text(t) = from_service.recv().await.unwrap() {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["type"] == "event" && v["ch"] == 5 && v["event"]["type"] == "closed" {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(flows.get(0).unwrap().transport_backlog_bytes(), 0);
+        assert_eq!(svc_starts.load(Ordering::SeqCst), 0);
+
+        // Non-local connect returns NotLocal -> lazily starts ControllerService exactly once
+        to_service
+            .send(WsMessage::Text(
+                r#"{"id":4,"cmd":"connect","code":"123456","ch":6}"#.into(),
+            ))
+            .unwrap();
+        loop {
+            if let WsMessage::Text(t) = from_service.recv().await.unwrap() {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "reply" && v["id"] == 4 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            svc_starts.load(Ordering::SeqCst),
+            1,
+            "non-local connect must lazily instantiate ControllerService"
+        );
+
         to_service.send(WsMessage::Close).unwrap();
         served.await.unwrap().unwrap();
     }

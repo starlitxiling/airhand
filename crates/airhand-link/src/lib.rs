@@ -44,6 +44,8 @@ pub mod flow;
 #[cfg(feature = "client")]
 pub mod host;
 #[cfg(feature = "client")]
+pub mod inproc;
+#[cfg(feature = "client")]
 pub mod lan;
 #[cfg(feature = "client")]
 mod lan_discovery;
