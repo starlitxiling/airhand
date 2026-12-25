@@ -268,7 +268,12 @@ function workerHarness() {
     onclose: () => void = () => {};
     constructor(url: string) { this.url = url; sockets.push(this); }
     send(d: unknown) { this.sent.push(d); }
-    close(...args: unknown[]) { this.closed = args; }
+    close(code?: number, reason?: string) {
+      if (code !== undefined && code !== 1000 && (code < 3000 || code > 4999)) {
+        throw new DOMException("Invalid close code", "InvalidAccessError");
+      }
+      this.closed = [code, reason];
+    }
   }
   const sandbox: any = {
     self, console, JSON, performance, setTimeout, clearTimeout,
@@ -530,15 +535,208 @@ test("Worker：本机麦克风编好的声音包按会话的 sid 发给控制端
   assert.ok(closed);
 });
 
-test("Worker：发不出去的积压太多就断开", () => {
+test("Worker：发不出去的积压太多就断开（使用合法 4013 关闭码且触发单次 closed）", () => {
   const w = workerHarness();
   w.toWorker({ t: "open", url: "ws://x" });
   const ws = w.sockets[0];
   ws.readyState = 1;
   ws.bufferedAmount = 3 * 1024 * 1024;
+  assert.throws(
+    () => ws.close(1013, "illegal browser code"),
+    (err: unknown) => err instanceof DOMException && err.name === "InvalidAccessError",
+  );
   w.toWorker({ t: "send", text: "{}" });
   assert.deepEqual(ws.sent, []);
-  assert.equal(ws.closed[0], 1013);
+  assert.equal(ws.closed[0], 4013);
+  assert.equal(w.posted.filter((p) => p.m.t === "closed").length, 1);
+  // 二次 close 或迟到的 onclose 都是幂等空操作
+  w.toWorker({ t: "close", reason: "duplicate" });
+  assert.equal(w.posted.filter((p) => p.m.t === "closed").length, 1);
+});
+
+test("ConsoleLink + Worker：30s 命令超时与背压断开使用合法 4013，绝不抛 InvalidAccessError 且仅调度 1 次重连", async () => {
+  // 使用假定时器驱动真实 ConsoleLink + 真实 console-worker 联动
+  let now = 1000;
+  let nextTimer = 1;
+  const timers = new Map<number, { fn: () => void; at: number }>();
+  const fakeSetTimeout = (fn: () => void, ms = 0) => {
+    const id = nextTimer++;
+    timers.set(id, { fn, at: now + ms });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  };
+  const fakeClearTimeout = (id: unknown) => {
+    timers.delete(id as number);
+  };
+  const advanceTo = (target: number) => {
+    for (;;) {
+      let earliestId: number | null = null;
+      let earliestAt = Infinity;
+      for (const [id, t] of timers) {
+        if (t.at <= target && t.at < earliestAt) {
+          earliestAt = t.at;
+          earliestId = id;
+        }
+      }
+      if (earliestId === null) break;
+      const entry = timers.get(earliestId)!;
+      timers.delete(earliestId);
+      now = entry.at;
+      entry.fn();
+    }
+    now = target;
+  };
+
+  let intervalCb: (() => void) | null = null;
+  const sockets: any[] = [];
+  const players: any[] = [];
+  let throwOnClose = false;
+  let syncOnCloseInClose = false;
+  class StrictWebSocket {
+    static OPEN = 1;
+    readyState = 0;
+    bufferedAmount = 0;
+    sent: unknown[] = [];
+    closed: [number | undefined, string | undefined] | null = null;
+    binaryType = "";
+    url: string;
+    onopen: (() => void) | null = null;
+    onmessage: ((e: { data: unknown }) => void) | null = null;
+    onclose: ((ev?: { code?: number }) => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(url: string) {
+      this.url = url;
+      sockets.push(this);
+    }
+    send(d: unknown) { this.sent.push(d); }
+    close(code?: number, reason?: string) {
+      if (code !== undefined && code !== 1000 && (code < 3000 || code > 4999)) {
+        throw new DOMException("Invalid close code", "InvalidAccessError");
+      }
+      this.closed = [code, reason];
+      if (throwOnClose) throw new DOMException("Already closing", "InvalidStateError");
+      if (syncOnCloseInClose) this.onclose?.({ code });
+    }
+  }
+
+  let workerToMain: ((m: unknown) => void) | null = null;
+  const workerSelf: any = {
+    onmessage: null as ((e: { data: unknown }) => void) | null,
+    postMessage: (m: unknown) => workerToMain?.(m),
+  };
+  const fakePerf = { now: () => now, timeOrigin: 0 };
+  const workerSandbox: any = {
+    self: workerSelf,
+    console,
+    JSON,
+    DOMException,
+    performance: fakePerf,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    setInterval: (fn: () => void) => { intervalCb = fn; return 1; },
+    clearInterval: () => {},
+    WebSocket: StrictWebSocket,
+    AckCoalescer,
+    ackMessage,
+    AvSync,
+    media,
+    AudioStream: class { push() {} reset() {} setPort() {} setExtraDelay() {} },
+    MicEncoder: class { setPort() {} },
+    VideoPlayer: class {
+      decodeAvg = 3;
+      options: any;
+      constructor(o: any) { this.options = o; players.push(this); }
+      push() {} reset() {} dispose() {} setLayout() {} flush() {} noteInput() {}
+    },
+  };
+  load("console-worker.ts", workerSandbox, []);
+
+  const linkSandbox: any = {
+    console,
+    JSON,
+    performance: fakePerf,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    validControlCode,
+    ConsoleWorker: class {
+      onmessage: ((e: { data: unknown }) => void) | null = null;
+      constructor() {
+        workerToMain = (data) => this.onmessage?.({ data });
+      }
+      postMessage(m: unknown) {
+        workerSelf.onmessage?.({ data: m });
+      }
+      terminate() {}
+    },
+  };
+  load("console.ts", linkSandbox, ["ConsoleLink", "LOST"]);
+
+  let openUrls = 0;
+  const link = new linkSandbox.ConsoleLink(async () => `ws://127.0.0.1:1/t${++openUrls}`);
+  await tick();
+  assert.equal(sockets.length, 1);
+  sockets[0].readyState = 1;
+  sockets[0].onopen?.();
+
+  // 验证 Worker presented() -> stats.presentFps -> ViewOutput.stats 透传
+  const statsOut: any[] = [];
+  const view = link.view(
+    { transferControlToOffscreen: () => ({ getContext: () => ({}) }) },
+    {
+      size: () => {},
+      cursor: () => {},
+      undecodable: () => {},
+      recovered: () => {},
+      stats: (decodeMs: number, sync: unknown, presentFps?: number) => statsOut.push({ decodeMs, sync, presentFps }),
+    },
+  );
+  const events: any[] = [];
+  const connectP = link.connect("123456", opts, view, (ev: any) => events.push(ev), false);
+  const connectReq = JSON.parse(sockets[0].sent.at(-1));
+  sockets[0].onmessage?.({ data: JSON.stringify({ type: "reply", id: connectReq.id, ok: { sid: 7 } }) });
+  await connectP;
+
+  // 模拟 1 秒内绘制 120 帧 -> stats 报出 presentFps === 120
+  for (let i = 0; i < 120; i++) players[0].options.presented?.();
+  now += 1000;
+  intervalCb?.();
+  assert.equal(statsOut.length, 1);
+  assert.equal(statsOut[0].presentFps, 120);
+
+  // 1) 触发 30s 命令超时：必须用 4013 关闭，不抛异常，并仅调度 1 次重连
+  syncOnCloseInClose = true;
+  const timedOut = link.command({ cmd: "keyframe", sid: 7 });
+  advanceTo(now + 30_000);
+  await assert.rejects(timedOut, (e: unknown) => e === linkSandbox.LOST);
+  assert.deepEqual(sockets[0].closed, [4013, "command timeout"]);
+  assert.equal(events.at(-1).type, "closed");
+  assert.equal(sockets.length, 1, "处于 500ms 退避等待中，尚未立即重连");
+  advanceTo(now + 500);
+  await tick();
+  assert.equal(sockets.length, 2, "超时后应仅调度并建立 1 次重连");
+
+  // 2) 底层 ws.close 抛异常时，背压溢出仍应安全清理并触发恰好 1 次重连
+  sockets[1].readyState = 1;
+  sockets[1].onopen?.();
+  throwOnClose = true;
+  sockets[1].bufferedAmount = 3 * 1024 * 1024;
+  void link.command({ cmd: "input", sid: 7, events: [] });
+  assert.deepEqual(sockets[1].closed, [4013, "outgoing queue overflow"]);
+  advanceTo(now + 500);
+  await tick();
+  assert.equal(sockets.length, 3, "即使 ws.close 抛错也应干净重连一次");
+
+  // 3) 服务端发来标准 1013 关闭码时正常接收并重连
+  throwOnClose = false;
+  sockets[2].readyState = 1;
+  sockets[2].onopen?.();
+  sockets[2].onclose?.({ code: 1013 });
+  advanceTo(now + 500);
+  await tick();
+  assert.equal(sockets.length, 4, "服务端下发 1013 关闭码后应正常重连");
+
+  link.dispose();
 });
 
 test("MediaView.removeCanvas 和 Worker removeCanvas 释放收缩掉的多屏流解码器且不影响第 0 路", async () => {

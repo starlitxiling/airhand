@@ -1199,8 +1199,8 @@ test("reconcileWebBuildId, checkWebBuildUpdate, and fetchIpadLaunch reload stale
 test("resolveIpadConnectQuality and openSession upgrade ConnectView default balanced preset to native Retina 60fps on iPad web", async () => {
   const decoders: Array<"h264" | "h265"> = ["h264", "h265"];
   const balancedDefault = presetSettings(DEFAULT_PRESET, "h265");
-  assert.equal(balancedDefault.maxShort, 1080);
-  assert.equal(balancedDefault.fps, 30);
+  assert.equal(balancedDefault.maxShort, 0);
+  assert.equal(balancedDefault.fps, 60);
 
   // 1. Untouched ConnectView DEFAULT_PRESET ("balanced") with no saved quality -> Native Retina 60fps 25Mbps maxShort: 0
   assert.deepEqual(resolveIpadConnectQuality(balancedDefault, null, decoders, "h265"), {
@@ -1338,14 +1338,14 @@ test("resolveIpadConnectQuality and openSession upgrade ConnectView default bala
 
   // iPad web single-application session -> keeps ConnectView's requested preset (not virtual display)
   await sandbox.openSession("333333", presetSettings(DEFAULT_PRESET, "h265"), { application: true });
-  assert.equal(created[1].settings.maxShort, 1080);
-  assert.equal(created[1].settings.fps, 30);
+  assert.equal(created[1].settings.maxShort, 0);
+  assert.equal(created[1].settings.fps, 60);
 
-  // Non-iPad desktop browser -> keeps ConnectView's 1080p balanced preset
+  // Non-iPad desktop browser -> keeps ConnectView's crisp default HD preset
   simulateIpadWeb = false;
   await sandbox.openSession("444444", presetSettings(DEFAULT_PRESET, "h265"));
-  assert.equal(created[2].settings.maxShort, 1080);
-  assert.equal(created[2].settings.fps, 30);
+  assert.equal(created[2].settings.maxShort, 0);
+  assert.equal(created[2].settings.fps, 60);
 });
 
 test("shouldShowRemoteFilesBar suppresses .files-bar on iPad extended display sessions while keeping standard sessions visible", () => {

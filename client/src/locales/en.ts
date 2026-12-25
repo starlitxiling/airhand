@@ -194,7 +194,7 @@ const en: Record<MsgKey, Msg> = {
   "preset.smooth": "Smooth",
   "preset.smooth.desc": "1080p · 60fps · 8 Mbps, smoother scrolling and animation",
   "preset.hd": "HD",
-  "preset.hd.desc": "1440p · 60fps · 20 Mbps, for design and images",
+  "preset.hd.desc": "Native resolution · 60fps · 20 Mbps, crisp & smooth default",
   "preset.native": "Original",
   "preset.native.desc": "Native resolution · 60fps · 60 Mbps, for LAN / crisp 4K text",
 
@@ -233,6 +233,7 @@ const en: Record<MsgKey, Msg> = {
   "quality.chroma444": "True color 4:4:4",
   "quality.chroma444Hint": "Full chroma resolution (HEVC 4:4:4) for razor-sharp code and colored text; falls back to 4:2:0 if unsupported",
   "quality.chroma444Unsupported": "Requires HEVC 4:4:4 support on both host and controller (e.g. Apple Silicon Mac or 4:4:4-capable Windows GPU)",
+  "quality.chroma444Fallback": "Active stream fell back to 4:2:0 (host or local hardware does not support 4:4:4)",
   "quality.noDecoder": "This computer can't hardware-decode this format",
   "quality.noEncoder": "The remote computer has no hardware encoder for this format",
   "quality.adaptive": "Adaptive bitrate",

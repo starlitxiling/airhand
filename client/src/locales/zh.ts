@@ -201,7 +201,7 @@ export default {
   "preset.smooth": "流畅",
   "preset.smooth.desc": "1080p · 60fps · 8 Mbps，滚动与动画更顺滑",
   "preset.hd": "高清",
-  "preset.hd.desc": "1440p · 60fps · 20 Mbps，设计/看图",
+  "preset.hd.desc": "原始分辨率 · 60fps · 20 Mbps，默认高清晰流畅",
   "preset.native": "原画",
   "preset.native.desc": "原始分辨率 · 60fps · 60 Mbps，局域网 / 4K 锐利文字",
 
@@ -242,6 +242,7 @@ export default {
   "quality.chroma444": "真彩 4:4:4",
   "quality.chroma444Hint": "保留 100% 色彩分辨率（HEVC 4:4:4），显著提升代码与彩色小字锐度；不支持的设备会自动回退 4:2:0",
   "quality.chroma444Unsupported": "需双方支持 HEVC 4:4:4 硬件编解码（如 Apple 芯片 Mac 或支持 4:4:4 的 Windows 显卡）",
+  "quality.chroma444Fallback": "当前流已自动回退为 4:2:0（被控端或本机硬件暂不支持 4:4:4）",
   "quality.noDecoder": "本机不支持硬件解码该格式",
   "quality.noEncoder": "对方电脑没有该格式的硬件编码器",
   "quality.adaptive": "自适应码率",

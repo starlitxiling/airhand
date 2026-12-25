@@ -53,8 +53,8 @@ export interface ViewOutput {
   undecodable(codec: Codec): void;
   /** 解出了画面（之前的解码问题没了） */
   recovered(): void;
-  /** 约每秒一次：平均解码耗时、音画同步 */
-  stats(decodeMs: number, sync: AvSyncStats): void;
+  /** 约每秒一次：平均解码耗时、音画同步、渲染呈现帧率 */
+  stats(decodeMs: number, sync: AvSyncStats, presentFps?: number): void;
 }
 
 /** 主线程对一个会话的画面（在 Worker 里）的操作 */
@@ -132,6 +132,8 @@ export class ConsoleLink {
   private readonly url: () => Promise<string>;
   private readonly worker: Worker;
   private connected = false;
+  private closing = false;
+  private openGen = 0;
   private retries = 0;
   private reopenTimer: ReturnType<typeof setTimeout> | null = null;
   private nextId = 1;
@@ -188,15 +190,23 @@ export class ConsoleLink {
       clearTimeout(this.reopenTimer);
       this.reopenTimer = null;
     }
+    const gen = ++this.openGen;
+    this.closing = false;
     try {
       const target = await this.url();
-      if (this.disposed) return;
+      if (this.disposed || gen !== this.openGen) return;
       this.post({ t: "open", url: target });
     } catch (e) {
-      if (this.disposed) return;
+      if (this.disposed || gen !== this.openGen) return;
       console.warn("can't get the console's address", e);
       this.reopen();
     }
+  }
+
+  private requestClose(reason: string) {
+    if (this.disposed || !this.connected || this.closing) return;
+    this.closing = true;
+    this.post({ t: "close", reason });
   }
 
   private reopen() {
@@ -221,7 +231,7 @@ export class ConsoleLink {
     }
     this.retries = 0;
     if (forceReopen && this.connected) {
-      this.post({ t: "close", reason: "token updated" });
+      this.requestClose("token updated");
       return;
     }
     if (!this.connected) {
@@ -252,6 +262,7 @@ export class ConsoleLink {
 
   private onClose() {
     this.connected = false;
+    this.closing = false;
     this.rtt = null;
     for (const r of this.reads.values()) {
       clearTimeout(r.timer);
@@ -281,9 +292,9 @@ export class ConsoleLink {
   }
 
   private call<T>(cmd: string, args: object = {}): Promise<T> {
-    if (!this.connected) return Promise.reject(LOST);
+    if (!this.connected || this.closing) return Promise.reject(LOST);
     if (this.pending.size >= MAX_PENDING) {
-      this.post({ t: "close", reason: "too many pending calls" });
+      this.requestClose("too many pending calls");
       return Promise.reject(LOST);
     }
     const id = this.nextId++;
@@ -292,7 +303,7 @@ export class ConsoleLink {
         this.pending.delete(id);
         reject(LOST);
         // 回复丢了（不应该发生）：断开重来，免得那边留下没人管的会话
-        this.post({ t: "close", reason: "command timeout" });
+        this.requestClose("command timeout");
       }, CALL_TIMEOUT_MS);
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       this.post({ t: "send", text: JSON.stringify({ id, cmd, ...args }) });
@@ -301,7 +312,7 @@ export class ConsoleLink {
 
   /** 不要回复的命令 */
   private notify(c: Command): Promise<void> {
-    if (!this.connected) return Promise.reject(LOST);
+    if (!this.connected || this.closing) return Promise.reject(LOST);
     this.post({ t: "send", text: JSON.stringify(c) });
     return Promise.resolve();
   }
@@ -331,6 +342,7 @@ export class ConsoleLink {
     switch (m.t) {
       case "open": {
         this.connected = true;
+        this.closing = false;
         this.retries = 0;
         const waiters = this.openWaiters;
         this.openWaiters = [];
@@ -356,7 +368,7 @@ export class ConsoleLink {
         this.views.get(m.id)?.recovered();
         return;
       case "stats":
-        this.views.get(m.id)?.stats(m.decodeMs, m.sync);
+        this.views.get(m.id)?.stats(m.decodeMs, m.sync, m.presentFps);
         return;
       case "fileData": {
         const r = this.reads.get(m.req);

@@ -62,10 +62,14 @@ export async function openSession(code: string, settings: QualitySettings, opts:
     const fallbackCodec = decoders.length > 0 ? bestCodec(decoders) : settings.codec;
     initialSettings = resolveIpadConnectQuality(settings, existing?.quality, decoders, fallbackCodec);
   } else if (!settings.codecPinned && decoders.length > 0) {
-    const preferred = bestCodec(decoders);
-    if (CODEC_PRIORITY.indexOf(preferred) < CODEC_PRIORITY.indexOf(settings.codec)) {
-      initialSettings = { ...settings, codec: preferred };
-      if (preferred !== "h265") delete initialSettings.chroma444;
+    if (settings.chroma444 && decoders.includes("h265")) {
+      initialSettings = { ...settings, codec: "h265", chroma444: true };
+    } else {
+      const preferred = bestCodec(decoders);
+      if (CODEC_PRIORITY.indexOf(preferred) < CODEC_PRIORITY.indexOf(settings.codec)) {
+        initialSettings = { ...settings, codec: preferred };
+        if (preferred !== "h265") delete initialSettings.chroma444;
+      }
     }
   }
   // 我的设备里有：带着上次的重连凭证连（对方不在线时等它上线，而不是报错），连上之前就显示它的名字；

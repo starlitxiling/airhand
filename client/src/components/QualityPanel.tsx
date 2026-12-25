@@ -99,8 +99,9 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
               className={preset === p.id ? "active" : ""}
               title={presetDesc(p.id)}
               onClick={() => {
-                const best = bestCodec(decoders, s.hostCodecs);
-                s.updateSettings(presetSettings(p.id, best, best === "h265" ? cur.chroma444 : false));
+                const keep444 = Boolean(cur.chroma444) && can444 && codecOk("h265");
+                const best = keep444 ? "h265" : bestCodec(decoders, s.hostCodecs);
+                s.updateSettings(presetSettings(p.id, best, keep444));
               }}
             >
               {presetName(p.id)}
@@ -203,6 +204,20 @@ export function QualityPanel({ s, onClose }: { s: RemoteSession; onClose: () => 
               apply(e.target.checked ? { codec: "h265", chroma444: true } : { chroma444: false })
             }
           />
+          {Boolean(cur.chroma444) && Boolean(s.encoder) && !s.encoder?.chroma444 && (
+            <div
+              className="qp-chroma-fallback"
+              style={{
+                gridColumn: "1 / -1",
+                fontSize: 11,
+                color: "var(--text-3)",
+                lineHeight: 1.35,
+                marginTop: -4,
+              }}
+            >
+              {t("quality.chroma444Fallback")}
+            </div>
+          )}
 
           {/* 本机显示的偏好，不发给对方；所有连接通用（见 store.ts） */}
           <div className="qp-section">{t("quality.local")}</div>

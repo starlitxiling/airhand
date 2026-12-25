@@ -67,8 +67,8 @@ export type FromWorker =
   | { t: "size"; id: number; stream: number; w: number; h: number; firstSeq?: number }
   | { t: "undecodable"; id: number; codec: Codec }
   | { t: "recovered"; id: number }
-  /** 约每秒一次：平均解码耗时（最慢的一路）、音画同步 */
-  | { t: "stats"; id: number; decodeMs: number; sync: AvSyncStats }
+  /** 约每秒一次：平均解码耗时（最慢的一路）、音画同步、渲染呈现帧率 */
+  | { t: "stats"; id: number; decodeMs: number; sync: AvSyncStats; presentFps?: number }
   /** 被控端复制的文件的一块（回答 remoteRead 的 req）：err 是 FileError 的编号，0xffffffff 是没有错误 */
   | { t: "fileData"; req: number; err: number; data: Uint8Array };
 
@@ -82,6 +82,8 @@ const MAX_BUFFERED_FILES = 512 * 1024;
 /** 同一个画面两次要关键帧至少隔这么久（解码出错时这里自己要的、主线程要的都算） */
 const KEYFRAME_GAP_MS = 500;
 const STATS_MS = 1000;
+/** Legal WHATWG browser client-initiated close code (3000..4999); 1013 throws InvalidAccessError in browser JS. */
+const WS_CLOSE_RESTART = 4013;
 
 /** 会话的一次连接 */
 interface Chan {
@@ -113,6 +115,10 @@ interface Screen {
   keyAt: number;
   /** 这次连接收到过这一路的画面（只看一个显示器时别的路的 canvas 闲着，不用替它们要关键帧） */
   seen: boolean;
+  /** 当前统计窗口内该路实际绘制到画布的帧数 */
+  presentedFrames: number;
+  /** 上一统计窗口的渲染呈现帧率（供诊断与聚合统计使用） */
+  presentFps: number;
 }
 
 /** 一个会话的画面（每一路一个）和声音 */
@@ -129,6 +135,7 @@ class View {
   readonly screens = new Map<number, Screen>();
   /** 现在显示的连接 */
   chan: Chan | null = null;
+  private lastStatsAt = performance.now();
 
   constructor(id: number, canvas: OffscreenCanvas) {
     this.id = id;
@@ -148,8 +155,12 @@ class View {
       unsupported: (codec) => post({ t: "undecodable", id, codec }),
       recovered: () => post({ t: "recovered", id }),
       resized: (w, h) => post({ t: "size", id, stream, w, h, firstSeq }),
+      presented: () => {
+        const screen = this.screens.get(stream);
+        if (screen) screen.presentedFrames++;
+      },
     });
-    this.screens.set(stream, { video, keyAt: -Infinity, seen: false, firstSeq });
+    this.screens.set(stream, { video, keyAt: -Infinity, seen: false, firstSeq, presentedFrames: 0, presentFps: 0 });
   }
 
   /** 移除不再需要的第 stream 路画面并释放其解码器 */
@@ -162,12 +173,29 @@ class View {
 
   /** 新的连接：解码器、缓冲、音画同步的测量都从头开始 */
   reset() {
+    this.lastStatsAt = performance.now();
     for (const s of this.screens.values()) {
       s.video.reset();
       s.seen = false;
+      s.presentedFrames = 0;
+      s.presentFps = 0;
     }
     this.audio.reset();
     this.sync.reset();
+  }
+
+  /** 采样当前窗口各路实际呈现帧率并返回聚合最大值（与 decodeMs 口径一致） */
+  samplePresentFps(now = performance.now()): number {
+    const elapsedMs = now - this.lastStatsAt;
+    this.lastStatsAt = now;
+    let maxFps = 0;
+    for (const s of this.screens.values()) {
+      const fps = elapsedMs > 0 && s.presentedFrames > 0 ? Math.round((s.presentedFrames * 1000) / elapsedMs) : 0;
+      s.presentFps = fps;
+      s.presentedFrames = 0;
+      if (fps > maxFps) maxFps = fps;
+    }
+    return maxFps;
   }
 
   /** 音画同步的输入变了：声音要不要额外等画面 */
@@ -227,10 +255,33 @@ function pumpFiles() {
   }
 }
 
+function teardownSocket(s: WebSocket) {
+  if (ws !== s) return;
+  ws = null;
+  fileQueue.length = 0;
+  if (fileTimer !== null) {
+    clearTimeout(fileTimer);
+    fileTimer = null;
+  }
+  for (const ch of [...chans.keys()]) unbind(ch);
+  post({ t: "closed" });
+}
+
+function closeSocket(code: number, reason: string) {
+  const s = ws;
+  if (!s) return;
+  teardownSocket(s);
+  try {
+    s.close(code, reason);
+  } catch {
+    // Socket may already be closing/closed or reject close parameters; teardown & reconnect already notified.
+  }
+}
+
 function send(data: string | ArrayBuffer) {
   if (ws?.readyState !== WebSocket.OPEN) return;
   if (ws.bufferedAmount > MAX_BUFFERED) {
-    ws.close(1013, "outgoing queue overflow");
+    closeSocket(WS_CLOSE_RESTART, "outgoing queue overflow");
     return;
   }
   ws.send(data);
@@ -243,6 +294,11 @@ function open(url: string) {
     prev.onmessage = null;
     prev.onclose = null;
     prev.onerror = null;
+    fileQueue.length = 0;
+    if (fileTimer !== null) {
+      clearTimeout(fileTimer);
+      fileTimer = null;
+    }
     try {
       prev.close(1000, "superseded");
     } catch {
@@ -261,12 +317,9 @@ function open(url: string) {
     if (typeof e.data === "string") post({ t: "text", text: e.data });
     else onBinary(e.data);
   };
-  // 出错之后总会触发 close。服务那边的会话随这条连接一起结束了
+  // 出错之后总会触发 close（兼容服务端下发的任意关闭码如 1013）。服务那边的会话随这条连接一起结束了
   s.onclose = () => {
-    if (ws !== s) return;
-    ws = null;
-    for (const ch of [...chans.keys()]) unbind(ch);
-    post({ t: "closed" });
+    teardownSocket(s);
   };
 }
 
@@ -345,7 +398,7 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
       open(m.url);
       return;
     case "close":
-      ws?.close(1013, m.reason);
+      closeSocket(WS_CLOSE_RESTART, m.reason);
       return;
     case "send":
       send(m.text);
@@ -427,7 +480,10 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
 };
 
 setInterval(() => {
+  const now = performance.now();
   for (const v of views.values()) {
-    if (v.chan) post({ t: "stats", id: v.id, decodeMs: v.decodeMs, sync: v.sync.stats() });
+    if (v.chan) {
+      post({ t: "stats", id: v.id, decodeMs: v.decodeMs, sync: v.sync.stats(), presentFps: v.samplePresentFps(now) });
+    }
   }
 }, STATS_MS);

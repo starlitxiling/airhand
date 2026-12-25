@@ -54,12 +54,12 @@ const MAX_PRESENT_FRAMES = 3;
 const PRESENT_WATCHDOG_MS = 100;
 /** Local input hold window (ms) keeping VideoPlayer in 0ms interactive mode. */
 const INTERACTIVE_HOLD_MS = 500;
-/** Consecutive video-cadence frames (14ms..55ms host_dt) required to enter passive video pacing. */
+/** Consecutive video-cadence frames (4ms..55ms host_dt) required to enter passive video pacing. */
 const VIDEO_RUN_THRESHOLD = 8;
 /** Gentle per-frame upward relaxation (ms) on baseOffsetMs so clock drift never accumulates latency. */
 const BASE_OFFSET_RELAX_MS = 0.05;
 const DEFAULT_VSYNC_MS = 16.67;
-const MIN_VSYNC_MS = 8;
+const MIN_VSYNC_MS = 4;
 const MAX_VSYNC_MS = 20;
 
 interface QueuedFrame {
@@ -119,6 +119,7 @@ export class VideoPlayer {
   /** 最后画的一帧（重画用） */
   private last: VideoImage | null = null;
   private presented = false;
+  private pendingRecover = false;
   private frameW = 0;
   private frameH = 0;
   /** 显示区域（设备像素；null = 1:1 显示）和增强的强度，见 setLayout */
@@ -169,6 +170,7 @@ export class VideoPlayer {
 
   reset() {
     this.presented = false;
+    this.pendingRecover = true;
     const decoder = this.decoder;
     this.decoder = null; // reject any late callback from the old decoder
     if (decoder && decoder.state !== "closed") decoder.close();
@@ -411,6 +413,7 @@ export class VideoPlayer {
     this.codec = kind;
     this.framing = framing;
     this.chunks = this.decoded = 0;
+    this.pendingRecover = true;
     this.configuredAt = performance.now();
     this.hasActiveTier = false;
     const startTier = Math.min(this.configTier.get(kind) ?? 0, CONFIG_TIERS.length - 1);
@@ -419,7 +422,7 @@ export class VideoPlayer {
       decoder = new VideoDecoder({
         output: (frame) => {
           if (this.decoder !== decoder) { frame.close(); return; }
-          if (this.decoded++ === 0) this.options.recovered();
+          this.decoded++;
           this.onDecoded(frame);
         },
         error: (e) => {
@@ -487,7 +490,7 @@ export class VideoPlayer {
     const hostDt = hostMs - this.lastHostMs;
     this.lastHostMs = hostMs;
     this.lastHostDt = hostDt;
-    if (hostDt >= 14 && hostDt <= 55) {
+    if (hostDt >= 4 && hostDt <= 55) {
       this.videoRun = Math.min(this.videoRun + 1, 1000);
     } else {
       this.videoRun = 0;
@@ -520,7 +523,8 @@ export class VideoPlayer {
       this.baseOffsetMs = Math.min(sample, this.baseOffsetMs + BASE_OFFSET_RELAX_MS);
     }
     if (!this.options.sync.enabled && !this.isInteractive(arrivalMs)) {
-      const margin = Math.min(28, Math.max(16, 1.5 * this.jitterMs));
+      const minMargin = Math.min(16, Math.max(MIN_VSYNC_MS, this.vsyncMs));
+      const margin = Math.min(28, Math.max(minMargin, 1.5 * this.jitterMs));
       return hostMs + this.baseOffsetMs + margin;
     }
     return arrivalMs;
@@ -579,7 +583,7 @@ export class VideoPlayer {
     const now = typeof rafTs === "number" && Number.isFinite(rafTs) ? rafTs : performance.now();
     if (this.lastRafMs !== null) {
       const dt = now - this.lastRafMs;
-      if (dt >= 6 && dt <= 25) {
+      if (dt >= 3.5 && dt <= 25) {
         this.vsyncMs = Math.min(MAX_VSYNC_MS, Math.max(MIN_VSYNC_MS, this.vsyncMs * 0.8 + dt * 0.2));
       }
     }
@@ -657,6 +661,10 @@ export class VideoPlayer {
     this.last = frame;
     this.render(frame);
     this.presented = true;
+    if (this.pendingRecover) {
+      this.pendingRecover = false;
+      this.options.recovered();
+    }
     this.options.presented?.();
   }
 
