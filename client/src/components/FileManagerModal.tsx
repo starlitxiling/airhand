@@ -2,7 +2,13 @@
 // 支持快捷目录/磁盘根切换、路径直达、搜索过滤、新建目录、重命名、安全删除，以及 256 KiB 分块流式上传与下载。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type FsItem, type FsRoot } from "../lib/api";
-import { base64ToBytes, bytesToBase64 } from "../lib/b64";
+import { base64ToBytes } from "../lib/b64";
+import {
+  browserFileSource,
+  FS_UPLOAD_CHUNK_SIZE,
+  joinRemotePath,
+  uploadFileAtomically,
+} from "../lib/file-upload-staging";
 import { t, useT } from "../lib/i18n";
 import { errorText } from "../lib/messages";
 import type { RemoteSession } from "../lib/session";
@@ -23,7 +29,7 @@ import {
   IconWarn,
 } from "./Icons";
 
-const CHUNK_SIZE = 256 * 1024;
+const CHUNK_SIZE = FS_UPLOAD_CHUNK_SIZE;
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -37,11 +43,6 @@ function formatTime(ms: number | null): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function joinPath(dir: string, name: string, sep: string): string {
-  if (!dir) return name;
-  return dir.endsWith(sep) || dir.endsWith("/") ? `${dir}${name}` : `${dir}${sep}${name}`;
 }
 
 export function FileManagerModal({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
@@ -62,9 +63,15 @@ export function FileManagerModal({ s, onClose }: { s: RemoteSession; onClose: ()
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
-  const [busyProgress, setBusyProgress] = useState<{ label: string; pct: number } | null>(null);
+  const [busyProgress, setBusyProgress] = useState<{
+    kind: "upload" | "download";
+    label: string;
+    pct: number;
+    cancelling?: boolean;
+  } | null>(null);
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef(false);
+  const uploadAbortRef = useRef<AbortController | null>(null);
 
   const loadDir = useCallback(
     async (targetPath: string) => {
@@ -113,6 +120,7 @@ export function FileManagerModal({ s, onClose }: { s: RemoteSession; onClose: ()
     return () => {
       cancelled = true;
       abortRef.current = true;
+      uploadAbortRef.current?.abort();
     };
   }, [s.sid, loadDir]);
 
@@ -127,7 +135,7 @@ export function FileManagerModal({ s, onClose }: { s: RemoteSession; onClose: ()
     if (!trimmed || s.sid === null || s.viewOnly) return;
     setError(null);
     try {
-      const target = joinPath(currentPath, trimmed, sep);
+      const target = joinRemotePath(currentPath, sep, trimmed);
       const res = await api.fsMkdir(s.sid, target);
       if (!res.ok) {
         setError(res.error ?? "mkdir failed");
@@ -149,7 +157,7 @@ export function FileManagerModal({ s, onClose }: { s: RemoteSession; onClose: ()
     }
     setError(null);
     try {
-      const to = joinPath(currentPath, trimmed, sep);
+      const to = joinRemotePath(currentPath, sep, trimmed);
       const res = await api.fsRename(s.sid, item.path, to);
       if (!res.ok) {
         setError(res.error ?? "rename failed");
@@ -186,7 +194,7 @@ export function FileManagerModal({ s, onClose }: { s: RemoteSession; onClose: ()
       const chunks: BlobPart[] = [];
       let offset = 0;
       const totalHint = Math.max(1, item.size);
-      setBusyProgress({ label: t("fm.downloading", { name: item.name, pct: 0 }), pct: 0 });
+      setBusyProgress({ kind: "download", label: t("fm.downloading", { name: item.name, pct: 0 }), pct: 0 });
       for (;;) {
         if (abortRef.current) return;
         const rep = await api.fsReadChunk(sid, item.path, offset, CHUNK_SIZE);
@@ -201,7 +209,7 @@ export function FileManagerModal({ s, onClose }: { s: RemoteSession; onClose: ()
         }
         const denom = Math.max(1, rep.totalSize || totalHint);
         const pct = Math.min(100, Math.round((offset / denom) * 100));
-        setBusyProgress({ label: t("fm.downloading", { name: item.name, pct }), pct });
+        setBusyProgress({ kind: "download", label: t("fm.downloading", { name: item.name, pct }), pct });
         if (rep.eof || bytes.length === 0) break;
       }
       const blob = new Blob(chunks, { type: "application/octet-stream" });
@@ -220,41 +228,72 @@ export function FileManagerModal({ s, onClose }: { s: RemoteSession; onClose: ()
     }
   };
 
+  const handleCancelUpload = () => {
+    uploadAbortRef.current?.abort();
+    setBusyProgress((prev) => (prev && prev.kind === "upload" ? { ...prev, cancelling: true } : prev));
+  };
+
   const handleUploadFiles = async (files: FileList | null) => {
     if (!files || files.length === 0 || s.sid === null || s.viewOnly || busyProgress) return;
     const sid = s.sid;
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
     setError(null);
+    let committedAny = false;
+    const transport = {
+      writeChunk: (path: string, offset: number, truncate: boolean, dataB64: string) =>
+        api.fsWriteChunk(sid, path, offset, truncate, dataB64),
+      rename: (from: string, to: string) => api.fsRename(sid, from, to),
+      delete: (path: string) => api.fsDelete(sid, path),
+    };
     try {
       for (const file of Array.from(files)) {
-        if (abortRef.current) return;
-        const dest = joinPath(currentPath, file.name, sep);
-        if (file.size === 0) {
-          setBusyProgress({ label: t("fm.uploading", { name: file.name, pct: 100 }), pct: 100 });
-          const res = await api.fsWriteChunk(sid, dest, 0, true, "");
-          if (!res.ok) throw new Error(res.error ?? "write failed");
-          continue;
+        if (abortRef.current || controller.signal.aborted) break;
+        setBusyProgress({
+          kind: "upload",
+          label: t("fm.uploading", { name: file.name, pct: 0 }),
+          pct: 0,
+        });
+        const result = await uploadFileAtomically({
+          cwd: currentPath,
+          sep,
+          file: browserFileSource(file),
+          transport,
+          chunkSize: CHUNK_SIZE,
+          signal: controller.signal,
+          onProgress: (pct) => {
+            if (!abortRef.current && !controller.signal.aborted) {
+              setBusyProgress({
+                kind: "upload",
+                label: t("fm.uploading", { name: file.name, pct }),
+                pct,
+              });
+            }
+          },
+        });
+        if (result.status === "cancelled") {
+          break;
         }
-        let offset = 0;
-        let first = true;
-        while (offset < file.size) {
-          if (abortRef.current) return;
-          const end = Math.min(file.size, offset + CHUNK_SIZE);
-          const buf = new Uint8Array(await file.slice(offset, end).arrayBuffer());
-          const b64 = bytesToBase64(buf);
-          const res = await api.fsWriteChunk(sid, dest, offset, first, b64);
-          if (!res.ok) throw new Error(res.error ?? "write failed");
-          offset = end;
-          first = false;
-          const pct = Math.min(100, Math.round((offset / file.size) * 100));
-          setBusyProgress({ label: t("fm.uploading", { name: file.name, pct }), pct });
+        committedAny = true;
+      }
+      if (committedAny && !abortRef.current) {
+        await loadDir(currentPath);
+      }
+    } catch (e) {
+      if (!abortRef.current) {
+        setError(errorText(e));
+        if (committedAny) {
+          await loadDir(currentPath);
         }
       }
-      await loadDir(currentPath);
-    } catch (e) {
-      setError(errorText(e));
     } finally {
-      setBusyProgress(null);
-      if (uploadInputRef.current) uploadInputRef.current.value = "";
+      if (uploadAbortRef.current === controller) {
+        uploadAbortRef.current = null;
+      }
+      if (!abortRef.current) {
+        setBusyProgress(null);
+        if (uploadInputRef.current) uploadInputRef.current.value = "";
+      }
     }
   };
 
@@ -371,7 +410,19 @@ export function FileManagerModal({ s, onClose }: { s: RemoteSession; onClose: ()
           <div className="fm-progress-bar">
             <div className="fm-progress-meta">
               <span className="small">{busyProgress.label}</span>
-              <span className="muted small mono">{busyProgress.pct}%</span>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span className="muted small mono">{busyProgress.pct}%</span>
+                {busyProgress.kind === "upload" && (
+                  <button
+                    type="button"
+                    className="ghost-btn small"
+                    disabled={busyProgress.cancelling}
+                    onClick={handleCancelUpload}
+                  >
+                    {t("transfer.cancel")}
+                  </button>
+                )}
+              </div>
             </div>
             <div className="transfer-track">
               <div className="transfer-fill" style={{ width: `${busyProgress.pct}%` }} />
