@@ -709,6 +709,18 @@ export function shouldShowIpadFullscreenPill(opts: {
 }
 
 /**
+ * Pure visibility decision for the `.files-bar` remote clipboard-files download banner.
+ * Suppressed on iPad extended display sessions (`ipadSession`) so copying files or screenshots
+ * on the host never pops a floating download banner over the extended screen.
+ */
+export function shouldShowRemoteFilesBar<T>(
+  ipadSession: boolean,
+  remoteFiles: T | null | undefined,
+): remoteFiles is T {
+  return !ipadSession && remoteFiles !== null && remoteFiles !== undefined;
+}
+
+/**
  * Pure threshold check deciding whether the iPad viewport size changed enough to re-configure
  * the remote virtual display (`forceExact` is used on fullscreen transitions).
  */

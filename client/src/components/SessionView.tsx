@@ -14,7 +14,12 @@ import { canAcceptFileDrop } from "../lib/file-drop";
 import { type MsgKey, t, useT } from "../lib/i18n";
 import { fmtBytes, fmtSpeed, LocalFiles } from "../lib/files";
 import { gamepads } from "../lib/gamepad";
-import { isIpadMode, isIpadWebClient, type IpadHostEntry } from "../lib/ipad-launch";
+import {
+  isIpadMode,
+  isIpadWebClient,
+  shouldShowRemoteFilesBar,
+  type IpadHostEntry,
+} from "../lib/ipad-launch";
 import { IpadHostSwitcherMenu } from "./IpadHostSwitcher";
 import { errorText, gamepadHint, noticeText, problemText, sessionStateText } from "../lib/messages";
 import { CODEC_LABEL } from "../lib/presets";
@@ -1894,7 +1899,7 @@ export function SessionView({
             );
           })()
         ) : (
-          s.remoteFiles && (
+          shouldShowRemoteFilesBar(ipadSession, s.remoteFiles) && (
             <div className="files-bar">
               <span className="files-bar-text">
                 {t("session.remoteFiles", {

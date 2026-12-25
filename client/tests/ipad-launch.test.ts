@@ -35,6 +35,7 @@ import {
   resolveIpadVirtualDisplayHiDpi,
   setIpadToken,
   shouldShowIpadFullscreenPill,
+  shouldShowRemoteFilesBar,
   shouldStartIpadVirtualDisplayMount,
   shouldSyncIpadDisplaySize,
   upsertIpadHost,
@@ -1345,4 +1346,51 @@ test("resolveIpadConnectQuality and openSession upgrade ConnectView default bala
   await sandbox.openSession("444444", presetSettings(DEFAULT_PRESET, "h265"));
   assert.equal(created[2].settings.maxShort, 1080);
   assert.equal(created[2].settings.fps, 30);
+});
+
+test("shouldShowRemoteFilesBar suppresses .files-bar on iPad extended display sessions while keeping standard sessions visible", () => {
+  const remoteFiles = {
+    clip: 1,
+    items: [{ path: ["screenshot.png"], kind: "file" as const, size: 204800, mtime: null }],
+  };
+
+  // 1. :18443 iPad extended display mode (#ipad=1 or airhand-ipad-display meta) -> ipadSession = true -> suppressed
+  mockBrowser("#ipad=1&token=0123456789abcdef0123456789abcdef");
+  const ipadDedicatedSession = isIpadMode();
+  assert.equal(ipadDedicatedSession, true);
+  assert.equal(shouldShowRemoteFilesBar(ipadDedicatedSession, remoteFiles), false);
+
+  // 2. iPad Safari / Home Screen Web App on standard airhand-web -> ipadSession = true -> suppressed
+  mockBrowser("", false);
+  const ipadSafariSession =
+    isIpadMode() ||
+    isIpadWebClient({
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15",
+      platform: "MacIntel",
+      maxTouchPoints: 5,
+    });
+  assert.equal(ipadSafariSession, true);
+  assert.equal(shouldShowRemoteFilesBar(ipadSafariSession, remoteFiles), false);
+
+  // 3. Standard non-iPad desktop/web remote-control session -> ipadSession = false -> shown when remoteFiles exists
+  const desktopWebSession =
+    isIpadMode() ||
+    isIpadWebClient(
+      {
+        userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        platform: "MacIntel",
+        maxTouchPoints: 0,
+      },
+      { anyCoarsePointer: false, hasTouchEnd: false },
+    );
+  assert.equal(desktopWebSession, false);
+  assert.equal(shouldShowRemoteFilesBar(desktopWebSession, remoteFiles), true);
+  assert.equal(shouldShowRemoteFilesBar(desktopWebSession, null), false);
+
+  // 4. Verify SessionView.tsx gates .files-bar through shouldShowRemoteFilesBar(ipadSession, s.remoteFiles)
+  const viewSrc = fs.readFileSync(new URL("../src/components/SessionView.tsx", import.meta.url), "utf8");
+  assert.match(
+    viewSrc,
+    /shouldShowRemoteFilesBar\(ipadSession,\s*s\.remoteFiles\)\s*&&\s*\(\s*<div className="files-bar">/,
+  );
 });

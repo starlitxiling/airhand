@@ -111,7 +111,7 @@ pub struct LocalSessionHandle {
     ack_states: Mutex<Vec<AckState>>,
     express: Express,
     mic_on: AtomicBool,
-    view_only: AtomicBool,
+    view_only: Arc<AtomicBool>,
     tunnels: Arc<ControllerTunnels>,
     fs_pending: Arc<Mutex<HashMap<u32, oneshot::Sender<FsHostMsg>>>>,
     next_fs_req: AtomicU32,
@@ -899,7 +899,7 @@ where
                 ack_states: Mutex::new((0..MAX_STREAMS).map(AckState::new).collect()),
                 express,
                 mic_on: AtomicBool::new(false),
-                view_only: AtomicBool::new(false),
+                view_only: view_only_flag,
                 tunnels: tunnels.clone(),
                 fs_pending: fs_pending.clone(),
                 next_fs_req: AtomicU32::new(1),
@@ -1233,6 +1233,21 @@ mod tests {
                         shown,
                     })?;
                 }
+                Request::Clipboard(t) if t == "after-vo" => {
+                    self.senders.out.send(&HostMsg::Files(Some(
+                        airhand_proto::files::FileMsg::Offer {
+                            clip: 1,
+                            items: vec![airhand_proto::files::FileEntry {
+                                path: vec!["shot.png".into()],
+                                kind: airhand_proto::files::FileKind::File,
+                                size: 1024,
+                                mtime: None,
+                                target: None,
+                            }],
+                            stage_for_paste: false,
+                        },
+                    )))?;
+                }
                 _ => {}
             }
             self.probe.requests.lock().unwrap().push(req);
@@ -1519,5 +1534,183 @@ mod tests {
         .await
         .expect("KickAll must send Closed(Kicked, retry=false) and run Platform::stop()");
         drop(code_tx);
+    }
+
+    #[tokio::test]
+    async fn inproc_view_only_suppresses_desktop_clipboard_poll_and_ignores_files_msg() {
+        use std::collections::VecDeque;
+        use airhand_proto::files::{FileEntry, FileKind, FileMsg};
+        use crate::controller::ClipboardSync;
+
+        struct QueueClip {
+            queue: Arc<Mutex<VecDeque<String>>>,
+        }
+        impl ClipboardSync for QueueClip {
+            fn poll(&mut self) -> Option<Clip> {
+                self.queue.lock().unwrap().pop_front().map(Clip::Text)
+            }
+            fn apply(&self, _: String) {}
+            fn apply_files(&self, offer: RemoteOffer) {
+                offer.ready();
+            }
+            fn apply_image(&self, _: RemoteOffer) {}
+        }
+
+        let gate = TestGate::new();
+        let host_pub_hex = secure::hex(gate.identity().public());
+        let (_code_tx, code_rx) = watch::channel("931258".to_string());
+        let (_kick_tx, kick_rx) = watch::channel(ByeReason::Kicked);
+        let probe = Arc::new(HostProbe::default());
+        let flows = Arc::new(Flows::default());
+
+        let probe_for_build = probe.clone();
+        let flows_for_build = flows.clone();
+        let host = InProcHost::new(
+            gate.clone(),
+            "mac-test".into(),
+            "macOS".into(),
+            code_rx,
+            kick_rx,
+            Arc::new(|_, _| {}),
+            1,
+            8,
+            move |_sid, _ip, _admitted, senders: Senders, _lifetime| {
+                assert!(
+                    senders.files.is_none(),
+                    "in-process local display session must keep Senders.files == None"
+                );
+                FakeHostPlatform {
+                    probe: probe_for_build.clone(),
+                    flows: flows_for_build.clone(),
+                    senders,
+                }
+            },
+        );
+
+        let clip_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let ui = Arc::new(CapturingUi::default());
+        let LocalConnectOutcome::Connected(info, handle) = host
+            .connect(LocalConnectRequest {
+                sid: LOCAL_CONSOLE_SID_BASE + 9,
+                code: "931258".into(),
+                opts: ConnectOptions {
+                    pairing: Some(gate.pin()),
+                    host_key: Some(host_pub_hex),
+                    ..ConnectOptions::default()
+                },
+                controller_identity: Identity::generate(),
+                controller_name: "Desktop".into(),
+                controller_os: "macOS".into(),
+                peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                ui: ui.clone(),
+                frontend: Frontend::Desktop {
+                    clipboard: Box::new(QueueClip {
+                        queue: clip_queue.clone(),
+                    }),
+                    sync: true,
+                },
+                transport_backlog: None,
+                on_closed: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Connected");
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !probe.confirmed.load(Ordering::Acquire) {
+                probe.notify.notified().await;
+            }
+        })
+        .await
+        .expect("session should confirm");
+
+        // 1. Before ViewOnly, polled desktop clipboard text reaches the host
+        clip_queue.lock().unwrap().push_back("before-vo".into());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if probe
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| matches!(r, Request::Clipboard(t) if t == "before-vo"))
+                {
+                    break;
+                }
+                probe.notify.notified().await;
+            }
+        })
+        .await
+        .expect("clipboard text before ViewOnly must reach host");
+
+        // 2. Enabling ViewOnly shares `view_only_flag` with `ctrl_pump`, suppressing polled clipboard sends
+        handle
+            .command(Command::ViewOnly {
+                sid: info.sid,
+                enabled: true,
+            })
+            .unwrap();
+        clip_queue
+            .lock()
+            .unwrap()
+            .push_back("blocked-while-view-only".into());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !clip_queue.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("ctrl_pump must drain poll queue while view_only is enabled");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !probe
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| matches!(r, Request::Clipboard(t) if t == "blocked-while-view-only")),
+            "view_only must suppress desktop clipboard polling in ctrl_pump"
+        );
+
+        // 3. Disabling ViewOnly resumes desktop clipboard forwarding
+        handle
+            .command(Command::ViewOnly {
+                sid: info.sid,
+                enabled: false,
+            })
+            .unwrap();
+        clip_queue.lock().unwrap().push_back("after-vo".into());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if probe
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| matches!(r, Request::Clipboard(t) if t == "after-vo"))
+                {
+                    break;
+                }
+                probe.notify.notified().await;
+            }
+        })
+        .await
+        .expect("clipboard text after disabling ViewOnly must reach host");
+
+        // 4. FakeHostPlatform emitted HostMsg::Files upon receiving "after-vo" while Senders.files == None:
+        //    inproc ignores it cleanly without emitting ClipboardFiles or closing the session.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !ui.events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, SessionEvent::ClipboardFiles { .. } | SessionEvent::Closed { .. })),
+            "HostMsg::Files must not emit ClipboardFiles or close the session when files_in is None"
+        );
+
+        handle.close();
     }
 }
