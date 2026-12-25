@@ -2,7 +2,13 @@
 import { api, toProblem, type QualitySettings, type ResumeToken, type SavedDevice, type WolRelayPeer } from "./api";
 import { bestCodec, CODEC_PRIORITY } from "./codec";
 import * as devices from "./devices";
-import { checkWebBuildUpdate, isIpadMode, isIpadWebClient, resolveIpadConnectQuality } from "./ipad-launch";
+import {
+  checkWebBuildUpdate,
+  getDetectedIpadRefreshHz,
+  isIpadMode,
+  isIpadWebClient,
+  resolveIpadConnectQuality,
+} from "./ipad-launch";
 import { OS } from "./platform";
 import { DEFAULT_PRESET, presetSettings } from "./presets";
 import { RemoteSession } from "./session";
@@ -60,7 +66,8 @@ export async function openSession(code: string, settings: QualitySettings, opts:
   let initialSettings = settings;
   if (api.kind === "web" && !opts.application && (isIpadMode() || isIpadWebClient())) {
     const fallbackCodec = decoders.length > 0 ? bestCodec(decoders) : settings.codec;
-    initialSettings = resolveIpadConnectQuality(settings, existing?.quality, decoders, fallbackCodec);
+    const refreshHz = await getDetectedIpadRefreshHz();
+    initialSettings = resolveIpadConnectQuality(settings, existing?.quality, decoders, fallbackCodec, refreshHz);
   } else if (!settings.codecPinned && decoders.length > 0) {
     if (settings.chroma444 && decoders.includes("h265")) {
       initialSettings = { ...settings, codec: "h265", chroma444: true };

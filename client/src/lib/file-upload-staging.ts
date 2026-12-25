@@ -56,7 +56,8 @@ export function isReservedStagingName(name: string): boolean {
 /** 拼接远端目录与文件名，兼容 Unix (`/`) 与 Windows (`\`) 路径分隔符 */
 export function joinRemotePath(dir: string, sep: string, name: string): string {
   if (!dir) return name;
-  return dir.endsWith(sep) || dir.endsWith("/") || dir.endsWith("\\") ? `${dir}${name}` : `${dir}${sep}${name}`;
+  const hasTrailing = sep === "\\" ? dir.endsWith("\\") || dir.endsWith("/") : dir.endsWith(sep);
+  return hasTrailing ? `${dir}${name}` : `${dir}${sep}${name}`;
 }
 
 /** 生成与操作系统文件名长度限制兼容的随机暂存后缀（12 位小写十六进制） */
@@ -148,12 +149,11 @@ export async function uploadFileAtomically(opts: AtomicUploadOptions): Promise<A
 
   try {
     if (file.size === 0) {
-      partCreated = true;
       const res = await transport.writeChunk(partPath, 0, true, "");
       if (!res.ok) {
-        await cleanupPart();
         throw new Error(res.error ?? "write failed");
       }
+      partCreated = true;
       if (signal?.aborted) {
         const cleanedUp = await cleanupPart();
         return { status: "cancelled", targetPath, partPath, cleanedUp };
@@ -189,12 +189,12 @@ export async function uploadFileAtomically(opts: AtomicUploadOptions): Promise<A
         throw new Error(`unexpected short read: expected ${expectedLen} bytes, got ${buf.byteLength}`);
       }
       const b64 = bytesToBase64(buf);
-      partCreated = true;
       const res = await transport.writeChunk(partPath, offset, first, b64);
       if (!res.ok) {
         await cleanupPart();
         throw new Error(res.error ?? "write failed");
       }
+      if (first) partCreated = true;
       offset = end;
       first = false;
       const pct = Math.min(100, Math.round((offset / file.size) * 100));

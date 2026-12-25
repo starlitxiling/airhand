@@ -2,6 +2,61 @@
 
 use airhand_proto::session::SystemStatusReply;
 
+/// 三态锁屏确认（供断开自动锁屏 + 隐私黑屏无缝收尾使用）：
+/// * `Some(true)`：已确认系统进入锁屏界面；
+/// * `Some(false)`：已确认仍停留在用户桌面；
+/// * `None`：系统状态字典瞬时不可读（如 macOS 锁屏切换过渡期间 `CGSessionCopyCurrentDictionary()` 返回空），
+///   调用方应继续在预算内轮询而非过早撤下隐私黑屏。
+pub(crate) fn is_lock_confirmed() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_core_foundation::{CFRetained, CFString};
+        use std::ffi::c_void;
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGSessionCopyCurrentDictionary() -> *const c_void;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+            fn CFGetTypeID(cf: *const c_void) -> usize;
+            fn CFBooleanGetTypeID() -> usize;
+            fn CFBooleanGetValue(boolean: *const c_void) -> u8;
+            fn CFRelease(cf: *const c_void);
+        }
+
+        unsafe {
+            let dict = CGSessionCopyCurrentDictionary();
+            if dict.is_null() {
+                return None;
+            }
+            let read_bool = |k: &'static str, default: bool| -> bool {
+                let key = CFString::from_static_str(k);
+                let val = CFDictionaryGetValue(dict, CFRetained::as_ptr(&key).as_ptr().cast());
+                if !val.is_null() && CFGetTypeID(val) == CFBooleanGetTypeID() {
+                    CFBooleanGetValue(val) != 0
+                } else {
+                    default
+                }
+            };
+            let is_locked = read_bool("CGSSessionScreenIsLocked", false);
+            let on_console = read_bool("kCGSSessionOnConsoleKey", true);
+            CFRelease(dict);
+            Some(is_locked || !on_console)
+        }
+    }
+    #[cfg(windows)]
+    {
+        let st = query(0, 0, u64::MAX);
+        Some(st.locked || (!st.uac_prompt && !crate::host::desktop::user_desktop()))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Some(query(0, 0, u64::MAX).locked)
+    }
+}
+
 pub fn query(req_id: u32, human_controllers: u16, remote_human_idle_ms: u64) -> SystemStatusReply {
     let local_idle_ms = super::idle::local_idle_ms();
     #[cfg(windows)]

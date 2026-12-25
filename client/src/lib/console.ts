@@ -135,6 +135,7 @@ export class ConsoleLink {
   private closing = false;
   private immediateReopen = false;
   private openGen = 0;
+  private connGen = 0;
   private retries = 0;
   private reopenTimer: ReturnType<typeof setTimeout> | null = null;
   private nextId = 1;
@@ -272,6 +273,7 @@ export class ConsoleLink {
   }
 
   private onClose() {
+    this.connGen++;
     const reopenNow = this.immediateReopen;
     this.connected = false;
     this.closing = false;
@@ -358,6 +360,7 @@ export class ConsoleLink {
   private onWorker(m: FromWorker) {
     switch (m.t) {
       case "open": {
+        this.connGen++;
         this.connected = true;
         this.closing = false;
         this.immediateReopen = false;
@@ -455,6 +458,7 @@ export class ConsoleLink {
   }
 
   private async answerList(req: number, path: string[]) {
+    const gen = this.connGen;
     let reply: object;
     try {
       const files = this.localFor(path);
@@ -463,10 +467,12 @@ export class ConsoleLink {
     } catch (e) {
       reply = { cmd: "fileListed", req, error: fileError(e) };
     }
+    if (!this.ready || this.connGen !== gen) return;
     this.post({ t: "send", text: JSON.stringify(reply) });
   }
 
   private async answerRead(req: number, path: string[], offset: number, len: number) {
+    const gen = this.connGen;
     let data: Uint8Array = new Uint8Array(0);
     let err = NO_ERROR;
     try {
@@ -476,6 +482,7 @@ export class ConsoleLink {
     } catch (e) {
       err = FILE_ERRORS.indexOf(fileError(e));
     }
+    if (!this.ready || this.connGen !== gen) return;
     const buf = new ArrayBuffer(9 + data.length);
     const dv = new DataView(buf);
     dv.setUint8(0, BINARY_FILE);

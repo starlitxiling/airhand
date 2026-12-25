@@ -200,6 +200,7 @@ test("openSession preserves h265 + chroma444 on reconnect when unpinned and AV1 
     bestCodec,
     CODEC_PRIORITY,
     checkWebBuildUpdate: async () => false,
+    getDetectedIpadRefreshHz: async () => 60,
     isIpadMode: () => false,
     isIpadWebClient: () => false,
     resolveIpadConnectQuality: () => {

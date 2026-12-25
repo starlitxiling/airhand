@@ -342,3 +342,52 @@ test("FileManagerModal 多文件上传部分提交后失败：先 preserveError 
   assert.ok(refreshPos > 0, "must refresh directory with preserveError: true after partial commit");
   assert.ok(setErrPos > refreshPos, "must set upload error AFTER loadDir completes so error banner is preserved");
 });
+
+test("首块 writeChunk(0, truncate=true) 冲突失败绝不触发 delete，且 Unix 末尾反斜杠目录名不误当路径分隔符", async () => {
+  // 1) Unix 目录名末尾带反斜杠时绝不误判为 Windows 分隔符
+  assert.equal(joinRemotePath("/tmp/dir\\", "/", "a.txt"), "/tmp/dir\\/a.txt");
+  assert.equal(joinRemotePath("/tmp/dir/", "/", "a.txt"), "/tmp/dir/a.txt");
+  assert.equal(joinRemotePath("C:\\Users\\demo\\", "\\", "a.txt"), "C:\\Users\\demo\\a.txt");
+  assert.equal(joinRemotePath("C:\\Users\\demo", "\\", "a.txt"), "C:\\Users\\demo\\a.txt");
+
+  // 2) 非空文件首块 create_new 冲突失败 -> partCreated 保持 false，绝不调用 delete(partPath)
+  const deletes: string[] = [];
+  const failingTransport: AtomicUploadTransport = {
+    async writeChunk() {
+      return { ok: false, error: "File exists (os error 17)" };
+    },
+    async rename() {
+      throw new Error("rename must not run");
+    },
+    async delete(path: string) {
+      deletes.push(path);
+      return { ok: true, error: null };
+    },
+  };
+  await assert.rejects(
+    () =>
+      uploadFileAtomically({
+        cwd: "/remote",
+        sep: "/",
+        file: makeMemorySource("report.bin", new Uint8Array([1, 2, 3, 4])),
+        transport: failingTransport,
+        nonce: "coll01",
+      }),
+    /File exists/,
+  );
+  assert.deepEqual(deletes, [], "failed initial writeChunk(0, true) must NEVER delete a pre-existing path");
+
+  // 3) 0 字节文件首块冲突失败同样绝不调用 delete(partPath)
+  await assert.rejects(
+    () =>
+      uploadFileAtomically({
+        cwd: "/remote",
+        sep: "/",
+        file: makeMemorySource("empty.bin", new Uint8Array(0)),
+        transport: failingTransport,
+        nonce: "coll02",
+      }),
+    /File exists/,
+  );
+  assert.deepEqual(deletes, [], "failed 0-byte initial writeChunk(0, true) must NEVER delete a pre-existing path");
+});

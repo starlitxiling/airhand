@@ -1874,26 +1874,27 @@ impl InputEvent {
         }
     }
 
-    /// 同一支压感笔相邻且阶段同为 `Hover` 或同为 `Move`（且 `eraser`/`pointer_id`/`stream` 一致）：后一个取代前一个
+    /// 同一支压感笔相邻且阶段同为 `Hover`（且 `eraser`/`pointer_id`/`stream` 一致）：后一个取代前一个；
+    /// `StylusPhase::Move` 落笔轨迹采样点绝不合并，确保 240Hz Apple Pencil 曲线平滑无折线。
     fn coalescable_stylus(&self, next: &InputEvent) -> bool {
         matches!(
             (self, next),
             (
                 InputEvent::Stylus {
-                    phase: p1 @ (StylusPhase::Hover | StylusPhase::Move),
+                    phase: StylusPhase::Hover,
                     eraser: e1,
                     pointer_id: id1,
                     stream: s1,
                     ..
                 },
                 InputEvent::Stylus {
-                    phase: p2,
+                    phase: StylusPhase::Hover,
                     eraser: e2,
                     pointer_id: id2,
                     stream: s2,
                     ..
                 },
-            ) if p1 == p2 && e1 == e2 && id1 == id2 && s1 == s2
+            ) if e1 == e2 && id1 == id2 && s1 == s2
         )
     }
 
@@ -1952,6 +1953,43 @@ mod tests {
                     down: false
                 },
                 InputEvent::MouseDelta { dx: 1, dy: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesce_merges_stylus_hover_only_and_preserves_move_stroke_samples() {
+        let pen = |x: f32, phase: StylusPhase| InputEvent::Stylus {
+            x,
+            y: 0.5,
+            pressure: if phase == StylusPhase::Hover { 0.0 } else { 0.7 },
+            tilt_x: 0,
+            tilt_y: 0,
+            twist: 0,
+            phase,
+            eraser: false,
+            pointer_id: 1,
+            stream: 0,
+        };
+        let mut v = vec![
+            pen(0.1, StylusPhase::Hover),
+            pen(0.2, StylusPhase::Hover),
+            pen(0.2, StylusPhase::Down),
+            pen(0.3, StylusPhase::Move),
+            pen(0.4, StylusPhase::Move),
+            pen(0.5, StylusPhase::Move),
+            pen(0.6, StylusPhase::Up),
+        ];
+        InputEvent::coalesce(&mut v);
+        assert_eq!(
+            v,
+            vec![
+                pen(0.2, StylusPhase::Hover),
+                pen(0.2, StylusPhase::Down),
+                pen(0.3, StylusPhase::Move),
+                pen(0.4, StylusPhase::Move),
+                pen(0.5, StylusPhase::Move),
+                pen(0.6, StylusPhase::Up),
             ]
         );
     }

@@ -24,12 +24,12 @@ import { api, type VirtualDisplayReply } from "./lib/api";
 import {
   bootstrapIpadMode,
   checkWebBuildUpdate,
-  detectIpadRefreshHz,
   doesActiveVirtualDisplayMatchViewport,
   enterIpadMode,
   exitIpadMode,
   fetchIpadLaunch,
   getBootWebBuildId,
+  getDetectedIpadRefreshHz,
   getIpadToken,
   getLegacyIpadLaunchParams,
   IpadDisplaySizeSync,
@@ -225,19 +225,15 @@ function Console() {
   const ipadAutoSelectRef = useRef(new IpadVirtualDisplayAutoSelect<RemoteSession>());
   const ipadMountGuardRef = useRef(new IpadMountGuard<RemoteSession>());
   const ipadRefreshHzRef = useRef<number>(60);
-  const ipadRefreshDetectRef = useRef<Promise<number> | null>(null);
   const ipadAutoUpgradedFpsRef = useRef(new WeakSet<RemoteSession>());
   const ipadReconciledVdRef = useRef(new WeakMap<RemoteSession, VirtualDisplayReply>());
   const ipadSessionTrackerRef = useRef<IpadSessionExtendTracker<RemoteSession> | null>(null);
 
   const getIpadRefreshHz = useCallback((): Promise<number> => {
-    if (!ipadRefreshDetectRef.current) {
-      ipadRefreshDetectRef.current = detectIpadRefreshHz().then((hz) => {
-        ipadRefreshHzRef.current = hz;
-        return hz;
-      });
-    }
-    return ipadRefreshDetectRef.current;
+    return getDetectedIpadRefreshHz().then((hz) => {
+      ipadRefreshHzRef.current = hz;
+      return hz;
+    });
   }, []);
 
   const readIpadViewport = () => ({
@@ -539,14 +535,14 @@ function Console() {
       store.setDecoders(decs);
       store.setChroma444Decoder(chroma444Ok);
       const codec = bestCodec(decs);
-      void getIpadRefreshHz();
+      const refreshHz = await getIpadRefreshHz();
       const savedQuality = store.get().devices.find((d) => d.code === launch.code)?.quality ?? null;
       const resolvedQuality = resolveIpadConnectQuality(
         savedQuality,
         savedQuality,
         decs,
         codec,
-        ipadRefreshHzRef.current,
+        refreshHz,
       );
       await openSession(launch.code, resolvedQuality, {
         pairing: launch.pairing,
@@ -560,7 +556,7 @@ function Console() {
         setIpadOverlayMode("disconnected");
         return;
       }
-      if (ipadRefreshHzRef.current >= 90 && resolvedQuality.fps >= 90 && (!savedQuality || savedQuality.fps < 90)) {
+      if (refreshHz >= 90 && resolvedQuality.fps >= 90 && (!savedQuality || savedQuality.fps < 90)) {
         ipadAutoUpgradedFpsRef.current.add(sess);
       }
       store.setImmersive(true);

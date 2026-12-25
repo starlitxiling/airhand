@@ -110,7 +110,7 @@ const LOCK_CONFIRM_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const LOCK_CONFIRM_BUDGET: Duration = Duration::from_millis(600);
 
 fn is_session_locked() -> bool {
-    super::automation::desktop_state::query(0, 0, u64::MAX).locked
+    super::automation::desktop_state::is_lock_confirmed() == Some(true)
 }
 
 /// 同步场景（`Desktop::drop`）下以严格 `600ms` 墙钟硬上限轮询锁屏状态：
@@ -2439,14 +2439,19 @@ impl Drop for Desktop {
             if let Err(e) = spawn_res {
                 warn!(session_id, "can't spawn disconnect-lock thread: {e}");
                 if release_privacy {
-                    self.privacy.lease.set_active(true);
+                    privacy::set(session_id, false);
                 }
                 if release_host_mute {
-                    self.host_mute.lease.set_active(true);
+                    host_mute::set(session_id, false);
                 }
+                self.vdisplay
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
                 if restore_host_internal {
                     crate::display_topo::set_host_internal_only(false);
                 }
+                super::power::execute(PowerAction::Lock);
             }
         } else if restore_host_internal {
             let _ = std::thread::Builder::new()
@@ -2903,6 +2908,52 @@ mod tests {
                 "async teardown exceeded 600ms timeout budget: {async_elapsed:?}"
             );
         });
+    }
+
+    #[test]
+    fn gapless_teardown_keeps_polling_while_lock_state_is_unknown_none() {
+        use std::cell::RefCell;
+
+        // Simulates macOS transition where CGSessionCopyCurrentDictionary() briefly returns None (unknown)
+        // before returning Some(true): must NOT treat None as confirmed locked at step 0!
+        let probe_seq = [None, None, Some(false), Some(true)];
+        let idx = RefCell::new(0usize);
+        let sleeps = RefCell::new(0usize);
+
+        teardown_privacy_and_lock_sync(
+            true,
+            true,
+            || {},
+            || {
+                let i = *idx.borrow();
+                *idx.borrow_mut() = i + 1;
+                probe_seq.get(i).copied().flatten() == Some(true)
+            },
+            |_| {
+                *sleeps.borrow_mut() += 1;
+            },
+            || {},
+            || {},
+        );
+        assert_eq!(*idx.borrow(), 4, "must keep polling across None and Some(false) until Some(true)");
+        assert_eq!(*sleeps.borrow(), 3);
+
+        // Persistent None (unknown throughout entire transition) polls until 600ms budget expiry then releases privacy.
+        let total_sleep = RefCell::new(Duration::ZERO);
+        let released = RefCell::new(false);
+        teardown_privacy_and_lock_sync(
+            true,
+            true,
+            || {},
+            || Option::<bool>::None == Some(true),
+            |d| {
+                *total_sleep.borrow_mut() += d;
+            },
+            || *released.borrow_mut() = true,
+            || {},
+        );
+        assert!(*released.borrow());
+        assert_eq!(*total_sleep.borrow(), LOCK_CONFIRM_BUDGET);
     }
 
     #[test]

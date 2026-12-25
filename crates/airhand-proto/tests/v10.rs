@@ -1577,11 +1577,12 @@ fn mcp_v4_delta_screenshot_interrupt_annotate_and_ui_tree_compat() {
         },
     ];
     InputEvent::coalesce(&mut batch);
-    assert_eq!(batch.len(), 4);
+    assert_eq!(batch.len(), 5);
     assert!(matches!(batch[0], InputEvent::Stylus { x, phase: StylusPhase::Hover, .. } if (x - 0.2).abs() < 1e-6));
     assert!(matches!(batch[1], InputEvent::Stylus { phase: StylusPhase::Down, .. }));
-    assert!(matches!(batch[2], InputEvent::Stylus { x, phase: StylusPhase::Move, .. } if (x - 0.4).abs() < 1e-6));
-    assert!(matches!(batch[3], InputEvent::Stylus { phase: StylusPhase::Up, .. }));
+    assert!(matches!(batch[2], InputEvent::Stylus { x, phase: StylusPhase::Move, .. } if (x - 0.3).abs() < 1e-6));
+    assert!(matches!(batch[3], InputEvent::Stylus { x, phase: StylusPhase::Move, .. } if (x - 0.4).abs() < 1e-6));
+    assert!(matches!(batch[4], InputEvent::Stylus { phase: StylusPhase::Up, .. }));
 }
 
 #[test]

@@ -903,3 +903,45 @@ test("ConsoleLink appInfo 命令超时后在异步 Worker 关闭边界下不陷�
   link.dispose();
   assert.ok(worker !== null);
 });
+
+test("ConsoleLink answerList 与 answerRead 携带 connGen：断线重连后迟到的旧连接文件回复被丢弃", async () => {
+  const h = linkHarness();
+  await tick();
+  h.fromWorker({ t: "open" });
+
+  let resolveList!: (entries: any[]) => void;
+  let resolveRead!: (data: Uint8Array) => void;
+  const delayedLocal = {
+    has: () => true,
+    items: () => [{ path: ["doc.txt"], kind: "file", size: 4, mtime: null }],
+    list: () => new Promise<any[]>((r) => { resolveList = r; }),
+    read: () => new Promise<Uint8Array>((r) => { resolveRead = r; }),
+  };
+
+  // Register local files via offerFiles (reply ok)
+  const offerPromise = h.link.offerFiles(1, delayedLocal);
+  const offerReq = JSON.parse(h.posted.find((m) => m.t === "send" && m.text.includes("offerFiles")).text);
+  h.fromWorker({ t: "text", text: JSON.stringify({ type: "reply", id: offerReq.id, ok: null }) });
+  await offerPromise;
+
+  // Host requests fileList & fileRead on connection gen #1
+  h.fromWorker({ t: "text", text: JSON.stringify({ type: "fileList", req: 1, path: ["doc.txt"] }) });
+  h.fromWorker({ t: "text", text: JSON.stringify({ type: "fileRead", req: 2, path: ["doc.txt"], offset: 0, len: 4 }) });
+
+  // Before async reads resolve, WebSocket disconnects and reconnects (connGen advances!)
+  h.fromWorker({ t: "closed" });
+  h.fromWorker({ t: "open" });
+  const beforeCount = h.posted.length;
+
+  // Now delayed reads from old connection resolve: MUST be dropped instead of colliding with req 1/2 on new socket
+  resolveList([]);
+  resolveRead(new Uint8Array([1, 2, 3, 4]));
+  await tick();
+  await tick();
+
+  const leaked = h.posted.slice(beforeCount).filter(
+    (m) => (m.t === "send" && m.text.includes("fileListed")) || m.t === "binary",
+  );
+  assert.deepEqual(leaked, [], "stale answerList/answerRead replies from old connGen must be dropped");
+  h.link.dispose();
+});

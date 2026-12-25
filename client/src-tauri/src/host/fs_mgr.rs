@@ -24,34 +24,122 @@ struct StagingEntry {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(windows)]
+    vol_serial: u32,
+    #[cfg(windows)]
+    file_index_high: u32,
+    #[cfg(windows)]
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+fn windows_file_id_from_handle(file: &fs::File) -> Option<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).is_ok() };
+    if !ok {
+        return None;
+    }
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0)) != 0
+    {
+        return None;
+    }
+    Some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
 }
 
 impl StagingEntry {
-    fn from_metadata(meta: &fs::Metadata) -> Self {
+    fn from_file(file: &fs::File) -> std::io::Result<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            Self {
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "staging path is not a regular file",
+                ));
+            }
+            Ok(Self {
                 dev: meta.dev(),
                 ino: meta.ino(),
-            }
+            })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let _ = meta;
-            Self {}
+            let (vol_serial, file_index_high, file_index_low) =
+                windows_file_id_from_handle(file).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "unable to verify Windows staging file identity",
+                    )
+                })?;
+            Ok(Self {
+                vol_serial,
+                file_index_high,
+                file_index_low,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "staging path is not a regular file",
+                ));
+            }
+            Ok(Self {})
         }
     }
 
-    fn matches(&self, meta: &fs::Metadata) -> bool {
+    fn matches_file(&self, file: &fs::File) -> bool {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            meta.file_type().is_file() && meta.dev() == self.dev && meta.ino() == self.ino
+            file.metadata().is_ok_and(|meta| {
+                meta.file_type().is_file() && meta.dev() == self.dev && meta.ino() == self.ino
+            })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            !meta.file_type().is_symlink() && !meta.is_dir()
+            windows_file_id_from_handle(file)
+                == Some((self.vol_serial, self.file_index_high, self.file_index_low))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            file.metadata().is_ok_and(|meta| meta.file_type().is_file())
+        }
+    }
+
+    fn matches_path(&self, path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !meta.file_type().is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            meta.dev() == self.dev && meta.ino() == self.ino
+        }
+        #[cfg(windows)]
+        {
+            fs::File::open(path).is_ok_and(|file| self.matches_file(&file))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            true
         }
     }
 }
@@ -144,10 +232,7 @@ fn remove_staging_part(path: &Path, entry: &StagingEntry) {
     if !is_upload_part_path(path) || is_protected_root(path) {
         return;
     }
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return;
-    };
-    if entry.matches(&meta) {
+    if entry.matches_path(path) {
         let _ = fs::remove_file(path);
     }
 }
@@ -283,6 +368,42 @@ fn execute_inner(
                 return deny_read_only(req_id);
             }
             let p = Path::new(&path);
+            if is_upload_part_path(p) && staging.is_some() {
+                let Some(entry) = lookup_staging_path(staging, p) else {
+                    return FsHostMsg::OpResult {
+                        req_id,
+                        ok: false,
+                        error: Some("untracked or mismatched upload staging file".into()),
+                    };
+                };
+                if !entry.matches_path(p) {
+                    return FsHostMsg::OpResult {
+                        req_id,
+                        ok: false,
+                        error: Some("untracked or mismatched upload staging file".into()),
+                    };
+                }
+                return match fs::remove_file(p) {
+                    Ok(()) => {
+                        untrack_staging_path(staging, p);
+                        FsHostMsg::OpResult {
+                            req_id,
+                            ok: true,
+                            error: None,
+                        }
+                    }
+                    Err(e) => {
+                        if e.kind() == std::io::ErrorKind::NotFound {
+                            untrack_staging_path(staging, p);
+                        }
+                        FsHostMsg::OpResult {
+                            req_id,
+                            ok: false,
+                            error: Some(e.to_string()),
+                        }
+                    }
+                };
+            }
             let reply = delete_entry(req_id, p);
             if matches!(reply, FsHostMsg::OpResult { ok: true, .. }) || !p.exists() {
                 untrack_staging_path(staging, p);
@@ -332,11 +453,29 @@ fn is_same_entry(
 }
 
 #[cfg(windows)]
-fn clear_hidden_attribute_windows(path: &Path) {
+fn get_file_attributes_windows(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        None
+    } else {
+        Some(attrs)
+    }
+}
+
+#[cfg(windows)]
+fn set_file_attributes_windows(path: &Path, attrs: u32) {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
-        GetFileAttributesW, INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+        FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW,
     };
     use windows::core::PCWSTR;
 
@@ -345,19 +484,27 @@ fn clear_hidden_attribute_windows(path: &Path) {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
+    let next = if attrs == 0 {
+        FILE_ATTRIBUTE_NORMAL
+    } else {
+        FILE_FLAGS_AND_ATTRIBUTES(attrs)
+    };
     unsafe {
-        let attrs = GetFileAttributesW(PCWSTR(wide.as_ptr()));
-        if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_HIDDEN.0) == 0 {
-            return;
-        }
-        let cleaned = attrs & !FILE_ATTRIBUTE_HIDDEN.0;
-        let next = if cleaned == 0 {
-            FILE_ATTRIBUTE_NORMAL
-        } else {
-            FILE_FLAGS_AND_ATTRIBUTES(cleaned)
-        };
         let _ = SetFileAttributesW(PCWSTR(wide.as_ptr()), next);
     }
+}
+
+#[cfg(windows)]
+fn clear_hidden_attribute_windows(path: &Path) {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+
+    let Some(attrs) = get_file_attributes_windows(path) else {
+        return;
+    };
+    if (attrs & FILE_ATTRIBUTE_HIDDEN.0) == 0 {
+        return;
+    }
+    set_file_attributes_windows(path, attrs & !FILE_ATTRIBUTE_HIDDEN.0);
 }
 
 /// 跨平台原子重命名替换：
@@ -418,6 +565,24 @@ fn rename_entry(
             error: Some(RESERVED_STAGING_ERR.into()),
         };
     }
+    let from_is_staging_part = is_upload_part_path(from);
+    if from_is_staging_part && staging.is_some() {
+        let Some(entry) = lookup_staging_path(staging, from) else {
+            return FsHostMsg::OpResult {
+                req_id,
+                ok: false,
+                error: Some("untracked or mismatched upload staging file".into()),
+            };
+        };
+        if !entry.matches_path(from) {
+            return FsHostMsg::OpResult {
+                req_id,
+                ok: false,
+                error: Some("untracked or mismatched upload staging file".into()),
+            };
+        }
+    }
+
     let from_meta = match fs::symlink_metadata(from) {
         Ok(m) => m,
         Err(e) => {
@@ -455,7 +620,7 @@ fn rename_entry(
     }
 
     #[cfg(unix)]
-    if is_upload_part_path(from) && from_meta.file_type().is_file() {
+    if from_is_staging_part && from_meta.file_type().is_file() {
         use std::os::unix::fs::PermissionsExt;
         let target_mode = match &to_meta_res {
             Ok(to_meta) if to_meta.file_type().is_file() => {
@@ -464,16 +629,42 @@ fn rename_entry(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(default_unix_file_mode()),
             _ => None,
         };
-        if let Some(mode) = target_mode {
-            let _ = fs::set_permissions(from, fs::Permissions::from_mode(mode));
+        if let Some(mode) = target_mode
+            && let Err(e) = fs::set_permissions(from, fs::Permissions::from_mode(mode))
+        {
+            return FsHostMsg::OpResult {
+                req_id,
+                ok: false,
+                error: Some(e.to_string()),
+            };
         }
     }
 
-    match atomic_replace_path(from, to, !from_is_dir) {
+    #[cfg(windows)]
+    let existing_win_attrs: Option<u32> = if from_is_staging_part {
+        match &to_meta_res {
+            Ok(to_meta) if to_meta.file_type().is_file() => get_file_attributes_windows(to),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let rename_res = if from_is_staging_part {
+        atomic_replace_path(from, to, !from_is_dir)
+    } else {
+        fs::rename(from, to)
+    };
+
+    match rename_res {
         Ok(()) => {
             #[cfg(windows)]
-            if is_upload_part_path(from) && !is_upload_part_path(to) {
-                clear_hidden_attribute_windows(to);
+            if from_is_staging_part {
+                if let Some(attrs) = existing_win_attrs {
+                    set_file_attributes_windows(to, attrs);
+                } else {
+                    clear_hidden_attribute_windows(to);
+                }
             }
             untrack_staging_path(staging, from);
             FsHostMsg::OpResult {
@@ -786,8 +977,8 @@ fn write_chunk(
                     error: Some(e.to_string()),
                 };
             }
-            let entry = match file.metadata() {
-                Ok(meta) => StagingEntry::from_metadata(&meta),
+            let entry = match StagingEntry::from_file(&file) {
+                Ok(entry) => entry,
                 Err(e) => {
                     drop(file);
                     let _ = fs::remove_file(path);
@@ -814,14 +1005,7 @@ fn write_chunk(
                     error: Some("untracked upload staging file".into()),
                 };
             };
-            let Ok(meta) = fs::symlink_metadata(path) else {
-                return FsHostMsg::OpResult {
-                    req_id,
-                    ok: false,
-                    error: Some("upload staging file no longer exists".into()),
-                };
-            };
-            if !entry.matches(&meta) {
+            if !entry.matches_path(path) {
                 return FsHostMsg::OpResult {
                     req_id,
                     ok: false,
@@ -843,17 +1027,14 @@ fn write_chunk(
                 };
             }
         };
-        if let Some(entry) = tracked {
-            match file.metadata() {
-                Ok(meta) if entry.matches(&meta) => {}
-                _ => {
-                    return FsHostMsg::OpResult {
-                        req_id,
-                        ok: false,
-                        error: Some("upload staging file identity mismatch".into()),
-                    };
-                }
-            }
+        if let Some(entry) = tracked
+            && !entry.matches_file(&file)
+        {
+            return FsHostMsg::OpResult {
+                req_id,
+                ok: false,
+                error: Some("upload staging file identity mismatch".into()),
+            };
         }
         if offset > 0
             && let Err(e) = file.seek(SeekFrom::Start(offset))
@@ -1413,6 +1594,131 @@ mod tests {
         // After FsManager drops, both original report and pre-existing unowned `.part` file survive intact
         assert_eq!(fs::read(&original).unwrap(), b"important-report");
         assert_eq!(fs::read(&foreign_part).unwrap(), b"pre-existing-unowned");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staging_ownership_blocks_unowned_delete_and_external_replacement_rename_or_delete() {
+        let base = std::env::temp_dir().join(format!("airhand-fs-ownership-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let mgr = FsManager::new();
+
+        // 1. Pre-existing unowned `.part` file AND `.part` directory survive WriteChunk(0, truncate) collision + Delete
+        let foreign_file = base.join(".airhand-upload-other.111111.part");
+        fs::write(&foreign_file, b"keep-foreign-file").unwrap();
+        let foreign_dir = base.join(".airhand-upload-dir.222222.part");
+        fs::create_dir_all(foreign_dir.join("nested")).unwrap();
+        fs::write(foreign_dir.join("nested/data.txt"), b"keep-nested").unwrap();
+
+        assert!(matches!(
+            mgr.execute(
+                FsCtrlMsg::WriteChunk {
+                    req_id: 70,
+                    path: foreign_file.to_string_lossy().into_owned(),
+                    offset: 0,
+                    truncate: true,
+                    data: b"collide".to_vec(),
+                },
+                false,
+            ),
+            FsHostMsg::OpResult { ok: false, .. }
+        ));
+        assert!(matches!(
+            mgr.execute(
+                FsCtrlMsg::Delete {
+                    req_id: 71,
+                    path: foreign_file.to_string_lossy().into_owned(),
+                },
+                false,
+            ),
+            FsHostMsg::OpResult { ok: false, .. }
+        ));
+        assert!(matches!(
+            mgr.execute(
+                FsCtrlMsg::Delete {
+                    req_id: 72,
+                    path: foreign_dir.to_string_lossy().into_owned(),
+                },
+                false,
+            ),
+            FsHostMsg::OpResult { ok: false, .. }
+        ));
+        assert_eq!(fs::read(&foreign_file).unwrap(), b"keep-foreign-file");
+        assert_eq!(
+            fs::read(foreign_dir.join("nested/data.txt")).unwrap(),
+            b"keep-nested"
+        );
+
+        // 2. Mid-upload external replacement of `.part` makes BOTH Delete and Rename refuse without touching replacement or target
+        let target = base.join("config.toml");
+        fs::write(&target, b"original-config").unwrap();
+        let owned_part = base.join(".airhand-upload-config.toml.333333.part");
+        assert!(matches!(
+            mgr.execute(
+                FsCtrlMsg::WriteChunk {
+                    req_id: 73,
+                    path: owned_part.to_string_lossy().into_owned(),
+                    offset: 0,
+                    truncate: true,
+                    data: b"chunk1".to_vec(),
+                },
+                false,
+            ),
+            FsHostMsg::OpResult { ok: true, .. }
+        ));
+
+        // External process removes & recreates the `.part` path with a different inode/identity
+        fs::remove_file(&owned_part).unwrap();
+        fs::write(&owned_part, b"externally-replaced").unwrap();
+
+        assert!(matches!(
+            mgr.execute(
+                FsCtrlMsg::Delete {
+                    req_id: 74,
+                    path: owned_part.to_string_lossy().into_owned(),
+                },
+                false,
+            ),
+            FsHostMsg::OpResult { ok: false, .. }
+        ));
+        assert!(matches!(
+            mgr.execute(
+                FsCtrlMsg::Rename {
+                    req_id: 75,
+                    from: owned_part.to_string_lossy().into_owned(),
+                    to: target.to_string_lossy().into_owned(),
+                },
+                false,
+            ),
+            FsHostMsg::OpResult { ok: false, .. }
+        ));
+        assert_eq!(fs::read(&owned_part).unwrap(), b"externally-replaced");
+        assert_eq!(fs::read(&target).unwrap(), b"original-config");
+
+        // 3. Ordinary user Rename works normally without staging check interference
+        let src = base.join("plain-a.txt");
+        let dst = base.join("plain-b.txt");
+        fs::write(&src, b"plain-data").unwrap();
+        assert!(matches!(
+            mgr.execute(
+                FsCtrlMsg::Rename {
+                    req_id: 76,
+                    from: src.to_string_lossy().into_owned(),
+                    to: dst.to_string_lossy().into_owned(),
+                },
+                false,
+            ),
+            FsHostMsg::OpResult { ok: true, .. }
+        ));
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"plain-data");
+
+        drop(mgr);
+        // External replacement still survives FsManager::drop because identity mismatched!
+        assert_eq!(fs::read(&owned_part).unwrap(), b"externally-replaced");
 
         let _ = fs::remove_dir_all(&base);
     }

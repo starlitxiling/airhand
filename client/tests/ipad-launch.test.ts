@@ -16,6 +16,7 @@ import {
   fetchIpadLaunch,
   getActiveIpadHost,
   getBootWebBuildId,
+  getDetectedIpadRefreshHz,
   getIpadToken,
   IpadDisplaySizeSync,
   IpadMountGuard,
@@ -30,6 +31,7 @@ import {
   reconcileIpadVirtualDisplayQuality,
   reconcileWebBuildId,
   removeIpadHost,
+  resetDetectedIpadRefreshHzForTest,
   resolveImmersiveOnFullscreenChange,
   resolveIpadConnectQuality,
   resolveIpadQuality,
@@ -458,6 +460,7 @@ test("openSession honors explicit opts.hostKey over stale null saved.hostKey for
     api: { kind: "desktop", saveDevices: async () => {}, frame: null },
     toProblem: (e: any) => e,
     checkWebBuildUpdate: async () => false,
+    getDetectedIpadRefreshHz: async () => 60,
     isIpadMode: () => false,
     isIpadWebClient: () => false,
     resolveIpadConnectQuality,
@@ -544,6 +547,7 @@ test("openSession upgrades unpinned legacy h264 to h265 when decoder supports it
     bestCodec,
     CODEC_PRIORITY,
     checkWebBuildUpdate: async () => false,
+    getDetectedIpadRefreshHz: async () => 60,
     isIpadMode: () => false,
     isIpadWebClient: () => false,
     resolveIpadConnectQuality,
@@ -1315,6 +1319,7 @@ test("resolveIpadConnectQuality and openSession upgrade ConnectView default bala
       buildChecks += 1;
       return false;
     },
+    getDetectedIpadRefreshHz: async () => 60,
     isIpadMode: () => false,
     isIpadWebClient: () => simulateIpadWeb,
     resolveIpadConnectQuality,
@@ -1439,4 +1444,48 @@ test("resolveIpadConnectQuality and reconcileIpadVirtualDisplayQuality align Pro
   // 5. Legacy host without refreshHz or non-active virtual display -> no-op
   assert.equal(reconcileIpadVirtualDisplayQuality(base60, { state: "active" }, false), null);
   assert.equal(reconcileIpadVirtualDisplayQuality(auto120, { state: "off", refreshHz: 60 }, true), null);
+});
+
+test("detectIpadRefreshHz buckets 120Hz (8.33ms), 90Hz (11.11ms), and 60Hz (16.67ms) accurately and getDetectedIpadRefreshHz caches once", async () => {
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancel = globalThis.cancelAnimationFrame;
+  try {
+    let rafCalls = 0;
+    const installSyntheticRaf = (stepMs: number) => {
+      let ts = 1000;
+      let nextId = 1;
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        rafCalls++;
+        const id = nextId++;
+        const cur = ts;
+        ts += stepMs;
+        queueMicrotask(() => cb(cur));
+        return id;
+      }) as typeof globalThis.requestAnimationFrame;
+      globalThis.cancelAnimationFrame = () => {};
+    };
+
+    installSyntheticRaf(8.33);
+    assert.equal(await detectIpadRefreshHz(), 120);
+
+    installSyntheticRaf(11.11);
+    assert.equal(await detectIpadRefreshHz(), 90);
+
+    installSyntheticRaf(16.67);
+    assert.equal(await detectIpadRefreshHz(), 60);
+
+    // Cached wrapper runs detection once and reuses resolved value
+    resetDetectedIpadRefreshHzForTest();
+    rafCalls = 0;
+    installSyntheticRaf(11.11);
+    assert.equal(await getDetectedIpadRefreshHz(), 90);
+    const callsAfterFirst = rafCalls;
+    assert.ok(callsAfterFirst > 0);
+    assert.equal(await getDetectedIpadRefreshHz(), 90);
+    assert.equal(rafCalls, callsAfterFirst, "cached getDetectedIpadRefreshHz must not re-run rAF detection");
+  } finally {
+    resetDetectedIpadRefreshHzForTest();
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancel;
+  }
 });

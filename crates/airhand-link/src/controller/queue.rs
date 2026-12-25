@@ -357,16 +357,14 @@ impl Sender {
                 [InputEvent::Gamepad { pad, buttons, .. }] => (Kind::Pad(pad, buttons), (0, 0), *t),
                 [
                     InputEvent::Stylus {
-                        phase: phase @ (airhand_proto::session::StylusPhase::Hover
-                        | airhand_proto::session::StylusPhase::Move),
+                        phase: airhand_proto::session::StylusPhase::Hover,
                         eraser,
                         pointer_id,
                         stream,
                         ..
                     },
                 ] => {
-                    let tag = u8::from(phase == airhand_proto::session::StylusPhase::Move)
-                        | (u8::from(eraser) << 7);
+                    let tag = u8::from(eraser) << 7;
                     (Kind::Stylus(pointer_id, stream, tag), (0, 0), *t)
                 }
                 _ => (Kind::Input, (0, 0), *t),
@@ -911,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn stylus_hover_and_move_coalesce_without_crossing_down_up_cancel() {
+    fn stylus_hover_coalesces_while_move_stroke_samples_preserve_fifo_order() {
         use airhand_proto::session::StylusPhase;
         let (tx, _rx) = channel();
         let pen = |x: f32, phase: StylusPhase| InputEvent::Stylus {
@@ -929,17 +927,26 @@ mod tests {
         tx.send(input(vec![pen(0.1, StylusPhase::Hover)])).unwrap();
         tx.send(input(vec![pen(0.2, StylusPhase::Hover)])).unwrap();
         tx.send(input(vec![pen(0.2, StylusPhase::Down)])).unwrap();
-        tx.send(input(vec![pen(0.3, StylusPhase::Move)])).unwrap();
-        tx.send(input(vec![pen(0.4, StylusPhase::Move)])).unwrap();
-        tx.send(input(vec![pen(0.4, StylusPhase::Up)])).unwrap();
-        tx.send(input(vec![pen(0.4, StylusPhase::Cancel)])).unwrap();
+        for i in 1..=6 {
+            tx.send(input(vec![pen(0.2 + i as f32 * 0.1, StylusPhase::Move)]))
+                .unwrap();
+        }
+        tx.send(input(vec![pen(0.9, StylusPhase::Up)])).unwrap();
+        tx.send(input(vec![pen(0.9, StylusPhase::Cancel)])).unwrap();
 
         let items = queued(&tx);
-        assert_eq!(items.len(), 5);
+        // 1 coalesced Hover + 1 Down + 6 preserved Move + 1 Up + 1 Cancel = 10 items
+        assert_eq!(items.len(), 10);
         assert!(matches!(events(&items[0])[0], InputEvent::Stylus { x, phase: StylusPhase::Hover, .. } if (x - 0.2).abs() < 1e-6));
         assert!(matches!(events(&items[1])[0], InputEvent::Stylus { phase: StylusPhase::Down, .. }));
-        assert!(matches!(events(&items[2])[0], InputEvent::Stylus { x, phase: StylusPhase::Move, .. } if (x - 0.4).abs() < 1e-6));
-        assert!(matches!(events(&items[3])[0], InputEvent::Stylus { phase: StylusPhase::Up, .. }));
-        assert!(matches!(events(&items[4])[0], InputEvent::Stylus { phase: StylusPhase::Cancel, .. }));
+        for i in 1..=6 {
+            let expected = 0.2 + i as f32 * 0.1;
+            assert!(
+                matches!(events(&items[1 + i])[0], InputEvent::Stylus { x, phase: StylusPhase::Move, .. } if (x - expected).abs() < 1e-5),
+                "Move sample #{i} must be preserved intact in FIFO order"
+            );
+        }
+        assert!(matches!(events(&items[8])[0], InputEvent::Stylus { phase: StylusPhase::Up, .. }));
+        assert!(matches!(events(&items[9])[0], InputEvent::Stylus { phase: StylusPhase::Cancel, .. }));
     }
 }

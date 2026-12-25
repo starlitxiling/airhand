@@ -40,6 +40,7 @@ const MAX_IPAD_HOSTS = 8;
 
 let cachedIpadToken: string | null = null;
 let cachedIpadExited = false;
+let cachedRefreshHzPromise: Promise<number> | null = null;
 let bootWebBuildCache: { doc: unknown; id: string | null } | null = null;
 let webBuildReloading = false;
 let inFlightWebBuildCheck: Promise<boolean> | null = null;
@@ -565,7 +566,7 @@ export function detectIpadRefreshHz(): Promise<number> {
       const sorted = [...deltas].sort((a, b) => a - b);
       const mid = Math.floor(sorted.length / 2);
       const median = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-      resolve(median < 11 ? 120 : 60);
+      resolve(median < 9.8 ? 120 : median < 13.5 ? 90 : 60);
     };
 
     const timer = setTimeout(finish, CAP_MS);
@@ -590,6 +591,19 @@ export function detectIpadRefreshHz(): Promise<number> {
 
     rafId = globalThis.requestAnimationFrame(step);
   });
+}
+
+/** Shared cached wrapper over `detectIpadRefreshHz()` (bounded <=160ms once, 0ms cached thereafter). */
+export function getDetectedIpadRefreshHz(): Promise<number> {
+  if (!cachedRefreshHzPromise) {
+    cachedRefreshHzPromise = detectIpadRefreshHz();
+  }
+  return cachedRefreshHzPromise;
+}
+
+/** Resets cached iPad refresh-rate detection (unit tests only). */
+export function resetDetectedIpadRefreshHzForTest(): void {
+  cachedRefreshHzPromise = null;
 }
 
 /** Returns true when launched as an iPadOS/PWA standalone/fullscreen Home Screen Web App. */
