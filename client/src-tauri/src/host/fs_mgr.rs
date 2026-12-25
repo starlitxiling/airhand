@@ -472,7 +472,7 @@ fn get_file_attributes_windows(path: &Path) -> Option<u32> {
 }
 
 #[cfg(windows)]
-fn set_file_attributes_windows(path: &Path, attrs: u32) {
+fn set_file_attributes_windows(path: &Path, attrs: u32) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW,
@@ -489,22 +489,19 @@ fn set_file_attributes_windows(path: &Path, attrs: u32) {
     } else {
         FILE_FLAGS_AND_ATTRIBUTES(attrs)
     };
-    unsafe {
-        let _ = SetFileAttributesW(PCWSTR(wide.as_ptr()), next);
-    }
+    unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), next) }
+        .map_err(|_| std::io::Error::last_os_error())
 }
 
 #[cfg(windows)]
-fn clear_hidden_attribute_windows(path: &Path) {
+fn clear_hidden_attribute_windows(path: &Path) -> std::io::Result<()> {
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
 
-    let Some(attrs) = get_file_attributes_windows(path) else {
-        return;
-    };
+    let attrs = get_file_attributes_windows(path).ok_or_else(std::io::Error::last_os_error)?;
     if (attrs & FILE_ATTRIBUTE_HIDDEN.0) == 0 {
-        return;
+        return Ok(());
     }
-    set_file_attributes_windows(path, attrs & !FILE_ATTRIBUTE_HIDDEN.0);
+    set_file_attributes_windows(path, attrs & !FILE_ATTRIBUTE_HIDDEN.0)
 }
 
 /// 跨平台原子重命名替换：
@@ -566,7 +563,7 @@ fn rename_entry(
         };
     }
     let from_is_staging_part = is_upload_part_path(from);
-    if from_is_staging_part && staging.is_some() {
+    let staged_entry = if from_is_staging_part && staging.is_some() {
         let Some(entry) = lookup_staging_path(staging, from) else {
             return FsHostMsg::OpResult {
                 req_id,
@@ -581,7 +578,10 @@ fn rename_entry(
                 error: Some("untracked or mismatched upload staging file".into()),
             };
         }
-    }
+        Some(entry)
+    } else {
+        None
+    };
 
     let from_meta = match fs::symlink_metadata(from) {
         Ok(m) => m,
@@ -621,7 +621,7 @@ fn rename_entry(
 
     #[cfg(unix)]
     if from_is_staging_part && from_meta.file_type().is_file() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let target_mode = match &to_meta_res {
             Ok(to_meta) if to_meta.file_type().is_file() => {
                 Some(to_meta.permissions().mode() & 0o777)
@@ -629,25 +629,67 @@ fn rename_entry(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(default_unix_file_mode()),
             _ => None,
         };
-        if let Some(mode) = target_mode
-            && let Err(e) = fs::set_permissions(from, fs::Permissions::from_mode(mode))
-        {
-            return FsHostMsg::OpResult {
-                req_id,
-                ok: false,
-                error: Some(e.to_string()),
+        if let Some(mode) = target_mode {
+            let from_file = match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(from)
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    return FsHostMsg::OpResult {
+                        req_id,
+                        ok: false,
+                        error: Some(e.to_string()),
+                    };
+                }
             };
+            if let Some(entry) = staged_entry
+                && !entry.matches_file(&from_file)
+            {
+                return FsHostMsg::OpResult {
+                    req_id,
+                    ok: false,
+                    error: Some("untracked or mismatched upload staging file".into()),
+                };
+            }
+            if let Err(e) = from_file.set_permissions(fs::Permissions::from_mode(mode)) {
+                return FsHostMsg::OpResult {
+                    req_id,
+                    ok: false,
+                    error: Some(e.to_string()),
+                };
+            }
         }
     }
 
+    #[cfg(not(unix))]
+    let _ = staged_entry;
+
     #[cfg(windows)]
-    let existing_win_attrs: Option<u32> = if from_is_staging_part {
+    enum WinCommitAttr {
+        None,
+        Restore(u32),
+        ClearHidden,
+    }
+    #[cfg(windows)]
+    let win_commit_attr = if from_is_staging_part {
         match &to_meta_res {
-            Ok(to_meta) if to_meta.file_type().is_file() => get_file_attributes_windows(to),
-            _ => None,
+            Ok(to_meta) if to_meta.file_type().is_file() => match get_file_attributes_windows(to) {
+                Some(attrs) => WinCommitAttr::Restore(attrs),
+                None => {
+                    return FsHostMsg::OpResult {
+                        req_id,
+                        ok: false,
+                        error: Some(std::io::Error::last_os_error().to_string()),
+                    };
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => WinCommitAttr::ClearHidden,
+            _ => WinCommitAttr::None,
         }
     } else {
-        None
+        WinCommitAttr::None
     };
 
     let rename_res = if from_is_staging_part {
@@ -658,15 +700,22 @@ fn rename_entry(
 
     match rename_res {
         Ok(()) => {
+            untrack_staging_path(staging, from);
             #[cfg(windows)]
-            if from_is_staging_part {
-                if let Some(attrs) = existing_win_attrs {
-                    set_file_attributes_windows(to, attrs);
-                } else {
-                    clear_hidden_attribute_windows(to);
+            {
+                let attr_res = match win_commit_attr {
+                    WinCommitAttr::Restore(attrs) => set_file_attributes_windows(to, attrs),
+                    WinCommitAttr::ClearHidden => clear_hidden_attribute_windows(to),
+                    WinCommitAttr::None => Ok(()),
+                };
+                if let Err(e) = attr_res {
+                    return FsHostMsg::OpResult {
+                        req_id,
+                        ok: false,
+                        error: Some(e.to_string()),
+                    };
                 }
             }
-            untrack_staging_path(staging, from);
             FsHostMsg::OpResult {
                 req_id,
                 ok: true,

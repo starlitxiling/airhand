@@ -2438,20 +2438,31 @@ impl Drop for Desktop {
                 });
             if let Err(e) = spawn_res {
                 warn!(session_id, "can't spawn disconnect-lock thread: {e}");
-                if release_privacy {
-                    privacy::set(session_id, false);
-                }
-                if release_host_mute {
-                    host_mute::set(session_id, false);
-                }
-                self.vdisplay
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                if restore_host_internal {
-                    crate::display_topo::set_host_internal_only(false);
-                }
-                super::power::execute(PowerAction::Lock);
+                let vdisplay_fb = self.vdisplay.clone();
+                teardown_privacy_and_lock_sync(
+                    true,
+                    release_privacy,
+                    || super::power::execute(PowerAction::Lock),
+                    is_session_locked,
+                    std::thread::sleep,
+                    || {
+                        if release_privacy {
+                            privacy::set(session_id, false);
+                        }
+                    },
+                    || {
+                        if release_host_mute {
+                            host_mute::set(session_id, false);
+                        }
+                        vdisplay_fb
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear();
+                        if restore_host_internal {
+                            crate::display_topo::set_host_internal_only(false);
+                        }
+                    },
+                );
             }
         } else if restore_host_internal {
             let _ = std::thread::Builder::new()

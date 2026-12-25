@@ -49,7 +49,13 @@ pub(crate) fn is_lock_confirmed() -> Option<bool> {
     #[cfg(windows)]
     {
         let st = query(0, 0, u64::MAX);
-        Some(st.locked || (!st.uac_prompt && !crate::host::desktop::user_desktop()))
+        if st.locked {
+            Some(true)
+        } else if st.desktop_name.is_empty() {
+            None
+        } else {
+            Some(false)
+        }
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {

@@ -302,16 +302,17 @@ struct InputRouter {
     active_input_window_id: Option<u32>,
     pointer_stream_valid: bool,
     last_child_ids: Vec<u32>,
-    /// Bitmask of 1-based child slots (`1..=7`) whose owning window ID changed on compaction;
-    /// legacy `MouseMove { window_id: None }` targeting a quarantined slot is dropped until
-    /// explicit `select(id)` clears that slot or `LEGACY_QUARANTINE_SETTLE` (350ms) elapses.
-    quarantined_legacy_slots: u8,
-    quarantined_at: Option<Instant>,
+    /// Per-slot quarantine timestamps for 1-based child slots (`1..=7`) whose owning window ID
+    /// changed on compaction; legacy `MouseMove { window_id: None }` targeting a quarantined slot
+    /// is dropped until explicit `select(id)` clears that slot or `LEGACY_QUARANTINE_SETTLE`
+    /// (350ms) elapses for that slot without later compactions resetting earlier timers.
+    quarantined_legacy_at: [Option<Instant>; 8],
     /// Mouse buttons currently held down -> owning window ID so stationary `MouseUp` survives
-    /// slot compaction without leaking or getting stuck.
+    /// slot compaction without leaking or getting stuck (retained until `MouseUp` / `ReleaseAll`).
     held_buttons: HashMap<airhand_proto::session::MouseButton, u32>,
     /// Keyboard keys currently held down -> owning window ID so `KeyUp` and key repeats stay
-    /// bound to the window that received `KeyDown` across cross-window pointer moves and compaction.
+    /// bound to the window that received `KeyDown` (retained after a child closes so OS key
+    /// repeats safely `Drop` instead of leaking into a sibling window until `KeyUp` / `ReleaseAll`).
     held_keys: HashMap<String, u32>,
 }
 
@@ -323,8 +324,7 @@ impl InputRouter {
             active_input_window_id: Some(root_window_id),
             pointer_stream_valid: true,
             last_child_ids: Vec::new(),
-            quarantined_legacy_slots: 0,
-            quarantined_at: None,
+            quarantined_legacy_at: [None; 8],
             held_buttons: HashMap::new(),
             held_keys: HashMap::new(),
         }
@@ -333,20 +333,21 @@ impl InputRouter {
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     fn clear_legacy_quarantine_slot(&mut self, slot: u8) {
         if slot > 0 && slot < 8 {
-            self.quarantined_legacy_slots &= !(1u8 << slot);
-            if self.quarantined_legacy_slots == 0 {
-                self.quarantined_at = None;
-            }
+            self.quarantined_legacy_at[usize::from(slot)] = None;
         }
     }
 
-    fn expire_quarantine_if_settled(&mut self, now: Instant) {
-        if let Some(at) = self.quarantined_at
-            && now.saturating_duration_since(at) >= LEGACY_QUARANTINE_SETTLE
-        {
-            self.quarantined_legacy_slots = 0;
-            self.quarantined_at = None;
+    fn is_legacy_slot_quarantined(&mut self, slot: usize, now: Instant) -> bool {
+        if slot == 0 || slot >= 8 {
+            return false;
         }
+        if let Some(at) = self.quarantined_legacy_at[slot] {
+            if now.saturating_duration_since(at) < LEGACY_QUARANTINE_SETTLE {
+                return true;
+            }
+            self.quarantined_legacy_at[slot] = None;
+        }
+        false
     }
 
     fn focus_root(&mut self) {
@@ -373,24 +374,19 @@ impl InputRouter {
         surviving_child_ids: &[u32],
         now: Instant,
     ) -> ChildReconcileResult {
-        let mut quarantined_any = false;
         let max_slots = self.last_child_ids.len().max(surviving_child_ids.len());
         for idx in 0..max_slots {
             let prev = self.last_child_ids.get(idx).copied();
             let next = surviving_child_ids.get(idx).copied();
             if prev.is_some() && prev != next && idx + 1 < 8 {
-                self.quarantined_legacy_slots |= 1u8 << (idx + 1);
-                quarantined_any = true;
+                self.quarantined_legacy_at[idx + 1] = Some(now);
             }
         }
-        if quarantined_any {
-            self.quarantined_at = Some(now);
-        }
         self.last_child_ids = surviving_child_ids.to_vec();
-        self.held_buttons
-            .retain(|_, wid| *wid == self.root_window_id || surviving_child_ids.contains(wid));
-        self.held_keys
-            .retain(|_, wid| *wid == self.root_window_id || surviving_child_ids.contains(wid));
+        // Intentionally retain closed window IDs in `held_keys` and `held_buttons` until the
+        // matching `Key { down: false }` / `MouseButton { down: false }` / `ReleaseAll` arrives
+        // so auto-repeated `Key { down: true }` events safely `Drop` via `resolve_window_id`
+        // rather than leaking as fresh presses into whatever sibling window gained focus.
 
         if self.active_input_stream == 0 {
             return ChildReconcileResult {
@@ -469,7 +465,6 @@ impl InputRouter {
     }
 
     fn route_at(&mut self, ev: &InputEvent, child_ids: &[u32], now: Instant) -> InputRouteTarget {
-        self.expire_quarantine_if_settled(now);
         match ev {
             InputEvent::ReleaseAll => {
                 self.held_buttons.clear();
@@ -502,7 +497,7 @@ impl InputRouter {
                 if idx == 0 {
                     self.focus_root();
                     InputRouteTarget::Root
-                } else if idx < 8 && (self.quarantined_legacy_slots & (1u8 << idx)) != 0 {
+                } else if self.is_legacy_slot_quarantined(idx, now) {
                     self.active_input_window_id = None;
                     self.active_input_stream = 0;
                     self.pointer_stream_valid = false;
@@ -2298,6 +2293,47 @@ mod tests {
             ),
             InputRouteTarget::Child(0)
         );
+
+        // Per-slot quarantine timers are independent: closing C(103) at +300ms after an earlier
+        // slot-1 quarantine must NOT reset slot 1's earlier 350ms timer!
+        let t_base = t_compact + Duration::from_secs(1);
+        let mut per_slot = InputRouter::new(100);
+        per_slot.reconcile_children_at(&[101, 102, 103], t_base);
+        // Close A(101) at t_base -> [B(102), C(103)] quarantines slots 1, 2, 3 at t_base.
+        per_slot.reconcile_children_at(&[102, 103], t_base);
+        // At t_base + 300ms, close C(103) -> [B(102)] only changes slot 2 (now None), NOT slot 1!
+        let t_second = t_base + Duration::from_millis(300);
+        per_slot.reconcile_children_at(&[102], t_second);
+        // At t_base + 350ms (only 50ms after second close), slot 1's timer from t_base HAS expired!
+        assert_eq!(
+            per_slot.route_at(
+                &InputEvent::MouseMove {
+                    stream: 1,
+                    x: 0.2,
+                    y: 0.2,
+                    window_id: None,
+                },
+                &[102],
+                t_base + LEGACY_QUARANTINE_SETTLE,
+            ),
+            InputRouteTarget::Child(0)
+        );
+        // Meanwhile slot 2 was refreshed at t_second -> if a new child D(104) opens in slot 2 before
+        // t_second + 350ms, legacy slot 2 remains quarantined until t_second + 350ms!
+        per_slot.reconcile_children_at(&[102, 104], t_second + Duration::from_millis(20));
+        assert_eq!(
+            per_slot.route_at(
+                &InputEvent::MouseMove {
+                    stream: 2,
+                    x: 0.4,
+                    y: 0.4,
+                    window_id: None,
+                },
+                &[102, 104],
+                t_base + LEGACY_QUARANTINE_SETTLE,
+            ),
+            InputRouteTarget::Drop
+        );
     }
 
     #[test]
@@ -2422,6 +2458,83 @@ mod tests {
                 t0 + Duration::from_millis(25),
             ),
             InputRouteTarget::Child(1)
+        );
+
+        // Key auto-repeat after target child closes MUST drop instead of leaking into whatever sibling gained focus!
+        assert_eq!(
+            router.route_at(
+                &InputEvent::MouseMove {
+                    stream: 1,
+                    x: 0.3,
+                    y: 0.3,
+                    window_id: Some(102),
+                },
+                &compacted,
+                t0 + Duration::from_millis(30),
+            ),
+            InputRouteTarget::Child(0)
+        );
+        assert_eq!(
+            router.route_at(
+                &InputEvent::Key {
+                    code: "KeyR".into(),
+                    down: true,
+                },
+                &compacted,
+                t0 + Duration::from_millis(31),
+            ),
+            InputRouteTarget::Child(0)
+        );
+        // Close B(102) while KeyR is physically held -> only C(103) survives, and cursor moves onto C(103).
+        let after_b_close = [103u32];
+        router.reconcile_children_at(&after_b_close, t0 + Duration::from_millis(35));
+        assert_eq!(
+            router.route_at(
+                &InputEvent::MouseMove {
+                    stream: 1,
+                    x: 0.5,
+                    y: 0.5,
+                    window_id: Some(103),
+                },
+                &after_b_close,
+                t0 + Duration::from_millis(36),
+            ),
+            InputRouteTarget::Child(0)
+        );
+        // OS auto-repeat KeyDown(KeyR) MUST drop (NOT leak into C(103)) until KeyUp(KeyR) clears held_keys!
+        assert_eq!(
+            router.route_at(
+                &InputEvent::Key {
+                    code: "KeyR".into(),
+                    down: true,
+                },
+                &after_b_close,
+                t0 + Duration::from_millis(40),
+            ),
+            InputRouteTarget::Drop
+        );
+        assert_eq!(
+            router.route_at(
+                &InputEvent::Key {
+                    code: "KeyR".into(),
+                    down: false,
+                },
+                &after_b_close,
+                t0 + Duration::from_millis(45),
+            ),
+            InputRouteTarget::Drop
+        );
+        // After physical release, a fresh KeyDown(KeyR) routes cleanly to C(103).
+        assert_eq!(
+            router.route_at(
+                &InputEvent::Key {
+                    code: "KeyR".into(),
+                    down: true,
+                },
+                &after_b_close,
+                t0 + Duration::from_millis(50),
+            ),
+            InputRouteTarget::Child(0)
         );
     }
 
@@ -2577,11 +2690,10 @@ mod tests {
                     // Close a random child window (triggering compaction!)
                     13..=27 if !host_children.is_empty() => {
                         let idx = (next_u64() as usize) % host_children.len();
-                        let closed_wid = host_children.remove(idx);
+                        let _closed_wid = host_children.remove(idx);
                         router.reconcile_children_at(&host_children, now);
-                        // Closed child's injector ran abort_and_release_all(), so prune expected held state for it.
-                        expected_held_btns.retain(|_, &mut w| w != closed_wid);
-                        expected_held_keys.retain(|_, &mut w| w != closed_wid);
+                        // Keep closed_wid in expected_held_btns / expected_held_keys until physical
+                        // MouseUp / KeyUp / ReleaseAll so we verify auto-repeats safely Drop!
                     }
                     // Controller receives updated Applications layout + settle window elapses
                     28..=38 => {
@@ -2608,6 +2720,10 @@ mod tests {
                             ctrl_children[usize::from(stream - 1)]
                         };
                         intended_wid = Some(want);
+                        let slot_quarantined = usize::from(stream) > 0
+                            && usize::from(stream) < 8
+                            && router.quarantined_legacy_at[usize::from(stream)]
+                                .is_some_and(|at| now.saturating_duration_since(at) < LEGACY_QUARANTINE_SETTLE);
                         let ev = InputEvent::MouseMove {
                             x: 0.5,
                             y: 0.5,
@@ -2616,12 +2732,7 @@ mod tests {
                         };
                         let target = router.route_at(&ev, &host_children, now);
                         if let Some(actual_wid) = resolve_target_wid(target, &host_children) {
-                            // Note: legacy moves on a slot after >350ms without controller sync are bounded by settle window;
-                            // within 350ms of compaction (or anytime for tagged moves), actual_wid MUST equal want!
-                            let within_settle = router
-                                .quarantined_at
-                                .is_some_and(|at| now.saturating_duration_since(at) < LEGACY_QUARANTINE_SETTLE);
-                            if use_tagged || within_settle {
+                            if use_tagged || slot_quarantined {
                                 assert_eq!(
                                     actual_wid, want,
                                     "seed={seed:#x} step={step}: MouseMove misrouted (tagged={use_tagged}, stream={stream})"
@@ -2660,14 +2771,16 @@ mod tests {
                         };
                         let target = router.route_at(&ev, &host_children, now);
                         if let Some(holder_wid) = expected_held_btns.remove(&btn) {
+                            let expected = (holder_wid == ROOT || host_children.contains(&holder_wid))
+                                .then_some(holder_wid);
                             assert_eq!(
                                 resolve_target_wid(target, &host_children),
-                                Some(holder_wid),
-                                "seed={seed:#x} step={step}: stationary MouseUp lost or misrouted for surviving holder {holder_wid}"
+                                expected,
+                                "seed={seed:#x} step={step}: stationary MouseUp mismatch for holder {holder_wid}"
                             );
                         }
                     }
-                    // KeyDown (or key repeat while held)
+                    // KeyDown (or key repeat while held; repeats for closed holders MUST drop!)
                     84..=90 => {
                         let k = keys[(next_u64() as usize) % keys.len()];
                         let ev = InputEvent::Key {
@@ -2676,9 +2789,11 @@ mod tests {
                         };
                         let target = router.route_at(&ev, &host_children, now);
                         if let Some(&holder_wid) = expected_held_keys.get(k) {
+                            let expected = (holder_wid == ROOT || host_children.contains(&holder_wid))
+                                .then_some(holder_wid);
                             assert_eq!(
                                 resolve_target_wid(target, &host_children),
-                                Some(holder_wid),
+                                expected,
                                 "seed={seed:#x} step={step}: KeyDown repeat drifted off holder {holder_wid}"
                             );
                         } else if let Some(actual_wid) = resolve_target_wid(target, &host_children) {
@@ -2690,7 +2805,7 @@ mod tests {
                             expected_held_keys.insert(k, actual_wid);
                         }
                     }
-                    // KeyUp (every held key on a surviving window MUST deliver its matching KeyUp!)
+                    // KeyUp (every held key on a surviving window MUST deliver its matching KeyUp; closed holders Drop!)
                     91..=95 => {
                         let k = keys[(next_u64() as usize) % keys.len()];
                         let ev = InputEvent::Key {
@@ -2699,10 +2814,12 @@ mod tests {
                         };
                         let target = router.route_at(&ev, &host_children, now);
                         if let Some(holder_wid) = expected_held_keys.remove(k) {
+                            let expected = (holder_wid == ROOT || host_children.contains(&holder_wid))
+                                .then_some(holder_wid);
                             assert_eq!(
                                 resolve_target_wid(target, &host_children),
-                                Some(holder_wid),
-                                "seed={seed:#x} step={step}: KeyUp lost or misrouted for surviving holder {holder_wid}"
+                                expected,
+                                "seed={seed:#x} step={step}: KeyUp mismatch for holder {holder_wid}"
                             );
                         }
                     }
