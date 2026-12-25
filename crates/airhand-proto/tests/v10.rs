@@ -843,6 +843,7 @@ fn v040_tools_virtual_display_term_tunnel_fs_roundtrip_and_lane_routing() {
         height: 1640,
         hi_dpi: true,
         detail: None,
+        refresh_hz: Some(60),
     });
     assert_eq!(vd_rep.lane(), SessionLane::Control);
     assert!(matches!(
@@ -850,9 +851,73 @@ fn v040_tools_virtual_display_term_tunnel_fs_roundtrip_and_lane_routing() {
         HostMsg::VirtualDisplay(VirtualDisplayReply {
             state: VirtualDisplayState::Active,
             display_index: Some(1),
+            refresh_hz: Some(60),
             ..
         })
     ));
+
+    // VirtualDisplayReply backward compatibility: None omits n(6) in CBOR and refreshHz in JSON;
+    // legacy payloads without refresh_hz decode cleanly to refresh_hz: None.
+    let vd_off = VirtualDisplayReply {
+        state: VirtualDisplayState::Off,
+        display_index: None,
+        width: 0,
+        height: 0,
+        hi_dpi: false,
+        detail: None,
+        refresh_hz: None,
+    };
+    let vd_off_json = serde_json::to_string(&vd_off).unwrap();
+    assert!(
+        !vd_off_json.contains("refreshHz"),
+        "None refresh_hz must be omitted from JSON: {vd_off_json}"
+    );
+    let legacy_json = r#"{"state":"active","displayIndex":1,"width":2360,"height":1640,"hiDpi":true,"detail":null}"#;
+    let decoded_legacy_json: VirtualDisplayReply = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(decoded_legacy_json.refresh_hz, None);
+
+    let vd_fallback = VirtualDisplayReply {
+        state: VirtualDisplayState::Active,
+        display_index: Some(1),
+        width: 2360,
+        height: 1640,
+        hi_dpi: true,
+        detail: None,
+        refresh_hz: Some(60),
+    };
+    let vd_fallback_json = serde_json::to_string(&vd_fallback).unwrap();
+    assert!(
+        vd_fallback_json.contains("\"refreshHz\":60"),
+        "Active refresh_hz must serialize as camelCase refreshHz: {vd_fallback_json}"
+    );
+    assert_eq!(
+        serde_json::from_str::<VirtualDisplayReply>(&vd_fallback_json).unwrap(),
+        vd_fallback
+    );
+
+    // Legacy 6-element CBOR array (without n(6)) decodes to refresh_hz: None.
+    let mut legacy_cbor = Vec::new();
+    {
+        let mut enc = minicbor::Encoder::new(&mut legacy_cbor);
+        enc.array(6)
+            .unwrap()
+            .u32(2)
+            .unwrap()
+            .u8(1)
+            .unwrap()
+            .u32(2360)
+            .unwrap()
+            .u32(1640)
+            .unwrap()
+            .bool(true)
+            .unwrap()
+            .null()
+            .unwrap();
+    }
+    let decoded_legacy_cbor: VirtualDisplayReply = minicbor::decode(&legacy_cbor).unwrap();
+    assert_eq!(decoded_legacy_cbor.state, VirtualDisplayState::Active);
+    assert_eq!(decoded_legacy_cbor.display_index, Some(1));
+    assert_eq!(decoded_legacy_cbor.refresh_hz, None);
 
     // 2. Terminal small keystroke on Control, large paste & output on Bulk
     let fast_key = ControllerMsg::Term(Some(TermCtrlMsg::Input {

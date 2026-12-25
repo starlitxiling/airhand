@@ -1222,6 +1222,9 @@ mod tests {
                         height: vreq.height,
                         hi_dpi: vreq.hi_dpi,
                         detail: None,
+                        refresh_hz: vreq
+                            .enabled
+                            .then_some(if vreq.refresh_hz == 0 { 60 } else { vreq.refresh_hz }),
                     }))?;
                 }
                 Request::View(v) => {

@@ -461,6 +461,7 @@ pub struct SessionVirtualDisplay {
     reported_active: bool,
     reported_index: Option<u8>,
     reported_dims: (u32, u32, bool),
+    reported_refresh_hz: Option<u16>,
     #[cfg(target_os = "macos")]
     active: Option<macos::VirtualScreen>,
     #[cfg(windows)]
@@ -482,6 +483,7 @@ impl SessionVirtualDisplay {
             reported_active: false,
             reported_index: None,
             reported_dims: (0, 0, false),
+            reported_refresh_hz: None,
             #[cfg(target_os = "macos")]
             active: None,
             #[cfg(windows)]
@@ -502,6 +504,7 @@ impl SessionVirtualDisplay {
         self.reported_active = false;
         self.reported_index = None;
         self.reported_dims = (0, 0, false);
+        self.reported_refresh_hz = None;
         if self.counted_active {
             self.counted_active = false;
             ACTIVE_VD_SESSIONS.fetch_sub(1, Ordering::AcqRel);
@@ -583,6 +586,7 @@ impl SessionVirtualDisplay {
                     height: 0,
                     hi_dpi: true,
                     detail: None,
+                    refresh_hz: None,
                 };
             }
         }
@@ -596,6 +600,7 @@ impl SessionVirtualDisplay {
                     height: 0,
                     hi_dpi: false,
                     detail: None,
+                    refresh_hz: None,
                 };
             }
         }
@@ -606,6 +611,7 @@ impl SessionVirtualDisplay {
             height: 0,
             hi_dpi: false,
             detail: None,
+            refresh_hz: None,
         }
     }
 
@@ -648,6 +654,7 @@ impl SessionVirtualDisplay {
                     height: 0,
                     hi_dpi: req.hi_dpi,
                     detail: None,
+                    refresh_hz: None,
                 };
             }
             self.mark_active();
@@ -670,6 +677,7 @@ impl SessionVirtualDisplay {
                         height: scr.height,
                         hi_dpi: scr.hi_dpi,
                         detail: None,
+                        refresh_hz: Some(scr.refresh_hz),
                     };
                 }
                 *warm = None;
@@ -682,6 +690,7 @@ impl SessionVirtualDisplay {
                             height: screen.height,
                             hi_dpi: screen.hi_dpi,
                             detail: None,
+                            refresh_hz: Some(screen.refresh_hz),
                         };
                         *warm = Some(screen);
                         drop(warm);
@@ -699,6 +708,7 @@ impl SessionVirtualDisplay {
                             height: req.height,
                             hi_dpi: req.hi_dpi,
                             detail: Some(detail),
+                            refresh_hz: None,
                         };
                     }
                 }
@@ -715,6 +725,7 @@ impl SessionVirtualDisplay {
                     height: scr.height,
                     hi_dpi: scr.hi_dpi,
                     detail: None,
+                    refresh_hz: Some(scr.refresh_hz),
                 };
             }
             self.active = None;
@@ -727,6 +738,7 @@ impl SessionVirtualDisplay {
                         height: screen.height,
                         hi_dpi: screen.hi_dpi,
                         detail: None,
+                        refresh_hz: Some(screen.refresh_hz),
                     };
                     self.active = Some(screen);
                     reply
@@ -740,6 +752,7 @@ impl SessionVirtualDisplay {
                         height: req.height,
                         hi_dpi: req.hi_dpi,
                         detail: Some(detail),
+                        refresh_hz: None,
                     }
                 }
             }
@@ -764,6 +777,7 @@ impl SessionVirtualDisplay {
                     height: 0,
                     hi_dpi: false,
                     detail: None,
+                    refresh_hz: None,
                 };
             }
             self.mark_active();
@@ -784,6 +798,7 @@ impl SessionVirtualDisplay {
                             height: screen.height,
                             hi_dpi: false,
                             detail: None,
+                            refresh_hz: Some(screen.refresh_hz),
                         };
                         *warm = Some(screen);
                         drop(warm);
@@ -804,6 +819,7 @@ impl SessionVirtualDisplay {
                             height: req.height,
                             hi_dpi: false,
                             detail: Some(detail),
+                            refresh_hz: None,
                         };
                     }
                 }
@@ -818,6 +834,7 @@ impl SessionVirtualDisplay {
                         height: screen.height,
                         hi_dpi: false,
                         detail: None,
+                        refresh_hz: Some(screen.refresh_hz),
                     };
                     self.active = Some(screen);
                     reply
@@ -833,6 +850,7 @@ impl SessionVirtualDisplay {
                         height: req.height,
                         hi_dpi: false,
                         detail: Some(detail),
+                        refresh_hz: None,
                     }
                 }
             }
@@ -847,6 +865,7 @@ impl SessionVirtualDisplay {
                 height: 0,
                 hi_dpi: false,
                 detail: Some("Virtual display creation requires a macOS or Windows host".into()),
+                refresh_hz: None,
             }
         }
     }
@@ -899,9 +918,11 @@ impl SessionVirtualDisplay {
             self.reported_active = true;
             self.reported_index = reply.display_index;
             self.reported_dims = (reply.width, reply.height, reply.hi_dpi);
+            self.reported_refresh_hz = reply.refresh_hz;
         } else {
             self.reported_active = false;
             self.reported_index = None;
+            self.reported_refresh_hz = None;
             if reply.width > 0 && reply.height > 0 {
                 self.reported_dims = (reply.width, reply.height, reply.hi_dpi);
             }
@@ -936,6 +957,20 @@ impl SessionVirtualDisplay {
         (0, 0, false)
     }
 
+    fn held_refresh_hz(&self) -> Option<u16> {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            if self.using_warm {
+                if let Some(s) = WARM_SCREEN.lock().unwrap().as_ref() {
+                    return Some(s.refresh_hz);
+                }
+            } else if let Some(s) = self.active.as_ref() {
+                return Some(s.refresh_hz);
+            }
+        }
+        None
+    }
+
     /// Re-evaluates this session's virtual display index after a mid-session display topology change
     /// (`Tick::Displays` / `HostInternalDisplay`) so the controller never stays pinned to a shifted
     /// or vanished physical display index.
@@ -958,14 +993,17 @@ impl SessionVirtualDisplay {
         } else {
             self.reported_dims
         };
+        let refresh_hz = self.held_refresh_hz().or(self.reported_refresh_hz);
         let (next_active, next_idx, reply) = reconcile_reported_topology(
             self.reported_active,
             self.reported_index,
             current_index,
             dims,
+            refresh_hz,
         )?;
         self.reported_active = next_active;
         self.reported_index = next_idx;
+        self.reported_refresh_hz = reply.refresh_hz;
         Some(reply)
     }
 }
@@ -975,6 +1013,7 @@ fn reconcile_reported_topology(
     reported_index: Option<u8>,
     current_index: Option<u8>,
     dims: (u32, u32, bool),
+    refresh_hz: Option<u16>,
 ) -> Option<(bool, Option<u8>, VirtualDisplayReply)> {
     match current_index {
         Some(idx) => {
@@ -991,6 +1030,7 @@ fn reconcile_reported_topology(
                     height: dims.1,
                     hi_dpi: dims.2,
                     detail: None,
+                    refresh_hz,
                 },
             ))
         }
@@ -1010,10 +1050,23 @@ fn reconcile_reported_topology(
                     detail: Some(
                         "Virtual display is no longer active in extended desktop topology".into(),
                     ),
+                    refresh_hz: None,
                 },
             ))
         }
     }
+}
+
+#[cfg(any(windows, test))]
+fn refresh_hz_from_rational(numerator: u32, denominator: u32) -> Option<u16> {
+    if numerator == 0 || denominator == 0 {
+        return None;
+    }
+    let hz = (f64::from(numerator) / f64::from(denominator)).round();
+    if !hz.is_finite() || !(1.0..=1000.0).contains(&hz) {
+        return None;
+    }
+    Some(hz as u16)
 }
 
 #[cfg(any(windows, test))]
@@ -2424,12 +2477,22 @@ mod win {
         }
     }
 
+    fn query_target_refresh_hz(target: TargetKey) -> Option<u16> {
+        let (paths, _) = query_ccd(QDC_ONLY_ACTIVE_PATHS)?;
+        let p = paths.iter().find(|p| target_key(p) == target)?;
+        super::refresh_hz_from_rational(
+            p.targetInfo.refreshRate.Numerator,
+            p.targetInfo.refreshRate.Denominator,
+        )
+    }
+
     pub struct VirtualScreen {
         hsw: HSWDEVICE,
         prev_vdd_path: Option<String>,
         pub target_key: Option<TargetKey>,
         pub width: u32,
         pub height: u32,
+        pub refresh_hz: u16,
     }
 
     unsafe impl Send for VirtualScreen {}
@@ -2476,7 +2539,7 @@ mod win {
             rebuild: Option<super::topology::Rebuild>,
         ) -> Result<(Self, Option<u8>), String> {
             ensure_driver_staged()?;
-            let (target_w, target_h, _hz) = compute_target_mode(req, allow_headless_primary);
+            let (target_w, target_h, hz) = compute_target_mode(req, allow_headless_primary);
             let rt_dir = runtime_vdd_dir();
             write_vdd_settings_xml(&rt_dir, req, allow_headless_primary)?;
 
@@ -2586,6 +2649,7 @@ mod win {
                 target_key: None,
                 width: target_w,
                 height: target_h,
+                refresh_hz: hz as u16,
             };
 
             // 轮询 QDC_ALL_PATHS 定位新出现的 MttVDD 目标，通过 CCD 拆掉任何默认复制组并精确挂到用户排布位置；
@@ -2646,6 +2710,9 @@ mod win {
             };
             screen.width = actual_w;
             screen.height = actual_h;
+            if let Some(key) = screen.target_key {
+                screen.refresh_hz = query_target_refresh_hz(key).unwrap_or(hz as u16);
+            }
             if !allow_headless_primary {
                 crate::display_topo::trigger_align_virtual_display_dpi();
             }
@@ -2695,8 +2762,8 @@ mod win {
         }
 
         fn reuse_or_apply_mode(&mut self, req: &VirtualDisplayReq, vdd_key: TargetKey, baseline: &HashSet<TargetKey>) -> Option<u8> {
+            let (target_w, target_h, hz) = compute_target_mode(req, false);
             let res = (|| {
-                let (target_w, target_h, _hz) = compute_target_mode(req, false);
                 let placement = crate::placement::ipad_placement();
                 let mut last_err = None;
                 extend_and_position_vdd_ccd(
@@ -2722,6 +2789,7 @@ mod win {
             let (idx, w, h) = res;
             self.width = w;
             self.height = h;
+            self.refresh_hz = query_target_refresh_hz(vdd_key).unwrap_or(hz as u16);
             crate::display_topo::trigger_align_virtual_display_dpi();
             Some(idx)
         }
@@ -2881,33 +2949,48 @@ mod tests {
         let dims = (2388, 1668, false);
 
         // Unchanged active index emits no redundant receipt.
-        assert!(reconcile_reported_topology(true, Some(1), Some(1), dims).is_none());
+        assert!(reconcile_reported_topology(true, Some(1), Some(1), dims, Some(60)).is_none());
 
-        // Monitor hotplug shifts virtual display from index 1 to index 2 -> emits updated Active(2).
-        let (act, idx, rep) = reconcile_reported_topology(true, Some(1), Some(2), dims).unwrap();
+        // Monitor hotplug shifts virtual display from index 1 to index 2 -> emits updated Active(2) with refresh_hz.
+        let (act, idx, rep) =
+            reconcile_reported_topology(true, Some(1), Some(2), dims, Some(60)).unwrap();
         assert!(act);
         assert_eq!(idx, Some(2));
         assert_eq!(rep.state, VirtualDisplayState::Active);
         assert_eq!(rep.display_index, Some(2));
         assert_eq!((rep.width, rep.height, rep.hi_dpi), dims);
+        assert_eq!(rep.refresh_hz, Some(60));
 
-        // Virtual display vanishes or falls back to mirror/clone -> clears display_index and emits Failed.
-        let (act, idx, rep) = reconcile_reported_topology(true, Some(2), None, dims).unwrap();
+        // Virtual display vanishes or falls back to mirror/clone -> clears display_index & refresh_hz and emits Failed.
+        let (act, idx, rep) =
+            reconcile_reported_topology(true, Some(2), None, dims, Some(60)).unwrap();
         assert!(!act);
         assert_eq!(idx, None);
         assert_eq!(rep.state, VirtualDisplayState::Failed);
         assert_eq!(rep.display_index, None);
+        assert_eq!(rep.refresh_hz, None);
         assert!(rep.detail.is_some());
 
         // Subsequent unrelated display ticks while still vanished do not spam duplicate Failed receipts.
-        assert!(reconcile_reported_topology(false, None, None, dims).is_none());
+        assert!(reconcile_reported_topology(false, None, None, dims, Some(60)).is_none());
 
-        // Returning to extended desktop topology re-emits Active with the new index.
-        let (act, idx, rep) = reconcile_reported_topology(false, None, Some(1), dims).unwrap();
+        // Returning to extended desktop topology re-emits Active with the new index and refresh_hz.
+        let (act, idx, rep) =
+            reconcile_reported_topology(false, None, Some(1), dims, Some(120)).unwrap();
         assert!(act);
         assert_eq!(idx, Some(1));
         assert_eq!(rep.state, VirtualDisplayState::Active);
         assert_eq!(rep.display_index, Some(1));
+        assert_eq!(rep.refresh_hz, Some(120));
+    }
+
+    #[test]
+    fn windows_rational_refresh_hz_converts_and_rejects_invalid_values() {
+        assert_eq!(refresh_hz_from_rational(60_000, 1_000), Some(60));
+        assert_eq!(refresh_hz_from_rational(59_940, 1_000), Some(60));
+        assert_eq!(refresh_hz_from_rational(120_000, 1_000), Some(120));
+        assert_eq!(refresh_hz_from_rational(0, 1_000), None);
+        assert_eq!(refresh_hz_from_rational(60_000, 0), None);
     }
 
     #[cfg(target_os = "macos")]
@@ -2929,18 +3012,29 @@ mod tests {
         assert_eq!(res, Ok((120, 120)));
         assert_eq!(tried, vec![120]);
 
-        // 120 Hz rejected -> automatically falls back to 60 Hz
+        // 120 Hz rejected -> automatically falls back to 60 Hz and reports Some(60) in reply
         let mut tried = Vec::new();
-        let res = macos::apply_with_60hz_fallback(120, |hz| -> Result<u16, &'static str> {
+        let (_, effective_hz) = macos::apply_with_60hz_fallback(120, |hz| -> Result<u16, &'static str> {
             tried.push(hz);
             if hz > 60 {
                 Err("high refresh unsupported")
             } else {
                 Ok(hz)
             }
-        });
-        assert_eq!(res, Ok((60, 60)));
+        })
+        .unwrap();
+        assert_eq!(effective_hz, 60);
         assert_eq!(tried, vec![120, 60]);
+        let reply = VirtualDisplayReply {
+            state: VirtualDisplayState::Active,
+            display_index: Some(1),
+            width: 1194,
+            height: 834,
+            hi_dpi: true,
+            detail: None,
+            refresh_hz: Some(effective_hz),
+        };
+        assert_eq!(reply.refresh_hz, Some(60));
 
         // 60 Hz or 30 Hz failure does not trigger an extra redundant retry
         let mut tried = Vec::new();

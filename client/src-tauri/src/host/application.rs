@@ -267,6 +267,153 @@ struct ChildStream {
     started: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputRouteTarget {
+    /// Route to root window (`stream 0`).
+    Root,
+    /// Route to child window at 0-based index `idx` (`stream idx + 1`).
+    Child(usize),
+    /// Broadcast `ReleaseAll` to root and every open child window.
+    All,
+    /// Safely drop stale pointer clicks/scrolls or orphaned input after a child window closes.
+    Drop,
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChildReconcileResult {
+    /// Window ID of the previously active child window if it disappeared during refresh.
+    active_child_closed: Option<u32>,
+    /// True when the active child window survived but compacted into a different stream slot.
+    slot_shifted: bool,
+}
+
+/// Pure, platform-independent input target router keyed by stable session window ID so child
+/// stream compaction (e.g. closing slot 1 shifting `[B, C]` from slots `2, 3` -> `1, 2`) never
+/// drifts keyboard/text input onto a sibling window or lets stale pre-shift clicks hit the wrong
+/// window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InputRouter {
+    root_window_id: u32,
+    active_input_stream: u8,
+    active_input_window_id: Option<u32>,
+    pointer_stream_valid: bool,
+}
+
+impl InputRouter {
+    fn new(root_window_id: u32) -> Self {
+        Self {
+            root_window_id,
+            active_input_stream: 0,
+            active_input_window_id: Some(root_window_id),
+            pointer_stream_valid: true,
+        }
+    }
+
+    fn focus_root(&mut self) {
+        self.active_input_stream = 0;
+        self.active_input_window_id = Some(self.root_window_id);
+        self.pointer_stream_valid = true;
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn focus_child(&mut self, child_idx: usize, child_window_id: u32) {
+        self.active_input_stream = (child_idx + 1) as u8;
+        self.active_input_window_id = Some(child_window_id);
+        self.pointer_stream_valid = true;
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn reconcile_children(&mut self, surviving_child_ids: &[u32]) -> ChildReconcileResult {
+        if self.active_input_stream == 0 {
+            return ChildReconcileResult {
+                active_child_closed: None,
+                slot_shifted: false,
+            };
+        }
+        let Some(active_wid) = self.active_input_window_id else {
+            self.active_input_stream = 0;
+            self.pointer_stream_valid = false;
+            return ChildReconcileResult {
+                active_child_closed: None,
+                slot_shifted: false,
+            };
+        };
+        if active_wid == self.root_window_id {
+            self.active_input_stream = 0;
+            return ChildReconcileResult {
+                active_child_closed: None,
+                slot_shifted: false,
+            };
+        }
+        if let Some(new_idx) = surviving_child_ids.iter().position(|&id| id == active_wid) {
+            let new_stream = (new_idx + 1) as u8;
+            let shifted = self.active_input_stream != new_stream;
+            self.active_input_stream = new_stream;
+            if shifted {
+                self.pointer_stream_valid = false;
+            }
+            ChildReconcileResult {
+                active_child_closed: None,
+                slot_shifted: shifted,
+            }
+        } else {
+            self.active_input_window_id = None;
+            self.active_input_stream = 0;
+            self.pointer_stream_valid = false;
+            ChildReconcileResult {
+                active_child_closed: Some(active_wid),
+                slot_shifted: false,
+            }
+        }
+    }
+
+    fn resolve_active_target(&self, child_ids: &[u32]) -> InputRouteTarget {
+        let Some(active_wid) = self.active_input_window_id else {
+            return InputRouteTarget::Drop;
+        };
+        if active_wid == self.root_window_id {
+            return InputRouteTarget::Root;
+        }
+        let idx = usize::from(self.active_input_stream).checked_sub(1);
+        if let Some(i) = idx
+            && child_ids.get(i) == Some(&active_wid)
+        {
+            return InputRouteTarget::Child(i);
+        }
+        if let Some(i) = child_ids.iter().position(|&id| id == active_wid) {
+            return InputRouteTarget::Child(i);
+        }
+        InputRouteTarget::Drop
+    }
+
+    fn route(&mut self, ev: &InputEvent, child_ids: &[u32]) -> InputRouteTarget {
+        match ev {
+            InputEvent::ReleaseAll => InputRouteTarget::All,
+            InputEvent::MouseMove { stream, .. } => {
+                let idx = usize::from(*stream);
+                if idx == 0 {
+                    self.focus_root();
+                    InputRouteTarget::Root
+                } else if let Some(&wid) = child_ids.get(idx - 1) {
+                    self.focus_child(idx - 1, wid);
+                    InputRouteTarget::Child(idx - 1)
+                } else {
+                    self.pointer_stream_valid = false;
+                    InputRouteTarget::Drop
+                }
+            }
+            InputEvent::MouseButton { .. } | InputEvent::Wheel { .. } => {
+                if !self.pointer_stream_valid {
+                    return InputRouteTarget::Drop;
+                }
+                self.resolve_active_target(child_ids)
+            }
+            _ => self.resolve_active_target(child_ids),
+        }
+    }
+}
+
 struct Selected {
     target: Arc<Target>,
     input: InjectorThread,
@@ -276,8 +423,7 @@ struct Selected {
     state: State,
     first_seq: u32,
     limit: u16,
-    active_input_stream: u8,
-    pointer_stream_valid: bool,
+    input_router: InputRouter,
     started: Instant,
     #[cfg(target_os = "macos")]
     children: Vec<ChildStream>,
@@ -405,62 +551,43 @@ impl Application {
         }
         let fallback = [session::fallback_display()];
         #[cfg(target_os = "macos")]
-        let child_len = s.children.len();
+        let child_ids: Vec<u32> = s.children.iter().map(|c| c.id).collect();
         #[cfg(not(target_os = "macos"))]
-        let child_len = 0usize;
+        let child_ids: [u32; 0] = [];
 
         for ev in events {
-            match ev {
-                InputEvent::ReleaseAll => {
+            match s.input_router.route(&ev, &child_ids) {
+                InputRouteTarget::All => {
                     s.input.handle(vec![InputEvent::ReleaseAll], &fallback);
                     #[cfg(target_os = "macos")]
                     for child in &mut s.children {
                         child.input.handle(vec![InputEvent::ReleaseAll], &fallback);
                     }
                 }
-                InputEvent::MouseMove { stream, x, y } => {
-                    let idx = stream as usize;
-                    if idx == 0 {
-                        s.active_input_stream = 0;
-                        s.pointer_stream_valid = true;
-                        s.input
-                            .handle(vec![InputEvent::MouseMove { stream: 0, x, y }], &fallback);
-                    } else if idx <= child_len {
-                        #[cfg(target_os = "macos")]
-                        {
-                            s.active_input_stream = stream;
-                            s.pointer_stream_valid = true;
-                            s.children[idx - 1].input.handle(
-                                vec![InputEvent::MouseMove { stream: 0, x, y }],
-                                &fallback,
-                            );
+                InputRouteTarget::Root => {
+                    let normalized = match ev {
+                        InputEvent::MouseMove { x, y, .. } => {
+                            InputEvent::MouseMove { stream: 0, x, y }
                         }
-                    } else {
-                        // Drop stale pointer movements targeting a child stream that already closed.
-                        s.pointer_stream_valid = false;
-                    }
+                        other => other,
+                    };
+                    s.input.handle(vec![normalized], &fallback);
                 }
-                InputEvent::MouseButton { .. } | InputEvent::Wheel { .. } => {
-                    if !s.pointer_stream_valid {
-                        continue;
+                InputRouteTarget::Child(idx) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let normalized = match ev {
+                            InputEvent::MouseMove { x, y, .. } => {
+                                InputEvent::MouseMove { stream: 0, x, y }
+                            }
+                            other => other,
+                        };
+                        s.children[idx].input.handle(vec![normalized], &fallback);
                     }
-                    let idx = s.active_input_stream as usize;
-                    if idx == 0 {
-                        s.input.handle(vec![ev], &fallback);
-                    } else if idx <= child_len {
-                        #[cfg(target_os = "macos")]
-                        s.children[idx - 1].input.handle(vec![ev], &fallback);
-                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = idx;
                 }
-                _ => {
-                    let idx = s.active_input_stream as usize;
-                    if idx == 0 || idx > child_len {
-                        s.input.handle(vec![ev], &fallback);
-                    } else {
-                        #[cfg(target_os = "macos")]
-                        s.children[idx - 1].input.handle(vec![ev], &fallback);
-                    }
-                }
+                InputRouteTarget::Drop => {}
             }
         }
     }
@@ -753,8 +880,7 @@ impl Application {
     async fn select(&mut self, id: u32, dedicated: bool) -> Result<()> {
         if let Some(s) = &mut self.selected {
             if s.target.id == id {
-                s.active_input_stream = 0;
-                s.pointer_stream_valid = true;
+                s.input_router.focus_root();
                 let target = s.target.clone();
                 let activate_target = target.clone();
                 tokio::task::spawn_blocking(move || activate_target.activate()).await?;
@@ -763,8 +889,7 @@ impl Application {
             }
             #[cfg(target_os = "macos")]
             if let Some((idx, child)) = s.children.iter().enumerate().find(|(_, c)| c.id == id) {
-                s.active_input_stream = (idx + 1) as u8;
-                s.pointer_stream_valid = true;
+                s.input_router.focus_child(idx, child.id);
                 let target = child.target.clone();
                 let root_target = s.target.clone();
                 let activate_target = target.clone();
@@ -874,6 +999,7 @@ impl Application {
         let first_seq = self.flows.get(0).unwrap().next_seq();
         let mut root_info = info;
         root_info.first_seq = Some(first_seq);
+        let root_id = target.id;
         self.selected = Some(Selected {
             #[cfg(target_os = "macos")]
             display: None,
@@ -887,8 +1013,7 @@ impl Application {
             state,
             first_seq,
             limit: self.limit,
-            active_input_stream: 0,
-            pointer_stream_valid: true,
+            input_router: InputRouter::new(root_id),
             started: Instant::now(),
         });
         self.sync_video().await;
@@ -920,6 +1045,7 @@ impl Application {
                 let first_seq = self.flows.get(0).unwrap().next_seq();
                 let mut root_info = pending.info;
                 root_info.first_seq = Some(first_seq);
+                let root_id = pending.target.id;
                 self.selected = Some(Selected {
                     display: Some(display),
                     children: Vec::new(),
@@ -931,8 +1057,7 @@ impl Application {
                     state,
                     first_seq,
                     limit: self.limit,
-                    active_input_stream: 0,
-                    pointer_stream_valid: true,
+                    input_router: InputRouter::new(root_id),
                     started: Instant::now(),
                 });
                 self.sync_video().await;
@@ -1091,10 +1216,7 @@ impl Application {
                 children_changed = true;
                 need_sync_video = true;
                 for mut child in removed {
-                    if s.active_input_stream == child.stream_slot {
-                        s.active_input_stream = 0;
-                        s.pointer_stream_valid = false;
-                    }
+                    child.input.abort_and_release_all();
                     child.input.cancel();
                     Pipeline::suspend(&mut child.pipeline).await;
                 }
@@ -1158,10 +1280,7 @@ impl Application {
                 if !matches!(c_state, State::Active | State::Inactive) || desc.is_none() {
                     children_changed = true;
                     need_sync_video = true;
-                    if s.active_input_stream == child.stream_slot {
-                        s.active_input_stream = 0;
-                        s.pointer_stream_valid = false;
-                    }
+                    child.input.abort_and_release_all();
                     child.input.cancel();
                     Pipeline::suspend(&mut child.pipeline).await;
                     continue;
@@ -1180,10 +1299,8 @@ impl Application {
                     need_sync_video = true;
                 }
             }
-            if (s.active_input_stream as usize) > surviving.len() {
-                s.active_input_stream = 0;
-                s.pointer_stream_valid = false;
-            }
+            let surviving_ids: Vec<u32> = surviving.iter().map(|c| c.id).collect();
+            let _ = s.input_router.reconcile_children(&surviving_ids);
             let peer_wins: Vec<Window> = surviving.iter().map(|c| c.window).collect();
             s.target.sync_session_peers(&peer_wins);
             s.children = surviving;
@@ -1236,7 +1353,13 @@ impl Platform for Application {
     async fn start(&mut self, start: Start) -> Result<()> {
         self.settings = start.settings;
         let (hostname, os) = crate::sysinfo::host_identity();
-        let codecs = tokio::task::spawn_blocking(super::encoder::available_codecs).await?;
+        let (codecs, chroma_444) = tokio::task::spawn_blocking(|| {
+            (
+                super::encoder::available_codecs(),
+                super::encoder::supports_chroma_444(),
+            )
+        })
+        .await?;
         self.senders.out.send(&HostMsg::Hello(HostHello {
             hostname,
             os,
@@ -1250,7 +1373,7 @@ impl Platform for Application {
             touch: false,
             actions: vec![],
             mac: None,
-            chroma_444: false,
+            chroma_444,
             stylus: false,
             cursor_pos: false,
         }))?;
@@ -1760,5 +1883,180 @@ mod tests {
             vec![20]
         );
         assert!(reconcile_child_window_slots(&[10u32], &[], 3).is_empty());
+    }
+
+    #[test]
+    fn input_router_keeps_focused_child_across_slot_compaction_and_blocks_stale_clicks() {
+        // Root=100, children A=101 (slot 1), B=102 (slot 2), C=103 (slot 3).
+        let mut router = InputRouter::new(100);
+        let initial = [101u32, 102, 103];
+
+        // Focus B via MouseMove on stream 2.
+        assert_eq!(
+            router.route(
+                &InputEvent::MouseMove {
+                    stream: 2,
+                    x: 0.4,
+                    y: 0.5,
+                },
+                &initial,
+            ),
+            InputRouteTarget::Child(1)
+        );
+        assert_eq!(router.active_input_stream, 2);
+        assert_eq!(router.active_input_window_id, Some(102));
+        assert!(router.pointer_stream_valid);
+
+        // A(101) closes -> surviving children compact to [B(102), C(103)] at slots 1, 2.
+        let compacted = [102u32, 103];
+        let res = router.reconcile_children(&compacted);
+        assert_eq!(
+            res,
+            ChildReconcileResult {
+                active_child_closed: None,
+                slot_shifted: true,
+            }
+        );
+        assert_eq!(router.active_input_stream, 1);
+        assert_eq!(router.active_input_window_id, Some(102));
+        assert!(!router.pointer_stream_valid);
+
+        // Key / Text must stay locked onto B(102) at Child(0) (slot 1), NEVER drifting to C(103)!
+        assert_eq!(
+            router.route(
+                &InputEvent::Key {
+                    code: "KeyA".into(),
+                    down: true,
+                },
+                &compacted,
+            ),
+            InputRouteTarget::Child(0)
+        );
+        assert_eq!(
+            router.route(&InputEvent::Text { text: "hi".into() }, &compacted),
+            InputRouteTarget::Child(0)
+        );
+
+        // Stale pre-shift MouseButton / Wheel must be dropped so it cannot click C(103).
+        assert_eq!(
+            router.route(
+                &InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    down: true,
+                },
+                &compacted,
+            ),
+            InputRouteTarget::Drop
+        );
+        assert_eq!(
+            router.route(&InputEvent::Wheel { dx: 0, dy: 120 }, &compacted),
+            InputRouteTarget::Drop
+        );
+
+        // Once a fresh MouseMove arrives on B's new slot 1, pointer clicks resume on B(102).
+        assert_eq!(
+            router.route(
+                &InputEvent::MouseMove {
+                    stream: 1,
+                    x: 0.5,
+                    y: 0.5,
+                },
+                &compacted,
+            ),
+            InputRouteTarget::Child(0)
+        );
+        assert!(router.pointer_stream_valid);
+        assert_eq!(
+            router.route(
+                &InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    down: true,
+                },
+                &compacted,
+            ),
+            InputRouteTarget::Child(0)
+        );
+    }
+
+    #[test]
+    fn input_router_drops_orphaned_input_when_focused_child_closes() {
+        // Root=100, children A=101 (slot 1), B=102 (slot 2), C=103 (slot 3).
+        let mut router = InputRouter::new(100);
+        router.focus_child(1, 102);
+        assert_eq!(router.active_input_stream, 2);
+        assert_eq!(router.active_input_window_id, Some(102));
+
+        // B(102) closes -> surviving [A(101), C(103)] at slots 1, 2.
+        let after_close = [101u32, 103];
+        let res = router.reconcile_children(&after_close);
+        assert_eq!(
+            res,
+            ChildReconcileResult {
+                active_child_closed: Some(102),
+                slot_shifted: false,
+            }
+        );
+        assert_eq!(router.active_input_window_id, None);
+        assert_eq!(router.active_input_stream, 0);
+        assert!(!router.pointer_stream_valid);
+
+        // Neither Key/Text nor stale MouseButton/Wheel may leak to sibling C(103) or root(100)!
+        assert_eq!(
+            router.route(
+                &InputEvent::Key {
+                    code: "Enter".into(),
+                    down: true,
+                },
+                &after_close,
+            ),
+            InputRouteTarget::Drop
+        );
+        assert_eq!(
+            router.route(&InputEvent::Text { text: "secret".into() }, &after_close),
+            InputRouteTarget::Drop
+        );
+        assert_eq!(
+            router.route(
+                &InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    down: true,
+                },
+                &after_close,
+            ),
+            InputRouteTarget::Drop
+        );
+        assert_eq!(
+            router.route(&InputEvent::Wheel { dx: 0, dy: -120 }, &after_close),
+            InputRouteTarget::Drop
+        );
+        // ReleaseAll still broadcasts to every surviving injector.
+        assert_eq!(
+            router.route(&InputEvent::ReleaseAll, &after_close),
+            InputRouteTarget::All
+        );
+
+        // Fresh pointer move into root (stream 0) restores root focus cleanly.
+        assert_eq!(
+            router.route(
+                &InputEvent::MouseMove {
+                    stream: 0,
+                    x: 0.2,
+                    y: 0.3,
+                },
+                &after_close,
+            ),
+            InputRouteTarget::Root
+        );
+        assert_eq!(router.active_input_window_id, Some(100));
+        assert_eq!(
+            router.route(
+                &InputEvent::Key {
+                    code: "KeyZ".into(),
+                    down: true,
+                },
+                &after_close,
+            ),
+            InputRouteTarget::Root
+        );
     }
 }

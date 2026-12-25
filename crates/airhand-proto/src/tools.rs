@@ -93,6 +93,10 @@ pub struct VirtualDisplayReply {
     pub hi_dpi: bool,
     #[n(5)]
     pub detail: Option<String>,
+    /// 被控端虚拟显示器实际生效的刷新率（Hz，如请求 120Hz 回退 60Hz 时回报 `Some(60)`）
+    #[cbor(n(6), default, skip_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_hz: Option<u16>,
 }
 
 // ───────────────────────────── 免亮屏加密终端 ─────────────────────────────

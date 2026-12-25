@@ -93,6 +93,7 @@ fn reconcile_configure_reply(
             None => {
                 reply.display_index = None;
                 reply.state = VirtualDisplayState::Failed;
+                reply.refresh_hz = None;
                 if reply.detail.is_none() {
                     reply.detail = Some(
                         "Virtual display is not active in extended desktop topology".into(),
@@ -102,6 +103,102 @@ fn reconcile_configure_reply(
         }
     }
     reply
+}
+
+/// 断开锁屏前确认系统已进入锁屏态的轮询步长与最大步数（12 × 50ms = 600ms 硬上限）。
+const LOCK_CONFIRM_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const LOCK_CONFIRM_MAX_STEPS: usize = 12;
+
+fn is_session_locked() -> bool {
+    super::automation::desktop_state::query(0, 0, u64::MAX).locked
+}
+
+/// 无缝防窥黑屏 + 断开自动锁屏收尾（同步版本，供 `Desktop::drop` 兜底线程与单测复用）：
+/// 当 `should_lock && has_privacy` 同时生效时，先触发锁屏再按 `50ms` 步长最多轮询 `600ms` 确认锁屏生效，
+/// 随后无论确认或超时都无条件撤下隐私黑幕并释放外放静音/虚拟屏资源，杜绝“先撤黑幕闪现未锁桌面再锁屏”的空窗，
+/// 同时保证登录界面绝不会被永久黑幕遮挡。
+fn teardown_privacy_and_lock_sync(
+    should_lock: bool,
+    has_privacy: bool,
+    lock: impl FnOnce(),
+    mut is_locked: impl FnMut() -> bool,
+    mut sleep: impl FnMut(Duration),
+    release_privacy: impl FnOnce(),
+    release_rest: impl FnOnce(),
+) {
+    if should_lock && has_privacy {
+        lock();
+        for _ in 0..LOCK_CONFIRM_MAX_STEPS {
+            if is_locked() {
+                break;
+            }
+            sleep(LOCK_CONFIRM_POLL_INTERVAL);
+        }
+        release_privacy();
+        release_rest();
+    } else {
+        if has_privacy {
+            release_privacy();
+        }
+        release_rest();
+        if should_lock {
+            lock();
+        }
+    }
+}
+
+/// 无缝防窥黑屏 + 断开自动锁屏收尾（异步版本，供 `Desktop::stop` 正常断开与单测复用）。
+#[allow(clippy::too_many_arguments)]
+async fn teardown_privacy_and_lock_async<
+    FLock,
+    FutLock,
+    FCheck,
+    FutCheck,
+    FSleep,
+    FutSleep,
+    FPriv,
+    FutPriv,
+    FRest,
+    FutRest,
+>(
+    should_lock: bool,
+    has_privacy: bool,
+    lock: FLock,
+    mut is_locked: FCheck,
+    mut sleep: FSleep,
+    release_privacy: FPriv,
+    release_rest: FRest,
+) where
+    FLock: FnOnce() -> FutLock,
+    FutLock: std::future::Future<Output = ()>,
+    FCheck: FnMut() -> FutCheck,
+    FutCheck: std::future::Future<Output = bool>,
+    FSleep: FnMut(Duration) -> FutSleep,
+    FutSleep: std::future::Future<Output = ()>,
+    FPriv: FnOnce() -> FutPriv,
+    FutPriv: std::future::Future<Output = ()>,
+    FRest: FnOnce() -> FutRest,
+    FutRest: std::future::Future<Output = ()>,
+{
+    if should_lock && has_privacy {
+        lock().await;
+        for _ in 0..LOCK_CONFIRM_MAX_STEPS {
+            if is_locked().await {
+                break;
+            }
+            sleep(LOCK_CONFIRM_POLL_INTERVAL).await;
+        }
+        release_privacy().await;
+        release_rest().await;
+    } else {
+        if has_privacy {
+            release_privacy().await;
+        }
+        release_rest().await;
+        if should_lock {
+            lock().await;
+        }
+    }
 }
 
 /// Decides what logical profile dimensions to persist into `[vdisplay_profiles]`.
@@ -1683,6 +1780,7 @@ impl Platform for Desktop {
                         height: req.height,
                         hi_dpi: req.hi_dpi,
                         detail: Some("session is in view-only / read-only mode".into()),
+                        refresh_hz: None,
                     }))?;
                     return Ok(());
                 }
@@ -1735,6 +1833,7 @@ impl Platform for Desktop {
                             height: 0,
                             hi_dpi: false,
                             detail: Some("virtual display worker panicked".into()),
+                            refresh_hz: None,
                         },
                         Vec::new(),
                     )
@@ -2145,10 +2244,6 @@ impl Platform for Desktop {
         .await;
         self.terms.clear();
         self.tunnels.close();
-        self.vdisplay.lock().unwrap().clear();
-        if let Some(lease) = self.headless_lease.take() {
-            let _ = tokio::task::spawn_blocking(move || drop(lease)).await;
-        }
         self.privacy.worker.cancel();
         self.host_mute.worker.cancel();
         // 先停掉还拿着画面 / 声音发送端的东西，写任务才能把排着队的（例如 Bye）发完
@@ -2160,29 +2255,62 @@ impl Platform for Desktop {
         }
         self.sound = None;
         self.mic.lease = None;
-        self.privacy.lease.release().await;
-        self.host_mute.lease.release().await;
-        #[cfg(target_os = "macos")]
-        {
-            self.wake_guard = None;
-        }
-        #[cfg(windows)]
-        {
-            self.wake_guard = None;
-        }
-        if std::mem::take(&mut self.host_internal_active) {
-            let _ = tokio::task::spawn_blocking(|| {
-                crate::display_topo::set_host_internal_only(false)
-            })
-            .await;
-        }
-        if std::mem::take(&mut self.lock_on_disconnect) {
-            info!(
-                session_id = self.session_id,
-                "locking workstation on disconnect"
-            );
-            let _ = tokio::task::spawn_blocking(|| super::power::execute(PowerAction::Lock)).await;
-        }
+
+        let should_lock = std::mem::take(&mut self.lock_on_disconnect);
+        let has_privacy = if self.privacy.lease.set_active(false) {
+            self.privacy.lease.set_active(true);
+            true
+        } else {
+            false
+        };
+        let session_id = self.session_id;
+        let privacy_lease = &mut self.privacy.lease;
+        let host_mute_lease = &mut self.host_mute.lease;
+        let vdisplay = &self.vdisplay;
+        let headless_lease = &mut self.headless_lease;
+        #[cfg(any(target_os = "macos", windows))]
+        let wake_guard = &mut self.wake_guard;
+        let host_internal_active = &mut self.host_internal_active;
+
+        teardown_privacy_and_lock_async(
+            should_lock,
+            has_privacy,
+            || async move {
+                info!(session_id, "locking workstation on disconnect");
+                let _ =
+                    tokio::task::spawn_blocking(|| super::power::execute(PowerAction::Lock)).await;
+            },
+            || async {
+                tokio::task::spawn_blocking(is_session_locked)
+                    .await
+                    .unwrap_or(false)
+            },
+            tokio::time::sleep,
+            || async move {
+                privacy_lease.release().await;
+            },
+            || async move {
+                host_mute_lease.release().await;
+                let vd = vdisplay.clone();
+                let headless = headless_lease.take();
+                let _ = tokio::task::spawn_blocking(move || {
+                    vd.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    drop(headless);
+                })
+                .await;
+                #[cfg(any(target_os = "macos", windows))]
+                {
+                    *wake_guard = None;
+                }
+                if std::mem::take(host_internal_active) {
+                    let _ = tokio::task::spawn_blocking(|| {
+                        crate::display_topo::set_host_internal_only(false)
+                    })
+                    .await;
+                }
+            },
+        )
+        .await;
     }
 }
 
@@ -2191,32 +2319,61 @@ impl Drop for Desktop {
         self.guard_lease = None;
         super::automation::overlay::clear_session(self.session_id);
         self.gate.session_ended(self.session_id);
-        if std::mem::take(&mut self.host_internal_active) {
+        let should_lock = std::mem::take(&mut self.lock_on_disconnect);
+        let restore_host_internal = std::mem::take(&mut self.host_internal_active);
+        if should_lock {
+            let release_privacy = self.privacy.lease.set_active(false);
+            let release_host_mute = self.host_mute.lease.set_active(false);
+            let vdisplay = self.vdisplay.clone();
+            let headless_lease = self.headless_lease.take();
+            let session_id = self.session_id;
+            info!(
+                session_id,
+                has_privacy = release_privacy,
+                "locking workstation after unexpected session drop"
+            );
+            let spawn_res = std::thread::Builder::new()
+                .name("airhand-host-lock-drop".into())
+                .spawn(move || {
+                    teardown_privacy_and_lock_sync(
+                        true,
+                        release_privacy,
+                        || super::power::execute(PowerAction::Lock),
+                        is_session_locked,
+                        std::thread::sleep,
+                        || {
+                            privacy::set(session_id, false);
+                        },
+                        || {
+                            if release_host_mute {
+                                host_mute::set(session_id, false);
+                            }
+                            vdisplay.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                            drop(headless_lease);
+                            if restore_host_internal {
+                                crate::display_topo::set_host_internal_only(false);
+                            }
+                        },
+                    );
+                });
+            if let Err(e) = spawn_res {
+                warn!(session_id, "can't spawn disconnect-lock thread: {e}");
+                if release_privacy {
+                    self.privacy.lease.set_active(true);
+                }
+                if release_host_mute {
+                    self.host_mute.lease.set_active(true);
+                }
+                if restore_host_internal {
+                    crate::display_topo::set_host_internal_only(false);
+                }
+            }
+        } else if restore_host_internal {
             let _ = std::thread::Builder::new()
                 .name("airhand-host-topo-restore".into())
                 .spawn(|| {
                     crate::display_topo::set_host_internal_only(false);
                 });
-        }
-        if std::mem::take(&mut self.lock_on_disconnect) {
-            let release_privacy = self.privacy.lease.set_active(false);
-            let session_id = self.session_id;
-            info!(
-                session_id,
-                "locking workstation after unexpected session drop"
-            );
-            if let Err(e) = std::thread::Builder::new()
-                .name("airhand-host-lock-drop".into())
-                .spawn(move || {
-                    // 先撤下隐私屏再锁屏，避免锁屏界面被黑幕遮盖
-                    if release_privacy {
-                        privacy::set(session_id, false);
-                    }
-                    super::power::execute(PowerAction::Lock);
-                })
-            {
-                warn!(session_id, "can't spawn disconnect-lock thread: {e}");
-            }
         }
     }
 }
@@ -2439,6 +2596,7 @@ mod tests {
             height: 1668,
             hi_dpi: false,
             detail: None,
+            refresh_hz: Some(60),
         };
         let saved = profile_to_persist(true, &req, None, &win_reply).unwrap();
         assert_eq!((saved.width, saved.height), (1194, 834));
@@ -2465,6 +2623,7 @@ mod tests {
             height: 834,
             hi_dpi: true,
             detail: None,
+            refresh_hz: Some(60),
         };
         let mac_saved = profile_to_persist(false, &req, None, &mac_reply).unwrap();
         assert_eq!((mac_saved.width, mac_saved.height), (1194, 834));
@@ -2498,16 +2657,211 @@ mod tests {
             height: 1668,
             hi_dpi: false,
             detail: None,
+            refresh_hz: Some(60),
         };
-        // Shifted index updates cleanly to the fresh DXGI/CoreGraphics slot.
+        // Shifted index updates cleanly to the fresh DXGI/CoreGraphics slot and keeps refresh_hz.
         let shifted = reconcile_configure_reply(stale_active.clone(), true, Some(2));
         assert_eq!(shifted.state, VirtualDisplayState::Active);
         assert_eq!(shifted.display_index, Some(2));
+        assert_eq!(shifted.refresh_hz, Some(60));
 
-        // Vanished or mirror-fallback virtual display must NOT emit Active with stale index 1.
+        // Vanished or mirror-fallback virtual display must NOT emit Active with stale index 1 or refresh_hz.
         let vanished = reconcile_configure_reply(stale_active, true, None);
         assert_eq!(vanished.state, VirtualDisplayState::Failed);
         assert_eq!(vanished.display_index, None);
+        assert_eq!(vanished.refresh_hz, None);
         assert!(vanished.detail.is_some());
+    }
+
+    #[test]
+    fn gapless_teardown_locks_before_releasing_privacy_and_exits_early_on_confirm() {
+        use std::cell::RefCell;
+
+        let events = RefCell::new(Vec::<&'static str>::new());
+        let sleeps = RefCell::new(Vec::<Duration>::new());
+        let mut checks = 0usize;
+
+        teardown_privacy_and_lock_sync(
+            true,
+            true,
+            || events.borrow_mut().push("lock"),
+            || {
+                checks += 1;
+                events.borrow_mut().push("check");
+                // Confirm lock on the 3rd check (after 2 × 50ms = 100ms).
+                checks >= 3
+            },
+            |d| {
+                sleeps.borrow_mut().push(d);
+                events.borrow_mut().push("sleep");
+            },
+            || events.borrow_mut().push("release_privacy"),
+            || events.borrow_mut().push("release_rest"),
+        );
+
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "lock",
+                "check",
+                "sleep",
+                "check",
+                "sleep",
+                "check",
+                "release_privacy",
+                "release_rest",
+            ]
+        );
+        assert_eq!(
+            *sleeps.borrow(),
+            vec![LOCK_CONFIRM_POLL_INTERVAL, LOCK_CONFIRM_POLL_INTERVAL]
+        );
+    }
+
+    #[test]
+    fn gapless_teardown_always_releases_privacy_after_600ms_timeout() {
+        use std::cell::RefCell;
+
+        let events = RefCell::new(Vec::<&'static str>::new());
+        let total_sleep = RefCell::new(Duration::ZERO);
+        let sleep_steps = RefCell::new(0usize);
+
+        teardown_privacy_and_lock_sync(
+            true,
+            true,
+            || events.borrow_mut().push("lock"),
+            || false,
+            |d| {
+                *total_sleep.borrow_mut() += d;
+                *sleep_steps.borrow_mut() += 1;
+            },
+            || events.borrow_mut().push("release_privacy"),
+            || events.borrow_mut().push("release_rest"),
+        );
+
+        assert_eq!(*sleep_steps.borrow(), LOCK_CONFIRM_MAX_STEPS);
+        assert_eq!(*total_sleep.borrow(), Duration::from_millis(600));
+        assert_eq!(
+            *events.borrow(),
+            vec!["lock", "release_privacy", "release_rest"]
+        );
+    }
+
+    #[test]
+    fn gapless_teardown_async_orders_lock_then_poll_then_release_and_skips_poll_without_privacy() {
+        use std::sync::Mutex;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // (a) should_lock && has_privacy: lock strictly before release_privacy, early break at step 2
+            let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let polls = Arc::new(Mutex::new(0usize));
+            let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+
+            let l1 = log.clone();
+            let p1 = polls.clone();
+            let s1 = sleeps.clone();
+            let l2 = log.clone();
+            let l3 = log.clone();
+            teardown_privacy_and_lock_async(
+                true,
+                true,
+                || async move {
+                    l1.lock().unwrap().push("lock");
+                },
+                || {
+                    let p = p1.clone();
+                    async move {
+                        let mut g = p.lock().unwrap();
+                        *g += 1;
+                        *g >= 2
+                    }
+                },
+                |d| {
+                    let s = s1.clone();
+                    async move {
+                        s.lock().unwrap().push(d);
+                    }
+                },
+                || async move {
+                    l2.lock().unwrap().push("release_privacy");
+                },
+                || async move {
+                    l3.lock().unwrap().push("release_rest");
+                },
+            )
+            .await;
+
+            assert_eq!(
+                *log.lock().unwrap(),
+                vec!["lock", "release_privacy", "release_rest"]
+            );
+            assert_eq!(*polls.lock().unwrap(), 2);
+            assert_eq!(*sleeps.lock().unwrap(), vec![LOCK_CONFIRM_POLL_INTERVAL]);
+
+            // (b) should_lock && has_privacy timeout: guaranteed release after 12 × 50ms = 600ms
+            let log_to = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let total_to = Arc::new(Mutex::new(Duration::ZERO));
+            let lt1 = log_to.clone();
+            let lt2 = log_to.clone();
+            let lt3 = log_to.clone();
+            let tt = total_to.clone();
+            teardown_privacy_and_lock_async(
+                true,
+                true,
+                || async move {
+                    lt1.lock().unwrap().push("lock");
+                },
+                || async { false },
+                |d| {
+                    let tt = tt.clone();
+                    async move {
+                        *tt.lock().unwrap() += d;
+                    }
+                },
+                || async move {
+                    lt2.lock().unwrap().push("release_privacy");
+                },
+                || async move {
+                    lt3.lock().unwrap().push("release_rest");
+                },
+            )
+            .await;
+            assert_eq!(*total_to.lock().unwrap(), Duration::from_millis(600));
+            assert_eq!(
+                *log_to.lock().unwrap(),
+                vec!["lock", "release_privacy", "release_rest"]
+            );
+
+            // (c) should_lock && !has_privacy: does not poll/sleep or release privacy
+            let log_np = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let ln1 = log_np.clone();
+            let ln2 = log_np.clone();
+            let ln3 = log_np.clone();
+            teardown_privacy_and_lock_async(
+                true,
+                false,
+                || async move {
+                    ln1.lock().unwrap().push("lock");
+                },
+                || async {
+                    panic!("must not poll lock state when no privacy curtain is held");
+                },
+                |_| async {
+                    panic!("must not sleep when no privacy curtain is held");
+                },
+                || async move {
+                    ln2.lock().unwrap().push("release_privacy");
+                },
+                || async move {
+                    ln3.lock().unwrap().push("release_rest");
+                },
+            )
+            .await;
+            assert_eq!(*log_np.lock().unwrap(), vec!["release_rest", "lock"]);
+        });
     }
 }
