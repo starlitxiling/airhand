@@ -458,6 +458,9 @@ pub struct SessionVirtualDisplay {
     session_id: u64,
     counted_active: bool,
     using_warm: bool,
+    reported_active: bool,
+    reported_index: Option<u8>,
+    reported_dims: (u32, u32, bool),
     #[cfg(target_os = "macos")]
     active: Option<macos::VirtualScreen>,
     #[cfg(windows)]
@@ -476,6 +479,9 @@ impl SessionVirtualDisplay {
             session_id,
             counted_active: false,
             using_warm: false,
+            reported_active: false,
+            reported_index: None,
+            reported_dims: (0, 0, false),
             #[cfg(target_os = "macos")]
             active: None,
             #[cfg(windows)]
@@ -493,6 +499,9 @@ impl SessionVirtualDisplay {
     }
 
     fn release_active(&mut self, wait_gone: bool) -> bool {
+        self.reported_active = false;
+        self.reported_index = None;
+        self.reported_dims = (0, 0, false);
         if self.counted_active {
             self.counted_active = false;
             ACTIVE_VD_SESSIONS.fetch_sub(1, Ordering::AcqRel);
@@ -882,6 +891,127 @@ impl SessionVirtualDisplay {
         {
             let _ = displays;
             None
+        }
+    }
+
+    pub(crate) fn record_reported(&mut self, reply: &VirtualDisplayReply) {
+        if reply.state == VirtualDisplayState::Active {
+            self.reported_active = true;
+            self.reported_index = reply.display_index;
+            self.reported_dims = (reply.width, reply.height, reply.hi_dpi);
+        } else {
+            self.reported_active = false;
+            self.reported_index = None;
+            if reply.width > 0 && reply.height > 0 {
+                self.reported_dims = (reply.width, reply.height, reply.hi_dpi);
+            }
+        }
+    }
+
+    pub(crate) fn needs_topology_check(&self) -> bool {
+        self.counted_active || self.using_warm || self.reported_active
+    }
+
+    fn held_dimensions(&self) -> (u32, u32, bool) {
+        #[cfg(target_os = "macos")]
+        {
+            if self.using_warm {
+                if let Some(s) = WARM_SCREEN.lock().unwrap().as_ref() {
+                    return (s.width, s.height, s.hi_dpi);
+                }
+            } else if let Some(s) = self.active.as_ref() {
+                return (s.width, s.height, s.hi_dpi);
+            }
+        }
+        #[cfg(windows)]
+        {
+            if self.using_warm {
+                if let Some(s) = WARM_SCREEN.lock().unwrap().as_ref() {
+                    return (s.width, s.height, false);
+                }
+            } else if let Some(s) = self.active.as_ref() {
+                return (s.width, s.height, false);
+            }
+        }
+        (0, 0, false)
+    }
+
+    /// Re-evaluates this session's virtual display index after a mid-session display topology change
+    /// (`Tick::Displays` / `HostInternalDisplay`) so the controller never stays pinned to a shifted
+    /// or vanished physical display index.
+    pub(crate) fn reconcile_topology(
+        &mut self,
+        displays: &[airhand_proto::session::DisplayInfo],
+    ) -> Option<VirtualDisplayReply> {
+        let holding = self.counted_active || self.using_warm;
+        if (!holding && !self.reported_active) || displays.is_empty() {
+            return None;
+        }
+        let current_index = if holding {
+            self.display_index_in(displays)
+        } else {
+            None
+        };
+        let held = self.held_dimensions();
+        let dims = if held.0 > 0 && held.1 > 0 {
+            held
+        } else {
+            self.reported_dims
+        };
+        let (next_active, next_idx, reply) = reconcile_reported_topology(
+            self.reported_active,
+            self.reported_index,
+            current_index,
+            dims,
+        )?;
+        self.reported_active = next_active;
+        self.reported_index = next_idx;
+        Some(reply)
+    }
+}
+
+fn reconcile_reported_topology(
+    reported_active: bool,
+    reported_index: Option<u8>,
+    current_index: Option<u8>,
+    dims: (u32, u32, bool),
+) -> Option<(bool, Option<u8>, VirtualDisplayReply)> {
+    match current_index {
+        Some(idx) => {
+            if reported_active && reported_index == Some(idx) {
+                return None;
+            }
+            Some((
+                true,
+                Some(idx),
+                VirtualDisplayReply {
+                    state: VirtualDisplayState::Active,
+                    display_index: Some(idx),
+                    width: dims.0,
+                    height: dims.1,
+                    hi_dpi: dims.2,
+                    detail: None,
+                },
+            ))
+        }
+        None => {
+            if !reported_active && reported_index.is_none() {
+                return None;
+            }
+            Some((
+                false,
+                None,
+                VirtualDisplayReply {
+                    state: VirtualDisplayState::Failed,
+                    display_index: None,
+                    width: dims.0,
+                    height: dims.1,
+                    hi_dpi: dims.2,
+                    detail: Some(
+                        "Virtual display is no longer active in extended desktop topology".into(),
+                    ),
+                },
+            ))
         }
     }
 }
@@ -2744,6 +2874,40 @@ mod tests {
         // Primary monitor is rejected when allow_headless_primary is false.
         assert_eq!(find_windows_virtual_display_index(&displays, "DISPLAY1", false), None);
         assert_eq!(find_windows_virtual_display_index(&displays, "DISPLAY1", true), Some(0));
+    }
+
+    #[test]
+    fn topology_reconciliation_updates_shifted_index_and_fails_when_vanished() {
+        let dims = (2388, 1668, false);
+
+        // Unchanged active index emits no redundant receipt.
+        assert!(reconcile_reported_topology(true, Some(1), Some(1), dims).is_none());
+
+        // Monitor hotplug shifts virtual display from index 1 to index 2 -> emits updated Active(2).
+        let (act, idx, rep) = reconcile_reported_topology(true, Some(1), Some(2), dims).unwrap();
+        assert!(act);
+        assert_eq!(idx, Some(2));
+        assert_eq!(rep.state, VirtualDisplayState::Active);
+        assert_eq!(rep.display_index, Some(2));
+        assert_eq!((rep.width, rep.height, rep.hi_dpi), dims);
+
+        // Virtual display vanishes or falls back to mirror/clone -> clears display_index and emits Failed.
+        let (act, idx, rep) = reconcile_reported_topology(true, Some(2), None, dims).unwrap();
+        assert!(!act);
+        assert_eq!(idx, None);
+        assert_eq!(rep.state, VirtualDisplayState::Failed);
+        assert_eq!(rep.display_index, None);
+        assert!(rep.detail.is_some());
+
+        // Subsequent unrelated display ticks while still vanished do not spam duplicate Failed receipts.
+        assert!(reconcile_reported_topology(false, None, None, dims).is_none());
+
+        // Returning to extended desktop topology re-emits Active with the new index.
+        let (act, idx, rep) = reconcile_reported_topology(false, None, Some(1), dims).unwrap();
+        assert!(act);
+        assert_eq!(idx, Some(1));
+        assert_eq!(rep.state, VirtualDisplayState::Active);
+        assert_eq!(rep.display_index, Some(1));
     }
 
     #[cfg(target_os = "macos")]

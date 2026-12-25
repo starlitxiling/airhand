@@ -1661,21 +1661,28 @@ pub fn run() {
     // 先清理上次残留的目录，再创建本次的（同一个前缀）
     ephemeral::sweep_stale();
     #[cfg(target_os = "macos")]
-    host::mic::init_deferred_recovery();
+    {
+        host::mic::init_deferred_recovery();
+        if let Err(e) = host::audio::mute::cleanup_stale() {
+            warn!("cleaning up stale host audio mute state: {e}");
+        }
+    }
     #[cfg(windows)]
     if !service_mode {
         // Run WASAPI/COM startup recovery on a dedicated worker thread so the main UI thread stays
-        // clean for WebView2 STA initialization, and arm deferred retries if any record stays pending.
-        if std::thread::spawn(host::mic::init_deferred_recovery)
-            .join()
-            .is_err()
+        // clean for WebView2 STA initialization, and never clobber an active `--agent` mute lease
+        // when restarting the tray in `service_mode`.
+        if std::thread::spawn(|| {
+            host::mic::init_deferred_recovery();
+            if let Err(e) = host::audio::mute::cleanup_stale() {
+                warn!("cleaning up stale host audio mute state: {e}");
+            }
+        })
+        .join()
+        .is_err()
         {
-            warn!("recovering stale default microphone panicked");
+            warn!("recovering stale default audio devices panicked");
         }
-    }
-    #[cfg(any(target_os = "macos", windows))]
-    if let Err(e) = host::audio::mute::cleanup_stale() {
-        warn!("cleaning up stale host audio mute state: {e}");
     }
     #[cfg(target_os = "linux")]
     ephemeral::isolate_caches();

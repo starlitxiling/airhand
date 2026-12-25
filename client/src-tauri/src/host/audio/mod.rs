@@ -396,6 +396,8 @@ fn capture_loop(shared: Arc<Shared>) {
             Ok(t) => (false, t),
             Err(e) => {
                 info!("audio capture interrupted, reopening: {e:#}");
+                #[cfg(windows)]
+                mute::reconcile_external_change();
                 (true, None)
             }
         };
@@ -411,6 +413,8 @@ fn capture_loop(shared: Arc<Shared>) {
             last_check = Instant::now();
             if c.default_changed() {
                 info!("default audio output device changed, switching capture device");
+                #[cfg(windows)]
+                mute::reconcile_external_change();
                 lost = true;
             }
         }

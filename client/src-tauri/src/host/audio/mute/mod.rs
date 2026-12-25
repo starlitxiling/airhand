@@ -8,7 +8,7 @@
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) mod windows;
 
 use std::collections::HashSet;
@@ -107,19 +107,19 @@ impl Coordinator {
                 self.detail = None;
             }
             Err(MuteError::NeedsVirtualAudio) => {
-                self.wanted.remove(&session_id);
+                self.wanted.clear();
                 self.active = false;
                 self.state = HostMuteState::NeedsVirtualAudio;
                 self.detail = None;
             }
             Err(MuteError::ScreenLocked) => {
-                self.wanted.remove(&session_id);
+                self.wanted.clear();
                 self.active = false;
                 self.state = HostMuteState::Off;
                 self.detail = None;
             }
             Err(MuteError::Failed(detail)) => {
-                self.wanted.remove(&session_id);
+                self.wanted.clear();
                 self.active = false;
                 self.state = HostMuteState::Failed;
                 self.detail = Some(detail);
@@ -152,6 +152,17 @@ impl Coordinator {
         self.detail = None;
         self.snapshot()
     }
+    fn reset_inactive(&mut self) -> Snapshot {
+        self.wanted.clear();
+        self.active = false;
+        self.state = if self.supported {
+            HostMuteState::Off
+        } else {
+            HostMuteState::Unsupported
+        };
+        self.detail = None;
+        self.snapshot()
+    }
 }
 
 fn platform_supported() -> bool {
@@ -162,6 +173,21 @@ fn platform_supported() -> bool {
     #[cfg(windows)]
     {
         windows::supported()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        false
+    }
+}
+
+fn platform_still_active() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(windows)]
+    {
+        windows::check_still_active()
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -185,6 +211,7 @@ fn platform_set_enabled(on: bool) -> Result<(), MuteError> {
     }
 }
 
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub(crate) fn cleanup_stale() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -246,6 +273,15 @@ fn publish(snap: &Snapshot) {
 pub fn set(session_id: u64, enabled: bool) -> Snapshot {
     let _op = OP_LOCK.lock().unwrap();
     let snap = if enabled {
+        let was_marked_active = STATE.lock().unwrap().active;
+        let mut recovered_override = false;
+        if was_marked_active && !platform_still_active() {
+            recovered_override = true;
+            let mut g = STATE.lock().unwrap();
+            g.active = false;
+            g.state = HostMuteState::Off;
+            g.detail = None;
+        }
         let need_call = {
             let mut g = STATE.lock().unwrap();
             let need = g.begin_enable(session_id);
@@ -264,6 +300,12 @@ pub fn set(session_id: u64, enabled: bool) -> Snapshot {
         };
         let mut g = STATE.lock().unwrap();
         let s = g.finish_enable(session_id, res);
+        drop(g);
+        if recovered_override && s.state == HostMuteState::On {
+            // Bump generation even when transitioning On -> (externally overridden) -> On so
+            // `audio::capture_loop` immediately reopens loopback on the re-selected virtual speaker.
+            GENERATION.fetch_add(1, Ordering::AcqRel);
+        }
         info!(session = session_id, state = ?s.state, "host audio mute enable processed");
         s
     } else {
@@ -290,6 +332,48 @@ pub fn set(session_id: u64, enabled: bool) -> Snapshot {
     };
     publish(&snap);
     snap
+}
+
+/// 当被控端默认输出设备被用户在系统中手动切走或虚拟声卡离线时调用：
+/// 在 `OP_LOCK` 下核实底层静音已失效后清空租约并广播 `Off`，避免控制端停留在陈旧的 `On`。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn reconcile_external_change() {
+    if !is_active() {
+        return;
+    }
+    let _op = OP_LOCK.lock().unwrap();
+    if !is_active() || platform_still_active() {
+        return;
+    }
+    let snap = STATE.lock().unwrap().reset_inactive();
+    info!("host audio mute externally overridden; resetting state to Off");
+    publish(&snap);
+}
+
+/// 服务被控端（如 Windows `--agent`）退出时同步关闭外放静音并还原原默认输出设备。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn shutdown() {
+    let _op = OP_LOCK.lock().unwrap();
+    let should_disable = {
+        let mut g = STATE.lock().unwrap();
+        if !g.active && g.wanted.is_empty() {
+            return;
+        }
+        let was_active = g.active && g.supported;
+        g.wanted.clear();
+        was_active
+    };
+    let res = if should_disable {
+        platform_set_enabled(false)
+    } else {
+        Ok(())
+    };
+    let snap = {
+        let mut g = STATE.lock().unwrap();
+        g.finish_disable(res)
+    };
+    info!(state = ?snap.state, "host audio mute shut down");
+    publish(&snap);
 }
 
 /// 单个会话的被控端外放静音租约：Drop 时自动撤销请求，防止异常断开后被控端一直没声音。
@@ -387,5 +471,17 @@ mod tests {
         assert_eq!(s.detail, None);
         assert!(!c.active);
         assert!(c.wanted.is_empty());
+
+        // External override reset clears all active leases and transitions cleanly to Off;
+        // re-enable after external override triggers a fresh platform enable call.
+        assert!(c.begin_enable(10));
+        assert_eq!(c.finish_enable(10, Ok(())).state, HostMuteState::On);
+        assert!(!c.begin_enable(11));
+        assert_eq!(c.wanted.len(), 2);
+        let reset = c.reset_inactive();
+        assert_eq!(reset.state, HostMuteState::Off);
+        assert!(!c.active);
+        assert!(c.wanted.is_empty());
+        assert!(c.begin_enable(10));
     }
 }

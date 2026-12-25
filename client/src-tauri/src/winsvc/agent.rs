@@ -62,6 +62,9 @@ pub fn run(args: &[String]) -> i32 {
     }
     config::keep_file();
     crate::host::mic::init_deferred_recovery();
+    if let Err(e) = crate::host::audio::mute::cleanup_stale() {
+        warn!("cleaning up stale host audio mute state: {e}");
+    }
     let hub = status::new_hub();
     let host = HostService::start(hub.clone());
     crate::standby::init_agent_warm_standby();
@@ -90,6 +93,7 @@ pub fn run(args: &[String]) -> i32 {
     if let Err(e) = crate::host::mic::shutdown() {
         warn!("stopping the virtual microphone on agent exit: {e:#}");
     }
+    crate::host::audio::mute::shutdown();
     // 兜底撤下隐私屏黑幕与热待命虚拟副屏，避免服务退出时遗留窗口或设备节点
     crate::host::privacy::disable_all_local();
     crate::host::vdisplay::shutdown_warm_standby();

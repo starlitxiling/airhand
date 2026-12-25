@@ -449,11 +449,11 @@ fn guardrail_loop() {
         if SHUTTING_DOWN.load(Ordering::Acquire) {
             return;
         }
+        let observed = *GUARD_NOTIFY.0.lock().unwrap();
         if !should_guard_any() {
             let (lock, cvar) = &*GUARD_NOTIFY;
             let mut seq = lock.lock().unwrap();
-            let observed = *seq;
-            while !SHUTTING_DOWN.load(Ordering::Acquire) && !should_guard_any() && *seq == observed {
+            while !SHUTTING_DOWN.load(Ordering::Acquire) && *seq == observed {
                 seq = cvar.wait(seq).unwrap();
             }
             tick = 0;

@@ -47,6 +47,8 @@ const MAX_PIN_ATTEMPTS: u8 = 5;
 const PAIR_COOLDOWN: Duration = Duration::from_secs(60);
 
 static LOCAL_IPAD_IDENTITY: LazyLock<Identity> = LazyLock::new(load_or_create_ipad_identity);
+static LIFECYCLE_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 static RUNNING: Mutex<Option<RunningServer>> = Mutex::new(None);
 static PAIR_PIN: LazyLock<Arc<Mutex<PairPinState>>> =
     LazyLock::new(|| Arc::new(Mutex::new(PairPinState::default())));
@@ -847,6 +849,7 @@ pub async fn ipad_display_status() -> Result<IpadDisplayStatus, Problem> {
 
 #[tauri::command]
 pub async fn ipad_display_stop() -> Result<IpadDisplayStatus, Problem> {
+    let _lifecycle = LIFECYCLE_LOCK.lock().await;
     let prev = RUNNING.lock().unwrap().take();
     if let Some(srv) = prev {
         let _ = srv.stop_tx.send(true);
@@ -884,6 +887,7 @@ pub async fn ipad_display_start(
     remote_platform: Option<String>,
     extend_display: bool,
 ) -> Result<IpadDisplayStatus, Problem> {
+    let _lifecycle = LIFECYCLE_LOCK.lock().await;
     let spec = TargetSpec {
         requested_code: target_code.clone(),
         remote_platform: remote_platform.clone(),
@@ -973,13 +977,40 @@ async fn accept_loop(
     target_spec: Arc<Mutex<TargetSpec>>,
     last_launch: Arc<Mutex<TargetLaunch>>,
     app: AppHandle,
-    mut stop_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
 ) {
+    accept_loop_with(listener, stop_rx, move |tcp, peer, stop_c| {
+        let tls_c = tls.clone();
+        let tok_c = token.clone();
+        let gen_c = token_gen_rx.clone();
+        let spec_c = target_spec.clone();
+        let launch_c = last_launch.clone();
+        let app_c = app.clone();
+        tauri::async_runtime::spawn(async move {
+            handle_conn(
+                tcp, peer, tls_c, tok_c, gen_c, port, spec_c, launch_c, app_c, stop_c,
+            )
+            .await;
+        });
+    })
+    .await;
+}
+
+async fn accept_loop_with<F>(
+    listener: TcpListener,
+    mut stop_rx: watch::Receiver<bool>,
+    mut on_accept: F,
+) where
+    F: FnMut(TcpStream, SocketAddr, watch::Receiver<bool>),
+{
+    if *stop_rx.borrow() {
+        return;
+    }
     loop {
         let accepted = tokio::select! {
             r = listener.accept() => r,
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
                     return;
                 }
                 continue;
@@ -993,19 +1024,7 @@ async fn accept_loop(
                 continue;
             }
         };
-        let tls_c = tls.clone();
-        let tok_c = token.clone();
-        let gen_c = token_gen_rx.clone();
-        let spec_c = target_spec.clone();
-        let launch_c = last_launch.clone();
-        let app_c = app.clone();
-        let stop_c = stop_rx.clone();
-        tauri::async_runtime::spawn(async move {
-            handle_conn(
-                tcp, peer, tls_c, tok_c, gen_c, port, spec_c, launch_c, app_c, stop_c,
-            )
-            .await;
-        });
+        on_accept(tcp, peer, stop_rx.clone());
     }
 }
 
@@ -1877,5 +1896,45 @@ mod tests {
                 .iter()
                 .all(|ep| ep.https_url.contains(&initial_token))
         );
+    }
+
+    #[test]
+    fn accept_loop_exits_immediately_on_stop_signal_or_closed_stop_channel() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Case 1: dropping `stop_tx` without sending `true` must exit immediately without spinning.
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let task = tokio::spawn(accept_loop_with(listener, stop_rx, |_, _, _| {}));
+            tokio::task::yield_now().await;
+            drop(stop_tx);
+            tokio::time::timeout(Duration::from_millis(500), task)
+                .await
+                .expect("accept_loop must terminate cleanly when stop_tx is dropped")
+                .unwrap();
+
+            // Case 2: sending `false` keeps accepting, and sending `true` terminates cleanly.
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let accepted = Arc::new(Mutex::new(0usize));
+            let accepted_c = accepted.clone();
+            let task = tokio::spawn(accept_loop_with(listener, stop_rx, move |_tcp, _peer, _| {
+                *accepted_c.lock().unwrap() += 1;
+            }));
+            stop_tx.send(false).unwrap();
+            let _client = TcpStream::connect(addr).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(*accepted.lock().unwrap(), 1);
+            stop_tx.send(true).unwrap();
+            tokio::time::timeout(Duration::from_millis(500), task)
+                .await
+                .expect("accept_loop must terminate cleanly on stop_tx.send(true)")
+                .unwrap();
+        });
     }
 }

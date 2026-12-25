@@ -77,6 +77,33 @@ fn follow_view(old: &[DisplayInfo], view: &[StreamView], new: &[DisplayInfo]) ->
     resolve_view(&followed, new.len(), MAX_STREAMS)
 }
 
+/// Reconciles an `Active` `configure()` reply against a freshly enumerated non-empty display list
+/// so a vanished or mirrored virtual display never emits a stale `display_index` pointing at a
+/// physical monitor.
+fn reconcile_configure_reply(
+    mut reply: VirtualDisplayReply,
+    displays_non_empty: bool,
+    resolved_index: Option<u8>,
+) -> VirtualDisplayReply {
+    if reply.state == VirtualDisplayState::Active && displays_non_empty {
+        match resolved_index {
+            Some(idx) => {
+                reply.display_index = Some(idx);
+            }
+            None => {
+                reply.display_index = None;
+                reply.state = VirtualDisplayState::Failed;
+                if reply.detail.is_none() {
+                    reply.detail = Some(
+                        "Virtual display is not active in extended desktop topology".into(),
+                    );
+                }
+            }
+        }
+    }
+    reply
+}
+
 /// Decides what logical profile dimensions to persist into `[vdisplay_profiles]`.
 ///
 /// On Windows, `VirtualDisplayReply` carries physical DPI-multiplied pixels (e.g. `2388x1668` for a
@@ -1660,6 +1687,12 @@ impl Platform for Desktop {
                         }
                     }
                     let mut reply = vd.lock().unwrap().configure(&req);
+                    let now = capture::displays();
+                    if reply.state == VirtualDisplayState::Active && !now.is_empty() {
+                        let resolved = vd.lock().unwrap().display_index_in(&now);
+                        reply = reconcile_configure_reply(reply, true, resolved);
+                    }
+                    vd.lock().unwrap().record_reported(&reply);
                     if let Some(profile) = profile_to_persist(
                         cfg!(windows),
                         &req,
@@ -1674,12 +1707,6 @@ impl Platform for Desktop {
                         reply.width = saved.width;
                         reply.height = saved.height;
                         reply.hi_dpi = saved.hi_dpi;
-                    }
-                    let now = capture::displays();
-                    if reply.state == VirtualDisplayState::Active
-                        && let Some(idx) = vd.lock().unwrap().display_index_in(&now)
-                    {
-                        reply.display_index = Some(idx);
                     }
                     (reply, now)
                 })
@@ -1759,6 +1786,17 @@ impl Platform for Desktop {
                         .await
                         .unwrap_or_default();
                     if !now.is_empty() && now != self.displays {
+                        let vd_update = if self.vdisplay.lock().unwrap().needs_topology_check() {
+                            let vd = self.vdisplay.clone();
+                            let now_for_vd = now.clone();
+                            tokio::task::spawn_blocking(move || {
+                                vd.lock().unwrap().reconcile_topology(&now_for_vd)
+                            })
+                            .await
+                            .unwrap_or(None)
+                        } else {
+                            None
+                        };
                         let next = follow_view(&self.displays, &self.view, &now);
                         self.displays = now;
                         self.apply_view(next).await;
@@ -1767,6 +1805,9 @@ impl Platform for Desktop {
                             lease.refresh_displays();
                         }
                         self.out.send(&self.displays_msg())?;
+                        if let Some(reply) = vd_update {
+                            self.out.send(&HostMsg::VirtualDisplay(reply))?;
+                        }
                     }
                 }
             }
@@ -1927,6 +1968,17 @@ impl Platform for Desktop {
                 }
                 // 列不出来（例如切换显示模式的瞬间）时保留原来的列表
                 if !now.is_empty() && now != self.displays {
+                    let vd_update = if self.vdisplay.lock().unwrap().needs_topology_check() {
+                        let vd = self.vdisplay.clone();
+                        let now_for_vd = now.clone();
+                        tokio::task::spawn_blocking(move || {
+                            vd.lock().unwrap().reconcile_topology(&now_for_vd)
+                        })
+                        .await
+                        .unwrap_or(None)
+                    } else {
+                        None
+                    };
                     #[cfg(target_os = "macos")]
                     super::macos::note_display_topology_changed();
                     let next = follow_view(&self.displays, &self.view, &now);
@@ -1940,6 +1992,9 @@ impl Platform for Desktop {
                     }
                     // 只留最新的一个（见 airhand_link::host::queue）
                     self.out.send(&self.displays_msg())?;
+                    if let Some(reply) = vd_update {
+                        self.out.send(&HostMsg::VirtualDisplay(reply))?;
+                    }
                     privacy::sync_displays_async();
                 }
             }
@@ -2417,5 +2472,27 @@ mod tests {
                 .unwrap();
             assert!(*rx.borrow() > before);
         });
+    }
+
+    #[test]
+    fn vanished_virtual_display_after_configure_clears_stale_physical_index() {
+        let stale_active = VirtualDisplayReply {
+            state: VirtualDisplayState::Active,
+            display_index: Some(1),
+            width: 2388,
+            height: 1668,
+            hi_dpi: false,
+            detail: None,
+        };
+        // Shifted index updates cleanly to the fresh DXGI/CoreGraphics slot.
+        let shifted = reconcile_configure_reply(stale_active.clone(), true, Some(2));
+        assert_eq!(shifted.state, VirtualDisplayState::Active);
+        assert_eq!(shifted.display_index, Some(2));
+
+        // Vanished or mirror-fallback virtual display must NOT emit Active with stale index 1.
+        let vanished = reconcile_configure_reply(stale_active, true, None);
+        assert_eq!(vanished.state, VirtualDisplayState::Failed);
+        assert_eq!(vanished.display_index, None);
+        assert!(vanished.detail.is_some());
     }
 }
