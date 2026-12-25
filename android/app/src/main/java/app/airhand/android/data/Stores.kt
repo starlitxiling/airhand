@@ -242,6 +242,8 @@ data class SavedDevice(
     val muteHostAudio: Boolean = false,
     /** 连上锁屏电脑时是否自动使用本机加密凭据解锁 */
     val autoUnlock: Boolean = false,
+    /** 签发重连凭证的中转服务器地址（旧版本保存的记录为空字符串，默认归属当前服务器） */
+    val server: String = "",
 ) {
     fun title(): String = alias?.takeIf { it.isNotBlank() } ?: hostName.takeIf { it.isNotBlank() } ?: ""
 
@@ -258,6 +260,7 @@ data class SavedDevice(
         .put("lockOnDisconnect", lockOnDisconnect)
         .put("muteHostAudio", muteHostAudio)
         .put("autoUnlock", autoUnlock)
+        .put("server", server)
 
     companion object {
         fun parse(o: JSONObject) = SavedDevice(
@@ -273,6 +276,7 @@ data class SavedDevice(
             lockOnDisconnect = o.optBoolean("lockOnDisconnect", false),
             muteHostAudio = o.optBoolean("muteHostAudio", false),
             autoUnlock = o.optBoolean("autoUnlock", false),
+            server = o.optString("server", "").trim(),
         )
     }
 }
@@ -301,7 +305,7 @@ class DeviceStore(context: Context) {
 
     /** 连上了：记下（或者更新）这台设备。`hostKey` 是这次确认过的对方公钥（第一次连上、或者用户信任了新的身份） */
     @Synchronized
-    fun connected(code: String, hostName: String, hostOs: String, resume: String, hostKey: String?) {
+    fun connected(code: String, hostName: String, hostOs: String, resume: String, hostKey: String?, server: String = "") {
         val old = get(code)
         val d = (old ?: SavedDevice(code)).copy(
             hostName = hostName.ifBlank { old?.hostName ?: "" },
@@ -309,6 +313,7 @@ class DeviceStore(context: Context) {
             resume = resume,
             lastUsed = System.currentTimeMillis(),
             hostKey = hostKey?.takeIf { it.isNotBlank() } ?: old?.hostKey,
+            server = server.trim().ifEmpty { old?.server ?: "" },
         )
         set(_flow.value.filter { it.code != code } + d)
     }

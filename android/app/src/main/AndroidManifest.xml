@@ -8,7 +8,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- 被控端：共享手机正在播放的声音（AudioPlaybackCapture 需要录音权限，不会录麦克风） -->
+    <!-- 控制端：用户主动打开麦克风转发。被控端：共享正在播放的声音，不录麦克风。 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 被控端：有人在看的时候保持屏幕亮着 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />

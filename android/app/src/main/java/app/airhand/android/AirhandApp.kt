@@ -77,7 +77,7 @@ class AirhandApp : Application() {
         games = GameStore(this)
         shortcuts = ShortcutStore(this)
         unlockVault = UnlockVault(this)
-        controller = ControllerClient(settings)
+        controller = ControllerClient(settings, devices)
         clipboard = Clipboard(this)
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {

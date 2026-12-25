@@ -2,6 +2,7 @@ package app.airhand.android.ui
 
 import app.airhand.android.R
 import app.airhand.android.core.Codec
+import app.airhand.android.core.MicState
 import app.airhand.android.core.Notice
 import app.airhand.android.core.OsKind
 import app.airhand.android.core.Problem
@@ -180,6 +181,7 @@ class MessagesTest {
     @Test
     fun systemActionsAndPlatformsMatchRust() {
         val proto = "crates/airhand-proto/src/session.rs"
+        assertEquals(rustOpenEnumNames(proto, "MicState"), MicState.entries.map { it.wire })
         assertEquals(
             "SystemAction 和 Rust 不一致（Rust 新增的操作要在 core/Model.kt 和 actionLabel 里补上）",
             rustOpenEnumNames(proto, "SystemAction"),

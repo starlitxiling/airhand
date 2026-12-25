@@ -26,6 +26,7 @@ use super::registry::MAX_WAITING;
 use super::tokens::{ct_eq, hmac_sha256};
 use super::*;
 
+mod device_presence;
 mod relay_bench;
 
 /// 认得所有控制端的被控端（测试用：省掉配对）
@@ -631,10 +632,37 @@ async fn controller_service_waits_for_the_host() {
     };
     let token = first.unwrap().resume;
     assert!(token.is_some(), "relay connect must issue a resume token");
+    let device = airhand_proto::signal::WatchedDevice {
+        code: id.code,
+        resume: token.unwrap(),
+    };
+    // 同一条信令连接上，设备列表和等待重连各收各的通知，列表不占用重连名额。
+    let (status_tx, mut status_rx) = mpsc::unbounded_channel();
+    svc.watch_devices(1, vec![device], move |s| {
+        let _ = status_tx.send(s.clone());
+    })
+    .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), status_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .online,
+        [id.code]
+    );
 
     host_conn.close(VarInt::from_u32(0), b"");
     wait_until("the host is gone", || broker.stats().0 == 0).await;
     host.abort();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), status_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .offline,
+        [id.code]
+    );
+    assert_eq!(waiter_count(&broker), 0);
     for _ in 0..FAIL_LIMIT {
         broker.record_failure(ip);
     }
@@ -649,6 +677,14 @@ async fn controller_service_waits_for_the_host() {
         .expect("host_online wasn't called")
         .unwrap();
     assert_eq!(code, id.code);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), status_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .online,
+        [id.code]
+    );
     assert!(connect(token).await.is_ok());
 }
 

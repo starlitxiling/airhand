@@ -1,8 +1,8 @@
 // 新建连接标签：输入控制码连接；下面是"我的设备"（连接过的电脑，保存在 config.toml 里），点一下就连。
 //
 // 输入的内容放在 store 里（Draft），切到别的标签再回来时还在。
-import { type CSSProperties, useEffect, useRef, useState } from "react";
-import { api, type SavedDevice } from "../lib/api";
+import { type CSSProperties, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { api, type DevicePresence, type SavedDevice } from "../lib/api";
 import {
   fmtCode,
   forgetDevice,
@@ -508,14 +508,24 @@ function MyDevices({
   online: boolean;
 }) {
   const t = useT();
+  const relayServer = useStore((s) => s.app?.server ?? "");
   const devices = useStore((s) => s.devices);
   const saved = useStore((s) => s.devicesSaved);
   const sessions = useStore((s) => s.sessions);
+  const [relayPresence, setRelayPresence] = useState<DevicePresence>(() => new Map());
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<{ code: string; mode: "rename" | "mac" } | null>(null);
   const [removed, setRemoved] = useState<SavedDevice | null>(null);
   const [wolNotice, setWolNotice] = useState<{ text: string; error?: boolean } | null>(null);
   const [unlockModalDevice, setUnlockModalDevice] = useState<{ d: SavedDevice; hasSecret: boolean } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!relayServer) {
+      setRelayPresence(new Map());
+      return;
+    }
+    return api.watchDevices(relayServer, devices, setRelayPresence);
+  }, [relayServer, devices]);
 
   const openUnlockModal = async (d: SavedDevice) => {
     if (!api.unlockSecretHas) return;
@@ -613,6 +623,7 @@ function MyDevices({
           <DeviceItem
             key={d.code}
             d={d}
+            relayOnline={relayPresence.get(d.code)}
             session={application ? undefined : open.get(d.code)}
             disabled={busy || (!online && !d.hostKey)}
             application={application}
@@ -669,6 +680,7 @@ function MyDevices({
 
 function DeviceItem({
   d,
+  relayOnline,
   session,
   disabled,
   application,
@@ -683,6 +695,7 @@ function DeviceItem({
   onForget,
 }: {
   d: SavedDevice;
+  relayOnline?: boolean;
   /** 已经打开的标签（点一下就切过去） */
   session: RemoteSession | undefined;
   disabled: boolean;
@@ -718,6 +731,8 @@ function DeviceItem({
               : "presence.idle",
       )
     : null;
+  const relayPresenceLabel =
+    !session && relayOnline !== undefined ? t(relayOnline ? "devices.online" : "devices.offline") : null;
   const status = session
     ? session.state === "live"
       ? t("devices.open")
@@ -752,7 +767,7 @@ function DeviceItem({
       role="button"
       tabIndex={0}
       className={`device-item ${session ? "open" : ""} ${off ? "disabled" : ""} ${editing ? "editing" : ""}`}
-      title={[title !== d.name && d.name, d.os, fmtCode(d.code), d.mac].filter(Boolean).join(" · ")}
+      title={[title !== d.name && d.name, relayPresenceLabel, d.os, fmtCode(d.code), d.mac].filter(Boolean).join(" · ")}
       onClick={() => !off && !editing && onOpen()}
       onKeyDown={(e) => e.key === "Enter" && !off && !editing && onOpen()}
     >
@@ -806,7 +821,18 @@ function DeviceItem({
             <span style={{ color: "var(--danger)" }}>{t("devices.macInvalid")}</span>
           ) : (
             <>
-              {session && <span className={`dot ${session.state}`} />}
+              {session ? (
+                <span className={`dot ${session.state}`} aria-hidden="true" />
+              ) : (
+                relayPresenceLabel && (
+                  <span
+                    className={`dot ${relayOnline ? "online" : "offline"}`}
+                    role="img"
+                    aria-label={relayPresenceLabel}
+                    title={relayPresenceLabel}
+                  />
+                )
+              )}
               {fmtCode(d.code)}
               {presence && presenceLabel ? (
                 <span className={`presence-badge ${presence.tone}`}>{presenceLabel}</span>

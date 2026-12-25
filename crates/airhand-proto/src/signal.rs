@@ -47,6 +47,12 @@
 //! 重连凭证只决定**服务器**让不让这个请求通过（不算猜码）。被控端让不让这个控制端操作，由端到端握手决定
 //! （见 [`crate::handshake`]）：服务器知道所有控制码，不能只凭控制码放行。
 //!
+//! # 已保存设备的在线状态
+//!
+//! [`ClientMsg::WatchDevices`] 替换这条控制端连接的订阅。服务器只为能核对完整重连凭证的设备报告状态，
+//! 不发起会话，也不触发 [`ServerMsg::HostOnline`]。首次以及状态改变时发送整份 [`DevicePresence`]，
+//! 允许合并连续变化。连接断开后丢弃快照，重连后重新订阅。
+//!
 //! # 密钥
 //!
 //! 密钥由服务器生成并签名（服务器自己的密钥做 HMAC），服务器重启之后也认得出是自己发的。被控端取回控制码时：
@@ -177,6 +183,14 @@ pub enum ClientMsg {
         #[n(2)]
         relays: Vec<WolRelayPeer>,
     },
+    /// 控制端的设备列表。空列表取消订阅；每次替换换一个 `generation`，以便丢弃在途的旧快照。
+    #[n(6)]
+    WatchDevices {
+        #[n(0)]
+        generation: u32,
+        #[n(1)]
+        devices: Vec<WatchedDevice>,
+    },
 }
 
 /// 单次跨网代发唤醒最多携带的候选在线中继主机数量
@@ -194,6 +208,36 @@ pub struct WolRelayPeer {
 
 /// 重连凭证（见模块说明）。对客户端来说是不透明的，原样带回即可
 pub type ResumeToken = [u8; 16];
+
+/// 每条控制端连接的订阅上限，独立于等重连的会话数。
+pub const MAX_WATCHED_DEVICES: usize = 128;
+
+#[derive(Encode, Decode, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub struct WatchedDevice {
+    #[n(0)]
+    pub code: u32,
+    #[cbor(n(1), with = "minicbor::bytes")]
+    pub resume: ResumeToken,
+}
+
+impl std::fmt::Debug for WatchedDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WatchedDevice")
+            .field("code", &self.code)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 没有列出的控制码状态未知（例如凭证作废、无法验证）。不向控制端返回任何凭证。
+#[derive(Encode, Decode, Serialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct DevicePresence {
+    #[n(0)]
+    pub generation: u32,
+    #[n(1)]
+    pub online: Vec<u32>,
+    #[n(2)]
+    pub offline: Vec<u32>,
+}
 
 #[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reclaim {
@@ -268,6 +312,9 @@ pub enum ServerMsg {
         #[n(1)]
         forwarded: u16,
     },
+    /// [`ClientMsg::WatchDevices`] 当前订阅的完整快照。
+    #[n(8)]
+    DevicePresence(#[n(0)] DevicePresence),
 }
 
 impl ServerMsg {

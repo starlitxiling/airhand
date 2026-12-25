@@ -188,6 +188,22 @@ enum class HostMuteState(val wire: String) {
     }
 }
 
+/** 被控端的虚拟麦克风（`airhand_proto::session::MicState`）。不认识的状态不能开始录音。 */
+enum class MicState(val wire: String) {
+    UNSUPPORTED("unsupported"),
+    NO_DEVICE("noDevice"),
+    READY("ready"),
+    BUSY("busy"),
+    FAILED("failed"),
+    STEAM_MISSING("steamMissing"),
+    PREPARING("preparing"),
+    SETUP_FAILED("setupFailed");
+
+    companion object {
+        fun fromWire(s: String?): MicState = entries.firstOrNull { it.wire == s } ?: UNSUPPORTED
+    }
+}
+
 /** 被控端能不能接本机的手柄（`airhand_proto::session::GamepadSupport`，见 [app.airhand.android.controller.Gamepads]） */
 enum class GamepadSupport(val wire: String) {
     /** 对方的平台不支持（macOS） */

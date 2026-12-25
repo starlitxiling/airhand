@@ -48,6 +48,8 @@
     <string name="connect_paste">粘贴控制码</string>
     <string name="connect_no_code_in_clipboard">剪贴板里没有控制码</string>
     <string name="my_devices">我的设备</string>
+    <string name="device_online">设备在线</string>
+    <string name="device_offline">设备离线</string>
     <string name="my_devices_empty">连接成功的设备会保存在这里，下次点一下就能连</string>
     <string name="device_waiting">对方不在线 · 上线后自动连接</string>
     <string name="device_waiting_tv">对方不在线 · 上线后自动连接（再按一次取消）</string>
@@ -314,6 +316,20 @@
     <string name="host_mute_needs_virtual_short">缺少虚拟声卡</string>
     <string name="host_mute_status_failed">静音失败：%1$s</string>
     <string name="host_mute_status_failed_generic">开启失败，重新打开开关以重试</string>
+    <string name="mic_toggle">把本机麦克风发给对方</string>
+    <string name="mic_desc">在对方电脑的应用里选择 Airhand Microphone。切到后台或断线时自动关闭。</string>
+    <string name="mic_starting">正在打开本机麦克风…</string>
+    <string name="mic_preparing">正在准备对方电脑的虚拟麦克风…</string>
+    <string name="mic_live">正在转发本机麦克风。请在对方电脑上选择 Airhand Microphone。</string>
+    <string name="mic_stop">关闭麦克风转发</string>
+    <string name="mic_stopped">麦克风转发已停止，请重新打开。</string>
+    <string name="mic_busy">另一台设备正在使用对方的虚拟麦克风</string>
+    <string name="mic_steam_missing">请先在对方电脑上安装 Steam，Airhand 会用它自带的驱动转发麦克风。</string>
+    <string name="mic_unavailable">对方电脑暂时无法接收麦克风</string>
+    <string name="mic_failed">对方电脑无法打开虚拟麦克风（%1$s）</string>
+    <string name="mic_denied">请在系统设置里允许 Airhand 使用麦克风，再重新打开转发。</string>
+    <string name="mic_no_encoder">本机没有可用的 Opus 音频编码器，无法转发麦克风。</string>
+    <string name="mic_record_failed">无法录音，请检查本机麦克风是否可用后重试。</string>
     <string name="lock_on_disconnect">断开后自动锁屏</string>
     <string name="lock_on_disconnect_desc">断开这台电脑的连接时自动锁定对方屏幕</string>
 

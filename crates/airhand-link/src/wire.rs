@@ -351,4 +351,77 @@ mod tests {
             b"next"
         );
     }
+
+    /// 新版控制端向尚未支持 `WatchDevices`（tag 6）的旧中转发送订阅，或旧控制端收到未知 `ServerMsg`（如 tag 8）时，
+    /// `read_msg` 安全跳过未知帧，不断开信令流，后续消息正常读取。
+    #[tokio::test]
+    async fn legacy_signal_reader_skips_watch_devices_and_device_presence() {
+        use airhand_proto::MAX_SIGNAL_MSG;
+        use airhand_proto::minicbor;
+        use airhand_proto::signal::{ClientMsg, DevicePresence, ServerMsg, WatchedDevice};
+
+        #[derive(Decode, Debug, PartialEq, Eq)]
+        enum LegacyClientMsg {
+            #[n(3)]
+            Release,
+        }
+
+        #[derive(Decode, Debug, PartialEq, Eq)]
+        enum LegacyServerMsg {
+            #[n(4)]
+            HostOnline {
+                #[n(0)]
+                code: u32,
+            },
+        }
+
+        let mut client_stream = Vec::new();
+        write_msg(
+            &mut client_stream,
+            &ClientMsg::WatchDevices {
+                generation: 1,
+                devices: vec![WatchedDevice {
+                    code: 123_456,
+                    resume: [9; 16],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        write_msg(&mut client_stream, &ClientMsg::Release)
+            .await
+            .unwrap();
+
+        let mut buf = Vec::new();
+        let mut cursor = &client_stream[..];
+        let got: Option<LegacyClientMsg> =
+            read_msg(&mut cursor, MAX_SIGNAL_MSG, &mut buf).await.unwrap();
+        assert_eq!(got, Some(LegacyClientMsg::Release));
+        assert!(
+            read_msg::<_, LegacyClientMsg>(&mut cursor, MAX_SIGNAL_MSG, &mut buf)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let mut server_stream = Vec::new();
+        write_msg(
+            &mut server_stream,
+            &ServerMsg::DevicePresence(DevicePresence {
+                generation: 1,
+                online: vec![123_456],
+                offline: vec![654_321],
+            }),
+        )
+        .await
+        .unwrap();
+        write_msg(&mut server_stream, &ServerMsg::HostOnline { code: 123_456 })
+            .await
+            .unwrap();
+
+        let mut cursor = &server_stream[..];
+        let got: Option<LegacyServerMsg> =
+            read_msg(&mut cursor, MAX_SIGNAL_MSG, &mut buf).await.unwrap();
+        assert_eq!(got, Some(LegacyServerMsg::HostOnline { code: 123_456 }));
+    }
 }

@@ -771,6 +771,13 @@ kbd {
 .dot.live {
   background: var(--good);
 }
+.dot.online {
+  background: var(--good);
+}
+.dot.offline {
+  background: transparent;
+  border: 1.5px solid var(--text-3);
+}
 .dot.connecting,
 .dot.reconnecting,
 .dot.waiting {

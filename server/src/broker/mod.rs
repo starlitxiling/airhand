@@ -2,7 +2,7 @@
 //!
 //! 服务器只做三件事：
 //! 1. 为被控端分配 6 位控制码（断线重连可取回原控制码；保存了控制码的被控端一直为它保留，见 [`crate::codes`]）；
-//! 2. 控制端按控制码发起会话时通知被控端；
+//! 2. 控制端按控制码发起会话时通知被控端；向持有凭证的控制端推送已保存设备的在线状态；
 //! 3. 把一端开过来的通道（单向流）转给另一端，以 `Bytes` 块为单位零拷贝透传；会话的数据报（声音、探测，见
 //!    `airhand_proto::datagram`）按开头的会话 ID 在两端之间原样转发（见 [`relay`]）。
 //!
@@ -32,6 +32,7 @@
 //! # 分成几块
 //!
 //! * [`registry`]（控制码登记）：被控端注册、取回控制码、换密钥、放弃控制码；控制端按控制码发起会话、等被控端上线；
+//! * [`presence`]：按控制端连接订阅已保存设备的在线状态，与等重连的会话分开；
 //! * [`relay`]（会话中转）：一端的通道转给另一端，数据报按会话 ID 转发；
 //! * [`limits`]（限速）：每个来源的连接数、猜错控制码的次数、新分配的控制码、向同一台被控端发起的会话，
 //!   每台被控端的会话数；
@@ -44,12 +45,12 @@
 //! 状态都在 [`Broker`] 的几把同步锁里，拿着锁从不 `await`。同时拿几把的时候按 [`lock::Rank`] 的顺序：
 //!
 //! ```text
-//! hosts → reserved → sessions → bindings → waiters → failures → connects → new_codes → conns
+//! hosts → reserved → sessions → bindings → waiters → watchers → failures → connects → new_codes → wakes → conns
 //! ```
 //!
 //! 实际会同时拿的：`register` 拿着 hosts、reserved、bindings 去数 new_codes；`connect` 拿着 hosts 去拿 failures、
 //! connects、sessions、waiters（拿着 hosts 才不会错过同时发生的上线）；`announce` 拿着 hosts 去拿 waiters；
-//! 清理绑定表时拿着 hosts 去拿 bindings。别的都只拿一把。调试构建（包括测试）里每次加锁都会检查这个顺序
+//! 清理绑定表时拿着 hosts 去拿 bindings。订阅和状态变化都拿着 hosts 去拿 watchers。调试构建（包括测试）里每次加锁都会检查这个顺序
 //! （见 [`lock`]），按相反的顺序拿会直接 panic，而不是偶尔死锁。
 
 use std::collections::HashMap;
@@ -60,11 +61,11 @@ use std::time::{Duration, Instant};
 
 use airhand_link::wire::{read_frame, write_msg};
 use airhand_proto::framing;
-use airhand_proto::signal::{ClientHello, ServerHello, ServerMsg};
+use airhand_proto::signal::{ClientHello, DevicePresence, ServerHello, ServerMsg};
 use airhand_proto::{MAX_SIGNAL_MSG, Role, SIGNAL_VERSION};
 use anyhow::{Context, Result, bail};
 use quinn::{SendStream, VarInt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
@@ -72,6 +73,7 @@ use crate::codes::{Barrier, Bindings};
 
 mod limits;
 mod lock;
+mod presence;
 mod registry;
 mod relay;
 #[cfg(test)]
@@ -129,6 +131,8 @@ impl Config {
 #[derive(Clone)]
 struct SignalTx {
     tx: mpsc::Sender<ServerMsg>,
+    /// 列表只需要最新快照。大批设备同时变动也不占用 ConnectResult / Incoming 的队列。
+    presence: watch::Sender<DevicePresence>,
     conn: quinn::Connection,
 }
 
@@ -156,6 +160,7 @@ pub struct Broker {
     bindings: Ranked<Bindings>,
     /// 控制码 → 等它上线的控制端
     waiters: Ranked<HashMap<u32, Vec<Waiter>>>,
+    watchers: Ranked<presence::Watchers>,
     /// 猜错控制码（按 [`limiter_key`]）
     failures: Limiter,
     /// 批准了的连接请求（按 [`limiter_key`] 和控制码）
@@ -171,8 +176,19 @@ pub struct Broker {
     file_bytes: Arc<AtomicU64>,
 }
 
-async fn writer_loop(mut send: SendStream, mut rx: mpsc::Receiver<ServerMsg>) {
-    while let Some(msg) = rx.recv().await {
+async fn writer_loop(
+    mut send: SendStream,
+    mut rx: mpsc::Receiver<ServerMsg>,
+    mut presence: watch::Receiver<DevicePresence>,
+) {
+    loop {
+        let msg = tokio::select! {
+            m = rx.recv() => match m {
+                Some(m) => m,
+                None => break,
+            },
+            Ok(()) = presence.changed() => ServerMsg::DevicePresence(presence.borrow_and_update().clone()),
+        };
         if write_msg(&mut send, &msg).await.is_err() {
             break;
         }
@@ -190,6 +206,7 @@ impl Broker {
             sessions: Ranked::default_with(Rank::Sessions),
             bindings: Ranked::new(Rank::Bindings, bindings),
             waiters: Ranked::default_with(Rank::Waiters),
+            watchers: Ranked::default_with(Rank::Watchers),
             failures: Limiter::new(Rank::Failures, limits::FAIL_WINDOW),
             connects: Limiter::new(Rank::Connects, limits::CONNECT_WINDOW),
             new_codes: Limiter::new(Rank::NewCodes, limits::NEW_CODE_WINDOW),
@@ -319,13 +336,15 @@ impl Broker {
         info!(%peer, conn_id, ?role, %name, %os, version, "client connected");
 
         let (tx, rx) = mpsc::channel::<ServerMsg>(64);
+        let (presence, snapshots) = watch::channel(DevicePresence::default());
         let tx = SignalTx {
             tx,
+            presence,
             conn: conn.clone(),
         };
         let writer_conn = conn.clone();
         let writer = tokio::spawn(async move {
-            writer_loop(send, rx).await;
+            writer_loop(send, rx, snapshots).await;
             writer_conn.close(VarInt::from_u32(close::SIGNAL), b"signal writer ended");
         });
         let acceptor = tokio::spawn(self.clone().accept_lanes(conn.clone(), conn_id, role));

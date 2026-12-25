@@ -48,6 +48,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -86,15 +88,22 @@ fun osIcon(os: String?): ImageVector = when (OsKind.of(os)) {
 
 /** 设备图标（按系统），放在圆形的底色里 */
 @Composable
-fun OsAvatar(os: String?, size: Dp = 44.dp, tint: Color = MaterialTheme.colorScheme.primary) {
+fun OsAvatar(os: String?, size: Dp = 44.dp, tint: Color = MaterialTheme.colorScheme.primary, online: Boolean? = null) {
     Box(
-        Modifier
-            .size(size)
-            .clip(CircleShape)
-            .background(tint.copy(alpha = 0.14f)),
+        Modifier.size(size).background(tint.copy(alpha = 0.14f), CircleShape),
         contentAlignment = Alignment.Center,
     ) {
         Icon(osIcon(os), null, tint = tint, modifier = Modifier.size(size * 0.52f))
+        if (online != null) {
+            val label = stringResource(if (online) R.string.device_online else R.string.device_offline)
+            Box(
+                Modifier.align(Alignment.BottomEnd)
+                    .size(size * 0.34f)
+                    .background(if (online) Brand.good else Color.Gray, CircleShape)
+                    .border(2.dp, MaterialTheme.colorScheme.surfaceContainer, CircleShape)
+                    .semantics { contentDescription = label },
+            )
+        }
     }
 }
 

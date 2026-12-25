@@ -13,6 +13,7 @@ import app.airhand.android.core.EncoderInfo
 import app.airhand.android.core.GamepadSupport
 import app.airhand.android.core.HostHello
 import app.airhand.android.core.HostMuteState
+import app.airhand.android.core.MicState
 import app.airhand.android.core.Native
 import app.airhand.android.core.Notice
 import app.airhand.android.core.OsKind
@@ -29,6 +30,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -296,6 +298,23 @@ class RemoteSession(
     private var sentAudio = false
     @Volatile private var audio: AudioPlayer? = null
     private var audioToken = 0L
+
+    // 快速开关或对方正在准备设备时，上一轮必须先释放 AudioRecord，新的才能开始。
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val micDispatcher = Dispatchers.IO.limitedParallelism(1)
+    internal val mic = RemoteMic(
+        allowed = {
+            !closed && !background && !viewOnly && _phase.value == Phase.Live &&
+                sid >= 0 && handle != 0L && handle == client.handle()
+        },
+        command = { enabled -> command { Commands.mic(it, enabled) } },
+        start = { capture ->
+            val h = handle
+            val s = sid
+            scope.launch(micDispatcher) { capture.record(app, h, s) }
+        },
+    )
+
     // 只看画面的会话（电视）也发手柄：在电视上用手柄玩电脑上的游戏（别的输入在 [input] 里就不要了）
     private val sender = InputSender { events -> command { Commands.input(it, events) } }
 
@@ -357,6 +376,7 @@ class RemoteSession(
                     onConnected(h, ok)
                     val end = pump(h, ok.getInt("sid")) ?: break
                     sid = -1
+                    mic.stop(reset = true)
                     stopStatusPolling()
                     systemStatus.value = null
                     privacyState.value = null
@@ -417,6 +437,7 @@ class RemoteSession(
             Log.e(TAG, "session thread failed", e)
             _phase.value = Phase.Failed(Problem("failed", e.toString()))
         } finally {
+            mic.stop(reset = true)
             stopAudio()
             client.release()
             if (closed) _phase.value = Phase.Closed
@@ -483,7 +504,7 @@ class RemoteSession(
 
     /** 会话开始（对方同意了，或者不需要同意） */
     private fun onHello() {
-        app.devices.connected(code, grantName, grantOs, resume ?: "", hostKey)
+        app.devices.connected(code, grantName, grantOs, resume ?: "", hostKey, app.settings.value.server)
         connectedOnce = true
         _phase.value = Phase.Live
     }
@@ -624,6 +645,10 @@ class RemoteSession(
                     privacyLinkedHostMute = false
                 }
                 applyAutoHostMute()
+            }
+            "mic" -> {
+                if (viewOnly || closed) return
+                mic.offer(MicState.fromWire(e.optStringOrNull("state")), e.optStringOrNull("detail"))
             }
             "encoder" -> encoder.value = EncoderInfo(
                 Codec.fromWire(e.optString("codec")) ?: Codec.H264,
@@ -785,13 +810,17 @@ class RemoteSession(
     // ───────────────────────────── 命令 ─────────────────────────────
 
     /** 给当前会话发命令（[Commands]，`make` 拿到会话的 sid）。没连上时丢掉 */
-    private fun command(make: (sid: Int) -> JSONObject) {
+    private fun command(make: (sid: Int) -> JSONObject): Boolean {
         val h = handle
         val s = sid
-        if (h == 0L || s < 0 || closed) return
+        if (h == 0L || s < 0 || closed) return false
         val cmd = make(s)
         val r = Native.ctlCall(h, cmd.toString())
-        if (r.contains("\"err\"")) Log.w(TAG, "${cmd.optString("cmd")} failed: $r")
+        if (r.contains("\"err\"")) {
+            Log.w(TAG, "${cmd.optString("cmd")} failed: $r")
+            return false
+        }
+        return true
     }
 
     fun setSurface(surface: Surface?) = decoder.setSurface(surface)
@@ -1275,6 +1304,7 @@ class RemoteSession(
     fun setBackground(bg: Boolean) {
         if (background == bg) return
         background = bg
+        if (bg) mic.stop()
         applyBackground()
     }
 
@@ -1285,6 +1315,7 @@ class RemoteSession(
 
     fun close() {
         if (closed) return
+        mic.stop(reset = true)
         closed = true
         stopStatusPolling()
         signal()

@@ -28,6 +28,11 @@ object Native {
     @JvmStatic external fun ctlPollSession(handle: Long, sid: Int, timeoutMs: Int): ByteArray?
     @JvmStatic external fun ctlAck(handle: Long, sid: Int, seq: Int)
 
+    /** 本机麦克风的一个 Opus 包（48 kHz 单声道，20 ms），Rust 补上声音包头。 */
+    @JvmStatic external fun ctlMic(
+        handle: Long, sid: Int, buf: ByteBuffer, offset: Int, len: Int, seq: Int, start: Boolean, captureUs: Long,
+    )
+
     // ── 被控端 ──
     @JvmStatic external fun hostStart(configJson: String): Long
     @JvmStatic external fun hostStop(handle: Long)

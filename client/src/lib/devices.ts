@@ -8,6 +8,11 @@ export const MAX_DEVICES = 50;
 /** 控制码显示成 "123 456" */
 export const fmtCode = (code: string) => (code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code);
 
+/** 6 位数字、不以 0 开头（与 airhand_proto::parse_code 相同） */
+export function validControlCode(code: string): boolean {
+  return /^[1-9]\d{5}$/.test(code);
+}
+
 /** 判断已保存设备的系统是否支持远程应用单窗口采集（Windows / macOS，排除 Android / Linux） */
 export function supportsRemoteAppOs(os: string): boolean {
   return /windows|mac|darwin|os\s*x/i.test(os);
@@ -39,6 +44,7 @@ export function remember(
   list: SavedDevice[],
   seen: {
     code: string;
+    server?: string;
     name: string;
     os: string;
     resume: ResumeToken | null;
@@ -64,8 +70,10 @@ export function remember(
   const autoUnlock = seen.autoUnlock ?? old?.autoUnlock;
   const rawMac = seen.mac !== undefined ? seen.mac : old?.mac;
   const mac = rawMac !== undefined ? (normalizeMac(rawMac) ?? undefined) : undefined;
+  const server = seen.server ?? old?.server;
   const d: SavedDevice = {
     code: seen.code,
+    ...(server !== undefined ? { server } : {}),
     alias: old?.alias ?? null,
     name: seen.name.trim() || old?.name || "",
     os: seen.os.trim() || old?.os || "",

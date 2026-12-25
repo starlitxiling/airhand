@@ -49,6 +49,8 @@
     <string name="connect_paste">Paste code</string>
     <string name="connect_no_code_in_clipboard">There\'s no control code on the clipboard</string>
     <string name="my_devices">My devices</string>
+    <string name="device_online">Device online</string>
+    <string name="device_offline">Device offline</string>
     <string name="my_devices_empty">Devices you connect to are saved here, so next time it\'s a single tap</string>
     <string name="device_waiting">Offline · connects automatically when it\'s back</string>
     <string name="device_waiting_tv">Offline · connects automatically when it\'s back (press again to cancel)</string>
@@ -319,6 +321,20 @@
     <string name="host_mute_needs_virtual_short">No virtual audio</string>
     <string name="host_mute_status_failed">Failed: %1$s</string>
     <string name="host_mute_status_failed_generic">Failed to mute remote speakers; toggle on to retry</string>
+    <string name="mic_toggle">Send this device’s microphone</string>
+    <string name="mic_desc">Select Airhand Microphone in the remote app. Forwarding stops when you leave the app or lose the connection.</string>
+    <string name="mic_starting">Starting this device’s microphone…</string>
+    <string name="mic_preparing">Preparing the remote microphone…</string>
+    <string name="mic_live">Sending microphone audio. Select Airhand Microphone on the remote computer.</string>
+    <string name="mic_stop">Stop sending microphone audio</string>
+    <string name="mic_stopped">Microphone forwarding stopped. Turn it on again to retry.</string>
+    <string name="mic_busy">Another controller is using the remote microphone.</string>
+    <string name="mic_steam_missing">Install Steam on the remote computer so Airhand can use its microphone driver.</string>
+    <string name="mic_unavailable">The remote computer can’t receive microphone audio right now.</string>
+    <string name="mic_failed">The remote computer couldn’t open the virtual microphone (%1$s).</string>
+    <string name="mic_denied">Allow microphone access for Airhand in system settings, then turn forwarding on again.</string>
+    <string name="mic_no_encoder">This device has no compatible Opus audio encoder for microphone forwarding.</string>
+    <string name="mic_record_failed">Couldn’t record audio. Check this device’s microphone and try again.</string>
     <string name="lock_on_disconnect">Lock on disconnect</string>
     <string name="lock_on_disconnect_desc">Automatically lock the remote screen when disconnecting</string>
 

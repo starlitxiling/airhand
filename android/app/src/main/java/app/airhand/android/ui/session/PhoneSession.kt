@@ -1,7 +1,11 @@
 package app.airhand.android.ui.session
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -55,6 +59,7 @@ import androidx.compose.material.icons.outlined.KeyboardCommandKey
 import androidx.compose.material.icons.outlined.KeyboardHide
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.LinkOff
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Monitor
 import androidx.compose.material.icons.outlined.Mouse
 import androidx.compose.material.icons.outlined.Lock
@@ -123,6 +128,7 @@ import app.airhand.android.core.Code
 import app.airhand.android.core.Codec
 import app.airhand.android.core.GamepadSupport
 import app.airhand.android.core.HostMuteState
+import app.airhand.android.core.MicState
 import app.airhand.android.core.OsKind
 import app.airhand.android.core.Preset
 import app.airhand.android.core.PrivacyState
@@ -189,6 +195,7 @@ fun PhoneSession(
     val name by session.hostName.collectAsState()
     val notices by session.notices.collectAsState()
     val audioError by session.audioError.collectAsState()
+    val mic by session.mic.status.collectAsState()
     val decoderNotice by session.decoderNotice.collectAsState()
     val phase by session.phase.collectAsState()
     // 连上之后以对方报告的平台为准
@@ -205,6 +212,7 @@ fun PhoneSession(
     var confirmExit by remember { mutableStateOf(false) }
     var unlockDialogOpen by remember { mutableStateOf(false) }
     var dismissed by remember { mutableStateOf(setOf<String>()) }
+    LaunchedEffect(mic.failure) { dismissed = dismissed - "localMic" }
     val sysStatus by session.systemStatus.collectAsState()
     val hasUnlockSecret by session.hasUnlockSecret.collectAsState()
     val autoUnlock by session.autoUnlock.collectAsState()
@@ -299,6 +307,7 @@ fun PhoneSession(
         val messages = notices.entries.filter { it.key !in dismissed }.map { it.key to Messages.notice(ctx, it.value, os) } +
             listOfNotNull(
                 audioError?.let { "localAudio" to ctx.getString(R.string.audio_playback_failed, it) },
+                mic.failure?.let { "localMic" to Messages.micHint(ctx, mic) },
                 decoderNotice?.let { n ->
                     when (n) {
                         is RemoteSession.DecoderNotice.CodecFallback ->
@@ -317,6 +326,17 @@ fun PhoneSession(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
+                // 收起菜单后也能看到正在使用麦克风，点一下就能关闭。
+                if (mic.enabled && !covered) {
+                    IconButton(onClick = { session.mic.stop() }) {
+                        Icon(
+                            Icons.Outlined.Mic,
+                            stringResource(R.string.mic_stop),
+                            Modifier.size(32.dp).background(Color.Black.copy(alpha = 0.8f), RoundedCornerShape(50)).padding(5.dp),
+                            tint = if (mic.live) Brand.good else Color.White,
+                        )
+                    }
+                }
                 val st = sysStatus
                 if (live && !covered && !session.viewOnly && (os == OsKind.WINDOWS || os == OsKind.MAC) && st != null && st.locked && !st.uacPrompt) {
                     LockScreenUnlockPill(
@@ -702,6 +722,7 @@ private fun MainMenu(
 
     val canPrivacy = privacyState != null && privacyState != PrivacyState.UNSUPPORTED
     val canHostMute = hostMuteState != null && hostMuteState != HostMuteState.UNSUPPORTED
+    val mic by session.mic.status.collectAsState()
     val gamepadState by session.gamepadState.collectAsState()
     val gamepadDetail by session.gamepadDetail.collectAsState()
     val gamepadEnabled by session.gamepadEnabled.collectAsState()
@@ -709,8 +730,11 @@ private fun MainMenu(
     val canGamepad = gamepadState != null
     val isDesktop = os != OsKind.ANDROID
     val ctx = LocalContext.current
-    if (canHostMute || canPrivacy || isDesktop || canGamepad) {
+    val hasMic = remember(ctx) { ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_MICROPHONE) }
+    val canMic = !session.viewOnly && mic.host != MicState.UNSUPPORTED && hasMic
+    if (canMic || canHostMute || canPrivacy || isDesktop || canGamepad) {
         HorizontalDivider(Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+        MicrophoneRow(session)
         gamepadState?.let { gs ->
             SessionSwitchRow(
                 icon = Icons.Outlined.SportsEsports,
@@ -891,20 +915,51 @@ private fun LockScreenUnlockPill(
 }
 
 @Composable
+private fun MicrophoneRow(session: RemoteSession) {
+    val ctx = LocalContext.current
+    val mic by session.mic.status.collectAsState()
+    val hasMic = remember(ctx) { ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_MICROPHONE) }
+    if (session.viewOnly || mic.host == MicState.UNSUPPORTED || !hasMic) return
+
+    var pending by remember(session) { mutableStateOf<((Boolean) -> Unit)?>(null) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        pending?.invoke(granted)
+        pending = null
+    }
+    SessionSwitchRow(
+        icon = Icons.Outlined.Mic,
+        title = stringResource(R.string.mic_toggle),
+        subtitle = Messages.micHint(ctx, mic),
+        checked = mic.enabled,
+        subtitleError = mic.failure != null || (mic.host != MicState.READY && mic.host != MicState.PREPARING),
+        enabled = mic.enabled || (mic.host == MicState.READY && pending == null),
+    ) { on ->
+        if (!on) {
+            session.mic.stop()
+        } else {
+            pending = session.mic.requestPermission() ?: return@SessionSwitchRow
+            permission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+}
+
+@Composable
 private fun SessionSwitchRow(
     icon: ImageVector?,
     title: String,
     subtitle: String,
     checked: Boolean,
     subtitleError: Boolean = false,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     val c = MaterialTheme.colorScheme
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 20.dp, vertical = 10.dp),
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .padding(horizontal = 20.dp, vertical = 10.dp)
+            .alpha(if (enabled) 1f else 0.45f),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (icon != null) {
@@ -922,7 +977,7 @@ private fun SessionSwitchRow(
             )
         }
         Spacer(Modifier.width(12.dp))
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
     }
 }
 

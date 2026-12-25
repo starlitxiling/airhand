@@ -13,6 +13,7 @@ import type {
   Codec,
   Command,
   ConnectOptions,
+  DevicePresence,
   FileEntry,
   FileError,
   FsChunkReply,
@@ -22,12 +23,15 @@ import type {
   Platform,
   PortForwardInfo,
   Problem,
+  ResumeToken,
+  SavedDevice,
   ServerState,
   SessionEvent,
   SessionInfo,
   UnlockResult,
   WolRelayPeer,
 } from "./api";
+import { validControlCode } from "./devices";
 import { FILE_ERRORS, type LocalFiles } from "./files";
 
 /** 读文件时抛出来的东西变成 FileError（不认识的当作读不了） */
@@ -83,6 +87,7 @@ type Incoming =
   | { type: "server"; state: ServerState }
   | { type: "event"; ch: number; event: SessionEvent }
   | { type: "hostOnline"; code: number }
+  | { type: "devicePresence"; generation: number; online: number[]; offline: number[] }
   /** 被控端要这里复制的文件（见 files.ts）：列出目录 */
   | { type: "fileList"; req: number; path: string[] }
   /** 读一块（二进制地答 `3 | req | 错误 | 数据`） */
@@ -100,6 +105,13 @@ interface Pending {
   resolve: (v: unknown) => void;
   reject: (e: Problem) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+
+interface DeviceWatch {
+  server: string;
+  devices: { code: number; resume: ResumeToken }[];
+  update: (presence: DevicePresence) => void;
+  generation?: number;
 }
 
 /** 会话的一次连接（connect 时选的 ch） */
@@ -132,6 +144,8 @@ export class ConsoleLink {
   private status: ServerState = { state: "connecting" };
   private statusListeners = new Set<(s: ServerState) => void>();
   private onlineListeners = new Set<(code: number) => void>();
+  private deviceWatch?: DeviceWatch;
+  private watchGeneration = 0;
   /** 到控制端服务的往返时间（毫秒，平滑后） */
   private rtt: number | null = null;
   /** 这里复制的文件（最新的在后面，见 files.ts） */
@@ -139,6 +153,8 @@ export class ConsoleLink {
   /** 在等的被控端的文件的一块 */
   private reads = new Map<number, { resolve: (d: Uint8Array) => void; reject: (e: FileError) => void; timer: ReturnType<typeof setTimeout> }>();
   private nextRead = 1;
+  private pingTimer: ReturnType<typeof setInterval>;
+  private disposed = false;
 
   /** `url`：控制端服务的 WebSocket 地址（每次连接前取一次） */
   constructor(url: () => Promise<string>) {
@@ -146,25 +162,45 @@ export class ConsoleLink {
     this.worker = new ConsoleWorker();
     this.worker.onmessage = (e: MessageEvent<FromWorker>) => this.onWorker(e.data);
     void this.open();
-    setInterval(() => void this.ping(), PING_MS);
+    this.pingTimer = setInterval(() => void this.ping(), PING_MS);
+  }
+
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    clearInterval(this.pingTimer);
+    if (this.reopenTimer !== null) {
+      clearTimeout(this.reopenTimer);
+      this.reopenTimer = null;
+    }
+    this.statusListeners.clear();
+    this.onlineListeners.clear();
+    this.worker.terminate();
+    this.onClose();
+    this.deviceWatch = undefined;
   }
 
   // ───────────────────────── 连接 ─────────────────────────
 
   private async open() {
+    if (this.disposed) return;
     if (this.reopenTimer !== null) {
       clearTimeout(this.reopenTimer);
       this.reopenTimer = null;
     }
     try {
-      this.post({ t: "open", url: await this.url() });
+      const target = await this.url();
+      if (this.disposed) return;
+      this.post({ t: "open", url: target });
     } catch (e) {
+      if (this.disposed) return;
       console.warn("can't get the console's address", e);
       this.reopen();
     }
   }
 
   private reopen() {
+    if (this.disposed) return;
     if (this.reopenTimer !== null) {
       clearTimeout(this.reopenTimer);
       this.reopenTimer = null;
@@ -271,7 +307,9 @@ export class ConsoleLink {
   }
 
   private setStatus(s: ServerState) {
+    const wasConnected = this.status.state === "connected";
     this.status = s;
+    if (this.deviceWatch && wasConnected !== (s.state === "connected")) this.setDeviceWatch(this.deviceWatch);
     for (const l of this.statusListeners) l(s);
   }
 
@@ -358,6 +396,19 @@ export class ConsoleLink {
       case "hostOnline":
         for (const l of this.onlineListeners) l(msg.code);
         return;
+      case "devicePresence": {
+        const watch = this.deviceWatch;
+        if (!watch || watch.generation === undefined || msg.generation !== watch.generation
+          || !Array.isArray(msg.online) || !Array.isArray(msg.offline)) return;
+        const online = new Set(msg.online);
+        const offline = new Set(msg.offline);
+        const presence = new Map<string, boolean>();
+        for (const { code } of watch.devices) {
+          if (online.has(code) !== offline.has(code)) presence.set(String(code), online.has(code));
+        }
+        watch.update(presence);
+        return;
+      }
       case "fileList":
         void this.answerList(msg.req, msg.path);
         return;
@@ -443,6 +494,51 @@ export class ConsoleLink {
   onHostOnline(cb: (code: number) => void): () => void {
     this.onlineListeners.add(cb);
     return () => void this.onlineListeners.delete(cb);
+  }
+
+  watchDevices(server: string, saved: readonly SavedDevice[], update: (presence: DevicePresence) => void) {
+    const devices: DeviceWatch["devices"] = [];
+    const seen = new Set<string>();
+    for (const { server: address, code, resume } of saved) {
+      if (!server || (address !== undefined && address !== "" && address !== server)
+        || !validControlCode(code) || seen.has(code)
+        || !Array.isArray(resume) || resume.length !== 16
+        || !resume.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) continue;
+      seen.add(code);
+      devices.push({ code: Number(code), resume });
+      if (devices.length === 128) break;
+    }
+    const watch = { server, devices, update };
+    this.setDeviceWatch(watch);
+    return () => {
+      if (this.deviceWatch === watch) this.setDeviceWatch(undefined);
+    };
+  }
+
+  private nextWatchGeneration() {
+    this.watchGeneration = (this.watchGeneration + 1) >>> 0;
+    return this.watchGeneration;
+  }
+
+  private setDeviceWatch(watch: DeviceWatch | undefined) {
+    // 中转断开时本地 WebSocket 可能仍然连着。清除 Rust 端的订阅，避免离开列表后还重发旧凭证。
+    if (this.connected && this.deviceWatch?.generation !== undefined) {
+      const generation = this.nextWatchGeneration();
+      this.post({ t: "send", text: JSON.stringify({ cmd: "watchDevices", generation, devices: [] }) });
+    }
+    this.deviceWatch = watch;
+    if (!watch) return;
+    watch.generation = undefined;
+    watch.update(new Map());
+    const generation = this.nextWatchGeneration();
+    if (!watch.devices.length || !this.connected || this.status.state !== "connected") return;
+    // 修改主服务器时设置可能已经更新，原 WebSocket 却还没断开。用当前连接的
+    // appInfo 核对目标，不能用跨连接重试的 appInfo()，也不能把旧凭证发给新中转。
+    void this.call<AppInfo>("appInfo").then(({ server }) => {
+      if (watch !== this.deviceWatch || generation !== this.watchGeneration || server !== watch.server) return;
+      watch.generation = generation;
+      this.post({ t: "send", text: JSON.stringify({ cmd: "watchDevices", generation, devices: watch.devices }) });
+    }).catch(() => { /* 断开时清空，重连后再订阅 */ });
   }
 
   view(canvas: HTMLCanvasElement, out: ViewOutput): MediaView {

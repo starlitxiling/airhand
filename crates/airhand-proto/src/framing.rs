@@ -358,6 +358,13 @@ mod tests {
                 init: vec![],
             },
             ClientMsg::Rekey { secret: [6; 16] },
+            ClientMsg::WatchDevices {
+                generation: 7,
+                devices: vec![crate::signal::WatchedDevice {
+                    code: 123_456,
+                    resume: token,
+                }],
+            },
             ClientMsg::Release,
             ClientMsg::Register {
                 reclaim: Some(reclaim),
@@ -402,6 +409,11 @@ mod tests {
                 init: vec![],
             },
             ServerMsg::HostOnline { code: 123_456 },
+            ServerMsg::DevicePresence(crate::signal::DevicePresence {
+                generation: 7,
+                online: vec![123_456],
+                offline: vec![654_321],
+            }),
             ServerMsg::Rekeyed { secret: [3; 16] },
             ServerMsg::Registered {
                 code: 123_456,

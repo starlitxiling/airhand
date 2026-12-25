@@ -4,7 +4,9 @@ import android.content.Context
 import android.text.format.DateUtils
 import androidx.annotation.StringRes
 import app.airhand.android.R
+import app.airhand.android.controller.RemoteMic
 import app.airhand.android.core.GamepadSupport
+import app.airhand.android.core.MicState
 import app.airhand.android.core.Notice
 import app.airhand.android.core.OsKind
 import app.airhand.android.core.Problem
@@ -19,6 +21,29 @@ import app.airhand.android.core.ServerState
  * Rust 端新增变体时要在这里补上，否则测试失败。
  */
 object Messages {
+    internal fun micHint(ctx: Context, mic: RemoteMic.Status): String {
+        val res = when (mic.failure) {
+            RemoteMic.Failure.DENIED -> R.string.mic_denied
+            RemoteMic.Failure.NO_ENCODER -> R.string.mic_no_encoder
+            RemoteMic.Failure.RECORDING -> R.string.mic_record_failed
+            RemoteMic.Failure.REMOTE, null -> when (mic.host) {
+                MicState.READY -> when {
+                    mic.failure != null -> R.string.mic_stopped
+                    mic.live -> R.string.mic_live
+                    mic.enabled -> R.string.mic_starting
+                    else -> R.string.mic_desc
+                }
+                MicState.PREPARING -> R.string.mic_preparing
+                MicState.BUSY -> R.string.mic_busy
+                MicState.STEAM_MISSING -> R.string.mic_steam_missing
+                MicState.FAILED, MicState.SETUP_FAILED ->
+                    if (mic.detail.isNullOrBlank()) R.string.mic_unavailable else R.string.mic_failed
+                MicState.NO_DEVICE, MicState.UNSUPPORTED -> R.string.mic_unavailable
+            }
+        }
+        return ctx.getString(res, mic.detail.orEmpty())
+    }
+
     /** 对方能不能接手柄、为什么不能（和控制台的 gamepadHint 一样）：怎么装驱动、给权限按对方的平台说 */
     fun gamepadHint(ctx: Context, state: GamepadSupport, os: OsKind, detail: String?): String = when (state) {
         GamepadSupport.READY -> ctx.getString(R.string.gamepad_ready)

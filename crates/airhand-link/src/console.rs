@@ -27,6 +27,7 @@
 //!   * `{"type": "server", "state": ServerState}`：与中转服务器的连接状态，连上时和有变化时发
 //!   * `{"type": "event", "ch": 3, "event": SessionEvent}`：会话事件
 //!   * `{"type": "hostOnline", "code": 123456}`：在等的被控端上线了（见 [`HostOnline`]）
+//!   * `{"type":"devicePresence","generation":1,"online":[123456],"offline":[]}`：`watchDevices` 的完整快照
 //! * 二进制：`ch u32 LE | 媒体包`（`airhand_proto::media`）。`ch` 是 [`FILE_CHANNEL`] 的是剪贴板里的文件的内容：
 //!   `FILE_CHANNEL | req u32 LE | 错误 u32 LE | 数据`（见下面的"剪贴板里的文件"）
 //!
@@ -70,6 +71,7 @@ use crate::secure::Identity;
 use crate::{LinkConfig, Problem, ServerState};
 use airhand_proto::files::{FileEntry, FileError};
 use airhand_proto::session::Platform;
+use airhand_proto::signal::{DevicePresence, WatchedDevice};
 use airhand_proto::tools::{FS_CHUNK, FsCtrlMsg, FsHostMsg};
 use std::collections::HashMap;
 
@@ -226,6 +228,10 @@ impl std::fmt::Debug for ManualPassword {
 #[serde(tag = "cmd", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Call {
     AppInfo,
+    WatchDevices {
+        generation: u32,
+        devices: Vec<WatchedDevice>,
+    },
     /// 连接被控端：`code`、`ch`、`clipboard`（桌面版：开始时是否同步剪贴板），加上 [`ConnectOptions`] 的字段
     /// （重连凭证、记下的对方公钥、配对码、开始时的画质和声音，和 Android 一样）
     Connect {
@@ -384,6 +390,7 @@ pub enum Out<'a> {
     HostOnline {
         code: u32,
     },
+    DevicePresence(&'a DevicePresence),
     /// 被控端要控制台这边复制的文件：列出目录（答 `fileListed`）
     FileList {
         req: u32,
@@ -850,6 +857,17 @@ impl Console {
         };
         let result = match req.call {
             Call::AppInfo => Ok(self.info.clone()),
+            Call::WatchDevices {
+                generation,
+                devices,
+            } => {
+                let out = self.out.clone();
+                self.svc
+                    .watch_devices(generation, devices, move |snapshot| {
+                        let _ = out.json(&Out::DevicePresence(snapshot));
+                    })
+                    .map(|()| Value::Null)
+            }
             Call::Connect {
                 code,
                 ch,
@@ -1594,6 +1612,14 @@ mod tests {
         ));
         let r: Request = serde_json::from_str(r#"{"id":4,"cmd":"ping"}"#).unwrap();
         assert!(matches!(r.call, Call::Ping));
+        let r: Request = serde_json::from_value(json!({
+            "cmd": "watchDevices", "generation": 9, "devices": [{"code": 123456, "resume": vec![7; 16]}]
+        }))
+        .unwrap();
+        assert!(
+            matches!(r.call, Call::WatchDevices { generation: 9, devices }
+            if devices == [WatchedDevice { code: 123456, resume: [7; 16] }])
+        );
         assert!(serde_json::from_str::<Request>(r#"{"id":1,"cmd":"nope"}"#).is_err());
 
         // 和 Android 共用的命令样例
@@ -1642,6 +1668,14 @@ mod tests {
         assert_eq!(
             v(&Out::HostOnline { code: 123_456 }),
             json!({ "type": "hostOnline", "code": 123_456 })
+        );
+        assert_eq!(
+            v(&Out::DevicePresence(&DevicePresence {
+                generation: 9,
+                online: vec![123_456],
+                offline: vec![654_321],
+            })),
+            json!({ "type": "devicePresence", "generation": 9, "online": [123456], "offline": [654321] })
         );
     }
 

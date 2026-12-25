@@ -105,7 +105,11 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val server by app.controller.server.collectAsState()
-    val devices by app.devices.flow.collectAsState()
+    val presence by app.controller.devicePresence.collectAsState()
+    val currentServer = app.settings.flow.collectAsState().value.server
+    val devices = app.devices.flow.collectAsState().value.filter {
+        it.server.isEmpty() || it.server.equals(currentServer, ignoreCase = true)
+    }
     val session by app.session.collectAsState()
     val phase = session?.phase?.collectAsState()?.value
     val terminal by app.terminal.collectAsState()
@@ -386,6 +390,7 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
         items(devices, key = { it.code }) { d ->
             DeviceRow(
                 d,
+                online = presence[d.code],
                 connecting = busyCode == d.code || termBusyCode == d.code,
                 waiting = waitingCode == d.code || termWaitingCode == d.code,
                 waking = wakingCode == d.code,
@@ -658,6 +663,7 @@ private fun EmptyDevices() {
 @Composable
 private fun DeviceRow(
     d: SavedDevice,
+    online: Boolean?,
     connecting: Boolean,
     waiting: Boolean,
     waking: Boolean,
@@ -683,7 +689,7 @@ private fun DeviceRow(
             .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        OsAvatar(d.hostOs)
+        OsAvatar(d.hostOs, online = if (waiting || connecting) null else online)
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Text(

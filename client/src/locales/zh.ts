@@ -156,6 +156,8 @@ export default {
 
   // 我的设备（主页下面）
   "devices.title": "我的设备",
+  "devices.online": "在线",
+  "devices.offline": "离线",
   "devices.hint": "连接过的设备自动保存在这里，点一下就连",
   "devices.hintWeb": "网页版不保存，刷新页面后清空",
   "devices.empty": "连接过的设备会自动保存在这里，下次点一下就能连上",
