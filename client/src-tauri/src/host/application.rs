@@ -844,9 +844,10 @@ impl Application {
             return self.list(State::Closed).await;
         };
         if state == State::Minimized {
-            // 最小化期间保留上次正常宽高，避免控制端独立窗口记录被异常尺寸覆盖。
+            // 最小化期间保留上次正常宽高与缩放比例，避免控制端独立窗口记录被异常尺寸覆盖。
             info.width = s.info.width;
             info.height = s.info.height;
+            info.scale_percent = s.info.scale_percent;
         }
         if s.state != state || s.info != info {
             // 仅在进入非交互终态时清空输入状态，避免瞬时 Inactive 抖动打断 Cmd+V 等组合键。

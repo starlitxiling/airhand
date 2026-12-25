@@ -69,6 +69,7 @@ export interface AppWindow {
   title: string;
   width: number;
   height: number;
+  scale_percent?: number | null;
 }
 
 export type ApplicationState = "choose" | "closed" | "locked" | "active" | "inactive" | "minimized" | "failed";
@@ -725,7 +726,7 @@ export interface PopoutFrames {
   close(label: string): Promise<void>;
   /** 调整手机悬浮小窗（PiP）的紧凑尺寸与置顶状态 */
   dragApplication?(label: string): Promise<void>;
-  fitApplication?(label: string, width: number, height: number): Promise<void>;
+  fitApplication?(label: string, width: number, height: number, userZoomed?: boolean): Promise<void>;
   configurePhone?(label: string, width: number, height: number, alwaysOnTop?: boolean): Promise<void>;
   /** 切换弹出窗口的置顶显示 */
   setAlwaysOnTop?(label: string, on: boolean): Promise<void>;

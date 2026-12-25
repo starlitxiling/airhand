@@ -5,9 +5,11 @@ import { resolvePreferredAppAction } from "../src/lib/session-app.ts";
 import {
   defaultWorkspaceName,
   deleteWorkspace,
+  loadAppWindowArea,
   loadQuickApps,
   loadWorkspaces,
   matchPreferredAppWindow,
+  recordAppWindowSize,
   recordQuickApp,
   saveWorkspaceSnapshot,
   snapshotSessionsForWorkspace,
@@ -220,6 +222,38 @@ test("workspaces handle corrupt localStorage payloads without throwing", () => {
   const storage = installMockStorage();
   storage.set("airhand.workspaces", "{not valid json");
   storage.set("airhand.quick_apps", "[1,2,3]");
+  storage.set("airhand.app_window_sizes", "{broken");
   assert.deepEqual(loadWorkspaces(), []);
   assert.deepEqual(loadQuickApps("123456"), []);
+  assert.equal(loadAppWindowArea("123456", "微信"), null);
+});
+
+test("per-app window sizes persist by (deviceCode, parsedAppName), cap at 32 entries, and reject tiny/invalid sizes", () => {
+  installMockStorage();
+  assert.equal(recordAppWindowSize("123 456", "微信 — 工作群", 1160, 800, 100), 928_000);
+  // Matches across different chat/document titles of the same app on the same host
+  assert.equal(loadAppWindowArea("123456", "微信 — 文件传输助手"), 928_000);
+  assert.equal(loadAppWindowArea("123456", "微信"), 928_000);
+  // Distinct device does not collide
+  assert.equal(loadAppWindowArea("654321", "微信"), null);
+
+  // Windows `Doc - App` title parsing normalizes to the app name
+  assert.equal(
+    recordAppWindowSize("654321", "report.docx - Microsoft Word", 1320, 880, 200),
+    1_161_600,
+  );
+  assert.equal(loadAppWindowArea("654321", "budget.docx - MICROSOFT WORD"), 1_161_600);
+
+  // Rejects sub-120pt or non-finite values without clobbering existing remembered area
+  assert.equal(recordAppWindowSize("123456", "微信", 80, 800, 300), null);
+  assert.equal(recordAppWindowSize("123456", "微信", Number.NaN, 800, 300), null);
+  assert.equal(loadAppWindowArea("123456", "微信"), 928_000);
+
+  // Caps at 32 most recent entries
+  for (let i = 0; i < 35; i++) {
+    recordAppWindowSize("123456", `App${i} — doc`, 800 + i, 600, 1000 + i);
+  }
+  assert.equal(loadAppWindowArea("123456", "微信"), null);
+  assert.equal(loadAppWindowArea("123456", "App0 — doc"), null);
+  assert.equal(loadAppWindowArea("123456", "App34 — doc"), (800 + 34) * 600);
 });

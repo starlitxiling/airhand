@@ -56,28 +56,53 @@ export function stricter(a: number, b: number): number {
  * 和区域差不多大（放大不到 SNAP）时 1:1（`exact`），否则等比缩放到正好放下。
  */
 const ASPECT_EPSILON = 0.0005;
+const LOGICAL_SIZE_EPSILON = 0.06;
 
-/** Serialize native geometry changes and coalesce resize bursts. */
+interface FitTarget {
+  w: number;
+  h: number;
+  ratio: number;
+}
+
+function sameFitTarget(a: FitTarget | null, b: FitTarget): boolean {
+  if (!a) return false;
+  if (Math.abs(a.ratio - b.ratio) >= ASPECT_EPSILON) return false;
+  const dw = Math.abs(a.w - b.w) / Math.max(a.w, 1);
+  const dh = Math.abs(a.h - b.h) / Math.max(a.h, 1);
+  return dw <= LOGICAL_SIZE_EPSILON && dh <= LOGICAL_SIZE_EPSILON;
+}
+
+/** Serialize native geometry changes and coalesce resize bursts across aspect and >6% size deltas. */
 export class ApplicationFit {
-  private applied = 0;
-  private pending = 0;
+  private applied: FitTarget | null = null;
+  private pending: FitTarget | null = null;
   private queued: [number, number] | null = null;
+
+  seed(width: number, height: number): void {
+    const ratio = width / height;
+    if (width > 0 && height > 0 && ratio > 0 && Number.isFinite(width) && Number.isFinite(height) && Number.isFinite(ratio)) {
+      this.applied = { w: width, h: height, ratio };
+    }
+  }
 
   request(width: number, height: number): [number, number] | null {
     const ratio = width / height;
-    if (!(ratio > 0 && Number.isFinite(ratio))) return null;
-    if (this.pending) {
-      this.queued = Math.abs(ratio - this.pending) < ASPECT_EPSILON ? null : [width, height];
+    if (!(width > 0 && height > 0 && ratio > 0 && Number.isFinite(width) && Number.isFinite(height) && Number.isFinite(ratio))) {
       return null;
     }
-    if (Math.abs(this.applied - ratio) < ASPECT_EPSILON) return null;
-    this.pending = ratio;
+    const target: FitTarget = { w: width, h: height, ratio };
+    if (this.pending) {
+      this.queued = sameFitTarget(this.pending, target) ? null : [width, height];
+      return null;
+    }
+    if (sameFitTarget(this.applied, target)) return null;
+    this.pending = target;
     return [width, height];
   }
 
   finish(success: boolean): [number, number] | null {
-    this.applied = success ? this.pending : 0;
-    this.pending = 0;
+    this.applied = success ? this.pending : null;
+    this.pending = null;
     const next = this.queued;
     this.queued = null;
     return next && this.request(...next);

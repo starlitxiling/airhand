@@ -847,38 +847,15 @@ fn popout_close(app: AppHandle, label: String) -> Result<(), Problem> {
     }
 }
 
-#[cfg(target_os = "macos")]
 #[tauri::command]
-async fn popout_fit_application(app: AppHandle, label: String, width: u32, height: u32) -> Result<(), Problem> {
-    if !label.starts_with(popout::APP_PREFIX) || width == 0 || height == 0 {
-        return Err(Problem::failed("invalid application geometry"));
-    }
-    let window = popout::window(&app, &label).ok_or_else(|| Problem::failed("application window closed"))?;
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    app.run_on_main_thread(move || {
-        let fit = || -> Result<(), Problem> {
-            let ptr = window.ns_window().map_err(Problem::failed)?;
-            // Tauri owns this NSWindow and the closure executes on its main thread.
-            let ns = unsafe { ptr.cast::<objc2_app_kit::NSWindow>().as_ref() }
-                .ok_or_else(|| Problem::failed("application window unavailable"))?;
-            let monitor = window.current_monitor().map_err(Problem::failed)?
-                .ok_or_else(|| Problem::failed("monitor unavailable"))?;
-            let area = monitor.work_area().size;
-            let current = window.inner_size().map_err(Problem::failed)?;
-            let (w, h) = popout::fit_application_size(
-                (current.width, current.height),
-                (area.width, area.height),
-                monitor.scale_factor(),
-                (width, height),
-            );
-            let (min_w, min_h) = popout::app_min_size(w, h, monitor.scale_factor());
-            window.set_min_size(Some(tauri::PhysicalSize::new(min_w, min_h))).map_err(Problem::failed)?;
-            ns.setContentAspectRatio(objc2_core_foundation::CGSize::new(width.into(), height.into()));
-            window.set_size(tauri::PhysicalSize::new(w, h)).map_err(Problem::failed)
-        };
-        let _ = tx.send(fit());
-    }).map_err(Problem::failed)?;
-    rx.await.map_err(Problem::failed)?
+async fn popout_fit_application(
+    app: AppHandle,
+    label: String,
+    width: f64,
+    height: f64,
+    user_zoomed: Option<bool>,
+) -> Result<(), Problem> {
+    popout::fit_application(&app, &label, width, height, user_zoomed.unwrap_or(false)).await
 }
 
 /// 调整手机悬浮小窗（PiP）的紧凑尺寸与置顶状态
@@ -1722,7 +1699,6 @@ pub fn run() {
             popout_set_fullscreen,
             popout_fullscreen,
             popout_focus,
-            #[cfg(target_os = "macos")]
             popout_fit_application,
             popout_close,
             popout_configure_phone,

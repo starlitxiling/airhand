@@ -1006,6 +1006,7 @@ fn application_session_messages_roundtrip() {
             title: "Test".into(),
             width: 800,
             height: 600,
+            scale_percent: Some(200),
         }],
         first_seq: 12,
     };
@@ -1023,6 +1024,84 @@ fn application_session_messages_roundtrip() {
             assert_eq!(first_seq, 12);
             assert_eq!(windows.len(), 1);
             assert_eq!(windows[0].title, "Test");
+            assert_eq!(windows[0].scale_percent, Some(200));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn app_window_scale_percent_forward_and_backward_wire_compat() {
+    use airhand_proto::session::{AppWindow, ApplicationState};
+
+    #[derive(minicbor::Encode, minicbor::Decode, Debug, PartialEq, Eq)]
+    struct LegacyAppWindow {
+        #[n(0)]
+        id: u32,
+        #[n(1)]
+        title: String,
+        #[n(2)]
+        width: u32,
+        #[n(3)]
+        height: u32,
+    }
+
+    // 1. Legacy 4-element 0.5.20 AppWindow CBOR decodes cleanly with scale_percent == None.
+    let legacy = LegacyAppWindow {
+        id: 42,
+        title: "微信".into(),
+        width: 1800,
+        height: 1240,
+    };
+    let legacy_cbor = minicbor::to_vec(&legacy).unwrap();
+    assert_eq!(legacy_cbor[0], 0x84, "legacy AppWindow must be a 4-element CBOR array");
+    let decoded_from_legacy: AppWindow = minicbor::decode(&legacy_cbor).unwrap();
+    assert_eq!(
+        decoded_from_legacy,
+        AppWindow {
+            id: 42,
+            title: "微信".into(),
+            width: 1800,
+            height: 1240,
+            scale_percent: None,
+        }
+    );
+    let legacy_json = serde_json::to_value(&decoded_from_legacy).unwrap();
+    assert_eq!(legacy_json.get("scale_percent"), None);
+
+    // 2. New 5-element AppWindow CBOR round-trips AND decodes cleanly into 4-field legacy AppWindow.
+    let modern = AppWindow {
+        id: 42,
+        title: "微信".into(),
+        width: 1800,
+        height: 1240,
+        scale_percent: Some(200),
+    };
+    let modern_cbor = minicbor::to_vec(&modern).unwrap();
+    assert_eq!(modern_cbor[0], 0x85, "modern AppWindow must be a 5-element CBOR array");
+    let roundtrip: AppWindow = minicbor::decode(&modern_cbor).unwrap();
+    assert_eq!(roundtrip, modern);
+    let decoded_into_legacy: LegacyAppWindow = minicbor::decode(&modern_cbor).unwrap();
+    assert_eq!(decoded_into_legacy, legacy);
+    let modern_json = serde_json::to_value(&modern).unwrap();
+    assert_eq!(modern_json["scale_percent"], serde_json::json!(200));
+
+    // 3. HostMsg::Applications containing legacy 4-element AppWindow bytes decodes cleanly.
+    let mut legacy_host_msg = vec![0x82, 0x18, 28, 0x84, 3, 0x81];
+    legacy_host_msg.extend_from_slice(&legacy_cbor);
+    legacy_host_msg.extend_from_slice(&[9, 0xf5]); // first_seq = 9, supports_dedicated = true
+    match framing::decode_known::<HostMsg>(&legacy_host_msg).unwrap() {
+        HostMsg::Applications {
+            state,
+            windows,
+            first_seq,
+            supports_dedicated,
+        } => {
+            assert_eq!(state, ApplicationState::Active);
+            assert_eq!(first_seq, 9);
+            assert_eq!(supports_dedicated, Some(true));
+            assert_eq!(windows.len(), 1);
+            assert_eq!(windows[0].scale_percent, None);
         }
         other => panic!("unexpected: {other:?}"),
     }

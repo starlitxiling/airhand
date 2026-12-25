@@ -389,6 +389,7 @@ pub(crate) fn list() -> Vec<(Window, AppWindow)> {
                 title,
                 width,
                 height,
+                scale_percent: scale_to_percent(scale),
             },
         ));
     }
@@ -441,11 +442,16 @@ pub(crate) fn list() -> Vec<(Window, AppWindow)> {
                 title,
                 width,
                 height,
+                scale_percent: scale_to_percent(scale),
             },
         ));
     }
 
     out
+}
+
+fn scale_to_percent(scale: f64) -> Option<u16> {
+    (scale.is_finite() && scale > 0.0).then(|| (scale * 100.0).round().clamp(50.0, 500.0) as u16)
 }
 
 // ───────────────────────────── Target ─────────────────────────────
@@ -1059,14 +1065,19 @@ impl Target {
         let snap = self.snapshot_cached();
         let root_info = snap.root_info.as_ref()?;
         let title = format_window_title(&root_info.owner, &root_info.name)?;
-        let (width, height) = if let Some(group) = &snap.group {
-            group.physical_size
+        let ((width, height), scale_percent) = if let Some(group) = &snap.group {
+            (group.physical_size, scale_to_percent(group.scale))
         } else if root_info.bounds.w > 0.0 && root_info.bounds.h > 0.0 {
             let displays = display_rects();
             let scale = scale_for_rect(root_info.bounds, &displays);
-            even_physical_size(root_info.bounds.w, root_info.bounds.h, scale)?
+            (
+                even_physical_size(root_info.bounds.w, root_info.bounds.h, scale)?,
+                scale_to_percent(scale),
+            )
         } else if !root_info.on_screen {
-            (2, 2)
+            let displays = display_rects();
+            let scale = scale_for_rect(root_info.bounds, &displays);
+            ((2, 2), scale_to_percent(scale))
         } else {
             return None;
         };
@@ -1075,6 +1086,7 @@ impl Target {
             title,
             width,
             height,
+            scale_percent,
         })
     }
 

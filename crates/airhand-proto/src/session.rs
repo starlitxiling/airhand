@@ -386,6 +386,11 @@ pub struct AppWindow {
     pub width: u32,
     #[n(3)]
     pub height: u32,
+    /// 远端窗口所在显示器的缩放百分比（100 = 1.0x，125 = 1.25x，150 = 1.5x，200 = 2.0x）。
+    /// 旧版被控端（<= 0.5.20）不带此字段。
+    #[n(4)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale_percent: Option<u16>,
 }
 
 open_enum! {

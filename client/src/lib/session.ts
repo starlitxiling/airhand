@@ -1847,7 +1847,7 @@ export class RemoteSession implements GamepadTarget {
     const display = this.displays.find((x) => x.name === d.name);
     const { w: fw, h: fh } = this.frames[i] ?? (display ? { w: display.width, h: display.height } : this.frameSize(i));
     const standalone = isStandaloneMacApp(this.application, OS, api.kind);
-    if (standalone) void p.fitApplication(fw, fh);
+    if (this.application) void p.fitApplication?.(fw, fh, this.appWindow, this.hostPlatform);
     const size = fitSize(fw, fh, area.w, area.h, standalone, p.fullscreen);
     this.sendLayout(i, area, enhance);
     const ss = p.screen.style;
@@ -3232,7 +3232,17 @@ export class RemoteSession implements GamepadTarget {
     const name = this.displays[index].name;
     const popout = Popout.open(
       this.appWindow?.title || this.hostName || this.code,
-      this.application ? { application: true, width: this.appWindow?.width, height: this.appWindow?.height } : undefined,
+      this.application
+        ? {
+            application: true,
+            width: this.appWindow?.width,
+            height: this.appWindow?.height,
+            scalePercent: this.appWindow?.scale_percent,
+            hostPlatform: this.hostPlatform,
+            deviceCode: this.code,
+            appTitle: this.appWindow?.title,
+          }
+        : undefined,
     );
     if (!popout) return false;
     if (this.application) {

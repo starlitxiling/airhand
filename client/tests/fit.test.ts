@@ -26,7 +26,7 @@ test("native application streams retain source pixels across Retina viewport cha
   }
 });
 
-test("standalone resizes coalesce to the latest aspect while a native request runs", () => {
+test("standalone resizes coalesce to the latest target and trigger on >6% logical size change", () => {
   const fit = new ApplicationFit();
   assert.deepEqual(fit.request(400, 200), [400, 200]);
   assert.equal(fit.request(500, 400), null);
@@ -35,7 +35,17 @@ test("standalone resizes coalesce to the latest aspect while a native request ru
   assert.equal(fit.finish(false), null);
   assert.deepEqual(fit.request(200, 400), [200, 400]);
   assert.equal(fit.finish(true), null);
-  assert.equal(fit.request(100, 200), null);
+  // Same aspect ratio within <=6% logical size delta (e.g. +4%) is deduplicated.
+  assert.equal(fit.request(208, 416), null);
+  // Genuine >6% logical window resize at the same aspect ratio triggers native resize.
+  assert.deepEqual(fit.request(100, 200), [100, 200]);
+  assert.equal(fit.finish(true), null);
+
+  // Seeding initial open dimensions avoids a redundant post-open RPC until size or ratio changes.
+  const seeded = new ApplicationFit();
+  seeded.seed(900, 620);
+  assert.equal(seeded.request(900, 620), null);
+  assert.deepEqual(seeded.request(1200, 826.67), [1200, 826.67]);
 });
 
 test("ApplicationFit deduplicates float jitter within epsilon against pending and applied ratios", () => {

@@ -66,7 +66,8 @@ const popoutFrames: PopoutFrames = {
     const window = await TauriWindow.getByLabel(label);
     if (window) await window.startDragging();
   },
-  fitApplication: (label, width, height) => invoke<void>("popout_fit_application", { label, width, height }),
+  fitApplication: (label, width, height, userZoomed) =>
+    invoke<void>("popout_fit_application", { label, width, height, userZoomed: userZoomed ?? false }),
   configurePhone: (label, width, height, alwaysOnTop) =>
     invoke<void>("popout_configure_phone", { label, width, height, alwaysOnTop: alwaysOnTop ?? null }),
   setAlwaysOnTop: (label, on) => invoke<void>("popout_set_always_on_top", { label, on }),

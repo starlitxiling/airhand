@@ -24,12 +24,25 @@ use tracing::warn;
 const PREFIX: &str = "popout-";
 /// 手机悬浮小窗（PiP）的 label 前缀：默认紧贴主控制台所在显示器右侧以紧凑竖屏尺寸打开
 const PHONE_PREFIX: &str = "popout-phone-";
-/// 远程单应用独立窗口的 label 前缀：优先按远端窗口原始像素比例打开
+/// 远程单应用独立窗口的 label 前缀：优先按远端窗口真实逻辑尺寸与原始宽高比打开
 pub(crate) const APP_PREFIX: &str = "popout-app-";
+/// 带用户记忆面积的远程单应用独立窗口 label 前缀（仍是 `APP_PREFIX` 子集，首开上限放宽到 92% 工作区）
+const APP_SAVED_PREFIX: &str = "popout-app-saved-";
 /// 新窗口占它所在显示器可用区域的多少
 const SHARE: f64 = 0.8;
-/// 远程单应用独立窗口最小短边（逻辑 pt）：按远端宽高比等比计算最小宽高，避免极端窄高或超宽窗口触发黑边
+/// 远程单应用独立窗口交互拖拽最小短边（逻辑 pt）：按远端宽高比等比计算最小宽高，避免极端窄高或超宽窗口触发黑边
 const APP_MIN_SHORT_EDGE: f64 = 120.0;
+/// 远程单应用首次自动打开时的舒适下限（短边 >= 340pt、长边 >= 480pt，受工作区上限严格约束）
+const APP_COMFORT_MIN_SHORT_PT: f64 = 340.0;
+const APP_COMFORT_MIN_LONG_PT: f64 = 480.0;
+/// 未记忆尺寸的远程应用首次打开最大占工作区宽高比例（四周保留舒适边距，避免无边框窗口铺满全屏）
+const APP_INITIAL_MAX_SHARE: f64 = 0.85;
+/// 已记忆用户拖拽尺寸的远程应用首次打开最大占工作区宽高比例
+const APP_SAVED_INITIAL_MAX_SHARE: f64 = 0.92;
+/// 会话中远端窗口自动跟随比例/尺寸变化时的工作区上限
+const APP_AUTO_FIT_MAX_SHARE: f64 = 0.88;
+/// 用户主动放大过窗口后会话内自适应调整的工作区上限
+const APP_USER_ZOOM_MAX_SHARE: f64 = 0.96;
 
 /// Accept only the two internal popout routes.
 pub fn on_new_window(
@@ -124,7 +137,10 @@ fn label_of(url: &Url) -> Option<String> {
         && url.path() == "/app-window.html" && url.fragment().is_none()
     {
         let query = url.query()?;
-        if query.strip_prefix(APP_PREFIX)?.is_empty() {
+        let suffix = query
+            .strip_prefix(APP_SAVED_PREFIX)
+            .or_else(|| query.strip_prefix(APP_PREFIX))?;
+        if suffix.is_empty() {
             return None;
         }
         query
@@ -168,10 +184,40 @@ fn display_rank(label: &str, console: bool, taken: bool) -> u8 {
     }
 }
 
-#[cfg(target_os = "macos")]
+fn initial_app_size_for(
+    points: LogicalSize<f64>,
+    dpr: f64,
+    work_w: u32,
+    work_h: u32,
+    remembered: bool,
+) -> (u32, u32) {
+    let safe_dpr = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
+    let w_pt = points.width.max(1.0);
+    let h_pt = points.height.max(1.0);
+    let short = w_pt.min(h_pt);
+    let long = w_pt.max(h_pt);
+    let floor_boost = (APP_COMFORT_MIN_SHORT_PT / short)
+        .max(APP_COMFORT_MIN_LONG_PT / long)
+        .max(1.0);
+    let boosted_w = w_pt * floor_boost * safe_dpr;
+    let boosted_h = h_pt * floor_boost * safe_dpr;
+    let max_share = if remembered {
+        APP_SAVED_INITIAL_MAX_SHARE
+    } else {
+        APP_INITIAL_MAX_SHARE
+    };
+    let max_w = (f64::from(work_w.max(1)) * max_share).max(1.0);
+    let max_h = (f64::from(work_h.max(1)) * max_share).max(1.0);
+    let cap = (max_w / boosted_w).min(max_h / boosted_h).min(1.0);
+    (
+        (boosted_w * cap).round().max(1.0) as u32,
+        (boosted_h * cap).round().max(1.0) as u32,
+    )
+}
+
+#[cfg(test)]
 fn initial_app_size(points: LogicalSize<f64>, dpr: f64, width: u32, height: u32) -> (u32, u32) {
-    let scale = dpr.min(f64::from(width) / points.width).min(f64::from(height) / points.height);
-    ((points.width * scale).round() as u32, (points.height * scale).round() as u32)
+    initial_app_size_for(points, dpr, width, height, false)
 }
 
 fn place(app: &AppHandle, window: &WebviewWindow, size: Option<LogicalSize<f64>>) {
@@ -198,35 +244,40 @@ fn place(app: &AppHandle, window: &WebviewWindow, size: Option<LogicalSize<f64>>
         return;
     };
     let area = target.work_area();
+    let (chrome_w, chrome_h) = match (window.inner_size(), window.outer_size()) {
+        (Ok(inner), Ok(outer)) => (
+            outer.width.saturating_sub(inner.width),
+            outer.height.saturating_sub(inner.height),
+        ),
+        _ => (0, 0),
+    };
+    let avail_w = area.size.width.saturating_sub(chrome_w).max(1);
+    let avail_h = area.size.height.saturating_sub(chrome_h).max(1);
+    let is_app = window.label().starts_with(APP_PREFIX);
+    let remembered = window.label().starts_with(APP_SAVED_PREFIX);
     let (w, h) = match size {
-        #[cfg(target_os = "macos")]
         Some(s) if s.width > 0.0 && s.height > 0.0 => {
-            initial_app_size(s, target.scale_factor(), area.size.width, area.size.height)
-        }
-        #[cfg(not(target_os = "macos"))]
-        Some(s) if s.width > 0.0 && s.height > 0.0 => {
-            let scale = target
-                .scale_factor()
-                .min(f64::from(area.size.width) * 0.9 / s.width)
-                .min(f64::from(area.size.height) * 0.85 / s.height);
-            (
-                (s.width * scale).round() as u32,
-                (s.height * scale).round() as u32,
-            )
+            initial_app_size_for(s, target.scale_factor(), avail_w, avail_h, remembered)
         }
         _ => (
-            (f64::from(area.size.width) * SHARE).round() as u32,
-            (f64::from(area.size.height) * SHARE).round() as u32,
+            (f64::from(avail_w) * SHARE).round() as u32,
+            (f64::from(avail_h) * SHARE).round() as u32,
         ),
     };
-    let x = area.position.x + ((area.size.width.saturating_sub(w)) / 2) as i32;
-    let y = area.position.y + ((area.size.height.saturating_sub(h)) / 2) as i32;
+    let outer_w = w.saturating_add(chrome_w);
+    let outer_h = h.saturating_add(chrome_h);
+    let x = area.position.x + ((area.size.width.saturating_sub(outer_w)) / 2) as i32;
+    let y = area.position.y + ((area.size.height.saturating_sub(outer_h)) / 2) as i32;
     // 先挪过去再改大小：两个显示器的缩放不一样时，挪过去之后系统会按新的缩放改一次大小
     let _ = window.set_position(PhysicalPosition::new(x, y));
-    #[cfg(target_os = "macos")]
-    if window.label().starts_with(APP_PREFIX) && size.is_some() && w > 0 && h > 0 {
+    if is_app && let Some(s) = size && s.width > 0.0 && s.height > 0.0 && w > 0 && h > 0 {
         let (min_w, min_h) = app_min_size(w, h, target.scale_factor());
         let _ = window.set_min_size(Some(PhysicalSize::new(min_w, min_h)));
+        #[cfg(target_os = "macos")]
+        if let Ok(ptr) = window.ns_window() {
+            let ns = unsafe { &*ptr.cast::<objc2_app_kit::NSWindow>() };
+            ns.setContentAspectRatio(objc2_core_foundation::CGSize::new(s.width, s.height));
+        }
     }
     let _ = window.set_size(PhysicalSize::new(w, h));
 }
@@ -293,7 +344,6 @@ pub fn set_always_on_top(app: &AppHandle, label: &str, on: bool) -> Result<(), P
     w.set_always_on_top(on).map_err(Problem::failed)
 }
 
-#[cfg(target_os = "macos")]
 fn app_logical_min_size(ratio: f64) -> (f64, f64) {
     if !ratio.is_finite() || ratio <= 0.0 {
         return (APP_MIN_SHORT_EDGE, APP_MIN_SHORT_EDGE);
@@ -305,8 +355,7 @@ fn app_logical_min_size(ratio: f64) -> (f64, f64) {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(super) fn app_min_size(w: u32, h: u32, scale: f64) -> (u32, u32) {
+fn app_min_size(w: u32, h: u32, scale: f64) -> (u32, u32) {
     let w_f = f64::from(w.max(1));
     let h_f = f64::from(h.max(1));
     let short = w_f.min(h_f);
@@ -319,8 +368,7 @@ pub(super) fn app_min_size(w: u32, h: u32, scale: f64) -> (u32, u32) {
     )
 }
 
-#[cfg(target_os = "macos")]
-pub(super) fn app_size(current: u32, width: u32, height: u32, scale: f64, ratio: f64) -> (u32, u32) {
+fn app_size(current: u32, width: u32, height: u32, scale: f64, ratio: f64) -> (u32, u32) {
     let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let safe_ratio = if ratio.is_finite() && ratio > 0.0 { ratio } else { 1.0 };
     let (min_w_logical, _) = app_logical_min_size(safe_ratio);
@@ -332,21 +380,115 @@ pub(super) fn app_size(current: u32, width: u32, height: u32, scale: f64, ratio:
     (target.round().max(1.) as u32, (target / safe_ratio).round().max(1.) as u32)
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn fit_application_size(
-    current: (u32, u32),
+fn fit_application_size(
     work_area: (u32, u32),
     scale: f64,
-    frame: (u32, u32),
+    target_logical: LogicalSize<f64>,
+    user_zoomed: bool,
 ) -> (u32, u32) {
-    let cur_ratio = f64::from(current.0.max(1)) / f64::from(current.1.max(1));
-    let new_ratio = f64::from(frame.0.max(1)) / f64::from(frame.1.max(1));
-    let basis = if (cur_ratio - new_ratio).abs() > 0.01 {
-        frame.0
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let max_share = if user_zoomed {
+        APP_USER_ZOOM_MAX_SHARE
     } else {
-        current.0
+        APP_AUTO_FIT_MAX_SHARE
     };
-    app_size(basis, work_area.0, work_area.1, scale, new_ratio)
+    let max_w = (f64::from(work_area.0.max(1)) * max_share).round().max(1.0) as u32;
+    let max_h = (f64::from(work_area.1.max(1)) * max_share).round().max(1.0) as u32;
+    let lw = target_logical.width.max(1.0);
+    let lh = target_logical.height.max(1.0);
+    let ratio = lw / lh;
+    let desired_w = (lw * safe_scale).round().max(1.0) as u32;
+    app_size(desired_w, max_w, max_h, safe_scale, ratio)
+}
+
+fn clamp_window_position_in_work_area(
+    pos: (i32, i32),
+    outer_size: (u32, u32),
+    area_pos: (i32, i32),
+    area_size: (u32, u32),
+) -> (i32, i32) {
+    let min_x = area_pos.0;
+    let min_y = area_pos.1;
+    let max_x = area_pos.0 + (area_size.0.saturating_sub(outer_size.0)) as i32;
+    let max_y = area_pos.1 + (area_size.1.saturating_sub(outer_size.1)) as i32;
+    (pos.0.clamp(min_x, max_x), pos.1.clamp(min_y, max_y))
+}
+
+/// 按期望逻辑尺寸自适应调整远程单应用弹出窗口大小（支持 macOS / Windows / Linux）
+pub async fn fit_application(
+    app: &AppHandle,
+    label: &str,
+    logical_w: f64,
+    logical_h: f64,
+    user_zoomed: bool,
+) -> Result<(), Problem> {
+    if !label.starts_with(APP_PREFIX)
+        || !logical_w.is_finite()
+        || !logical_h.is_finite()
+        || logical_w <= 0.0
+        || logical_h <= 0.0
+    {
+        return Err(Problem::failed("invalid application geometry"));
+    }
+    let window = window(app, label).ok_or_else(|| Problem::failed("application window closed"))?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let fit = || -> Result<(), Problem> {
+            if window.is_fullscreen().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+                return Ok(());
+            }
+            let monitor = window
+                .current_monitor()
+                .map_err(Problem::failed)?
+                .ok_or_else(|| Problem::failed("monitor unavailable"))?;
+            let area = monitor.work_area();
+            let scale = monitor.scale_factor();
+            let current = window.inner_size().map_err(Problem::failed)?;
+            let outer = window.outer_size().unwrap_or(current);
+            let chrome_w = outer.width.saturating_sub(current.width);
+            let chrome_h = outer.height.saturating_sub(current.height);
+            let avail = (
+                area.size.width.saturating_sub(chrome_w).max(1),
+                area.size.height.saturating_sub(chrome_h).max(1),
+            );
+            let (w, h) = fit_application_size(
+                avail,
+                scale,
+                LogicalSize::new(logical_w, logical_h),
+                user_zoomed,
+            );
+            let (min_w, min_h) = app_min_size(w, h, scale);
+            window
+                .set_min_size(Some(PhysicalSize::new(min_w, min_h)))
+                .map_err(Problem::failed)?;
+            #[cfg(target_os = "macos")]
+            {
+                let ptr = window.ns_window().map_err(Problem::failed)?;
+                let ns = unsafe { ptr.cast::<objc2_app_kit::NSWindow>().as_ref() }
+                    .ok_or_else(|| Problem::failed("application window unavailable"))?;
+                ns.setContentAspectRatio(objc2_core_foundation::CGSize::new(logical_w, logical_h));
+            }
+            window
+                .set_size(PhysicalSize::new(w, h))
+                .map_err(Problem::failed)?;
+            if let Ok(pos) = window.outer_position() {
+                let target_outer = (w.saturating_add(chrome_w), h.saturating_add(chrome_h));
+                let clamped = clamp_window_position_in_work_area(
+                    (pos.x, pos.y),
+                    target_outer,
+                    (area.position.x, area.position.y),
+                    (area.size.width, area.size.height),
+                );
+                if clamped != (pos.x, pos.y) {
+                    let _ = window.set_position(PhysicalPosition::new(clamped.0, clamped.1));
+                }
+            }
+            Ok(())
+        };
+        let _ = tx.send(fit());
+    })
+    .map_err(Problem::failed)?;
+    rx.await.map_err(Problem::failed)?
 }
 
 #[cfg(test)]
@@ -364,16 +506,44 @@ mod tests {
         assert!(display_rank("popout-desktop", false, true) < display_rank("popout-desktop", true, false));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn open_at_retina_source_size_if_it_fits_the_work_area() {
-        let points = LogicalSize::new(1433., 859.);
-        assert_eq!(initial_app_size(points, 2., 2940, 1790), (2866, 1718));
-        assert_eq!(initial_app_size(points, 2., 2560, 1440), (2402, 1440));
-        assert_eq!(initial_app_size(points, 1., 1920, 1080), (1433, 859));
+    fn initial_app_size_enforces_85_percent_breathing_margin_and_comfortable_floor() {
+        let browser = LogicalSize::new(1433., 859.);
+        // Large studio display (5120x2800 @2x -> 85% = 4352x2380): opens at exact Retina source size
+        assert_eq!(initial_app_size(browser, 2.0, 5120, 2800), (2866, 1718));
+        // Laptop Retina work area (2880x1750 @2x -> 85% = 2448x1487.5): leaves >=15% breathing margin
+        assert_eq!(initial_app_size(browser, 2.0, 2880, 1750), (2448, 1467));
+        // 1.5x HiDPI Windows display (2880x1560 @1.5x -> 85% = 2448x1326): fits at exact 1.5x logical size
+        assert_eq!(
+            initial_app_size(LogicalSize::new(900., 620.), 1.5, 2880, 1560),
+            (1350, 930)
+        );
+        // 1x 1080p display (1920x1040 -> 85% = 1632x884): 1433x859 fits cleanly at 1:1
+        assert_eq!(initial_app_size(browser, 1.0, 1920, 1040), (1433, 859));
+        // User-remembered size allows up to 92% of work area (2560x1440 @2x -> 92% = 2355x1325)
+        assert_eq!(
+            initial_app_size_for(LogicalSize::new(1150., 640.), 2.0, 2560, 1440, true),
+            (2300, 1280)
+        );
+
+        // Tiny QR/utility dialog (240x320 pt) boosts proportionally to >=340 short & >=480 long (360x480 pt)
+        assert_eq!(
+            initial_app_size(LogicalSize::new(240., 320.), 1.0, 1920, 1080),
+            (360, 480)
+        );
+        assert_eq!(
+            initial_app_size(LogicalSize::new(240., 320.), 2.0, 2880, 1750),
+            (720, 960)
+        );
+        // Ultra-wide (10:1) & ultra-tall (1:4) windows boosted by floor still strictly obey 85% work-area cap
+        let (uw, uh) = initial_app_size(LogicalSize::new(1600., 160.), 1.0, 1440, 860);
+        assert_eq!((uw, uh), (1224, 122));
+        assert!(uw <= (1440.0 * 0.85) as u32 && uh <= (860.0 * 0.85) as u32);
+        let (tw, th) = initial_app_size(LogicalSize::new(160., 640.), 1.0, 1440, 860);
+        assert_eq!((tw, th), (183, 731));
+        assert!(tw <= (1440.0 * 0.85) as u32 && th <= (860.0 * 0.85) as u32);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn application_size_respects_work_area_and_minimum_content_size() {
         assert_eq!(app_size(400, 1920, 1080, 1., 4.), (480, 120));
@@ -384,7 +554,6 @@ mod tests {
         assert_eq!(app_min_size(180, 1800, 2.), (180, 1800));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn application_min_size_preserves_standard_tall_and_ultrawide_aspect_ratios() {
         let cases = [
@@ -421,8 +590,11 @@ mod tests {
         let label = |url: &str| label_of(&Url::parse(url).unwrap());
         assert_eq!(label("tauri://localhost/app-window.html?popout-app-a-1").as_deref(),
             Some("popout-app-a-1"));
+        assert_eq!(label("tauri://localhost/app-window.html?popout-app-saved-a-1").as_deref(),
+            Some("popout-app-saved-a-1"));
         for url in [
             "tauri://localhost/app-window.html?popout-app-",
+            "tauri://localhost/app-window.html?popout-app-saved-",
             "tauri://localhost/app-window.html?popout-app-one%2Ftwo",
             "tauri://localhost/app-window.html?popout-phone-one",
             "tauri://localhost/app-window.html?popout-app-one#other",
@@ -453,21 +625,46 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn fit_application_size_round_trips_landscape_chat_and_portrait_image_viewer() {
+    fn fit_application_size_round_trips_landscape_chat_and_portrait_image_viewer_and_preserves_user_zoom() {
         let area = (2560, 1440);
-        let qq_frame = (3144, 1718); // 1572x859 @2x
-        let viewer_frame = (1240, 1646); // 620x823 @2x
+        let qq_logical = LogicalSize::new(1572.0, 859.0);
+        let viewer_logical = LogicalSize::new(620.0, 823.0);
 
-        let initial = fit_application_size((2560, 1399), area, 2.0, qq_frame);
-        assert_eq!(initial, (2560, 1399));
+        // Auto-fit caps inside 88% of work_area (2253x1267 px @2x)
+        let initial = fit_application_size(area, 2.0, qq_logical, false);
+        assert_eq!(initial, (2253, 1231));
 
-        let viewer = fit_application_size(initial, area, 2.0, viewer_frame);
-        assert_eq!(viewer, (1085, 1440));
+        // Tall portrait image viewer clamps height to 88% of work_area (1267 px)
+        let viewer = fit_application_size(area, 2.0, viewer_logical, false);
+        assert_eq!(viewer, (954, 1267));
 
-        // Closing the portrait viewer must restore the full QQ chat window size rather than shrinking to 1085x593.
-        let restored = fit_application_size(viewer, area, 2.0, qq_frame);
-        assert_eq!(restored, (2560, 1399));
+        // Closing the portrait viewer restores the full comfortable chat window size rather than staying narrow.
+        let restored = fit_application_size(area, 2.0, qq_logical, false);
+        assert_eq!(restored, initial);
+
+        // User manually zoomed larger (e.g. 1200x655.5 pt = 2400x1311 px, >88% but <=96% = 2458x1382 px):
+        // preserved across fits without being chopped down to 88%.
+        let zoomed = fit_application_size(area, 2.0, LogicalSize::new(1200.0, 655.5), true);
+        assert_eq!(zoomed, (2400, 1311));
+    }
+
+    #[test]
+    fn clamp_window_position_pulls_bottom_right_overflow_back_into_work_area() {
+        // Already inside work area: untouched
+        assert_eq!(
+            clamp_window_position_in_work_area((300, 200), (1400, 900), (0, 25), (2560, 1415)),
+            (300, 200)
+        );
+        // Expanded near bottom-right corner: pulled back inside right/bottom edges
+        assert_eq!(
+            clamp_window_position_in_work_area((2000, 800), (1400, 900), (0, 25), (2560, 1415)),
+            (1160, 540)
+        );
+        // Negative secondary monitor coordinates to the left of primary display
+        assert_eq!(
+            clamp_window_position_in_work_area((-800, 700), (1200, 800), (-1920, 0), (1920, 1040)),
+            (-1200, 240)
+        );
     }
 }

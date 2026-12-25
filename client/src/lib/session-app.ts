@@ -50,6 +50,134 @@ export function isStandaloneMacApp(application: boolean, localOs: string, apiKin
   return application && localOs === "mac" && apiKind === "desktop";
 }
 
+const APP_COMFORT_MIN_SHORT_PT = 340;
+const APP_COMFORT_MIN_LONG_PT = 480;
+const APP_INITIAL_MAX_SHARE = 0.85;
+const APP_REMEMBERED_MAX_SHARE = 0.92;
+
+function inferRemoteAppScale(
+  w: Pick<AppWindow, "width" | "height" | "scale_percent">,
+  hostPlatform: Platform | null,
+): number {
+  if (
+    typeof w.scale_percent === "number" &&
+    Number.isFinite(w.scale_percent) &&
+    w.scale_percent >= 50 &&
+    w.scale_percent <= 500
+  ) {
+    return w.scale_percent / 100;
+  }
+  if (hostPlatform === "mac") {
+    return w.width >= 1600 || w.height >= 1100 ? 2.0 : 1.0;
+  }
+  if (hostPlatform === "windows") {
+    return w.width >= 2200 || w.height >= 1400 ? 1.5 : 1.0;
+  }
+  return 1.0;
+}
+
+function applyComfortableAppFloor(w: number, h: number): [number, number] {
+  const short = Math.min(w, h);
+  const long = Math.max(w, h);
+  const boost = Math.max(1, APP_COMFORT_MIN_SHORT_PT / short, APP_COMFORT_MIN_LONG_PT / long);
+  return [w * boost, h * boost];
+}
+
+/** Converts remote physical `AppWindow` pixel dimensions into true remote logical points. */
+export function resolveRemoteAppLogicalSize(
+  w: Pick<AppWindow, "width" | "height" | "scale_percent">,
+  hostPlatform: Platform | null,
+): { width: number; height: number; scale: number } {
+  const scale = inferRemoteAppScale(w, hostPlatform);
+  return {
+    width: w.width / scale,
+    height: w.height / scale,
+    scale,
+  };
+}
+
+/**
+ * Computes comfortable initial logical dimensions for a Remote App popout window while preserving
+ * exact remote aspect ratio (0 black bars):
+ * - Restores remembered per-app visual area (`sqrt(savedArea * ratio)`) when available;
+ * - Scales tiny dialogs proportionally up to the comfortable initial floor (`340 × 480` pt);
+ * - When `workArea` is provided, strictly bounds inside `85%` (auto) or `92%` (remembered) of `workArea`.
+ */
+export function computeInitialAppLogicalSize(params: {
+  remoteLogicalW: number;
+  remoteLogicalH: number;
+  savedArea?: number | null;
+  workArea?: { width: number; height: number } | null;
+}): { width: number; height: number; area: number; remembered: boolean } {
+  const { remoteLogicalW, remoteLogicalH, savedArea, workArea } = params;
+  if (
+    !(
+      Number.isFinite(remoteLogicalW) &&
+      Number.isFinite(remoteLogicalH) &&
+      remoteLogicalW > 0 &&
+      remoteLogicalH > 0
+    )
+  ) {
+    return { width: 800, height: 600, area: 480_000, remembered: false };
+  }
+  const ratio = remoteLogicalW / remoteLogicalH;
+  const remembered = typeof savedArea === "number" && Number.isFinite(savedArea) && savedArea > 0;
+  const rawW = remembered ? Math.sqrt(savedArea * ratio) : remoteLogicalW;
+  const rawH = remembered ? rawW / ratio : remoteLogicalH;
+  let [w, h] = applyComfortableAppFloor(rawW, rawH);
+  if (
+    workArea &&
+    Number.isFinite(workArea.width) &&
+    Number.isFinite(workArea.height) &&
+    workArea.width > 0 &&
+    workArea.height > 0
+  ) {
+    const maxShare = remembered ? APP_REMEMBERED_MAX_SHARE : APP_INITIAL_MAX_SHARE;
+    const cap = Math.min(1, (workArea.width * maxShare) / w, (workArea.height * maxShare) / h);
+    w *= cap;
+    h *= cap;
+  }
+  return { width: w, height: h, area: w * h, remembered };
+}
+
+/**
+ * Computes the desired logical popout dimensions during an active session without letting
+ * downscaled encoded video frames (`720p` / `1080p` / `viewMaxShort`) shrink the window or
+ * wipe out user manual resizes (`preferredArea`).
+ */
+export function resolveAdaptiveAppLogicalSize(params: {
+  appWindow: Pick<AppWindow, "width" | "height" | "scale_percent">;
+  hostPlatform: Platform | null;
+  frameW: number;
+  frameH: number;
+  preferredArea?: number | null;
+}): { width: number; height: number } | null {
+  const { appWindow, hostPlatform, frameW, frameH, preferredArea } = params;
+  if (!(appWindow.width > 0 && appWindow.height > 0)) return null;
+  const { width: remoteW, height: remoteH } = resolveRemoteAppLogicalSize(appWindow, hostPlatform);
+  if (!(remoteW > 0 && remoteH > 0)) return null;
+  const appRatio = appWindow.width / appWindow.height;
+  let ratio = appRatio;
+  if (Number.isFinite(frameW) && Number.isFinite(frameH) && frameW > 0 && frameH > 0) {
+    const frameRatio = frameW / frameH;
+    // H.264/HEVC downscaling rounds frame dimensions to even pixels; ignore pure encoder rounding
+    // while immediately tracking genuine aspect shifts from child popups or portrait viewers.
+    const evenRoundingTol = 2.5 / Math.min(frameW, frameH) + 0.0005;
+    if (Math.abs(frameRatio - appRatio) > evenRoundingTol) {
+      ratio = frameRatio;
+    }
+  }
+  if (typeof preferredArea === "number" && Number.isFinite(preferredArea) && preferredArea > 0) {
+    const width = Math.sqrt(preferredArea * ratio);
+    return { width, height: width / ratio };
+  }
+  const baseArea = remoteW * remoteH;
+  const rawW = ratio === appRatio ? remoteW : Math.sqrt(baseArea * ratio);
+  const rawH = ratio === appRatio ? remoteH : rawW / ratio;
+  const [width, height] = applyComfortableAppFloor(rawW, rawH);
+  return { width, height };
+}
+
 /** Ensures an application-mode hello cannot accidentally fall back to a full multi-display desktop stream. */
 export function isValidApplicationHello(ev: {
   platform: Platform;

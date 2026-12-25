@@ -11,11 +11,17 @@
 //
 // 全屏和主窗口一样（actions.ts 的 applyFullscreen）：网页全屏 + 键盘锁定（Win、Alt+Tab 等发给对方）+ 窗口全屏；
 // macOS 桌面版只有窗口全屏（弹出窗口用的是系统全屏）。
-import { api } from "./api";
+import { api, type AppWindow, type Platform } from "./api";
 import { ApplicationFit } from "./fit";
 import { OS } from "./platform";
-import { isStandaloneMacApp } from "./session-app";
+import {
+  computeInitialAppLogicalSize,
+  isStandaloneMacApp,
+  resolveAdaptiveAppLogicalSize,
+  resolveRemoteAppLogicalSize,
+} from "./session-app";
 import { watchVisibility } from "./visibility";
+import { loadAppWindowArea, recordAppWindowSize } from "./workspaces";
 
 /** 等弹出窗口的空白页准备好最多这么久 */
 const READY_TIMEOUT_MS = 5000;
@@ -26,6 +32,12 @@ const CLOSED_CHECK_MS = 500;
 const FULLSCREEN_CHECK_MS = 250;
 /** 自己刚进 / 出全屏这么久之内不按窗口大小的变化改全屏的状态（窗口还在变） */
 const FULLSCREEN_SETTLE_MS = 1500;
+/** 用户手动拖拽改变远程应用窗口大小停下这么久后，记入本机每应用记忆面积 */
+const USER_RESIZE_DEBOUNCE_MS = 250;
+/** 程序主动打开或 fitApplication 调整窗口后的静默保护期，期间 Resize 不算用户手拖 */
+const PROGRAMMATIC_RESIZE_GUARD_MS = 450;
+/** 判定用户真实手动拖拽的最小逻辑尺寸变化阈值（忽略 DPI / 亚像素舍入抖动） */
+const USER_RESIZE_MIN_DELTA_PT = 3;
 
 // macOS 桌面版只用窗口全屏（见 actions.ts 的 WEB_FULLSCREEN）
 const WEB_FULLSCREEN = !(api.kind === "desktop" && OS === "mac");
@@ -46,6 +58,7 @@ export class Popout {
   readonly label: string;
   /** 是否为手机悬浮小窗（PiP） */
   readonly isPhone: boolean;
+  private readonly isApp: boolean;
   readonly win: Window;
   /** 下面这些在准备好（onReady）之后才有 */
   doc!: Document;
@@ -81,34 +94,83 @@ export class Popout {
   private readonly abort = new AbortController();
   private closedTimer: ReturnType<typeof setInterval> | undefined;
   private fsTimer: ReturnType<typeof setTimeout> | undefined;
+  private userResizeTimer: ReturnType<typeof setTimeout> | undefined;
   /** 最近一次自己进 / 出全屏的时刻 */
   private fsAt = -Infinity;
+  private ignoreUserResizeUntil = -Infinity;
+  private fittingDepth = 0;
+  private appDeviceCode: string | null = null;
+  private appTitle = "";
+  private preferredLogicalArea: number | null = null;
+  private userZoomed = false;
+  private lastCommittedLogicalSize: { w: number; h: number } | null = null;
   /** 最近一次量到的显示区域（窗口最小化时量不到） */
   private lastViewport: { w: number; h: number } | null = null;
   private readonly appFit = new ApplicationFit();
 
-  async fitApplication(width: number, height: number) {
-    if (!api.popouts?.fitApplication || this.closed || !this.ready || this.fullscreen || width <= 0 || height <= 0) return;
-    let next = this.appFit.request(width, height);
+  private suppressManualResize(durationMs = PROGRAMMATIC_RESIZE_GUARD_MS) {
+    this.ignoreUserResizeUntil = Math.max(this.ignoreUserResizeUntil, performance.now() + durationMs);
+    clearTimeout(this.userResizeTimer);
+    this.userResizeTimer = undefined;
+  }
+
+  private snapshotCommittedLogicalSize() {
+    if (!this.ready || this.closed) return;
+    const r = this.host.getBoundingClientRect();
+    if (r.width >= 120 && r.height >= 120) {
+      this.lastCommittedLogicalSize = { w: r.width, h: r.height };
+    }
+  }
+
+  async fitApplication(
+    frameW: number,
+    frameH: number,
+    appWindow?: AppWindow | null,
+    hostPlatform?: Platform | null,
+  ) {
+    if (!api.popouts?.fitApplication || this.closed || !this.ready || this.fullscreen || this.hidden) return;
+    if (appWindow?.title) this.appTitle = appWindow.title;
+    const target = appWindow
+      ? resolveAdaptiveAppLogicalSize({
+          appWindow,
+          hostPlatform: hostPlatform ?? null,
+          frameW,
+          frameH,
+          preferredArea: this.preferredLogicalArea,
+        })
+      : frameW > 0 && frameH > 0
+        ? { width: frameW, height: frameH }
+        : null;
+    if (!target || target.width <= 0 || target.height <= 0) return;
+    let next = this.appFit.request(target.width, target.height);
     while (next) {
-      if (this.closed || this.fullscreen) {
+      if (this.closed || this.fullscreen || this.hidden) {
         this.appFit.finish(false);
         return;
       }
+      this.fittingDepth++;
+      this.suppressManualResize();
       try {
-        await api.popouts.fitApplication(this.label, ...next);
+        await api.popouts.fitApplication(this.label, next[0], next[1], this.userZoomed);
+        this.snapshotCommittedLogicalSize();
         next = this.appFit.finish(true);
       } catch (error) {
         console.warn("cannot fit application window", error);
         next = this.appFit.finish(false);
+      } finally {
+        this.fittingDepth = Math.max(0, this.fittingDepth - 1);
+        this.suppressManualResize();
       }
     }
   }
 
-  private constructor(label: string, isPhone: boolean, win: Window, title: string) {
+  private constructor(label: string, isPhone: boolean, isApp: boolean, win: Window, title: string) {
     this.label = label;
     this.isPhone = isPhone;
+    this.isApp = isApp;
     this.win = win;
+    this.appTitle = title;
+    this.suppressManualResize();
     opened.add(this);
     this.closedTimer = setInterval(() => this.checkClosed(), CLOSED_CHECK_MS);
     this.waitReady(title);
@@ -120,29 +182,59 @@ export class Popout {
    */
   static open(
     title: string,
-    opts?: { phone?: boolean; application?: boolean; width?: number; height?: number },
+    opts?: {
+      phone?: boolean;
+      application?: boolean;
+      width?: number;
+      height?: number;
+      scalePercent?: number | null;
+      hostPlatform?: Platform | null;
+      deviceCode?: string;
+      appTitle?: string;
+    },
   ): Popout | null {
     const isPhone = Boolean(opts?.phone);
     const isApp = Boolean(opts?.application);
-    const prefix = isPhone ? "popout-phone-" : isApp ? "popout-app-" : "popout-";
+    let initApp: { width: number; height: number; area: number; remembered: boolean } | null = null;
+    let savedArea: number | null = null;
+    if (isApp && opts?.width && opts?.height && opts.width > 0 && opts.height > 0) {
+      const remoteLogical = resolveRemoteAppLogicalSize(
+        {
+          width: opts.width,
+          height: opts.height,
+          scale_percent: opts.scalePercent,
+        },
+        opts.hostPlatform ?? null,
+      );
+      const lookupTitle = opts.appTitle || title;
+      savedArea = opts.deviceCode && lookupTitle ? loadAppWindowArea(opts.deviceCode, lookupTitle) : null;
+      initApp = computeInitialAppLogicalSize({
+        remoteLogicalW: remoteLogical.width,
+        remoteLogicalH: remoteLogical.height,
+        savedArea,
+        workArea:
+          api.kind === "desktop"
+            ? null
+            : { width: screen.availWidth, height: screen.availHeight },
+      });
+    }
+    const prefix = isPhone
+      ? "popout-phone-"
+      : isApp
+        ? initApp?.remembered
+          ? "popout-app-saved-"
+          : "popout-app-"
+        : "popout-";
     const label = `${prefix}${Date.now().toString(36)}-${(seq++).toString(36)}`;
-    // 桌面版：位置大小由 Rust 定；网页版：按目标或主窗口比例打开
+    // 桌面版：位置大小由 Rust 按目标显示器的 work_area 与 DPI 精确约束；网页版：按目标逻辑尺寸或主窗口比例打开
     const webW = opts?.width ?? Math.round(window.outerWidth * 0.8);
     const webH = opts?.height ?? Math.round(window.outerHeight * 0.8);
     let features =
       api.kind === "desktop"
         ? "popup"
         : `popup,width=${webW},height=${webH}`;
-    // 远程应用优先按原始像素打开，过大时等比缩到工作区内（桌面版由 Rust 读 features.size()）
-    if (isApp && opts?.width && opts?.height && opts.width > 0 && opts.height > 0) {
-      const native = 1 / (window.devicePixelRatio || 1);
-      // AppKit will constrain the window to the actual destination work area.
-      const scale = isStandaloneMacApp(isApp, OS, api.kind) ? native : Math.min(
-        native,
-        (screen.availWidth * 0.9) / opts.width,
-        (screen.availHeight * 0.85) / opts.height,
-      );
-      features = `popup,width=${Math.max(260, Math.round(opts.width * scale))},height=${Math.max(160, Math.round(opts.height * scale))}`;
+    if (initApp) {
+      features = `popup,width=${Math.max(260, Math.round(initApp.width))},height=${Math.max(160, Math.round(initApp.height))}`;
     }
     let win: Window | null = null;
     try {
@@ -153,7 +245,18 @@ export class Popout {
     } catch (e) {
       console.warn("can't open a popout window", e);
     }
-    return win ? new Popout(label, isPhone, win, title) : null;
+    if (!win) return null;
+    const popout = new Popout(label, isPhone, isApp, win, title);
+    popout.appDeviceCode = opts?.deviceCode ?? null;
+    popout.appTitle = opts?.appTitle || title;
+    if (initApp) {
+      if (api.kind === "desktop") popout.appFit.seed(initApp.width, initApp.height);
+      if (initApp.remembered) {
+        popout.preferredLogicalArea = initApp.area;
+        popout.userZoomed = true;
+      }
+    }
+    return popout;
   }
 
   /** 等新窗口的空白页加载完（WebView 新建的窗口可能还要再导航一次到 about:blank#label，在那之前放进去的东西会被冲掉） */
@@ -240,6 +343,7 @@ export class Popout {
       doc,
       (hidden) => {
         this.hidden = hidden;
+        this.suppressManualResize();
         this.onVisibilityChange?.();
       },
       api.frame?.visibilityWindow(this.label),
@@ -247,11 +351,21 @@ export class Popout {
     signal.addEventListener("abort", unVisibility, { once: true });
     // 显示区域变了：用这个窗口自己的 ResizeObserver（观察的是它的网页）
     const Observer = (win as unknown as typeof globalThis).ResizeObserver;
-    const observer = new Observer(() => this.onResize?.());
+    const observer = new Observer(() => {
+      this.onResize?.();
+      this.scheduleUserResizeCommit();
+    });
     observer.observe(this.host);
     signal.addEventListener("abort", () => observer.disconnect());
     this.watchDpr();
-    win.addEventListener("resize", () => this.scheduleFullscreenCheck(), { signal });
+    win.addEventListener(
+      "resize",
+      () => {
+        this.scheduleFullscreenCheck();
+        this.scheduleUserResizeCommit();
+      },
+      { signal },
+    );
     // 网页全屏被浏览器退出了（例如长按 Esc）：窗口也退出
     doc.addEventListener(
       "fullscreenchange",
@@ -279,6 +393,8 @@ export class Popout {
     win.addEventListener("pagehide", () => this.checkClosed(true), { signal });
 
     this.ready = true;
+    this.snapshotCommittedLogicalSize();
+    this.suppressManualResize();
     this.onReady?.();
   }
 
@@ -289,6 +405,7 @@ export class Popout {
     mq.addEventListener(
       "change",
       () => {
+        this.suppressManualResize();
         this.onResize?.();
         this.watchDpr();
       },
@@ -399,6 +516,7 @@ export class Popout {
   async setFullscreen(on: boolean) {
     if (!this.ready || this.closed) return;
     this.fsAt = performance.now();
+    this.suppressManualResize(FULLSCREEN_SETTLE_MS);
     this.applyFullscreenFlag(on);
     const doc = this.doc;
     const keyboard = (this.win.navigator as Navigator & { keyboard?: KeyboardLock }).keyboard;
@@ -413,14 +531,72 @@ export class Popout {
     if (this.closed) return;
     await api.popouts?.setFullscreen(this.label, on).catch(() => {});
     this.fsAt = performance.now();
+    this.suppressManualResize(FULLSCREEN_SETTLE_MS);
     this.screen.focus({ preventScroll: true });
   }
 
   private applyFullscreenFlag(on: boolean) {
     if (this.fullscreen === on) return;
     this.fullscreen = on;
+    this.suppressManualResize(FULLSCREEN_SETTLE_MS);
     this.root.classList.toggle("immersive", on);
     this.onChange?.();
+  }
+
+  private scheduleUserResizeCommit() {
+    if (
+      !this.isApp ||
+      !this.ready ||
+      this.closed ||
+      this.fullscreen ||
+      this.hidden ||
+      this.fittingDepth > 0 ||
+      performance.now() < this.ignoreUserResizeUntil ||
+      performance.now() - this.fsAt < FULLSCREEN_SETTLE_MS
+    ) {
+      return;
+    }
+    clearTimeout(this.userResizeTimer);
+    this.userResizeTimer = setTimeout(() => {
+      this.userResizeTimer = undefined;
+      void this.commitUserResize();
+    }, USER_RESIZE_DEBOUNCE_MS);
+  }
+
+  private async commitUserResize() {
+    if (
+      !this.isApp ||
+      !this.ready ||
+      this.closed ||
+      this.fullscreen ||
+      this.hidden ||
+      this.fittingDepth > 0 ||
+      performance.now() < this.ignoreUserResizeUntil ||
+      performance.now() - this.fsAt < FULLSCREEN_SETTLE_MS
+    ) {
+      return;
+    }
+    if (api.popouts?.isFullscreen) {
+      const nativeFs = await api.popouts.isFullscreen(this.label).catch(() => false);
+      if (nativeFs || this.closed || this.fullscreen || this.hidden || this.fittingDepth > 0) return;
+    }
+    const r = this.host.getBoundingClientRect();
+    if (!(r.width >= 120 && r.height >= 120)) return;
+    const prev = this.lastCommittedLogicalSize;
+    if (
+      prev &&
+      Math.abs(r.width - prev.w) < USER_RESIZE_MIN_DELTA_PT &&
+      Math.abs(r.height - prev.h) < USER_RESIZE_MIN_DELTA_PT
+    ) {
+      return;
+    }
+    this.lastCommittedLogicalSize = { w: r.width, h: r.height };
+    this.preferredLogicalArea = r.width * r.height;
+    this.userZoomed = true;
+    this.appFit.seed(r.width, r.height);
+    if (this.appDeviceCode && this.appTitle) {
+      recordAppWindowSize(this.appDeviceCode, this.appTitle, r.width, r.height);
+    }
   }
 
   /**
@@ -448,6 +624,7 @@ export class Popout {
     opened.delete(this);
     clearInterval(this.closedTimer);
     clearTimeout(this.fsTimer);
+    clearTimeout(this.userResizeTimer);
     this.abort.abort();
     if (!this.win.closed) {
       if (api.popouts) void api.popouts.close(this.label).catch(() => this.win.close());

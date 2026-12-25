@@ -24,6 +24,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetForegroundWindow, GetShellWindow,
@@ -180,11 +181,16 @@ impl Window {
         } else {
             self.bounds()?
         };
+        let raw_dpi = unsafe { GetDpiForWindow(self.hwnd()) };
+        let dpi = if raw_dpi == 0 { 96 } else { raw_dpi };
+        let scale_percent =
+            Some(((f64::from(dpi) / 96.0) * 100.0).round().clamp(50.0, 500.0) as u16);
         Some(AppWindow {
             id,
             title,
             width: r.right.abs_diff(r.left),
             height: r.bottom.abs_diff(r.top),
+            scale_percent,
         })
     }
 

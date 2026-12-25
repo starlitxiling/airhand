@@ -7,8 +7,13 @@ import { deviceTitle, fmtCode } from "./devices.ts";
 import { matchPreset, type PresetId } from "./presets.ts";
 
 const QUICK_APPS_KEY = "airhand.quick_apps";
+const APP_WINDOW_SIZES_KEY = "airhand.app_window_sizes";
 const WORKSPACES_KEY = "airhand.workspaces";
 const MAX_QUICK_APPS = 4;
+const MAX_APP_WINDOW_SIZES = 32;
+const MIN_APP_WINDOW_EDGE_PT = 120;
+const MIN_APP_WINDOW_AREA = MIN_APP_WINDOW_EDGE_PT * MIN_APP_WINDOW_EDGE_PT;
+const MAX_APP_WINDOW_AREA = 16_384 * 16_384;
 const MAX_WORKSPACES = 8;
 const MAX_WORKSPACE_ITEMS = 8;
 const VALID_PRESETS = new Set<PresetId>(["saver", "balanced", "smooth", "hd", "native"]);
@@ -157,6 +162,79 @@ export function togglePinQuickApp(code: string, windowTitle: string, now = Date.
   map[key] = next;
   saveQuickAppMap(map);
   return next;
+}
+
+interface AppWindowSizeEntry {
+  area: number;
+  updatedAt: number;
+}
+
+function appWindowSizeKey(code: string, windowTitle: string): string | null {
+  const normCode = normalizeCode(code);
+  const title = windowTitle.trim();
+  if (!normCode || !title) return null;
+  const appName = parseWindowTitle(title).primary.trim().toLocaleLowerCase();
+  if (!appName) return null;
+  return `${normCode}:${appName}`;
+}
+
+function readAppWindowSizeMap(): Record<string, AppWindowSizeEntry> {
+  const parsed = readStorage(APP_WINDOW_SIZES_KEY);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const entries: Array<[string, AppWindowSizeEntry]> = [];
+  for (const [k, raw] of Object.entries(parsed as Record<string, unknown>)) {
+    const colon = k.indexOf(":");
+    if (colon <= 0 || colon >= k.length - 1 || !raw || typeof raw !== "object") continue;
+    const normCode = normalizeCode(k.slice(0, colon));
+    const appKey = k.slice(colon + 1).trim().toLocaleLowerCase();
+    if (!normCode || !appKey) continue;
+    const obj = raw as Record<string, unknown>;
+    const area = typeof obj.area === "number" && Number.isFinite(obj.area) ? Math.round(obj.area) : 0;
+    const updatedAt =
+      typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0;
+    if (area < MIN_APP_WINDOW_AREA || area > MAX_APP_WINDOW_AREA) continue;
+    entries.push([`${normCode}:${appKey}`, { area, updatedAt }]);
+  }
+  entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+  return Object.fromEntries(entries.slice(0, MAX_APP_WINDOW_SIZES));
+}
+
+/** Loads the user's remembered logical window area (`logicalW * logicalH`) for `(code, appName)`. */
+export function loadAppWindowArea(code: string, windowTitle: string): number | null {
+  const key = appWindowSizeKey(code, windowTitle);
+  if (!key) return null;
+  return readAppWindowSizeMap()[key]?.area ?? null;
+}
+
+/** Records a user-driven remote application popout resize (`logicalW * logicalH`) in `localStorage`. */
+export function recordAppWindowSize(
+  code: string,
+  windowTitle: string,
+  logicalW: number,
+  logicalH: number,
+  now = Date.now(),
+): number | null {
+  const key = appWindowSizeKey(code, windowTitle);
+  if (
+    !key ||
+    !Number.isFinite(logicalW) ||
+    !Number.isFinite(logicalH) ||
+    logicalW < MIN_APP_WINDOW_EDGE_PT ||
+    logicalH < MIN_APP_WINDOW_EDGE_PT
+  ) {
+    return null;
+  }
+  const area = Math.round(logicalW * logicalH);
+  if (area < MIN_APP_WINDOW_AREA || area > MAX_APP_WINDOW_AREA) return null;
+  const current = readAppWindowSizeMap();
+  current[key] = { area, updatedAt: now };
+  const next = Object.fromEntries(
+    Object.entries(current)
+      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+      .slice(0, MAX_APP_WINDOW_SIZES),
+  );
+  writeStorage(APP_WINDOW_SIZES_KEY, next);
+  return area;
 }
 
 /**
