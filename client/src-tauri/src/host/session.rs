@@ -1303,7 +1303,7 @@ impl Platform for Desktop {
                     self.out.send(&self.displays_msg())?;
                 }
             }
-            Request::Application(_) => {}
+            Request::Application(_) | Request::CloseApplicationWindow(_) => {}
             Request::Clipboard(text) => {
                 if !self.is_read_only() {
                     self.clip.apply(text);

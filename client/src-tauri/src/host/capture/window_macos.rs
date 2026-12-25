@@ -1,10 +1,10 @@
-//! macOS 远程应用多窗口组合采集（ScreenCaptureKit `SCContentFilter::initWithDisplay_includingWindows` 联合裁剪，macOS 14.2+；12.3–14.1 回退单窗口 `initWithDesktopIndependentWindow`）。
+//! macOS 远程应用多窗口独立流采集与原位零膨胀浮层合成（Scheme A，ScreenCaptureKit `SCContentFilter::initWithDisplay_includingWindows`）。
 //!
-//! * 将所选应用的 `root` 主窗、会话期活跃 `layer == 0` 子窗口（如微信/QQ `图片查看器`/`预览`/历史记录/设置窗）、
-//!   全部可见 `layer > 0` 弹出面板/表情包/GIF 悬停预览/右键菜单及前台系统输入法（IME）候选条按真实 Z 序同时合成在单路视频流中，
-//!   裁剪到显示器边界内的联合包围盒（`capture_rect`），绝不泄露桌面背景、其他程序或企业全屏水印；
-//! * 窗口或子窗口越界超出屏幕时自动通过 AX `kAXPositionAttribute` 推回可见工作区，并对超出部分做显示器交集裁剪；
-//! * 坐标命中测试基于已呈现帧（`Presented`）在 `capture_rect` 内按前到后 Z 序定位目标子窗/主窗：联合包围盒空白缝隙直接拒绝防误点桌面，
+//! * `root` 主窗（`stream 0`）与最多 3 个会话期活跃 `layer == 0` 独立子窗口（`streams 1..3`，如微信/QQ `图片查看器`/`预览`/历史记录/设置窗）
+//!   各自拥有独立的 `Target` 与视频流，`root` 的 `capture_rect` 与宽高比恒定不变、零黑边；
+//! * 瞬态浮层（`layer > 0` 表情面板/菜单、`< 160×100` 无标题 `layer == 0` GIF 悬停预览及前台系统输入法 IME 候选条）按归属叠加在所属
+//!   `layer == 0` 窗口内，越界可移动浮层通过 AX `kAXPositionAttribute` 推回父窗内部，`capture_rect` 严格钳位至该 `layer == 0` 窗口边界（0px 膨胀）；
+//! * 坐标命中测试基于已呈现帧（`Presented`）在 `capture_rect` 内按前到后 Z 序定位目标窗口，
 //!   并通过公开 AppKit `NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber` 穿透透明水印、拦截外进程真实遮挡。
 
 use std::collections::HashSet;
@@ -390,6 +390,7 @@ pub(crate) fn list() -> Vec<(Window, AppWindow)> {
                 width,
                 height,
                 scale_percent: scale_to_percent(scale),
+                first_seq: None,
             },
         ));
     }
@@ -443,6 +444,7 @@ pub(crate) fn list() -> Vec<(Window, AppWindow)> {
                 width,
                 height,
                 scale_percent: scale_to_percent(scale),
+                first_seq: None,
             },
         ));
     }
@@ -556,10 +558,14 @@ fn activate_running_app(pid: u32, all_windows: bool) {
 pub(crate) struct Target {
     pub(crate) source: u64,
     pub(crate) window: Window,
+    root_window: Window,
+    track_children: bool,
+    peers: Arc<Mutex<Vec<Window>>>,
+    nudged_overlays: Mutex<HashSet<(u32, i32, i32)>>,
     pub(crate) id: u32,
     dedicated_display: AtomicU32,
     ready: AtomicBool,
-    scope: Mutex<TargetScope>,
+    scope: Arc<Mutex<TargetScope>>,
     presented: Mutex<Presented>,
     cache: Mutex<TargetCache>,
     closed: AtomicBool,
@@ -571,15 +577,141 @@ impl Target {
         Arc::new(Self {
             source: super::next_source(),
             window,
+            root_window: window,
+            track_children: true,
+            peers: Arc::new(Mutex::new(vec![window])),
+            nudged_overlays: Mutex::new(HashSet::new()),
             id,
             dedicated_display: AtomicU32::new(0),
             ready: false.into(),
-            scope: Mutex::new(TargetScope::default()),
+            scope: Arc::new(Mutex::new(TargetScope::default())),
             presented: Mutex::new(Presented::default()),
             cache: Mutex::new(TargetCache::default()),
             closed: false.into(),
             failed: false.into(),
         })
+    }
+
+    pub(crate) fn new_child(window: Window, id: u32, root: &Self) -> Arc<Self> {
+        let dedicated = root.dedicated_display.load(Ordering::Acquire);
+        Arc::new(Self {
+            source: super::next_source(),
+            window,
+            root_window: root.root_window,
+            track_children: false,
+            peers: root.peers.clone(),
+            nudged_overlays: Mutex::new(HashSet::new()),
+            id,
+            dedicated_display: AtomicU32::new(dedicated),
+            ready: false.into(),
+            scope: root.scope.clone(),
+            presented: Mutex::new(Presented::default()),
+            cache: Mutex::new(TargetCache::default()),
+            closed: false.into(),
+            failed: false.into(),
+        })
+    }
+
+    pub(crate) fn tracks_children(&self) -> bool {
+        self.track_children
+    }
+
+    pub(crate) fn sync_session_peers(&self, active_children: &[Window]) {
+        let mut next = Vec::with_capacity(1 + active_children.len());
+        next.push(self.root_window);
+        for &c in active_children {
+            if !next.contains(&c) {
+                next.push(c);
+            }
+        }
+        let changed = {
+            let mut guard = self.peers.lock().unwrap();
+            if *guard == next {
+                false
+            } else {
+                *guard = next;
+                true
+            }
+        };
+        if changed {
+            self.invalidate_cache();
+        }
+    }
+
+    pub(crate) fn adopted_children(&self) -> Vec<Window> {
+        if !self.track_children {
+            return Vec::new();
+        }
+        let _ = self.snapshot_cached();
+        self.scope.lock().unwrap().children.children().to_vec()
+    }
+
+    /// When two independent session windows (`root` and `child[1..3]`) overlap on the remote Mac
+    /// display while displayed side-by-side in separate local popouts, raise `self.window` above
+    /// other `session_peers` before clicking or scrolling in `self.window` (only when the app is
+    /// already frontmost and not occluded by a foreign application).
+    pub(crate) fn raise_above_session_peers(&self) {
+        let peers = self.peers.lock().unwrap().clone();
+        if peers.len() <= 1 {
+            return;
+        }
+        let Some(fp) = frontmost_app_pid() else {
+            return;
+        };
+        if fp != self.window.pid && !same_app_bundle(self.root_window.pid, fp) {
+            return;
+        }
+        let on_screen = cg_on_screen_windows();
+        let self_pid = std::process::id();
+        let mut peer_above = false;
+        for w in &on_screen {
+            if !w.on_screen || w.alpha <= 0.0 || w.pid == self_pid || w.layer != 0 {
+                continue;
+            }
+            if w.window_id == self.window.window_id && w.pid == self.window.pid {
+                break;
+            }
+            if peers
+                .iter()
+                .any(|p| p.window_id == w.window_id && p.pid == w.pid)
+            {
+                peer_above = true;
+                break;
+            }
+            if !is_tiny_window(w) && !is_non_interactive_system_overlay(w) {
+                // Foreign or unadopted window sits above all session peers: do not bypass Inactive guard.
+                return;
+            }
+        }
+        if !peer_above {
+            return;
+        }
+        if fp != self.window.pid {
+            activate_running_app(self.window.pid, false);
+        }
+        let hint = on_screen
+            .iter()
+            .find(|w| w.window_id == self.window.window_id && w.pid == self.window.pid);
+        let _ = ax_raise_and_unminimize(self.window, hint);
+        self.invalidate_cache();
+        for _ in 0..4 {
+            let refreshed = cg_on_screen_windows();
+            let top_peer = refreshed.iter().find(|w| {
+                w.on_screen
+                    && w.alpha > 0.0
+                    && w.layer == 0
+                    && ((w.window_id == self.window.window_id && w.pid == self.window.pid)
+                        || peers
+                            .iter()
+                            .any(|p| p.window_id == w.window_id && p.pid == w.pid))
+            });
+            if top_peer
+                .is_some_and(|w| w.window_id == self.window.window_id && w.pid == self.window.pid)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
     }
 
     pub(in crate::host) fn set_dedicated_display(&self, display_id: Option<u32>) {
@@ -717,7 +849,7 @@ impl Target {
         {
             let mut scope = self.scope.lock().unwrap();
             scope.generation = scope.generation.wrapping_add(1);
-            scope.children.arm(now, self.window, &on_screen);
+            scope.children.arm(now, self.root_window, &on_screen);
         }
         self.invalidate_cache();
     }
@@ -746,7 +878,7 @@ impl Target {
         {
             let mut scope = self.scope.lock().unwrap();
             scope.generation = scope.generation.wrapping_add(1);
-            scope.children.arm(now, self.window, &on_screen);
+            scope.children.arm(now, self.root_window, &on_screen);
         }
         self.invalidate_cache();
     }
@@ -829,11 +961,15 @@ impl Target {
             return make(ApplicationState::Closed, None, None, empty, false);
         }
         let Some(mut root_info) = cg_window_info(self.window.window_id) else {
-            self.scope.lock().unwrap().children.clear();
+            if self.track_children {
+                self.scope.lock().unwrap().children.clear();
+            }
             return make(ApplicationState::Closed, None, None, empty, false);
         };
         if root_info.pid != self.window.pid || root_info.layer != 0 {
-            self.scope.lock().unwrap().children.clear();
+            if self.track_children {
+                self.scope.lock().unwrap().children.clear();
+            }
             return make(
                 ApplicationState::Closed,
                 Some(root_info),
@@ -851,9 +987,20 @@ impl Target {
                 false,
             );
         }
-        let has_children_or_armed = {
+        if !self.track_children && !root_info.on_screen {
+            return make(
+                ApplicationState::Closed,
+                Some(root_info),
+                None,
+                empty,
+                false,
+            );
+        }
+        let has_children_or_armed = if self.track_children {
             let scope = self.scope.lock().unwrap();
             scope.children.has_children() || scope.children.is_armed(sampled_at)
+        } else {
+            false
         };
         if !root_info.on_screen && !has_children_or_armed {
             return make(
@@ -874,7 +1021,7 @@ impl Target {
         // Memoize `same_app_bundle` and `system_ime` per PID within this snapshot to eliminate redundant `proc_pidpath` syscalls.
         let same_app_memo = std::cell::RefCell::new(Vec::<(u32, bool)>::new());
         let is_same_app = |cand_pid: u32| -> bool {
-            if cand_pid == self.window.pid {
+            if cand_pid == self.window.pid || cand_pid == self.root_window.pid {
                 return true;
             }
             if let Some(&(_, res)) = same_app_memo
@@ -884,7 +1031,7 @@ impl Target {
             {
                 return res;
             }
-            let res = same_app_bundle(self.window.pid, cand_pid);
+            let res = same_app_bundle(self.root_window.pid, cand_pid);
             same_app_memo.borrow_mut().push((cand_pid, res));
             res
         };
@@ -903,64 +1050,72 @@ impl Target {
         let menubar_h =
             root_display.map_or(0.0, |d| menubar_height_on_display(d.bounds, &on_screen));
 
-        // Reconcile `ChildScope` without holding `Target.scope` lock across IPC / main-thread checks.
-        let (saved_gen, mut cloned_children) = {
-            let scope = self.scope.lock().unwrap();
-            (scope.generation, scope.children.clone())
-        };
-        let mut outcome = cloned_children.reconcile(
-            sampled_at,
-            self.window,
-            &on_screen,
-            root_display.map(|d| d.bounds),
-            menubar_h,
-            self_pid,
-            app_is_frontmost,
-            is_same_app,
-            |_, idx| !is_click_through_overlay(&on_screen, idx, self_pid),
-        );
-        {
-            let mut scope = self.scope.lock().unwrap();
-            if scope.generation == saved_gen {
-                scope.children = cloned_children;
-            } else {
-                outcome.children = scope.children.children().to_vec();
-                outcome.newly_adopted.clear();
-            }
-        }
-
-        // Nudge newly adopted overhanging standard child windows back inside the display visible frame.
-        if !outcome.newly_adopted.is_empty()
-            && self.nudge_overhanging_windows(&outcome.newly_adopted, false)
-        {
-            on_screen = cg_on_screen_windows();
-            if let Some(updated_root) = on_screen
-                .iter()
-                .find(|w| w.window_id == self.window.window_id && w.pid == self.window.pid)
+        let mut outcome = if self.track_children {
+            // Reconcile `ChildScope` without holding `Target.scope` lock across IPC / main-thread checks.
+            let (saved_gen, mut cloned_children) = {
+                let scope = self.scope.lock().unwrap();
+                (scope.generation, scope.children.clone())
+            };
+            let mut out = cloned_children.reconcile(
+                sampled_at,
+                self.window,
+                &on_screen,
+                root_display.map(|d| d.bounds),
+                menubar_h,
+                self_pid,
+                app_is_frontmost,
+                is_same_app,
+                |_, idx| !is_click_through_overlay(&on_screen, idx, self_pid),
+            );
             {
-                root_info = updated_root.clone();
+                let mut scope = self.scope.lock().unwrap();
+                if scope.generation == saved_gen {
+                    scope.children = cloned_children;
+                } else {
+                    out.children = scope.children.children().to_vec();
+                    out.newly_adopted.clear();
+                }
             }
-        }
+            out
+        } else {
+            ReconcileOutcome::default()
+        };
 
-        // When a foreground adopted child closes while the app is frontmost, ensure any older
-        // unadopted sibling does not remain above the surviving composited group.
-        if outcome.closed_front && app_is_frontmost {
-            let surviving_top = outcome.children.first().copied().unwrap_or(self.window);
-            let has_unadopted_above = on_screen
-                .iter()
-                .take_while(|w| {
-                    !(w.window_id == surviving_top.window_id && w.pid == surviving_top.pid)
-                })
-                .any(|w| is_same_app(w.pid) && w.layer == 0 && !is_tiny_window(w));
-            if has_unadopted_above {
-                let hint = on_screen.iter().find(|w| {
-                    w.window_id == surviving_top.window_id && w.pid == surviving_top.pid
-                });
-                let _ = ax_raise_and_unminimize(surviving_top, hint);
+        if self.track_children {
+            // Nudge newly adopted overhanging standard child windows back inside the display visible frame.
+            if !outcome.newly_adopted.is_empty()
+                && self.nudge_overhanging_windows(&outcome.newly_adopted, false)
+            {
                 on_screen = cg_on_screen_windows();
-                front_pid = frontmost_app_pid();
-                app_is_frontmost = front_pid.is_some_and(is_same_app);
+                if let Some(updated_root) = on_screen
+                    .iter()
+                    .find(|w| w.window_id == self.window.window_id && w.pid == self.window.pid)
+                {
+                    root_info = updated_root.clone();
+                }
             }
+
+            // When a foreground adopted child closes while the app is frontmost, ensure any older
+            // unadopted sibling does not remain above the surviving session windows.
+            if outcome.closed_front && app_is_frontmost {
+                let surviving_top = outcome.children.first().copied().unwrap_or(self.window);
+                let has_unadopted_above = on_screen
+                    .iter()
+                    .take_while(|w| {
+                        !(w.window_id == surviving_top.window_id && w.pid == surviving_top.pid)
+                    })
+                    .any(|w| is_same_app(w.pid) && w.layer == 0 && !is_tiny_window(w));
+                if has_unadopted_above {
+                    let hint = on_screen.iter().find(|w| {
+                        w.window_id == surviving_top.window_id && w.pid == surviving_top.pid
+                    });
+                    let _ = ax_raise_and_unminimize(surviving_top, hint);
+                    on_screen = cg_on_screen_windows();
+                    front_pid = frontmost_app_pid();
+                    app_is_frontmost = front_pid.is_some_and(is_same_app);
+                }
+            }
+            outcome.newly_adopted.clear();
         }
 
         if let Some(live_root) = on_screen
@@ -970,10 +1125,126 @@ impl Target {
             root_info = live_root.clone();
         }
 
+        let mut session_peers = self.peers.lock().unwrap().clone();
+        if !session_peers.contains(&self.window) {
+            session_peers.push(self.window);
+        }
+        if self.track_children {
+            for &child_win in outcome
+                .children
+                .iter()
+                .take((airhand_proto::MAX_STREAMS - 1) as usize)
+            {
+                if !session_peers.contains(&child_win) {
+                    session_peers.push(child_win);
+                }
+            }
+        }
+
+        // Gently nudge movable overhanging same-app transient popovers/sticker panels inside
+        // `self.window`'s display-clamped bounds so in-place overlays render completely without
+        // ever growing `capture_rect`.
+        if root_info.on_screen && root_info.bounds.w > 0.0 && root_info.bounds.h > 0.0 {
+            let parent_clamp_rect = root_display
+                .and_then(|d| root_info.bounds.intersect(d.bounds))
+                .unwrap_or(root_info.bounds);
+            let open_layer0: Vec<GroupWindow> = on_screen
+                .iter()
+                .filter(|w| {
+                    w.on_screen
+                        && w.alpha > 0.0
+                        && w.layer == 0
+                        && w.bounds.w >= 16.0
+                        && w.bounds.h >= 12.0
+                        && session_peers
+                            .iter()
+                            .any(|p| p.window_id == w.window_id && p.pid == w.pid)
+                })
+                .map(|w| GroupWindow {
+                    id: w.window_id,
+                    pid: w.pid,
+                    layer: 0,
+                    bounds: w.bounds,
+                })
+                .collect();
+            let anchor_rects: Vec<LogicalRect> = open_layer0.iter().map(|g| g.bounds).collect();
+            let mut to_nudge: Vec<(Window, CGPoint, CgWindowInfo)> = Vec::new();
+            {
+                let mut nudged = self.nudged_overlays.lock().unwrap();
+                nudged.retain(|&(wid, _, _)| {
+                    on_screen.iter().any(|w| w.window_id == wid && w.on_screen)
+                });
+                for w in &on_screen {
+                    if !w.on_screen
+                        || w.alpha <= 0.0
+                        || w.pid == 0
+                        || w.pid == self_pid
+                        || (w.window_id == self.window.window_id && w.pid == self.window.pid)
+                        || w.bounds.w < 16.0
+                        || w.bounds.h < 12.0
+                        || !is_same_app(w.pid)
+                    {
+                        continue;
+                    }
+                    let is_tiny_hover = is_tiny_untitled_hover_tooltip(w)
+                        && !session_peers
+                            .iter()
+                            .any(|p| p.window_id == w.window_id && p.pid == w.pid)
+                        && root_info
+                            .bounds
+                            .within_margin(w.bounds, SMALL_POPUP_PROXIMITY_PT)
+                        && !is_stage_manager_or_detached_helper(w, &on_screen, &anchor_rects);
+                    let is_popover = w.layer > 0
+                        && !root_display.is_some_and(|d| {
+                            w.layer == 25 && is_inside_menubar_strip(w.bounds, d.bounds, menubar_h)
+                        });
+                    if !(is_tiny_hover || is_popover) {
+                        continue;
+                    }
+                    if assign_overlay_owner(w.bounds, &open_layer0) != Some(self.window.window_id) {
+                        continue;
+                    }
+                    if let Some(fitted_pt) = fit_overlay_inside_parent(w.bounds, parent_clamp_rect)
+                    {
+                        let key = (
+                            w.window_id,
+                            fitted_pt.x.round() as i32,
+                            fitted_pt.y.round() as i32,
+                        );
+                        if nudged.insert(key) {
+                            to_nudge.push((
+                                Window {
+                                    window_id: w.window_id,
+                                    pid: w.pid,
+                                },
+                                fitted_pt,
+                                w.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+            let mut moved_overlay = false;
+            for (win, pt, hint) in to_nudge {
+                if ax_set_window_position(win, pt, Some(&hint)).is_ok() {
+                    moved_overlay = true;
+                }
+            }
+            if moved_overlay {
+                on_screen = cg_on_screen_windows();
+                if let Some(live_root) = on_screen
+                    .iter()
+                    .find(|w| w.window_id == self.window.window_id && w.pid == self.window.pid)
+                {
+                    root_info = live_root.clone();
+                }
+            }
+        }
+
         let Some(group) = assemble_composited_group(
             self.window,
             &root_info,
-            &outcome.children,
+            &session_peers,
             &on_screen,
             &displays,
             self_pid,
@@ -1001,7 +1272,7 @@ impl Target {
                 front_pid,
                 topo_fp,
                 force_ax,
-                || ax_is_group_active(fp, &group.windows, &on_screen),
+                || ax_is_group_active(fp, &group.windows, &session_peers, &on_screen),
             )
         } else {
             Some(false)
@@ -1009,6 +1280,7 @@ impl Target {
         let state = classify_group_active_state(
             &on_screen,
             &group.windows,
+            &session_peers,
             group.capture_rect,
             self.window.pid,
             self_pid,
@@ -1087,27 +1359,30 @@ impl Target {
             width,
             height,
             scale_percent,
+            first_seq: None,
         })
     }
 
-    /// 仅在用户明确选择、还原或从非活跃态激活时尝试，保持合成窗口组的既有前后层级而不埋没新开的子窗口。
+    /// 仅在用户明确选择、还原或从非活跃态激活时尝试，将本 `Target` 对应的具体窗口（主窗或独立子窗）前置聚焦。
     pub(crate) fn activate(&self) {
         self.activate_at(None);
     }
 
-    pub(crate) fn activate_at(&self, norm: Option<(f32, f32)>) {
+    pub(crate) fn activate_at(&self, _norm: Option<(f32, f32)>) {
         self.invalidate_cache();
+        self.nudged_overlays.lock().unwrap().clear();
         if !desktop::user_desktop() {
             return;
         }
-        let children: Vec<Window> = {
-            let mut scope = self.scope.lock().unwrap();
-            scope.nudged_windows.clear();
-            scope.children.children().to_vec()
-        };
-        let mut group_layer0 = Vec::with_capacity(1 + children.len());
-        group_layer0.push(self.window);
-        group_layer0.extend_from_slice(&children);
+        let mut group_layer0 = vec![self.window];
+        if self.track_children {
+            let children: Vec<Window> = {
+                let mut scope = self.scope.lock().unwrap();
+                scope.nudged_windows.clear();
+                scope.children.children().to_vec()
+            };
+            group_layer0.extend_from_slice(&children);
+        }
         let _ = self.nudge_overhanging_windows(&group_layer0, true);
 
         let Some(root_cg) = cg_window_info(self.window.window_id) else {
@@ -1116,51 +1391,16 @@ impl Target {
         if root_cg.pid != self.window.pid || root_cg.layer != 0 {
             return;
         }
-        let on_screen = cg_on_screen_windows();
-        let preferred_from_click = norm.and_then(|(nx, ny)| {
-            self.presented
-                .lock()
-                .unwrap()
-                .preferred_layer0_window_at(nx, ny)
-        });
-        // Pick the clicked group window when activating via pointer click; otherwise preserve the
-        // currently frontmost on-screen window of the group so newly opened child viewers stay on top.
-        let focus_win = preferred_from_click
-            .filter(|cand| {
-                *cand == self.window
-                    || on_screen
-                        .iter()
-                        .any(|w| w.window_id == cand.window_id && w.pid == cand.pid)
-            })
-            .or_else(|| {
-                on_screen.iter().find_map(|w| {
-                    if w.window_id == self.window.window_id && w.pid == self.window.pid {
-                        Some(self.window)
-                    } else {
-                        children
-                            .iter()
-                            .copied()
-                            .find(|c| c.window_id == w.window_id && c.pid == w.pid)
-                    }
-                })
-            })
-            .unwrap_or(self.window);
-
-        let focus_cg = on_screen
-            .iter()
-            .find(|w| w.window_id == focus_win.window_id && w.pid == focus_win.pid)
-            .cloned()
-            .or_else(|| cg_window_info(focus_win.window_id));
-
+        let has_peers = self.peers.lock().unwrap().len() > 1;
         if !root_cg.on_screen {
             let _ = ax_raise_and_unminimize(self.window, Some(&root_cg));
         }
-        let raise_all = !children.is_empty() || !root_cg.on_screen;
-        if focus_win.pid != self.window.pid {
-            activate_running_app(self.window.pid, true);
+        let raise_all = has_peers || !root_cg.on_screen;
+        if self.window.pid != self.root_window.pid {
+            activate_running_app(self.root_window.pid, true);
         }
-        activate_running_app(focus_win.pid, raise_all);
-        let _ = ax_raise_and_unminimize(focus_win, focus_cg.as_ref());
+        activate_running_app(self.window.pid, raise_all);
+        let _ = ax_raise_and_unminimize(self.window, Some(&root_cg));
         self.invalidate_cache();
     }
 
@@ -1688,8 +1928,9 @@ impl Capturer for WindowCapture {
         let state = snap.state;
         let mut update = CaptureUpdate::default();
         let scale = self.cursor_scale;
+        let poll_global_cursor = self.target.tracks_children();
         Self::step_cursor_update(
-            state == ApplicationState::Active && snap.app_is_frontmost,
+            poll_global_cursor && state == ApplicationState::Active && snap.app_is_frontmost,
             &mut self.cursor_shown,
             &mut self.cursor_active,
             &mut self.cursor,
@@ -1826,6 +2067,99 @@ impl WindowCapture {
             cursor.invalidate_throttle();
         }
     }
+}
+
+/// Cleanly close an independent remote `layer == 0` child window on macOS without ending the
+/// parent application session:
+/// 1) First press `AXCloseButton` (`AXPress`) via Accessibility;
+/// 2) If the child window has no `AXCloseButton` (e.g. a borderless `预览` viewer), raise and
+///    verify that exact child window is frontmost in WindowServer before synthesizing `Cmd+W`.
+pub(crate) fn close_child_window(window: Window) -> bool {
+    use objc2_core_graphics::{
+        CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
+        CGEventTapLocation,
+    };
+
+    if !desktop::user_desktop() {
+        return false;
+    }
+    let is_closed = || {
+        cg_window_info(window.window_id)
+            .is_none_or(|w| !w.on_screen || w.pid != window.pid || w.layer != 0)
+    };
+    let Some(info) = cg_window_info(window.window_id) else {
+        return true;
+    };
+    if !info.on_screen || info.pid != window.pid || info.layer != 0 {
+        return true;
+    }
+    if ax_press_close_button(window, Some(&info)) {
+        for _ in 0..6 {
+            if is_closed() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    let Some(info) = cg_window_info(window.window_id) else {
+        return true;
+    };
+    if !info.on_screen || info.pid != window.pid || info.layer != 0 {
+        return true;
+    }
+    activate_running_app(window.pid, false);
+    let _ = ax_raise_and_unminimize(window, Some(&info));
+    let self_pid = std::process::id();
+    let mut verified_frontmost = false;
+    for _ in 0..8 {
+        if frontmost_app_pid() == Some(window.pid) {
+            let on_screen = cg_on_screen_windows();
+            let top_standard = on_screen.iter().find(|w| {
+                w.on_screen
+                    && w.alpha > 0.0
+                    && w.pid != self_pid
+                    && w.layer == 0
+                    && !is_tiny_window(w)
+                    && !is_non_interactive_system_overlay(w)
+            });
+            if top_standard
+                .is_some_and(|w| w.window_id == window.window_id && w.pid == window.pid)
+            {
+                verified_frontmost = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !verified_frontmost {
+        return is_closed();
+    }
+    let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
+    let post_key = |keycode: u16, down: bool, flags: CGEventFlags| {
+        if let Some(ev) = CGEvent::new_keyboard_event(src.as_deref(), keycode, down) {
+            let _synth = crate::host::automation::idle::begin_synthetic();
+            CGEvent::set_integer_value_field(
+                Some(&ev),
+                CGEventField::EventSourceUserData,
+                crate::host::privacy::macos::AIRHAND_INJECTED_TAG,
+            );
+            CGEvent::set_flags(Some(&ev), flags);
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&ev));
+        }
+    };
+    post_key(0x37, true, CGEventFlags::MaskCommand);
+    post_key(0x0D, true, CGEventFlags::MaskCommand);
+    std::thread::sleep(Duration::from_millis(12));
+    post_key(0x0D, false, CGEventFlags::MaskCommand);
+    post_key(0x37, false, CGEventFlags::empty());
+
+    for _ in 0..6 {
+        if is_closed() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    is_closed()
 }
 
 #[cfg(test)]

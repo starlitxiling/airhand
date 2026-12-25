@@ -391,6 +391,10 @@ pub struct AppWindow {
     #[n(4)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scale_percent: Option<u16>,
+    /// 该窗口当前所处视频流槽位的首帧序号（多窗口应用会话下各路独立过滤在途旧帧）。
+    #[cbor(n(5), default, skip_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_seq: Option<u32>,
 }
 
 open_enum! {
@@ -1085,6 +1089,12 @@ pub enum ControllerMsg {
     /// 请求远端 macOS 被控端一键安装、升级或重载虚拟麦克风驱动（将在被控端桌面弹出系统管理员授权框）。
     #[n(35)]
     SetupMicDriver,
+    /// 应用会话：仅关闭指定的活跃远端子窗口，不断开主应用会话。
+    #[n(36)]
+    CloseApplicationWindow {
+        #[n(0)]
+        id: u32,
+    },
 }
 
 impl ControllerMsg {
@@ -1124,7 +1134,8 @@ impl ControllerMsg {
             | Self::Annotate(_)
             | Self::QueryUiTree(_)
             | Self::ClipSyncBegin { .. }
-            | Self::SetupMicDriver => SessionLane::Control,
+            | Self::SetupMicDriver
+            | Self::CloseApplicationWindow { .. } => SessionLane::Control,
         }
     }
 }

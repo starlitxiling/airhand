@@ -627,6 +627,8 @@ impl WindowInput {
                 if *down {
                     if state == State::Inactive {
                         self.activate_and_settle();
+                    } else if state == State::Active {
+                        self.target.raise_above_session_peers();
                     }
                     let Some(resolved) = self.move_to_target(false, true) else {
                         return;
@@ -661,6 +663,9 @@ impl WindowInput {
                 }
             }
             InputEvent::Wheel { dx, dy } if allows_wheel_in_state(state) => {
+                if state == State::Active {
+                    self.target.raise_above_session_peers();
+                }
                 if self.move_to_target(false, false).is_some() {
                     self.post_wheel(*dx as f64, *dy as f64);
                 }

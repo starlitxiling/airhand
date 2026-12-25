@@ -158,6 +158,8 @@ pub enum Request {
     View(Vec<StreamView>),
     /// 应用会话：选择窗口，或返回窗口列表。
     Application(Option<(u32, bool)>),
+    /// 应用会话：仅关闭指定的活跃远端子窗口，不断开主应用会话。
+    CloseApplicationWindow(u32),
     /// 控制端复制了文本（不会超过 [`airhand_proto::session::MAX_CLIPBOARD_TEXT`]）
     Clipboard(String),
     /// 控制端复制了文件（见 [`crate::files`]）：放进本机剪贴板，本机有程序粘贴时才去取内容。

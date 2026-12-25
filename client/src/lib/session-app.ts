@@ -4,9 +4,13 @@ import type { AppWindow, ApplicationState, DisplayInfo, Platform, SessionEvent }
 import { applicationHandoff } from "./visibility.ts";
 import { matchPreferredAppWindow } from "./workspaces.ts";
 
+const MAX_APP_STREAMS = 4;
+
 interface ApplicationEventState {
   appWindow: AppWindow | null;
   appFirstSeq?: number;
+  activeWindows?: readonly AppWindow[];
+  appFirstSeqs?: readonly (number | undefined)[];
   appState: ApplicationState | null;
   supportsDedicated: boolean;
   dedicated: boolean;
@@ -31,9 +35,12 @@ type ApplicationEventOutcome =
       supportsDedicated: boolean;
       dedicated: boolean;
       window: AppWindow;
+      windows: AppWindow[];
       appState: "active" | "inactive" | "minimized";
       replaceCanvas: boolean;
       firstSeq?: number;
+      streamFirstSeqs: number[];
+      replaceStreams: boolean[];
     }
   | {
       kind: "reset";
@@ -186,12 +193,23 @@ export function isValidApplicationHello(ev: {
   maxStreams?: number;
 }): boolean {
   if (ev.platform !== "windows" && ev.platform !== "mac") return false;
-  return ev.displays.length === 0 && ev.shown.length === 0 && (ev.maxStreams ?? 1) === 1;
+  const streams = ev.maxStreams ?? 1;
+  return ev.displays.length === 0 && ev.shown.length === 0 && streams >= 1 && streams <= MAX_APP_STREAMS;
 }
 
-/** Builds a synthetic single-display descriptor whose identity tracks the remote window ID, not its title. */
-export function buildAppDisplayInfo(w: AppWindow): DisplayInfo {
-  return { index: 0, name: `app:${w.id}`, x: 0, y: 0, width: w.width, height: w.height, primary: true };
+/** Builds a synthetic display descriptor whose identity tracks the remote window ID, not its title. */
+export function buildAppDisplayInfo(w: AppWindow, index = 0, x = 0): DisplayInfo {
+  return { index, name: `app:${w.id}`, x, y: 0, width: w.width, height: w.height, primary: index === 0 };
+}
+
+/** Builds non-overlapping synthetic display descriptors for root + active independent child windows (`0..3`). */
+export function buildAppDisplayInfos(windows: readonly AppWindow[]): DisplayInfo[] {
+  let nextX = 0;
+  return windows.slice(0, MAX_APP_STREAMS).map((w, index) => {
+    const info = buildAppDisplayInfo(w, index, nextX);
+    nextX += Math.max(2, w.width) + 32;
+    return info;
+  });
 }
 
 /** Decides whether the console should switch to another tab or minimize once a popout shows its first frame. */
@@ -247,18 +265,30 @@ export function resolveApplicationEvent(
   const dedicated = supportsDedicated ? current.dedicated : false;
 
   if (ev.state === "active" || ev.state === "inactive" || ev.state === "minimized") {
-    const w = ev.windows[0];
+    const windows = ev.windows.slice(0, MAX_APP_STREAMS);
+    const w = windows[0];
     if (!w || w.id !== current.appWindow?.id) {
       return { kind: "ignore", supportsDedicated, dedicated };
     }
+    const prevWindows = current.activeWindows ?? (current.appWindow ? [current.appWindow] : []);
+    const prevSeqs = current.appFirstSeqs ?? [current.appFirstSeq];
+    const streamFirstSeqs = windows.map((item, idx) =>
+      typeof item.first_seq === "number" ? item.first_seq : idx === 0 ? ev.firstSeq : 0,
+    );
+    const replaceStreams = windows.map(
+      (item, idx) => prevWindows[idx]?.id !== item.id || prevSeqs[idx] !== streamFirstSeqs[idx],
+    );
     return {
       kind: "update",
       supportsDedicated,
       dedicated,
       window: w,
+      windows,
       appState: ev.state,
-      replaceCanvas: current.appFirstSeq !== ev.firstSeq,
-      firstSeq: ev.firstSeq,
+      replaceCanvas: replaceStreams[0] ?? false,
+      firstSeq: streamFirstSeqs[0],
+      streamFirstSeqs,
+      replaceStreams,
     };
   }
 

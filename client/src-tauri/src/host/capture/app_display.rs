@@ -107,8 +107,8 @@ impl AppDisplay {
         let original = info.bounds;
         let req = VirtualDisplayReq {
             enabled: true,
-            width: ((original.w.ceil() as u32).saturating_add(81) & !1).max(1440),
-            height: ((original.h.ceil() as u32).saturating_add(141) & !1).max(960),
+            width: ((original.w.ceil() as u32).saturating_add(81) & !1).max(1920),
+            height: ((original.h.ceil() as u32).saturating_add(141) & !1).max(1200),
             hi_dpi: true,
             refresh_hz: 60,
             keep_warm: None,

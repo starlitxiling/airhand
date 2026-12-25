@@ -82,8 +82,9 @@ function PopoutView({ s, p, display, gamePaused }: { s: RemoteSession; p: Popout
   // 订阅语言切换（文案直接用导入的 t）
   useT();
   const host = useSessionTitle(s);
-  const title = s.appWindow
-    ? s.appWindow.title
+  const appWin = s.appWindowForDisplay(display);
+  const title = appWin
+    ? appWin.title
     : p.isPhone
       ? host
       : `${host} · ${t("session.display", { n: display + 1 })}`;

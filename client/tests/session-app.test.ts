@@ -6,6 +6,7 @@ import vm from "node:vm";
 import { ApplicationFit } from "../src/lib/fit.ts";
 import {
   buildAppDisplayInfo,
+  buildAppDisplayInfos,
   computeInitialAppLogicalSize,
   isStandaloneMacApp,
   isValidApplicationHello,
@@ -17,7 +18,7 @@ import {
 } from "../src/lib/session-app.ts";
 import { loadAppWindowArea, recordAppWindowSize } from "../src/lib/workspaces.ts";
 
-test("isStandaloneMacApp and isValidApplicationHello enforce platform and single-stream bounds", () => {
+test("isStandaloneMacApp and isValidApplicationHello enforce platform and 1..4 multi-stream bounds", () => {
   assert.equal(isStandaloneMacApp(true, "mac", "desktop"), true);
   assert.equal(isStandaloneMacApp(false, "mac", "desktop"), false);
   assert.equal(isStandaloneMacApp(true, "win", "desktop"), false);
@@ -25,6 +26,10 @@ test("isStandaloneMacApp and isValidApplicationHello enforce platform and single
 
   assert.equal(
     isValidApplicationHello({ platform: "mac", displays: [], shown: [], maxStreams: 1 }),
+    true,
+  );
+  assert.equal(
+    isValidApplicationHello({ platform: "mac", displays: [], shown: [], maxStreams: 4 }),
     true,
   );
   assert.equal(
@@ -49,12 +54,16 @@ test("isStandaloneMacApp and isValidApplicationHello enforce platform and single
     false,
   );
   assert.equal(
-    isValidApplicationHello({ platform: "mac", displays: [], shown: [], maxStreams: 2 }),
+    isValidApplicationHello({ platform: "mac", displays: [], shown: [], maxStreams: 0 }),
+    false,
+  );
+  assert.equal(
+    isValidApplicationHello({ platform: "mac", displays: [], shown: [], maxStreams: 5 }),
     false,
   );
 });
 
-test("buildAppDisplayInfo keys display identity to window id instead of title", () => {
+test("buildAppDisplayInfo and buildAppDisplayInfos key display identity to window id with non-overlapping coords", () => {
   assert.deepEqual(buildAppDisplayInfo({ id: 99, title: "WeChat", width: 800, height: 600 }), {
     index: 0,
     name: "app:99",
@@ -64,6 +73,21 @@ test("buildAppDisplayInfo keys display identity to window id instead of title", 
     height: 600,
     primary: true,
   });
+
+  const multi = buildAppDisplayInfos([
+    { id: 1, title: "微信", width: 900, height: 620 },
+    { id: 2, title: "微信 — 预览", width: 620, height: 823 },
+    { id: 3, title: "微信 — 设置", width: 560, height: 440 },
+  ]);
+  assert.equal(multi.length, 3);
+  assert.deepEqual(
+    multi.map((d) => ({ index: d.index, name: d.name, x: d.x, primary: d.primary })),
+    [
+      { index: 0, name: "app:1", x: 0, primary: true },
+      { index: 1, name: "app:2", x: 932, primary: false },
+      { index: 2, name: "app:3", x: 1584, primary: false },
+    ],
+  );
 });
 
 test("resolveApplicationHandoff collapses console only when live popout is ready and active", () => {
@@ -137,10 +161,76 @@ test("resolveApplicationEvent handles dedicated gating, stale window updates, an
     supportsDedicated: true,
     dedicated: true,
     window: win,
+    windows: [win],
     appState: "inactive",
     replaceCanvas: true,
     firstSeq: 2,
+    streamFirstSeqs: [2],
+    replaceStreams: [true],
   });
+
+  // Multi-window update: opening childA & childB replaces ONLY child streams [false, true, true]
+  // while keeping root stream 0 untouched; closing childA shifts childB to stream 1 with first_seq=145
+  // while STILL keeping root stream 0 untouched ([false, true])!
+  const rootWin = { id: 7, title: "WeChat", width: 1800, height: 1240, scale_percent: 200, first_seq: 10 };
+  const childA = { id: 8, title: "WeChat — 预览", width: 1240, height: 1646, scale_percent: 200, first_seq: 0 };
+  const childB = { id: 9, title: "WeChat — 设置", width: 1120, height: 880, scale_percent: 200, first_seq: 0 };
+  const openedChildren = resolveApplicationEvent(
+    {
+      appWindow: rootWin,
+      appFirstSeq: 10,
+      activeWindows: [rootWin],
+      appFirstSeqs: [10],
+      appState: "active",
+      supportsDedicated: true,
+      dedicated: false,
+      unlockLatched: false,
+      unlockBusy: false,
+    },
+    {
+      type: "applications",
+      state: "active",
+      windows: [rootWin, childA, childB],
+      firstSeq: 10,
+      supportsDedicated: true,
+    },
+    ctx,
+  );
+  assert.equal(openedChildren.kind, "update");
+  if (openedChildren.kind === "update") {
+    assert.equal(openedChildren.replaceCanvas, false);
+    assert.deepEqual(openedChildren.streamFirstSeqs, [10, 0, 0]);
+    assert.deepEqual(openedChildren.replaceStreams, [false, true, true]);
+  }
+
+  const shiftedChildB = { ...childB, first_seq: 145 };
+  const afterChildAClosed = resolveApplicationEvent(
+    {
+      appWindow: rootWin,
+      appFirstSeq: 10,
+      activeWindows: [rootWin, childA, childB],
+      appFirstSeqs: [10, 0, 0],
+      appState: "active",
+      supportsDedicated: true,
+      dedicated: false,
+      unlockLatched: false,
+      unlockBusy: false,
+    },
+    {
+      type: "applications",
+      state: "active",
+      windows: [rootWin, shiftedChildB],
+      firstSeq: 10,
+      supportsDedicated: true,
+    },
+    ctx,
+  );
+  assert.equal(afterChildAClosed.kind, "update");
+  if (afterChildAClosed.kind === "update") {
+    assert.equal(afterChildAClosed.replaceCanvas, false, "root stream 0 must never reset when a child closes");
+    assert.deepEqual(afterChildAClosed.streamFirstSeqs, [10, 145]);
+    assert.deepEqual(afterChildAClosed.replaceStreams, [false, true]);
+  }
 
   // Transition from locked -> choose clears error and triggers recheckLock.
   const reset = resolveApplicationEvent(
@@ -548,4 +638,33 @@ test("Popout.open and fitApplication honor cross-DPI logical size, guard program
   const expectedH = Math.round(expectedW / 1.5);
   assert.equal(openedCalls[1].features, `popup,width=${expectedW},height=${expectedH}`);
   p2.close();
+
+  // 8. Child app popout (`child: true`) uses `popout-app-child-*` label, ignores root savedArea
+  //    (opens at child's own 620x823 logical size), and user resizing child NEVER overwrites root savedArea!
+  childWin.closed = false;
+  const pChild = PopoutClass.open("微信 — 预览", {
+    application: true,
+    child: true,
+    width: 1240,
+    height: 1646,
+    scalePercent: 200,
+    hostPlatform: "mac",
+    deviceCode: "123456",
+    appTitle: "微信 — 预览",
+  });
+  assert.ok(pChild);
+  assert.equal(pChild.isChild, true);
+  assert.ok(openedCalls[2].label.startsWith("popout-app-child-"));
+  assert.equal(openedCalls[2].features, "popup,width=620,height=823");
+  await flushTimersUpTo(3300);
+  now = 4500;
+  hostRect = { left: 0, top: 0, width: 700, height: 930 };
+  resizeObserverCb?.();
+  await flushTimersUpTo(4800);
+  assert.equal(
+    loadAppWindowArea("123456", "微信"),
+    928_000,
+    "resizing a child image viewer must never overwrite the main app's saved area",
+  );
+  pChild.close();
 });

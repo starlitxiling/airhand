@@ -8,6 +8,7 @@ use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWindow;
 use objc2_core_foundation::CGPoint;
 
+use super::Window;
 use super::geometry::{
     CgWindowInfo, LogicalRect, MIN_SIBLING_WINDOW_HEIGHT, MIN_SIBLING_WINDOW_WIDTH,
     MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, cg_to_cocoa_point, primary_display_height,
@@ -267,6 +268,7 @@ pub(super) fn z_order_group_hit_test(
 pub(super) fn classify_group_active_state(
     on_screen_front_to_back: &[CgWindowInfo],
     group: &[GroupWindow],
+    session_peers: &[Window],
     capture_rect: LogicalRect,
     root_pid: u32,
     self_pid: u32,
@@ -277,8 +279,12 @@ pub(super) fn classify_group_active_state(
     if frontmost_pid.is_some() && !app_is_frontmost {
         return ApplicationState::Inactive;
     }
-    let is_group_member =
-        |w: &CgWindowInfo| group.iter().any(|g| g.id == w.window_id && g.pid == w.pid);
+    let is_group_member = |w: &CgWindowInfo| {
+        group.iter().any(|g| g.id == w.window_id && g.pid == w.pid)
+            || session_peers
+                .iter()
+                .any(|p| p.window_id == w.window_id && p.pid == w.pid)
+    };
     for w in on_screen_front_to_back {
         if is_group_member(w) {
             return ApplicationState::Active;
@@ -294,7 +300,10 @@ pub(super) fn classify_group_active_state(
         if app_is_frontmost && w.bounds.intersection_area(capture_rect) == 0.0 {
             continue;
         }
-        if w.pid != root_pid && !group.iter().any(|g| g.pid == w.pid) {
+        if w.pid != root_pid
+            && !group.iter().any(|g| g.pid == w.pid)
+            && !session_peers.iter().any(|p| p.pid == w.pid)
+        {
             return ApplicationState::Inactive;
         }
         if app_is_frontmost && (ax_confirmed_active || is_auxiliary_same_pid_window(w)) {
@@ -1438,6 +1447,7 @@ mod tests {
             classify_group_active_state(
                 &stack_active,
                 &group,
+                &[],
                 capture_rect,
                 wechat_pid,
                 self_pid,
@@ -1451,6 +1461,23 @@ mod tests {
             classify_group_active_state(
                 &stack_active,
                 &group,
+                &[],
+                capture_rect,
+                wechat_pid,
+                self_pid,
+                Some(appex_pid),
+                true,
+                true,
+            ),
+            ApplicationState::Active
+        );
+
+        // 1b. Independent child stream `viewer` in front of `root` keeps `root`'s single-window group Active!
+        assert_eq!(
+            classify_group_active_state(
+                &[viewer.clone(), root.clone()],
+                &[g_root],
+                &[Window::from_parts(11, appex_pid)],
                 capture_rect,
                 wechat_pid,
                 self_pid,
@@ -1467,6 +1494,7 @@ mod tests {
             classify_group_active_state(
                 &stack_root_front,
                 &[g_root, g_viewer],
+                &[],
                 capture_rect,
                 wechat_pid,
                 self_pid,
@@ -1482,6 +1510,7 @@ mod tests {
             classify_group_active_state(
                 &[unadopted_sibling, viewer.clone(), root.clone()],
                 &[g_viewer, g_root],
+                &[],
                 capture_rect,
                 wechat_pid,
                 self_pid,
@@ -1495,6 +1524,7 @@ mod tests {
             classify_group_active_state(
                 &[foreign.clone(), viewer.clone(), root.clone()],
                 &[g_viewer, g_root],
+                &[],
                 capture_rect,
                 wechat_pid,
                 self_pid,

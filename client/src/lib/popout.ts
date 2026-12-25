@@ -58,6 +58,8 @@ export class Popout {
   readonly label: string;
   /** 是否为手机悬浮小窗（PiP） */
   readonly isPhone: boolean;
+  /** 是否为远程应用的独立子窗口（`预览` / `图片查看器` / 设置窗） */
+  readonly isChild: boolean;
   private readonly isApp: boolean;
   readonly win: Window;
   /** 下面这些在准备好（onReady）之后才有 */
@@ -164,10 +166,18 @@ export class Popout {
     }
   }
 
-  private constructor(label: string, isPhone: boolean, isApp: boolean, win: Window, title: string) {
+  private constructor(
+    label: string,
+    isPhone: boolean,
+    isApp: boolean,
+    isChild: boolean,
+    win: Window,
+    title: string,
+  ) {
     this.label = label;
     this.isPhone = isPhone;
     this.isApp = isApp;
+    this.isChild = isChild;
     this.win = win;
     this.appTitle = title;
     this.suppressManualResize();
@@ -185,6 +195,7 @@ export class Popout {
     opts?: {
       phone?: boolean;
       application?: boolean;
+      child?: boolean;
       width?: number;
       height?: number;
       scalePercent?: number | null;
@@ -195,6 +206,7 @@ export class Popout {
   ): Popout | null {
     const isPhone = Boolean(opts?.phone);
     const isApp = Boolean(opts?.application);
+    const isChild = isApp && Boolean(opts?.child);
     let initApp: { width: number; height: number; area: number; remembered: boolean } | null = null;
     let savedArea: number | null = null;
     if (isApp && opts?.width && opts?.height && opts.width > 0 && opts.height > 0) {
@@ -207,7 +219,10 @@ export class Popout {
         opts.hostPlatform ?? null,
       );
       const lookupTitle = opts.appTitle || title;
-      savedArea = opts.deviceCode && lookupTitle ? loadAppWindowArea(opts.deviceCode, lookupTitle) : null;
+      savedArea =
+        !isChild && opts.deviceCode && lookupTitle
+          ? loadAppWindowArea(opts.deviceCode, lookupTitle)
+          : null;
       initApp = computeInitialAppLogicalSize({
         remoteLogicalW: remoteLogical.width,
         remoteLogicalH: remoteLogical.height,
@@ -221,9 +236,11 @@ export class Popout {
     const prefix = isPhone
       ? "popout-phone-"
       : isApp
-        ? initApp?.remembered
-          ? "popout-app-saved-"
-          : "popout-app-"
+        ? isChild
+          ? "popout-app-child-"
+          : initApp?.remembered
+            ? "popout-app-saved-"
+            : "popout-app-"
         : "popout-";
     const label = `${prefix}${Date.now().toString(36)}-${(seq++).toString(36)}`;
     // 桌面版：位置大小由 Rust 按目标显示器的 work_area 与 DPI 精确约束；网页版：按目标逻辑尺寸或主窗口比例打开
@@ -246,7 +263,7 @@ export class Popout {
       console.warn("can't open a popout window", e);
     }
     if (!win) return null;
-    const popout = new Popout(label, isPhone, isApp, win, title);
+    const popout = new Popout(label, isPhone, isApp, isChild, win, title);
     popout.appDeviceCode = opts?.deviceCode ?? null;
     popout.appTitle = opts?.appTitle || title;
     if (initApp) {
@@ -594,7 +611,7 @@ export class Popout {
     this.preferredLogicalArea = r.width * r.height;
     this.userZoomed = true;
     this.appFit.seed(r.width, r.height);
-    if (this.appDeviceCode && this.appTitle) {
+    if (!this.isChild && this.appDeviceCode && this.appTitle) {
       recordAppWindowSize(this.appDeviceCode, this.appTitle, r.width, r.height);
     }
   }

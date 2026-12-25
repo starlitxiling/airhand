@@ -252,6 +252,11 @@ export class RemoteSession implements GamepadTarget {
   preferredAppMiss: string | null = null;
   onApplicationClosed?: () => void;
   private appFirstSeq?: number;
+  private activeAppWindows: AppWindow[] = [];
+  private appFirstSeqs: (number | undefined)[] = [];
+  private closingChildUntil = new Map<number, number>();
+  private focusedAppWindowId: number | null = null;
+  private popoutFocusHandlers = new Map<string, () => void>();
   readonly code: string;
   /** 画面：包着每一路画面的 canvas（只看一个显示器时只有一个）。键盘焦点、鼠标事件、锁定指针都在它上面 */
   readonly screen: HTMLDivElement;
@@ -590,11 +595,16 @@ export class RemoteSession implements GamepadTarget {
     this.canvasHome.push(null);
     this.view = api.view(first, {
       size: (stream, w, h, firstSeq) => {
-        if (this.application && (firstSeq === undefined || firstSeq !== this.appFirstSeq)) return;
+        if (this.application) {
+          const displayIdx = this.canvasDisplay?.[stream] ?? stream;
+          const expectedSeq =
+            this.appFirstSeqs?.[displayIdx] ?? (displayIdx === 0 ? this.appFirstSeq : undefined);
+          if (firstSeq === undefined || firstSeq !== expectedSeq) return;
+        }
         if (stream >= this.canvases.length) return;
         this.frames[stream] = { w, h };
         this.layout();
-        if (this.application && !this.appReady) {
+        if (this.application && stream === 0 && !this.appReady) {
           this.appReady = true;
           this.handoffApplication();
           this.emit();
@@ -1844,10 +1854,12 @@ export class RemoteSession implements GamepadTarget {
     if (!c || !area) return;
     const dpr = p.dpr;
     const enhance = store.get().enhance;
-    const display = this.displays.find((x) => x.name === d.name);
+    const displayIdx = this.displays.findIndex((x) => x.name === d.name);
+    const display = displayIdx >= 0 ? this.displays[displayIdx] : undefined;
+    const targetAppWin = displayIdx >= 0 ? this.appWindowForDisplay(displayIdx) : this.appWindow;
     const { w: fw, h: fh } = this.frames[i] ?? (display ? { w: display.width, h: display.height } : this.frameSize(i));
     const standalone = isStandaloneMacApp(this.application, OS, api.kind);
-    if (this.application) void p.fitApplication?.(fw, fh, this.appWindow, this.hostPlatform);
+    if (this.application) void p.fitApplication?.(fw, fh, targetAppWin, this.hostPlatform);
     const size = fitSize(fw, fh, area.w, area.h, standalone, p.fullscreen);
     this.sendLayout(i, area, enhance);
     const ss = p.screen.style;
@@ -1943,7 +1955,7 @@ export class RemoteSession implements GamepadTarget {
    * （交出去的 canvas 不能挪到别的窗口里，Worker 换上新的解码器，自己要关键帧）。
    * 主窗口里至少留一路：都在弹出窗口里了（例如主窗口看的那个显示器拔掉了）就把第 0 路的放回来
    */
-  private placeCanvases(displays: number[], replace = false) {
+  private placeCanvases(displays: number[], replace: boolean | readonly boolean[] = false) {
     if (this.application && this.appFirstSeq === undefined) return;
     const n = Math.min(displays.length, MAX_STREAMS);
     const allowAllPopped =
@@ -1955,39 +1967,48 @@ export class RemoteSession implements GamepadTarget {
       this.dropPopout(this.displays[displays[0]].name);
     }
     const targetedKeyframes: number[] = [];
+    const now = performance.now();
     for (let i = 0; i < n; i++) {
-      const home = this.homeOf(displays[i]);
+      const displayIdx = displays[i];
+      const home = this.homeOf(displayIdx);
       const prevDisplay = this.canvasDisplay[i];
+      const forceReplace = Array.isArray(replace) ? Boolean(replace[i]) : Boolean(replace);
       const decision = decideStreamCanvasReplacement(
         Boolean(this.canvases[i]),
         prevDisplay,
-        displays[i],
+        displayIdx,
         this.canvasHome[i] !== home,
-        replace,
-        this.shown[i] === displays[i],
+        forceReplace,
+        this.shown[i] === displayIdx,
       );
       if (!decision.replace) {
-        this.canvasDisplay[i] = displays[i];
+        this.canvasDisplay[i] = displayIdx;
         continue;
       }
-      if (decision.requestTargetedKeyframe) {
+      const childWin = this.application && displayIdx > 0 ? this.activeAppWindows?.[displayIdx] : undefined;
+      const closingUntil = childWin ? this.closingChildUntil?.get(childWin.id) : undefined;
+      const isClosingChild = closingUntil !== undefined && now < closingUntil && home === null;
+      if (decision.requestTargetedKeyframe && !isClosingChild) {
         targetedKeyframes.push(i);
       }
-      if (this.application) this.appReady = false;
+      if (this.application && i === 0) this.appReady = false;
       this.canvases[i]?.remove();
       const c = this.newCanvas(home);
       this.canvases[i] = c;
       this.canvasHome[i] = home;
-      this.canvasDisplay[i] = displays[i];
-      if (prevDisplay !== undefined && prevDisplay !== displays[i]) {
-        const targetDisp = this.displays[displays[i]];
+      this.canvasDisplay[i] = displayIdx;
+      if (prevDisplay !== undefined && prevDisplay !== displayIdx) {
+        const targetDisp = this.displays[displayIdx];
         if (targetDisp && targetDisp.width > 0 && targetDisp.height > 0) {
           this.frames[i] = { w: targetDisp.width, h: targetDisp.height };
         }
       }
       // Worker has a fresh decoder for this stream: re-send layout on next render pass.
       this.sentLayouts[i] = "";
-      this.view.addCanvas(i, c, this.appFirstSeq);
+      const streamSeq = this.application
+        ? (this.appFirstSeqs?.[displayIdx] ?? (displayIdx === 0 ? this.appFirstSeq : undefined))
+        : undefined;
+      this.view.addCanvas(i, c, streamSeq);
     }
     const keepCount = Math.max(1, n);
     if (this.canvases.length > keepCount) {
@@ -2013,10 +2034,22 @@ export class RemoteSession implements GamepadTarget {
     return (name !== undefined && this.popouts.get(name)?.popout) || null;
   }
 
+  private isSuppressedMainAppChild(stream: number): boolean {
+    if (!this.application || stream <= 0) return false;
+    const displayIdx = this.canvasDisplay?.[stream] ?? this.shown[stream] ?? stream;
+    const dispName = this.displays[displayIdx]?.name;
+    if (dispName && this.opening.has(dispName)) return true;
+    const w = this.activeAppWindows?.[displayIdx];
+    const suppressedUntil = w ? this.closingChildUntil?.get(w.id) : undefined;
+    return suppressedUntil !== undefined && performance.now() < suppressedUntil;
+  }
+
   /** 在主窗口里显示的是第几路（别的在弹出窗口里） */
   private get mainStreams(): number[] {
     const out: number[] = [];
-    for (let i = 0; i < this.streamCount; i++) if (!this.canvasHome[i]) out.push(i);
+    for (let i = 0; i < this.streamCount; i++) {
+      if (!this.canvasHome[i] && !this.isSuppressedMainAppChild(i)) out.push(i);
+    }
     return out;
   }
 
@@ -2042,6 +2075,10 @@ export class RemoteSession implements GamepadTarget {
   private wanted(): number[] {
     const n = this.displays.length;
     if (!n) return [];
+    if (this.application) {
+      const limit = Math.min(Math.max(1, this.maxStreams), MAX_STREAMS, n);
+      return Array.from({ length: limit }, (_, i) => i);
+    }
     let first = this.displays.findIndex((d) => d.name === this.wantName);
     if (first < 0) first = this.currentDisplay < n ? this.currentDisplay : 0;
     const limit = Math.min(this.maxStreams, MAX_STREAMS);
@@ -3081,9 +3118,18 @@ export class RemoteSession implements GamepadTarget {
     void api.frame?.minimize().catch(error => console.warn("cannot minimize console", error));
   }
 
+  appWindowForDisplay(index: number): AppWindow | null {
+    if (!this.application) return null;
+    return this.activeAppWindows?.[index] ?? (index === 0 ? this.appWindow : null);
+  }
+
   private clearApplication() {
     clearTimeout(this.viewTimer);
     this.appFirstSeq = undefined;
+    this.appFirstSeqs = [];
+    this.activeAppWindows = [];
+    this.closingChildUntil?.clear();
+    this.focusedAppWindowId = null;
     this.appReady = false;
     this.appPopupBlocked = false;
     this.appPopupTimedOut = false;
@@ -3093,22 +3139,62 @@ export class RemoteSession implements GamepadTarget {
     this.sentView = null;
     this.encoder = null;
     this.input.reset();
+    for (const [name, opening] of [...this.opening.entries()]) {
+      if (name.startsWith("app:")) {
+        this.opening.delete(name);
+        opening.onClosed = null;
+        opening.close();
+      }
+    }
+    for (const name of [...this.popouts.keys()]) {
+      if (name.startsWith("app:")) this.dropPopout(name);
+    }
     this.dockDisplay(0);
     this.displays = [];
+    this.shown = [0];
     // 下一窗口第一帧确认之前，不能让 layoutMain 再显示旧画布（包括已断开的连接）。
+    for (let i = 1; i < this.canvases.length; i++) {
+      this.canvases[i]?.remove();
+      this.view.removeCanvas?.(i);
+    }
+    if (this.canvases.length > 1) this.canvases.splice(1);
+    if (this.canvasHome.length > 1) this.canvasHome.splice(1);
+    if (this.canvasDisplay.length > 1) this.canvasDisplay.splice(1);
+    if (this.frames.length > 1) this.frames.splice(1);
+    if (this.sentLayouts.length > 1) this.sentLayouts.splice(1);
+    if (this.canvasRects && this.canvasRects.length > 1) this.canvasRects.splice(1);
     this.canvases[0]?.remove();
     this.canvasHome[0] = null;
+    this.canvasDisplay[0] = undefined;
   }
 
-  /** 只让布局层看到一块随窗口变化的画布，名字不依赖文档标题。 */
-  private setApplication(w: AppWindow) {
-    this.appWindow = w;
-    this.displays = [buildAppDisplayInfo(w)];
+  /** 将活跃主窗 + 独立子窗口映射为互不重叠的合成显示器列表，名字绑定远端窗口 ID 而非标题。 */
+  private setApplicationWindows(windows: readonly AppWindow[]) {
+    this.activeAppWindows = windows.slice(0, MAX_STREAMS);
+    this.appWindow = this.activeAppWindows[0] ?? null;
+    let nextX = 0;
+    this.displays = this.activeAppWindows.map((w, index) => {
+      const info = buildAppDisplayInfo(w, index, nextX);
+      nextX += Math.max(2, w.width) + 32;
+      return info;
+    });
+    this.currentDisplay = 0;
+    this.shown = this.displays.length > 0 ? this.displays.map((_, i) => i) : [0];
   }
 
   private onApplications(ev: Extract<SessionEvent, { type: "applications" }>) {
     const outcome = resolveApplicationEvent(
-      { appWindow: this.appWindow, appFirstSeq: this.appFirstSeq, appState: this.appState, supportsDedicated: this.supportsDedicated, dedicated: this.dedicated, unlockLatched: this.unlockLatched, unlockBusy: this.unlockBusy },
+      {
+        appWindow: this.appWindow,
+        appFirstSeq: this.appFirstSeq,
+        activeWindows: this.activeAppWindows,
+        appFirstSeqs: this.appFirstSeqs,
+        appState: this.appState,
+        supportsDedicated: this.supportsDedicated,
+        dedicated: this.dedicated,
+        unlockLatched: this.unlockLatched,
+        unlockBusy: this.unlockBusy,
+      },
       ev,
       { hostPlatform: this.hostPlatform, isDesktopApi: api.kind === "desktop", hasCheckLockApi: Boolean(api.checkApplicationLock) },
     );
@@ -3116,12 +3202,58 @@ export class RemoteSession implements GamepadTarget {
     this.dedicated = outcome.dedicated;
     if (outcome.kind === "ignore") return;
     if (outcome.kind === "update") {
-      this.setApplication(outcome.window);
+      const now = performance.now();
+      const closingMap = (this.closingChildUntil ??= new Map());
+      for (const [childId, until] of [...closingMap.entries()]) {
+        if (now >= until || !outcome.windows.some((w, idx) => idx > 0 && w.id === childId)) {
+          closingMap.delete(childId);
+        }
+      }
+      const activeNames = new Set(outcome.windows.map((w) => `app:${w.id}`));
+      for (const [name, opening] of [...this.opening.entries()]) {
+        if (name.startsWith("app:") && !activeNames.has(name)) {
+          this.opening.delete(name);
+          opening.onClosed = null;
+          opening.close();
+        }
+      }
+      for (const name of [...this.popouts.keys()]) {
+        if (name.startsWith("app:") && !activeNames.has(name)) {
+          this.dropPopout(name);
+        }
+      }
+      if (this.focusedAppWindowId !== null && !outcome.windows.some((w) => w.id === this.focusedAppWindowId)) {
+        this.focusedAppWindowId = outcome.window.id;
+      }
+
+      this.setApplicationWindows(outcome.windows);
       this.appState = outcome.appState;
-      if (outcome.replaceCanvas) {
-        this.appFirstSeq = outcome.firstSeq;
-        this.frames[0] = { w: outcome.window.width, h: outcome.window.height };
-        this.placeCanvases([0], true);
+      this.appFirstSeq = outcome.firstSeq;
+      this.appFirstSeqs = [...outcome.streamFirstSeqs];
+      outcome.windows.forEach((win, idx) => {
+        if (outcome.replaceStreams[idx] || !this.frames[idx]) {
+          this.frames[idx] = { w: win.width, h: win.height };
+        }
+      });
+
+      const autoPopChildren =
+        this.appSeparate &&
+        !this.appPopupBlocked &&
+        (this.isPopped(0) || isStandaloneMacApp(this.application, OS, api.kind));
+      if (autoPopChildren) {
+        for (let idx = 1; idx < outcome.windows.length; idx++) {
+          const childWin = outcome.windows[idx];
+          const suppressedUntil = closingMap.get(childWin.id);
+          if (suppressedUntil !== undefined && now < suppressedUntil) continue;
+          if (!this.isPopped(idx) && this.popOut(idx)) {
+            this.focusedAppWindowId = childWin.id;
+          }
+        }
+      }
+
+      const want = this.wanted();
+      if (outcome.replaceStreams.some(Boolean) || this.canvases.length !== want.length) {
+        this.placeCanvases(want, outcome.replaceStreams);
       }
       this.layout();
       this.updateView();
@@ -3162,7 +3294,8 @@ export class RemoteSession implements GamepadTarget {
     this.appWindows = [];
     this.appState = null;
     this.appSeparate = separate;
-    this.setApplication(w);
+    this.focusedAppWindowId = w.id;
+    this.setApplicationWindows([w]);
     if (separate) this.appPopupBlocked = !this.popOut(0);
     this.command({ cmd: "application", sid: this.sid, window: id,
       ...(this.supportsDedicated && this.dedicated ? { dedicated: true } : {}) });
@@ -3215,7 +3348,11 @@ export class RemoteSession implements GamepadTarget {
    * 放出去之后主窗口里还要留下至少一个，没在看的要对方还能多发一路
    */
   canPopOut(index: number): boolean {
-    if (this.application) return index === 0 && !!this.appWindow && this.state === "live" && !this.isPopped(0);
+    if (this.application) {
+      const win = this.appWindowForDisplay(index);
+      const limit = Math.min(Math.max(1, this.maxStreams), MAX_STREAMS);
+      return Boolean(win) && index >= 0 && index < limit && this.state === "live" && !this.isPopped(index);
+    }
     if (!this.displays[index] || this.state !== "live" || this.maxStreams < 2 || this.isPopped(index)) return false;
     const want = this.wanted();
     if (want.includes(index)) return want.filter((i) => !this.isPopped(i)).length > 1;
@@ -3230,22 +3367,25 @@ export class RemoteSession implements GamepadTarget {
   popOut(index: number): boolean {
     if (!this.canPopOut(index)) return false;
     const name = this.displays[index].name;
+    const targetAppWin = this.appWindowForDisplay(index);
+    const isChildApp = this.application && index > 0;
     const popout = Popout.open(
-      this.appWindow?.title || this.hostName || this.code,
+      targetAppWin?.title || this.hostName || this.code,
       this.application
         ? {
             application: true,
-            width: this.appWindow?.width,
-            height: this.appWindow?.height,
-            scalePercent: this.appWindow?.scale_percent,
+            child: isChildApp,
+            width: targetAppWin?.width,
+            height: targetAppWin?.height,
+            scalePercent: targetAppWin?.scale_percent,
             hostPlatform: this.hostPlatform,
             deviceCode: this.code,
-            appTitle: this.appWindow?.title,
+            appTitle: targetAppWin?.title,
           }
         : undefined,
     );
     if (!popout) return false;
-    if (this.application) {
+    if (this.application && !isChildApp) {
       this.appPopupBlocked = false;
       this.appPopupTimedOut = false;
     }
@@ -3253,7 +3393,7 @@ export class RemoteSession implements GamepadTarget {
     popout.onClosed = () => {
       if (this.opening.get(name) === popout) {
         this.opening.delete(name);
-        if (this.application) {
+        if (this.application && !isChildApp) {
           this.appPopupTimedOut = popout.loadTimedOut;
           this.appPopupBlocked = true;
         }
@@ -3271,8 +3411,10 @@ export class RemoteSession implements GamepadTarget {
 
   /** 弹出窗口准备好了：这个显示器的画面换过去，挂上鼠标键盘 */
   private attachPopout(name: string, popout: Popout) {
-    this.appPopupBlocked = false;
-    this.appPopupTimedOut = false;
+    if (!popout.isChild) {
+      this.appPopupBlocked = false;
+      this.appPopupTimedOut = false;
+    }
     if (this.application) popout.root.classList.add("application");
     const input = this.newInput(popout.screen, (x, y) => this.locatePopout(popout, x, y));
     input.onHoverFocus = () => popout.focus();
@@ -3280,17 +3422,57 @@ export class RemoteSession implements GamepadTarget {
     input.setRemoteCursorHidden(!this.cursorVisible);
     const d: Detached = { name, popout, input };
     this.popouts.set(name, d);
-    if (isStandaloneMacApp(this.application, OS, api.kind)) {
-      popout.win.addEventListener("focus", syncShortcutCapture);
+    const appWinId = this.application && name.startsWith("app:") ? Number(name.slice(4)) : NaN;
+    if ((this.application || isStandaloneMacApp(this.application, OS, api.kind)) && popout.win?.addEventListener) {
+      const onFocus = () => {
+        syncShortcutCapture();
+        if (
+          this.application &&
+          Number.isFinite(appWinId) &&
+          this.sid !== null &&
+          this.state === "live" &&
+          !this.disposed &&
+          this.focusedAppWindowId !== appWinId
+        ) {
+          this.focusedAppWindowId = appWinId;
+          this.command({ cmd: "application", sid: this.sid, window: appWinId });
+        }
+      };
+      (this.popoutFocusHandlers ??= new Map()).set(name, onFocus);
+      popout.win.addEventListener("focus", onFocus);
       popout.win.addEventListener("blur", syncShortcutCapture);
     }
-    // 用户关掉了窗口：放回主窗口；若是副屏全屏借用窗口，同步恢复虚拟显示器与 Windows 副屏拓扑
+    // 用户关掉了窗口：独立子窗仅关闭远端对应子窗而不中断主会话；主应用窗关闭时结束会话或放回主窗口
     popout.onClosed = () => {
       if (this.popouts.get(name) !== d) return;
       this.dropPopout(name);
-      if (this.application && this.onApplicationClosed) {
-        this.onApplicationClosed();
-        return;
+      if (this.application) {
+        const isRootApp = this.appWindow !== null && name === `app:${this.appWindow.id}`;
+        if (!isRootApp && Number.isFinite(appWinId)) {
+          (this.closingChildUntil ??= new Map()).set(appWinId, performance.now() + 1500);
+          if (this.focusedAppWindowId === appWinId) {
+            this.focusedAppWindowId = this.appWindow?.id ?? null;
+          }
+          if (this.sid !== null && !this.disposed) {
+            this.command({ cmd: "closeApplicationWindow", sid: this.sid, window: appWinId });
+          }
+          this.popoutsChanged();
+          return;
+        }
+        for (const [openName, openPop] of [...this.opening.entries()]) {
+          if (openName.startsWith("app:")) {
+            this.opening.delete(openName);
+            openPop.onClosed = null;
+            openPop.close();
+          }
+        }
+        for (const childName of [...this.popouts.keys()]) {
+          if (childName.startsWith("app:")) this.dropPopout(childName);
+        }
+        if (this.onApplicationClosed) {
+          this.onApplicationClosed();
+          return;
+        }
       }
       if (this.borrowedDisplayName === name) {
         this.cleanupBorrowState();
@@ -3316,9 +3498,14 @@ export class RemoteSession implements GamepadTarget {
     const d = this.popouts.get(name);
     if (!d) return;
     this.popouts.delete(name);
-    if (isStandaloneMacApp(this.application, OS, api.kind)) {
-      d.popout.win.removeEventListener("focus", syncShortcutCapture);
-      d.popout.win.removeEventListener("blur", syncShortcutCapture);
+    const onFocus = this.popoutFocusHandlers?.get(name);
+    if (onFocus) {
+      this.popoutFocusHandlers?.delete(name);
+      d.popout.win?.removeEventListener?.("focus", onFocus);
+      d.popout.win?.removeEventListener?.("blur", syncShortcutCapture);
+    } else if (isStandaloneMacApp(this.application, OS, api.kind)) {
+      d.popout.win?.removeEventListener?.("focus", syncShortcutCapture);
+      d.popout.win?.removeEventListener?.("blur", syncShortcutCapture);
     }
     if (this.phonePopoutName === name) {
       this.phonePopoutName = null;

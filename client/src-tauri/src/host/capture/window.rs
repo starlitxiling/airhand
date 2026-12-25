@@ -191,6 +191,7 @@ impl Window {
             width: r.right.abs_diff(r.left),
             height: r.bottom.abs_diff(r.top),
             scale_percent,
+            first_seq: None,
         })
     }
 

@@ -1,12 +1,16 @@
-//! Unified macOS Remote Application multi-window composition (`组合显示`), popover/sticker/IME
-//! discovery, union bounding-box geometry, and presented-frame per-window hit routing.
+//! Per-window macOS Remote Application in-place overlay composition (`Scheme A`), overhanging
+//! popover nudging/clamping, owner attribution across independent `layer == 0` session windows,
+//! and presented-frame hit routing.
 
 use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{CGPoint, CGRect};
 
 use super::Window;
-use super::child_scope::pid_exec_path;
+use super::child_scope::{
+    SMALL_POPUP_PROXIMITY_PT, is_stage_manager_or_detached_helper, is_tiny_untitled_hover_tooltip,
+    pid_exec_path,
+};
 use super::geometry::{
     CgWindowInfo, DisplayRect, LogicalRect, best_display_for_rect, even_physical_size,
     is_inside_menubar_strip, map_normalized_point, menubar_height_on_display, scale_for_rect,
@@ -167,22 +171,6 @@ impl Presented {
             GroupHitDecision::HitWindow(hit),
         )
     }
-
-    /// Best-effort lookup of which `layer == 0` window in the composited group lies under
-    /// `(norm_x, norm_y)` (used when activating from `Inactive` state so clicking `图片查看器`
-    /// focuses `图片查看器` while clicking exposed `root` focuses `root`).
-    pub(super) fn preferred_layer0_window_at(
-        &self,
-        norm_x: f32,
-        norm_y: f32,
-    ) -> Option<Window> {
-        let capture_rect = self.capture_rect?;
-        let pt = map_normalized_point(capture_rect, norm_x, norm_y)?;
-        self.windows
-            .iter()
-            .find(|w| w.layer == 0 && w.bounds.contains(pt))
-            .map(|w| w.window())
-    }
 }
 
 pub(super) fn is_ime_executable_path(executable: &str) -> bool {
@@ -201,19 +189,117 @@ pub(super) fn system_ime(pid: u32) -> bool {
     pid_exec_path(pid).is_some_and(|p| is_ime_executable_path(&p))
 }
 
-/// Assemble the unified composited window group for `root` on `root`'s display:
-/// 1) `root` window (whenever on-screen);
-/// 2) All active `layer == 0` child/viewer/popup windows tracked in `ChildScope`;
-/// 3) ALL visible (`on_screen && alpha > 0 && w >= 16 && h >= 12`) `layer > 0` floating, popover,
-///    menu, sticker, hover-preview, and inline-candidate windows owned by `root.pid` or same outer
-///    `.app` bundle helper PIDs (excluding `layer == 25` menu-bar tray icons and fullscreen untitled
-///    click-through overlays);
-/// 4) Visible `layer > 0` system IME windows above the app when any app/bundle PID is frontmost.
+/// Compute a gentle nudged top-left position to fit a movable transient overlay (`overlay`)
+/// completely inside `parent` when `overlay` overhangs outside `parent` and is no larger than
+/// `parent`. Returns `None` when `overlay` already fits inside `parent` or exceeds `parent` size.
+pub(super) fn fit_overlay_inside_parent(
+    overlay: LogicalRect,
+    parent: LogicalRect,
+) -> Option<CGPoint> {
+    if !overlay.x.is_finite()
+        || !overlay.y.is_finite()
+        || !overlay.w.is_finite()
+        || !overlay.h.is_finite()
+        || !parent.x.is_finite()
+        || !parent.y.is_finite()
+        || !parent.w.is_finite()
+        || !parent.h.is_finite()
+        || overlay.w <= 0.0
+        || overlay.h <= 0.0
+        || parent.w <= 0.0
+        || parent.h <= 0.0
+        || overlay.w > parent.w
+        || overlay.h > parent.h
+    {
+        return None;
+    }
+    let new_x = overlay.x.clamp(parent.x, parent.x + parent.w - overlay.w);
+    let new_y = overlay.y.clamp(parent.y, parent.y + parent.h - overlay.h);
+    if (new_x - overlay.x).abs() > 0.5 || (new_y - overlay.y).abs() > 0.5 {
+        Some(CGPoint::new(new_x, new_y))
+    } else {
+        None
+    }
+}
+
+/// Assign a transient overlay (`layer > 0` popover/menu/sticker/IME or tiny `< 160×100` untitled
+/// `layer == 0` hover tooltip) to its owning `layer == 0` window among `open_layer0_front_to_back`:
+/// 1) First window in front-to-back Z-order containing any anchor point (center or inset corners)
+///    of `ov_bounds` — ensuring a context menu opened near the bottom edge of a frontmost child
+///    viewer stays on that child viewer rather than falling onto `root` behind it, while a hover
+///    panel opened on an exposed region of `root` belongs to `root`;
+/// 2) Window with maximum positive intersection area (tie-broken front-to-back);
+/// 3) Nearest window within `IME_GROUP_PROXIMITY_PT` (tie-broken front-to-back).
+pub(super) fn assign_overlay_owner(
+    ov_bounds: LogicalRect,
+    open_layer0_front_to_back: &[GroupWindow],
+) -> Option<u32> {
+    if open_layer0_front_to_back.is_empty() || ov_bounds.w <= 0.0 || ov_bounds.h <= 0.0 {
+        return None;
+    }
+    if open_layer0_front_to_back.len() == 1 {
+        let only = open_layer0_front_to_back[0];
+        return only
+            .bounds
+            .within_margin(ov_bounds, IME_GROUP_PROXIMITY_PT)
+            .then_some(only.id);
+    }
+    let inset_x = 4.0_f64.min(ov_bounds.w * 0.25);
+    let inset_y = 4.0_f64.min(ov_bounds.h * 0.25);
+    let samples = [
+        ov_bounds.center(),
+        CGPoint::new(ov_bounds.x + inset_x, ov_bounds.y + inset_y),
+        CGPoint::new(ov_bounds.x + ov_bounds.w - inset_x, ov_bounds.y + inset_y),
+        CGPoint::new(ov_bounds.x + inset_x, ov_bounds.y + ov_bounds.h - inset_y),
+        CGPoint::new(
+            ov_bounds.x + ov_bounds.w - inset_x,
+            ov_bounds.y + ov_bounds.h - inset_y,
+        ),
+    ];
+    for w in open_layer0_front_to_back {
+        if samples.iter().any(|&pt| w.bounds.contains(pt)) {
+            return Some(w.id);
+        }
+    }
+    let mut best_overlap: Option<(f64, u32)> = None;
+    for w in open_layer0_front_to_back {
+        let area = w.bounds.intersection_area(ov_bounds);
+        if area > 0.0 && best_overlap.is_none_or(|(best, _)| area > best) {
+            best_overlap = Some((area, w.id));
+        }
+    }
+    if let Some((_, id)) = best_overlap {
+        return Some(id);
+    }
+    let ov_center = ov_bounds.center();
+    open_layer0_front_to_back
+        .iter()
+        .filter(|w| w.bounds.within_margin(ov_bounds, IME_GROUP_PROXIMITY_PT))
+        .min_by(|a, b| {
+            let ca = a.bounds.center();
+            let cb = b.bounds.center();
+            let da = (ca.x - ov_center.x).powi(2) + (ca.y - ov_center.y).powi(2);
+            let db = (cb.x - ov_center.x).powi(2) + (cb.y - ov_center.y).powi(2);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|w| w.id)
+}
+
+/// Assemble the in-place composited window group for a single `layer == 0` window `owner`
+/// (`root` on stream `0`, or an independent `layer == 0` child window on streams `1..3`):
+/// 1) `owner` itself (must be on-screen; other independent `layer == 0` children are NEVER merged);
+/// 2) Transient overlays assigned to `owner` among `session_layer0`:
+///    - Visible same-app/bundle `layer > 0` popovers, sticker/emoji panels, menus, and hover previews
+///      (excluding `layer == 25` menu-bar status icons and fullscreen untitled click-through watermarks);
+///    - Tiny `< 160×100` untitled `layer == 0` hover tooltips (e.g. WeChat `120×120` GIF preview);
+///    - Visible `layer > 0` system IME candidate strips above `owner` when the app is frontmost;
+/// 3) `capture_rect` is STRICTLY clamped to `owner_info.bounds` intersected with `owner`'s display
+///    (`0px` `capture_rect` growth, `0` aspect-ratio deformation, and `0` black padding bars!).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn assemble_composited_group(
-    root: Window,
-    root_info: &CgWindowInfo,
-    children: &[Window],
+    owner: Window,
+    owner_info: &CgWindowInfo,
+    session_layer0: &[Window],
     on_screen: &[CgWindowInfo],
     displays: &[DisplayRect],
     self_pid: u32,
@@ -223,34 +309,68 @@ pub(super) fn assemble_composited_group(
     mut is_ime_pid: impl FnMut(u32) -> bool,
     mut is_interactive_overlay: impl FnMut(&CgWindowInfo, usize) -> bool,
 ) -> Option<CompositedGroup> {
-    let anchor_bounds = if root_info.on_screen && root_info.bounds.w > 0.0 && root_info.bounds.h > 0.0
-    {
-        root_info.bounds
-    } else {
-        children
-            .iter()
-            .find_map(|c| {
-                on_screen
-                    .iter()
-                    .find(|w| w.window_id == c.window_id && w.pid == c.pid && w.on_screen)
-                    .map(|w| w.bounds)
-            })
-            .unwrap_or(root_info.bounds)
-    };
-    let root_display = best_display_for_rect(anchor_bounds, displays);
-    let menubar_h = root_display.map_or(0.0, |d| menubar_height_on_display(d.bounds, on_screen));
+    if !owner_info.on_screen || owner_info.bounds.w <= 0.0 || owner_info.bounds.h <= 0.0 {
+        return None;
+    }
+    let owner_display = best_display_for_rect(owner_info.bounds, displays);
+    let menubar_h = owner_display.map_or(0.0, |d| menubar_height_on_display(d.bounds, on_screen));
 
-    let intersects_root_display = |rect: LogicalRect| -> bool {
-        match root_display {
-            Some(d) => rect
-                .intersect(d.bounds)
-                .is_some_and(|r| r.w >= 2.0 && r.h >= 2.0),
-            None => rect.w >= 2.0 && rect.h >= 2.0,
+    let open_layer0_front_to_back: Vec<GroupWindow> = {
+        let mut list = Vec::new();
+        for w in on_screen {
+            if w.on_screen
+                && w.alpha > 0.0
+                && w.layer == 0
+                && w.bounds.w >= 16.0
+                && w.bounds.h >= 12.0
+                && ((w.window_id == owner.window_id && w.pid == owner.pid)
+                    || session_layer0
+                        .iter()
+                        .any(|p| p.window_id == w.window_id && p.pid == w.pid))
+            {
+                list.push(GroupWindow {
+                    id: w.window_id,
+                    pid: w.pid,
+                    layer: 0,
+                    bounds: w.bounds,
+                });
+            }
         }
+        if !list.iter().any(|g| g.id == owner.window_id && g.pid == owner.pid) {
+            list.push(GroupWindow {
+                id: owner.window_id,
+                pid: owner.pid,
+                layer: 0,
+                bounds: owner_info.bounds,
+            });
+        }
+        list
+    };
+    let anchor_rects: Vec<LogicalRect> =
+        open_layer0_front_to_back.iter().map(|g| g.bounds).collect();
+
+    let strict_owner_crop = if allow_display_filter && let Some(d) = owner_display {
+        owner_info
+            .bounds
+            .clamped_local_crop(d.bounds)
+            .and_then(|(clamped, cg_crop)| {
+                let phys = even_physical_size(clamped.w, clamped.h, d.scale)?;
+                Some((d, clamped, cg_crop, phys))
+            })
+    } else {
+        None
+    };
+    let target_capture_rect = strict_owner_crop
+        .as_ref()
+        .map_or(owner_info.bounds, |(_, clamped, _, _)| *clamped);
+
+    let intersects_owner_capture = |rect: LogicalRect| -> bool {
+        rect.intersect(target_capture_rect)
+            .is_some_and(|r| r.w >= 2.0 && r.h >= 2.0)
     };
 
-    // Pass 1: collect all app/bundle windows (root + adopted layer==0 children + all valid layer>0 popovers)
-    // along with their `on_screen` indices so we preserve exact front-to-back WindowServer Z-order.
+    // Pass 1: collect `owner` + in-place transient same-app overlays assigned to `owner`
+    // in exact front-to-back WindowServer Z-order.
     let mut indexed_windows: Vec<(usize, GroupWindow)> = Vec::new();
     for (idx, w) in on_screen.iter().enumerate() {
         if !w.on_screen
@@ -262,20 +382,37 @@ pub(super) fn assemble_composited_group(
         {
             continue;
         }
-        let is_root = w.window_id == root.window_id && w.pid == root.pid;
-        if !is_root && !intersects_root_display(w.bounds) {
+        let is_owner = w.window_id == owner.window_id && w.pid == owner.pid;
+        if is_owner {
+            indexed_windows.push((
+                idx,
+                GroupWindow {
+                    id: w.window_id,
+                    pid: w.pid,
+                    layer: w.layer,
+                    bounds: w.bounds,
+                },
+            ));
             continue;
         }
-        let is_adopted_child = w.layer == 0
-            && !is_root
-            && children
+        if !intersects_owner_capture(w.bounds) {
+            continue;
+        }
+        let is_tiny_hover = is_tiny_untitled_hover_tooltip(w)
+            && !session_layer0
                 .iter()
-                .any(|c| c.window_id == w.window_id && c.pid == w.pid);
-        let is_app_popover = if !is_root && !is_adopted_child && w.layer > 0 && same_app(w.pid) {
-            let is_status_bar_icon = root_display.is_some_and(|d| {
+                .any(|p| p.window_id == w.window_id && p.pid == w.pid)
+            && owner_info
+                .bounds
+                .within_margin(w.bounds, SMALL_POPUP_PROXIMITY_PT)
+            && same_app(w.pid)
+            && !is_stage_manager_or_detached_helper(w, on_screen, &anchor_rects)
+            && is_interactive_overlay(w, idx);
+        let is_app_popover = if !is_tiny_hover && w.layer > 0 && same_app(w.pid) {
+            let is_status_bar_icon = owner_display.is_some_and(|d| {
                 w.layer == 25 && is_inside_menubar_strip(w.bounds, d.bounds, menubar_h)
             });
-            let is_fullscreen_click_through = root_display.is_some_and(|d| {
+            let is_fullscreen_click_through = owner_display.is_some_and(|d| {
                 w.name.trim().is_empty()
                     && d.bounds.w > 0.0
                     && d.bounds.h > 0.0
@@ -287,7 +424,10 @@ pub(super) fn assemble_composited_group(
             false
         };
 
-        if is_root || is_adopted_child || is_app_popover {
+        if (is_tiny_hover || is_app_popover)
+            && assign_overlay_owner(w.bounds, &open_layer0_front_to_back)
+                == Some(owner.window_id)
+        {
             indexed_windows.push((
                 idx,
                 GroupWindow {
@@ -304,11 +444,17 @@ pub(super) fn assemble_composited_group(
         return None;
     }
 
-    // Pass 2: include visible `layer > 0` system IME windows above the app group when frontmost.
+    // Pass 2: include visible `layer > 0` system IME windows above `owner` when frontmost.
     if app_is_frontmost {
-        let backmost_app_idx = indexed_windows.last().map_or(0, |(idx, _)| *idx);
+        let owner_idx = indexed_windows
+            .iter()
+            .find(|(_, g)| g.id == owner.window_id && g.pid == owner.pid)
+            .map_or_else(
+                || indexed_windows.last().map_or(0, |(idx, _)| *idx),
+                |(idx, _)| *idx,
+            );
         let app_rects: Vec<LogicalRect> = indexed_windows.iter().map(|(_, g)| g.bounds).collect();
-        for (idx, w) in on_screen[..backmost_app_idx].iter().enumerate() {
+        for (idx, w) in on_screen[..owner_idx].iter().enumerate() {
             if !w.on_screen
                 || w.alpha <= 0.0
                 || w.layer <= 0
@@ -316,11 +462,11 @@ pub(super) fn assemble_composited_group(
                 || !(16.0..=1200.0).contains(&w.bounds.w)
                 || !(12.0..=520.0).contains(&w.bounds.h)
                 || indexed_windows.iter().any(|(_, g)| g.id == w.window_id)
-                || !intersects_root_display(w.bounds)
+                || !intersects_owner_capture(w.bounds)
             {
                 continue;
             }
-            if root_display.is_some_and(|d| {
+            if owner_display.is_some_and(|d| {
                 w.layer == 25 && is_inside_menubar_strip(w.bounds, d.bounds, menubar_h)
             }) {
                 continue;
@@ -328,6 +474,8 @@ pub(super) fn assemble_composited_group(
             if app_rects
                 .iter()
                 .any(|r| r.within_margin(w.bounds, IME_GROUP_PROXIMITY_PT))
+                && assign_overlay_owner(w.bounds, &open_layer0_front_to_back)
+                    == Some(owner.window_id)
                 && is_ime_pid(w.pid)
             {
                 indexed_windows.push((
@@ -345,13 +493,8 @@ pub(super) fn assemble_composited_group(
     }
 
     let windows: Vec<GroupWindow> = indexed_windows.into_iter().map(|(_, g)| g).collect();
-    let union_rect = LogicalRect::union_all(windows.iter().map(|g| g.bounds))?;
 
-    if allow_display_filter
-        && let Some(d) = root_display
-        && let Some((clamped_rect, cg_crop)) = union_rect.clamped_local_crop(d.bounds)
-        && let Some(physical_size) = even_physical_size(clamped_rect.w, clamped_rect.h, d.scale)
-    {
+    if let Some((d, clamped_rect, cg_crop, physical_size)) = strict_owner_crop {
         return Some(CompositedGroup {
             display_id: Some(d.id),
             display_bounds: Some(d.bounds),
@@ -367,13 +510,13 @@ pub(super) fn assemble_composited_group(
     let fallback_win = windows
         .iter()
         .copied()
-        .find(|g| g.id == root.window_id && g.pid == root.pid)
+        .find(|g| g.id == owner.window_id && g.pid == owner.pid)
         .unwrap_or(windows[0]);
     let scale = scale_for_rect(fallback_win.bounds, displays);
     let physical_size = even_physical_size(fallback_win.bounds.w, fallback_win.bounds.h, scale)?;
     Some(CompositedGroup {
-        display_id: root_display.map(|d| d.id),
-        display_bounds: root_display.map(|d| d.bounds),
+        display_id: owner_display.map(|d| d.id),
+        display_bounds: owner_display.map(|d| d.bounds),
         scale,
         capture_rect: fallback_win.bounds,
         display_crop: None,
@@ -421,14 +564,15 @@ mod tests {
     }
 
     #[test]
-    fn union_bounding_box_composites_root_and_image_viewer_rejects_empty_gaps_and_routes_z_order() {
+    fn root_and_child_capture_rects_stay_strictly_invariant_and_isolate_overlays_by_owner() {
         let now = Instant::now();
         let qq_pid = 83791;
         let root = Window::from_parts(37875, qq_pid);
         let viewer = Window::from_parts(48772, qq_pid);
         let qq_chat = win(37875, qq_pid, 0, "QQ", "QQ", (100., 200., 1100., 760.));
-        // Viewer protrudes 100pt ABOVE qq_chat (y=100..200) and 250pt RIGHT of qq_chat (x=1200..1450),
-        // creating an L-shaped empty gap at top-left (x=100..650, y=100..200) and bottom-right (x=1200..1450, y=780..960).
+        // Viewer protrudes 100pt ABOVE qq_chat (y=100..200) and 250pt RIGHT of qq_chat (x=1200..1450).
+        // Under Scheme A, opening `qq_viewer` NEVER stretches `root`'s `capture_rect` or adds black bars;
+        // `root` and `viewer` capture as separate streams strictly bounded to their own `bounds`!
         let qq_viewer = win(
             48772,
             qq_pid,
@@ -437,15 +581,26 @@ mod tests {
             "图片查看器",
             (650., 100., 800., 680.),
         );
+        // Context menu opened near bottom of frontmost `qq_viewer` (hanging down over `qq_chat`)
+        let viewer_menu = win(49001, qq_pid, 101, "QQ", "", (700., 680., 180., 220.));
+        // Tiny < 160x100 untitled layer==0 hover GIF preview opened on exposed left side of `qq_chat`
+        let root_hover_gif = win(49002, qq_pid, 0, "QQ", "", (220., 420., 120., 120.));
         let displays = [xiling_display()];
+        let session_layer0 = [root, viewer];
+        let on_screen = [
+            viewer_menu.clone(),
+            root_hover_gif.clone(),
+            qq_viewer.clone(),
+            qq_chat.clone(),
+        ];
 
-        // 1. Viewer in front of root: `[qq_viewer, qq_chat]`
-        let on_screen_viewer_front = [qq_viewer.clone(), qq_chat.clone()];
-        let group = assemble_composited_group(
+        // 1. Root stream group: capture_rect is STRICTLY `qq_chat.bounds` (0px growth!),
+        //    includes `root_hover_gif` + `qq_chat`, and EXCLUDES `qq_viewer` and `viewer_menu`!
+        let root_group = assemble_composited_group(
             root,
             &qq_chat,
-            &[viewer],
-            &on_screen_viewer_front,
+            &session_layer0,
+            &on_screen,
             &displays,
             99999,
             true,
@@ -455,109 +610,54 @@ mod tests {
             |_, _| true,
         )
         .unwrap();
+        assert_eq!(root_group.capture_rect, qq_chat.bounds);
+        assert_eq!(root_group.physical_size, (2200, 1520));
+        assert_eq!(root_group.keys(), vec![(49002, qq_pid), (37875, qq_pid)]);
 
-        assert_eq!(
-            group.capture_rect,
-            LogicalRect {
-                x: 100.,
-                y: 100.,
-                w: 1350.,
-                h: 860.,
-            }
-        );
-        assert_eq!(group.physical_size, (2700, 1720));
-        assert_eq!(group.keys(), vec![(48772, qq_pid), (37875, qq_pid)]);
+        // 2. Child viewer stream group: capture_rect is STRICTLY `qq_viewer.bounds`,
+        //    includes `viewer_menu` + `qq_viewer`, and EXCLUDES `qq_chat` and `root_hover_gif`!
+        let viewer_group = assemble_composited_group(
+            viewer,
+            &qq_viewer,
+            &session_layer0,
+            &on_screen,
+            &displays,
+            99999,
+            true,
+            true,
+            |p| p == qq_pid,
+            |_| false,
+            |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(viewer_group.capture_rect, qq_viewer.bounds);
+        assert_eq!(viewer_group.physical_size, (1600, 1360));
+        assert_eq!(viewer_group.keys(), vec![(49001, qq_pid), (48772, qq_pid)]);
 
+        // 3. Presented hit routing on `viewer_group`: clicking inside `viewer_menu` hits `viewer_menu`;
+        //    when `viewer_menu` closes, the newly uncovered spot on `qq_viewer` is protected for 500ms.
         let mut presented = Presented::default();
-        presented.publish_group(now, root.id(), group.capture_rect, &group.windows);
-
-        let norm_for = |gx: f64, gy: f64| -> (f32, f32) {
-            (
-                ((gx - group.capture_rect.x) / group.capture_rect.w) as f32,
-                ((gy - group.capture_rect.y) / group.capture_rect.h) as f32,
-            )
-        };
-
-        // Empty gap above chat & left of viewer (x=250, y=140) -> MUST be rejected (EmptyGap)!
-        let (nx_gap1, ny_gap1) = norm_for(250., 140.);
+        presented.publish_group(
+            now,
+            viewer.id(),
+            viewer_group.capture_rect,
+            &viewer_group.windows,
+        );
+        let nx_menu = ((740. - qq_viewer.bounds.x) / qq_viewer.bounds.w) as f32;
+        let ny_menu = ((720. - qq_viewer.bounds.y) / qq_viewer.bounds.h) as f32;
         assert_eq!(
             presented
-                .classify_normalized_point(
-                    nx_gap1,
-                    ny_gap1,
-                    now,
-                    &on_screen_viewer_front,
-                    true,
-                    |_| false,
-                )
+                .classify_normalized_point(nx_menu, ny_menu, now, &on_screen, true, |_| false)
                 .1,
-            GroupHitDecision::EmptyGap
-        );
-        // Empty gap below viewer & right of chat (x=1350, y=880) -> MUST be rejected (EmptyGap)!
-        let (nx_gap2, ny_gap2) = norm_for(1350., 880.);
-        assert_eq!(
-            presented
-                .classify_normalized_point(
-                    nx_gap2,
-                    ny_gap2,
-                    now,
-                    &on_screen_viewer_front,
-                    true,
-                    |_| false,
-                )
-                .1,
-            GroupHitDecision::EmptyGap
+            GroupHitDecision::HitWindow(viewer_group.windows[0])
         );
 
-        // Overlap region (x=850, y=400) hits frontmost `qq_viewer` (48772).
-        let (nx_overlap, ny_overlap) = norm_for(850., 400.);
-        assert_eq!(
-            presented
-                .classify_normalized_point(
-                    nx_overlap,
-                    ny_overlap,
-                    now,
-                    &on_screen_viewer_front,
-                    true,
-                    |_| false,
-                )
-                .1,
-            GroupHitDecision::HitWindow(group.windows[0])
-        );
-        assert_eq!(
-            presented.preferred_layer0_window_at(nx_overlap, ny_overlap),
-            Some(viewer)
-        );
-
-        // Exposed region of `qq_chat` beside viewer (x=300, y=500) hits `qq_chat` (37875)!
-        let (nx_chat, ny_chat) = norm_for(300., 500.);
-        assert_eq!(
-            presented
-                .classify_normalized_point(
-                    nx_chat,
-                    ny_chat,
-                    now,
-                    &on_screen_viewer_front,
-                    true,
-                    |_| false,
-                )
-                .1,
-            GroupHitDecision::HitWindow(group.windows[1])
-        );
-        assert_eq!(
-            presented.preferred_layer0_window_at(nx_chat, ny_chat),
-            Some(root)
-        );
-
-        // 2. User clicks exposed `qq_chat` -> macOS raises `qq_chat` in front of `qq_viewer`: `[qq_chat, qq_viewer]`.
-        // BOTH remain visible in the union capture, and overlap now routes to `qq_chat` while exposed
-        // protruding `qq_viewer` (x=1350, y=300) still routes to `qq_viewer`!
-        let on_screen_chat_front = [qq_chat.clone(), qq_viewer.clone()];
-        let group_chat_front = assemble_composited_group(
-            root,
-            &qq_chat,
-            &[viewer],
-            &on_screen_chat_front,
+        let on_screen_no_menu = [qq_viewer.clone(), qq_chat.clone()];
+        let viewer_no_menu = assemble_composited_group(
+            viewer,
+            &qq_viewer,
+            &session_layer0,
+            &on_screen_no_menu,
             &displays,
             99999,
             true,
@@ -567,147 +667,44 @@ mod tests {
             |_, _| true,
         )
         .unwrap();
-        assert_eq!(
-            group_chat_front.keys(),
-            vec![(37875, qq_pid), (48772, qq_pid)]
-        );
-        presented.publish_group(
-            now + Duration::from_millis(20),
-            root.id(),
-            group_chat_front.capture_rect,
-            &group_chat_front.windows,
-        );
-        // Reordering without closing must NOT arm revoked cooldown on either window!
-        assert_eq!(
-            presented
-                .classify_normalized_point(
-                    nx_overlap,
-                    ny_overlap,
-                    now + Duration::from_millis(30),
-                    &on_screen_chat_front,
-                    true,
-                    |_| false,
-                )
-                .1,
-            GroupHitDecision::HitWindow(group_chat_front.windows[0])
-        );
-        let (nx_viewer_right, ny_viewer_right) = norm_for(1350., 300.);
-        assert_eq!(
-            presented
-                .classify_normalized_point(
-                    nx_viewer_right,
-                    ny_viewer_right,
-                    now + Duration::from_millis(30),
-                    &on_screen_chat_front,
-                    true,
-                    |_| false,
-                )
-                .1,
-            GroupHitDecision::HitWindow(group_chat_front.windows[1])
-        );
-
-        // 3a. If `qq_viewer` closes while ALREADY behind `qq_chat` (`[qq_chat, qq_viewer]`),
-        // `(850, 400)` was already showing `qq_chat`, so `qq_chat` stays immediately clickable!
-        let on_screen_root_only = [qq_chat.clone()];
-        let group_shrunk = assemble_composited_group(
-            root,
-            &qq_chat,
-            &[],
-            &on_screen_root_only,
-            &displays,
-            99999,
-            true,
-            true,
-            |p| p == qq_pid,
-            |_| false,
-            |_, _| true,
-        )
-        .unwrap();
-        assert_eq!(group_shrunk.capture_rect, qq_chat.bounds);
-        assert_eq!(group_shrunk.physical_size, (2200, 1520));
-
-        let t_bg_close = now + Duration::from_millis(60);
-        presented.publish_group(
-            t_bg_close,
-            root.id(),
-            group_shrunk.capture_rect,
-            &group_shrunk.windows,
-        );
-        let nx_in_closed_viewer = ((850. - qq_chat.bounds.x) / qq_chat.bounds.w) as f32;
-        let ny_in_closed_viewer = ((400. - qq_chat.bounds.y) / qq_chat.bounds.h) as f32;
-        assert_eq!(
-            presented
-                .classify_normalized_point(
-                    nx_in_closed_viewer,
-                    ny_in_closed_viewer,
-                    t_bg_close + Duration::from_millis(20),
-                    &on_screen_root_only,
-                    true,
-                    |_| false,
-                )
-                .1,
-            GroupHitDecision::HitWindow(group_shrunk.windows[0])
-        );
-
-        // 3b. When `qq_viewer` is IN FRONT OF `qq_chat` (`[qq_viewer, qq_chat]`) and closes,
-        // `capture_rect` shrinks back to `qq_chat.bounds` AND the newly uncovered overlap region
-        // on `qq_chat` is protected for 500ms against late clicks (e.g. double-clicking ×)!
-        let t_reopen = now + Duration::from_millis(100);
-        presented.publish_group(t_reopen, root.id(), group.capture_rect, &group.windows);
-        let t_close = now + Duration::from_millis(150);
+        assert_eq!(viewer_no_menu.capture_rect, qq_viewer.bounds);
+        let t_close = now + Duration::from_millis(50);
         presented.publish_group(
             t_close,
-            root.id(),
-            group_shrunk.capture_rect,
-            &group_shrunk.windows,
+            viewer.id(),
+            viewer_no_menu.capture_rect,
+            &viewer_no_menu.windows,
         );
         assert_eq!(
             presented
                 .classify_normalized_point(
-                    nx_in_closed_viewer,
-                    ny_in_closed_viewer,
-                    t_close + Duration::from_millis(120),
-                    &on_screen_root_only,
+                    nx_menu,
+                    ny_menu,
+                    t_close + Duration::from_millis(100),
+                    &on_screen_no_menu,
                     true,
                     |_| false,
                 )
                 .1,
             GroupHitDecision::BlockStale
         );
-        // Exposed chat region that was never under viewer remains immediately clickable!
-        let nx_exposed_chat = ((300. - qq_chat.bounds.x) / qq_chat.bounds.w) as f32;
-        let ny_exposed_chat = ((500. - qq_chat.bounds.y) / qq_chat.bounds.h) as f32;
         assert_eq!(
             presented
                 .classify_normalized_point(
-                    nx_exposed_chat,
-                    ny_exposed_chat,
-                    t_close + Duration::from_millis(120),
-                    &on_screen_root_only,
-                    true,
-                    |_| false,
-                )
-                .1,
-            GroupHitDecision::HitWindow(group_shrunk.windows[0])
-        );
-        // After 500ms cooldown expires, the overlap region on `qq_chat` is clickable again.
-        assert_eq!(
-            presented
-                .classify_normalized_point(
-                    nx_in_closed_viewer,
-                    ny_in_closed_viewer,
+                    nx_menu,
+                    ny_menu,
                     t_close + Duration::from_millis(550),
-                    &on_screen_root_only,
+                    &on_screen_no_menu,
                     true,
                     |_| false,
                 )
                 .1,
-            GroupHitDecision::HitWindow(group_shrunk.windows[0])
+            GroupHitDecision::HitWindow(viewer_no_menu.windows[0])
         );
     }
 
     #[test]
-    fn wechat_and_qq_sticker_panels_stay_visible_on_hover_search_focus_wide_named_and_protruding() {
+    fn wechat_and_qq_sticker_panels_nudge_inside_parent_and_keep_zero_capture_rect_growth() {
         let wechat_pid = 48482;
         let appex_pid = 86062;
         let ime_pid = 817;
@@ -722,8 +719,47 @@ mod tests {
         let own_click_through_wm = win(39901, wechat_pid, 25, "微信", "", (0., 0., 1920., 1080.));
 
         let wechat_chat = win(39113, wechat_pid, 0, "微信", "微信", (362., 180., 1200., 760.));
-        // Wide (> 680pt), non-empty title ("表情"), protruding LEFT (x=220 < 362) and ABOVE (y=90 < 180)
-        // `wechat_chat`, opened on HOVER without any click trigger, with focus inside "搜索表情"!
+        // Overhanging sticker popover protruding LEFT (x=220 < 362) and ABOVE (y=90 < 180):
+        // `fit_overlay_inside_parent` computes the exact nudged position `(362, 180)` inside `wechat_chat.bounds`!
+        let raw_sticker_bounds = LogicalRect {
+            x: 220.,
+            y: 90.,
+            w: 740.,
+            h: 460.,
+        };
+        assert_eq!(
+            fit_overlay_inside_parent(raw_sticker_bounds, wechat_chat.bounds),
+            Some(CGPoint::new(362., 180.))
+        );
+        // Already inside parent -> no AX nudge required
+        assert_eq!(
+            fit_overlay_inside_parent(
+                LogicalRect {
+                    x: 400.,
+                    y: 220.,
+                    w: 740.,
+                    h: 460.,
+                },
+                wechat_chat.bounds
+            ),
+            None
+        );
+        // Larger than parent -> returns None (not nudged; still clamped to parent capture_rect)
+        assert_eq!(
+            fit_overlay_inside_parent(
+                LogicalRect {
+                    x: 200.,
+                    y: 100.,
+                    w: 1300.,
+                    h: 500.,
+                },
+                wechat_chat.bounds
+            ),
+            None
+        );
+
+        // Even BEFORE or WITHOUT AX nudging (e.g. non-movable overlay or protruding IME candidate strip),
+        // `group.capture_rect` is STRICTLY clamped to `wechat_chat.bounds` (0px growth, 0 black bars)!
         let sticker_popover = win(
             47623,
             wechat_pid,
@@ -732,23 +768,21 @@ mod tests {
             "表情",
             (220., 90., 740., 460.),
         );
-        // Hovering a sticker thumbnail spawns an animated GIF hover preview from helper PID `WeChatAppEx`.
         let sticker_gif_preview = win(
             49113,
             appex_pid,
             21,
             "微信",
             "预览",
-            (180., 60., 140., 140.),
+            (340., 160., 140., 140.),
         );
-        // Typing in "搜索表情" opens system IME candidate strip above the sticker popover.
         let ime_candidate = win(
             12,
             ime_pid,
             100,
             "SCIM_Extension",
             "",
-            (260., 48., 420., 42.),
+            (380., 190., 420., 42.),
         );
 
         let on_screen = [
@@ -765,7 +799,7 @@ mod tests {
         let group = assemble_composited_group(
             root,
             &wechat_chat,
-            &[],
+            &[root],
             &on_screen,
             &displays,
             99999,
@@ -777,8 +811,6 @@ mod tests {
         )
         .unwrap();
 
-        // Includes IME (12) + GIF preview (49113) + wide named protruding sticker popover (47623) + root (39113),
-        // while excluding status bar icon (39900), 飞连助手 (11254), and click-through overlay (39901)!
         assert_eq!(
             group.keys(),
             vec![
@@ -788,23 +820,16 @@ mod tests {
                 (39113, wechat_pid),
             ]
         );
-        // Union rect expands cleanly to include protruding left (x=180) and top (y=48) without clipping to root!
-        assert_eq!(
-            group.capture_rect,
-            LogicalRect {
-                x: 180.,
-                y: 48.,
-                w: 1382., // 1562 - 180
-                h: 892.,  // 940 - 48
-            }
-        );
+        // Zero-resize invariant: `capture_rect` is 100% identical to `wechat_chat.bounds`!
+        assert_eq!(group.capture_rect, wechat_chat.bounds);
+        assert_eq!(group.physical_size, (2400, 1520));
 
         // When another app is frontmost (`app_is_frontmost == false`), system IME is excluded while
         // the app's own visible windows/popovers remain cleanly composited without desktop bleed.
         let group_unfocused = assemble_composited_group(
             root,
             &wechat_chat,
-            &[],
+            &[root],
             &on_screen,
             &displays,
             99999,

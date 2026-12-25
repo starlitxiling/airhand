@@ -217,14 +217,70 @@ async fn is_unlockable_lock_screen() -> bool {
     !desktop::user_desktop()
 }
 
-struct Selected {
+#[cfg(target_os = "macos")]
+const MAX_CHILD_STREAMS: usize = (airhand_proto::MAX_STREAMS - 1) as usize;
+
+/// Reconcile active child stream windows against front-to-back `adopted` children:
+/// * Caps active child streams to `max_children` (`MAX_STREAMS - 1 = 3`), prioritizing the
+///   frontmost `max_children` adopted windows when >3 `layer == 0` children are open;
+/// * Preserves the existing relative slot order of surviving open child windows so clicking back
+///   and forth between open child windows NEVER swaps their video stream indices!
+#[cfg(any(target_os = "macos", test))]
+fn reconcile_child_window_slots<W: Copy + PartialEq>(
+    existing: &[W],
+    adopted_front_to_back: &[W],
+    max_children: usize,
+) -> Vec<W> {
+    if max_children == 0 || adopted_front_to_back.is_empty() {
+        return Vec::new();
+    }
+    let admitted: Vec<W> = adopted_front_to_back
+        .iter()
+        .copied()
+        .take(max_children)
+        .collect();
+    let mut next = Vec::with_capacity(admitted.len());
+    for &w in existing {
+        if admitted.contains(&w) && !next.contains(&w) {
+            next.push(w);
+        }
+    }
+    for w in admitted {
+        if !next.contains(&w) {
+            next.push(w);
+        }
+    }
+    next
+}
+
+#[cfg(target_os = "macos")]
+struct ChildStream {
+    id: u32,
+    window: Window,
     target: Arc<Target>,
     input: InjectorThread,
     pipeline: Option<Pipeline>,
     info: AppWindow,
+    first_seq: u32,
+    limit: u16,
+    stream_slot: u8,
+    started: Instant,
+}
+
+struct Selected {
+    target: Arc<Target>,
+    input: InjectorThread,
+    pipeline: Option<Pipeline>,
+    cursor: Arc<std::sync::Mutex<super::cursor::SharedCursor>>,
+    info: AppWindow,
     state: State,
     first_seq: u32,
+    limit: u16,
+    active_input_stream: u8,
+    pointer_stream_valid: bool,
     started: Instant,
+    #[cfg(target_os = "macos")]
+    children: Vec<ChildStream>,
     #[cfg(target_os = "macos")]
     display: Option<window::AppDisplay>,
 }
@@ -329,18 +385,83 @@ impl Application {
         }
     }
 
+    fn alloc_id(&mut self) -> Result<u32> {
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("window id space exhausted"))?;
+        Ok(self.next_id)
+    }
+
     fn dispatch_selected_input(&mut self, events: Vec<InputEvent>) {
-        if let Some(s) = &mut self.selected {
-            if events.iter().any(|e| {
-                !matches!(
-                    e,
-                    InputEvent::ReleaseAll | InputEvent::GamepadRemoved { .. }
-                )
-            }) {
-                self.gate.record_remote_input(self.session_id);
+        let Some(s) = &mut self.selected else { return };
+        if events.iter().any(|e| {
+            !matches!(
+                e,
+                InputEvent::ReleaseAll | InputEvent::GamepadRemoved { .. }
+            )
+        }) {
+            self.gate.record_remote_input(self.session_id);
+        }
+        let fallback = [session::fallback_display()];
+        #[cfg(target_os = "macos")]
+        let child_len = s.children.len();
+        #[cfg(not(target_os = "macos"))]
+        let child_len = 0usize;
+
+        for ev in events {
+            match ev {
+                InputEvent::ReleaseAll => {
+                    s.input.handle(vec![InputEvent::ReleaseAll], &fallback);
+                    #[cfg(target_os = "macos")]
+                    for child in &mut s.children {
+                        child.input.handle(vec![InputEvent::ReleaseAll], &fallback);
+                    }
+                }
+                InputEvent::MouseMove { stream, x, y } => {
+                    let idx = stream as usize;
+                    if idx == 0 {
+                        s.active_input_stream = 0;
+                        s.pointer_stream_valid = true;
+                        s.input
+                            .handle(vec![InputEvent::MouseMove { stream: 0, x, y }], &fallback);
+                    } else if idx <= child_len {
+                        #[cfg(target_os = "macos")]
+                        {
+                            s.active_input_stream = stream;
+                            s.pointer_stream_valid = true;
+                            s.children[idx - 1].input.handle(
+                                vec![InputEvent::MouseMove { stream: 0, x, y }],
+                                &fallback,
+                            );
+                        }
+                    } else {
+                        // Drop stale pointer movements targeting a child stream that already closed.
+                        s.pointer_stream_valid = false;
+                    }
+                }
+                InputEvent::MouseButton { .. } | InputEvent::Wheel { .. } => {
+                    if !s.pointer_stream_valid {
+                        continue;
+                    }
+                    let idx = s.active_input_stream as usize;
+                    if idx == 0 {
+                        s.input.handle(vec![ev], &fallback);
+                    } else if idx <= child_len {
+                        #[cfg(target_os = "macos")]
+                        s.children[idx - 1].input.handle(vec![ev], &fallback);
+                    }
+                }
+                _ => {
+                    let idx = s.active_input_stream as usize;
+                    if idx == 0 || idx > child_len {
+                        s.input.handle(vec![ev], &fallback);
+                    } else {
+                        #[cfg(target_os = "macos")]
+                        s.children[idx - 1].input.handle(vec![ev], &fallback);
+                    }
+                }
             }
-            // 队列按显示器区分路；应用的注入器不使用这里的坐标，而在注入时取实时窗口位置。
-            s.input.handle(events, &[session::fallback_display()]);
         }
     }
 
@@ -527,10 +648,10 @@ impl Application {
         }
     }
 
-    fn quality(&self) -> QualitySettings {
+    fn quality_for(&self, limit: u16) -> QualitySettings {
         QualitySettings {
             draw_cursor: false,
-            max_short: stricter_short(self.settings.max_short, self.limit),
+            max_short: stricter_short(self.settings.max_short, limit),
             ..self.settings
         }
     }
@@ -567,6 +688,11 @@ impl Application {
             s.input.cancel();
             Pipeline::suspend(&mut s.pipeline).await;
             #[cfg(target_os = "macos")]
+            for mut child in s.children.drain(..) {
+                child.input.cancel();
+                Pipeline::suspend(&mut child.pipeline).await;
+            }
+            #[cfg(target_os = "macos")]
             if let Some(display) = s.display.take() {
                 Self::drop_display_blocking(display).await;
             }
@@ -583,14 +709,12 @@ impl Application {
             state = State::Locked;
             self.ensure_lock_screen_display_awake().await;
         } else {
-            self.choices = tokio::task::spawn_blocking(window::list).await?;
-            for (_, item) in &mut self.choices {
-                self.next_id = self
-                    .next_id
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow::anyhow!("window id space exhausted"))?;
-                item.id = self.next_id;
+            let mut choices = tokio::task::spawn_blocking(window::list).await?;
+            for (_, item) in &mut choices {
+                item.id = self.alloc_id()?;
+                item.first_seq = None;
             }
+            self.choices = choices;
         }
         self.senders.out.send(&HostMsg::Applications {
             supports_dedicated: Some(dedicated_supported()),
@@ -603,10 +727,23 @@ impl Application {
 
     fn report(&self) -> Result<()> {
         if let Some(s) = &self.selected {
+            let mut root_info = s.info.clone();
+            root_info.first_seq = Some(s.first_seq);
+            #[cfg(target_os = "macos")]
+            let mut windows = Vec::with_capacity(1 + s.children.len());
+            #[cfg(not(target_os = "macos"))]
+            let mut windows = Vec::with_capacity(1);
+            windows.push(root_info);
+            #[cfg(target_os = "macos")]
+            for child in &s.children {
+                let mut ci = child.info.clone();
+                ci.first_seq = Some(child.first_seq);
+                windows.push(ci);
+            }
             self.senders.out.send(&HostMsg::Applications {
                 supports_dedicated: Some(dedicated_supported()),
                 state: s.state,
-                windows: vec![s.info.clone()],
+                windows,
                 first_seq: s.first_seq,
             })?;
         }
@@ -614,14 +751,28 @@ impl Application {
     }
 
     async fn select(&mut self, id: u32, dedicated: bool) -> Result<()> {
-        if let Some(s) = &self.selected
-            && s.target.id == id
-        {
-            let target = s.target.clone();
-            let activate_target = target.clone();
-            tokio::task::spawn_blocking(move || activate_target.activate()).await?;
-            let _ = wait_for_active(|| target.state()).await;
-            return self.refresh().await;
+        if let Some(s) = &mut self.selected {
+            if s.target.id == id {
+                s.active_input_stream = 0;
+                s.pointer_stream_valid = true;
+                let target = s.target.clone();
+                let activate_target = target.clone();
+                tokio::task::spawn_blocking(move || activate_target.activate()).await?;
+                let _ = wait_for_active(|| target.state()).await;
+                return self.refresh().await;
+            }
+            #[cfg(target_os = "macos")]
+            if let Some((idx, child)) = s.children.iter().enumerate().find(|(_, c)| c.id == id) {
+                s.active_input_stream = (idx + 1) as u8;
+                s.pointer_stream_valid = true;
+                let target = child.target.clone();
+                let root_target = s.target.clone();
+                let activate_target = target.clone();
+                tokio::task::spawn_blocking(move || activate_target.activate()).await?;
+                let _ = wait_for_active(|| target.state()).await;
+                root_target.invalidate_cache();
+                return self.refresh().await;
+            }
         }
         #[cfg(target_os = "macos")]
         if dedicated
@@ -720,15 +871,24 @@ impl Application {
         if self.lifetime.ended() {
             return Ok(());
         }
+        let first_seq = self.flows.get(0).unwrap().next_seq();
+        let mut root_info = info;
+        root_info.first_seq = Some(first_seq);
         self.selected = Some(Selected {
             #[cfg(target_os = "macos")]
             display: None,
+            #[cfg(target_os = "macos")]
+            children: Vec::new(),
             input: InjectorThread::window(target.clone()),
             target,
             pipeline: None,
-            info,
+            cursor: Arc::default(),
+            info: root_info,
             state,
-            first_seq: self.flows.get(0).unwrap().next_seq(),
+            first_seq,
+            limit: self.limit,
+            active_input_stream: 0,
+            pointer_stream_valid: true,
             started: Instant::now(),
         });
         self.sync_video().await;
@@ -757,14 +917,22 @@ impl Application {
                 pending
                     .target
                     .set_dedicated_display(Some(display.display_id()));
+                let first_seq = self.flows.get(0).unwrap().next_seq();
+                let mut root_info = pending.info;
+                root_info.first_seq = Some(first_seq);
                 self.selected = Some(Selected {
                     display: Some(display),
+                    children: Vec::new(),
                     input: InjectorThread::window(pending.target.clone()),
                     target: pending.target,
                     pipeline: None,
-                    info: pending.info,
+                    cursor: Arc::default(),
+                    info: root_info,
                     state,
-                    first_seq: self.flows.get(0).unwrap().next_seq(),
+                    first_seq,
+                    limit: self.limit,
+                    active_input_stream: 0,
+                    pointer_stream_valid: true,
                     started: Instant::now(),
                 });
                 self.sync_video().await;
@@ -775,23 +943,71 @@ impl Application {
 
     /// 暂停不取消选定的窗口；锁屏、目标关闭等仍由 refresh 处理。
     async fn sync_video(&mut self) {
-        let settings = self.quality();
+        let base_paused = self.settings.video_paused;
+        let root_limit = self.selected.as_ref().map_or(self.limit, |s| s.limit);
+        let root_settings = self.quality_for(root_limit);
+        #[cfg(target_os = "macos")]
+        let child_settings: Vec<QualitySettings> = self
+            .selected
+            .as_ref()
+            .map(|s| s.children.iter().map(|c| self.quality_for(c.limit)).collect())
+            .unwrap_or_default();
         let Some(s) = &mut self.selected else { return };
-        if settings.video_paused {
+        #[cfg(target_os = "macos")]
+        let active_streams = if base_paused { 0 } else { 1 + s.children.len() };
+        #[cfg(not(target_os = "macos"))]
+        let active_streams = if base_paused { 0 } else { 1 };
+        s.cursor.lock().unwrap().set_streams(active_streams);
+
+        if base_paused {
             Pipeline::suspend(&mut s.pipeline).await;
-        } else if let Some(p) = &s.pipeline {
-            p.update_settings(settings);
+            #[cfg(target_os = "macos")]
+            for child in &mut s.children {
+                Pipeline::suspend(&mut child.pipeline).await;
+            }
+            return;
+        }
+
+        if let Some(p) = &s.pipeline {
+            p.update_settings(root_settings);
         } else {
             s.started = Instant::now();
             s.pipeline = Some(Pipeline::start(pipeline::Config {
                 stream: 0,
                 display: Source::Window(s.target.clone()),
-                settings,
+                settings: root_settings,
                 video: self.senders.video[0].clone(),
                 out: self.senders.out.clone(),
                 flow: self.flows.get(0).unwrap().clone(),
-                cursor: Arc::default(),
+                cursor: s.cursor.clone(),
             }));
+        }
+
+        #[cfg(target_os = "macos")]
+        for (idx, (child, c_settings)) in s.children.iter_mut().zip(child_settings).enumerate() {
+            let slot = (idx + 1) as u8;
+            if child.stream_slot != slot {
+                Pipeline::suspend(&mut child.pipeline).await;
+                child.stream_slot = slot;
+                child.first_seq = self.flows.get(slot).unwrap().next_seq();
+                child.info.first_seq = Some(child.first_seq);
+            }
+            if let Some(p) = &child.pipeline {
+                p.update_settings(c_settings);
+            } else if let (Some(video), Some(flow)) =
+                (self.senders.video.get(slot as usize), self.flows.get(slot))
+            {
+                child.started = Instant::now();
+                child.pipeline = Some(Pipeline::start(pipeline::Config {
+                    stream: slot,
+                    display: Source::Window(child.target.clone()),
+                    settings: c_settings,
+                    video: video.clone(),
+                    out: self.senders.out.clone(),
+                    flow: flow.clone(),
+                    cursor: s.cursor.clone(),
+                }));
+            }
         }
     }
 
@@ -849,13 +1065,144 @@ impl Application {
             info.height = s.info.height;
             info.scale_percent = s.info.scale_percent;
         }
-        if s.state != state || s.info != info {
+        info.first_seq = Some(s.first_seq);
+
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut children_changed = false;
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut need_sync_video = false;
+
+        #[cfg(target_os = "macos")]
+        {
+            let adopted = s.target.adopted_children();
+            let existing_wins: Vec<Window> = s.children.iter().map(|c| c.window).collect();
+            let desired_wins =
+                reconcile_child_window_slots(&existing_wins, &adopted, MAX_CHILD_STREAMS);
+            let mut next_children: Vec<ChildStream> = Vec::with_capacity(desired_wins.len());
+            let mut removed: Vec<ChildStream> = Vec::new();
+            for child in s.children.drain(..) {
+                if desired_wins.contains(&child.window) {
+                    next_children.push(child);
+                } else {
+                    removed.push(child);
+                }
+            }
+            if !removed.is_empty() {
+                children_changed = true;
+                need_sync_video = true;
+                for mut child in removed {
+                    if s.active_input_stream == child.stream_slot {
+                        s.active_input_stream = 0;
+                        s.pointer_stream_valid = false;
+                    }
+                    child.input.cancel();
+                    Pipeline::suspend(&mut child.pipeline).await;
+                }
+            }
+
+            let root_target = s.target.clone();
+            let mut new_to_add: Vec<(Window, u8)> = Vec::new();
+            for (idx, &win) in desired_wins.iter().enumerate() {
+                let slot = (idx + 1) as u8;
+                if let Some(existing) = next_children.iter_mut().find(|c| c.window == win) {
+                    if existing.stream_slot != slot {
+                        children_changed = true;
+                        need_sync_video = true;
+                    }
+                } else {
+                    new_to_add.push((win, slot));
+                }
+            }
+
+            let mut created_children: Vec<ChildStream> = Vec::new();
+            for (win, slot) in new_to_add {
+                let id = self.alloc_id()?;
+                let child_target = Target::new_child(win, id, &root_target);
+                if let Some(mut c_info) = super::dpi_aware(|| child_target.describe_cached()) {
+                    let first_seq = self.flows.get(slot).map_or(0, |f| f.next_seq());
+                    c_info.first_seq = Some(first_seq);
+                    created_children.push(ChildStream {
+                        id,
+                        window: win,
+                        input: InjectorThread::window(child_target.clone()),
+                        target: child_target,
+                        pipeline: None,
+                        info: c_info,
+                        first_seq,
+                        limit: 0,
+                        stream_slot: slot,
+                        started: Instant::now(),
+                    });
+                }
+            }
+            if !created_children.is_empty() {
+                children_changed = true;
+                need_sync_video = true;
+            }
+
+            let s = self.selected.as_mut().expect("selected verified above");
+            let mut ordered: Vec<ChildStream> = Vec::with_capacity(desired_wins.len());
+            for &win in &desired_wins {
+                if let Some(pos) = next_children.iter().position(|c| c.window == win) {
+                    ordered.push(next_children.swap_remove(pos));
+                } else if let Some(pos) = created_children.iter().position(|c| c.window == win) {
+                    ordered.push(created_children.swap_remove(pos));
+                }
+            }
+
+            // Refresh metadata & liveness for each active child window.
+            let mut surviving = Vec::with_capacity(ordered.len());
+            for mut child in ordered {
+                let c_state = child.target.state_cached();
+                let desc = super::dpi_aware(|| child.target.describe_cached());
+                if !matches!(c_state, State::Active | State::Inactive) || desc.is_none() {
+                    children_changed = true;
+                    need_sync_video = true;
+                    if s.active_input_stream == child.stream_slot {
+                        s.active_input_stream = 0;
+                        s.pointer_stream_valid = false;
+                    }
+                    child.input.cancel();
+                    Pipeline::suspend(&mut child.pipeline).await;
+                    continue;
+                }
+                let mut c_info = desc.unwrap();
+                c_info.first_seq = Some(child.first_seq);
+                if child.info != c_info {
+                    child.info = c_info;
+                    children_changed = true;
+                }
+                surviving.push(child);
+            }
+            for (idx, child) in surviving.iter().enumerate() {
+                if child.stream_slot != (idx + 1) as u8 || child.pipeline.is_none() {
+                    children_changed = true;
+                    need_sync_video = true;
+                }
+            }
+            if (s.active_input_stream as usize) > surviving.len() {
+                s.active_input_stream = 0;
+                s.pointer_stream_valid = false;
+            }
+            let peer_wins: Vec<Window> = surviving.iter().map(|c| c.window).collect();
+            s.target.sync_session_peers(&peer_wins);
+            s.children = surviving;
+        }
+
+        let s = self.selected.as_mut().expect("selected verified above");
+        let root_changed = s.state != state || s.info != info;
+        if root_changed {
             // 仅在进入非交互终态时清空输入状态，避免瞬时 Inactive 抖动打断 Cmd+V 等组合键。
             if matches!(state, State::Minimized | State::Closed | State::Locked) {
                 s.input.release_all();
             }
             s.state = state;
             s.info = info;
+        }
+        if need_sync_video {
+            self.sync_video().await;
+        }
+        if root_changed || children_changed {
             self.report()?;
         }
         Ok(())
@@ -898,7 +1245,7 @@ impl Platform for Application {
             displays: vec![],
             current_display: 0,
             shown: vec![],
-            streams: 1,
+            streams: airhand_proto::MAX_STREAMS,
             codecs,
             touch: false,
             actions: vec![],
@@ -935,6 +1282,24 @@ impl Platform for Application {
                 Some((id, dedicated)) => self.select(id, dedicated).await?,
                 None => self.list(State::Choose).await?,
             },
+            Request::CloseApplicationWindow(id) if self.identity.is_none() => {
+                #[cfg(target_os = "macos")]
+                if let Some(child_win) = self
+                    .selected
+                    .as_ref()
+                    .and_then(|s| s.children.iter().find(|c| c.id == id).map(|c| c.window))
+                {
+                    let _ =
+                        tokio::task::spawn_blocking(move || window::close_child_window(child_win))
+                            .await;
+                    if let Some(s) = &self.selected {
+                        s.target.invalidate_cache();
+                    }
+                    self.refresh().await?;
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = id;
+            }
             Request::Input(events) => {
                 if self.selected.is_some() {
                     let ready = self.paste_barrier.filter(events);
@@ -991,20 +1356,62 @@ impl Platform for Application {
                 self.sync_video().await;
             }
             Request::View(streams) => {
-                // 只接受第 0 路的大小，不接受选屏。
-                if self.selected.is_some()
-                    && let [v] = streams.as_slice()
-                    && v.display == 0
-                {
-                    self.limit = v.max_short;
-                    self.sync_video().await;
+                if let Some(s) = &mut self.selected {
+                    let mut changed = false;
+                    for v in &streams {
+                        if v.display == 0 {
+                            if s.limit != v.max_short {
+                                s.limit = v.max_short;
+                                self.limit = v.max_short;
+                                changed = true;
+                            }
+                        } else {
+                            #[cfg(target_os = "macos")]
+                            if let Some(child) = s.children.get_mut((v.display - 1) as usize)
+                                && child.limit != v.max_short
+                            {
+                                child.limit = v.max_short;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        self.sync_video().await;
+                    }
                 }
             }
             Request::Keyframe(req) => {
-                if let Some(p) = self.selected.as_ref().and_then(|s| s.pipeline.as_ref())
-                    && req.is_none_or(|(stream, _)| stream == 0)
-                {
-                    p.request_keyframe(req.map(|(_, after)| after));
+                if let Some(s) = &self.selected {
+                    match req {
+                        None => {
+                            if let Some(p) = &s.pipeline {
+                                p.request_keyframe(None);
+                            }
+                            #[cfg(target_os = "macos")]
+                            for child in &s.children {
+                                if let Some(p) = &child.pipeline {
+                                    p.request_keyframe(None);
+                                }
+                            }
+                        }
+                        Some((0, after)) => {
+                            if let Some(p) = &s.pipeline {
+                                p.request_keyframe(Some(after));
+                            }
+                        }
+                        Some((stream, after)) => {
+                            #[cfg(target_os = "macos")]
+                            if let Some(p) = s
+                                .children
+                                .get((stream - 1) as usize)
+                                .and_then(|c| c.pipeline.as_ref())
+                            {
+                                p.request_keyframe(Some(after));
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            let _ = (stream, after);
+                        }
+                    }
                 }
             }
             Request::Clipboard(text) => {
@@ -1111,8 +1518,20 @@ impl Platform for Application {
     }
 
     fn video_stalled(&self) -> bool {
-        self.selected.as_ref().is_some_and(|s| s.pipeline.is_some())
-            && self.flows.get(0).unwrap().ack_stalled()
+        let Some(s) = &self.selected else {
+            return false;
+        };
+        if s.pipeline.is_some() && self.flows.get(0).unwrap().ack_stalled() {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        for (idx, child) in s.children.iter().enumerate() {
+            let slot = (idx + 1) as u8;
+            if child.pipeline.is_some() && self.flows.get(slot).is_some_and(|f| f.ack_stalled()) {
+                return true;
+            }
+        }
+        false
     }
 
     async fn stop(mut self) {
@@ -1311,5 +1730,35 @@ mod tests {
                 InputEvent::ReleaseAll,
             ]
         );
+    }
+
+    #[test]
+    fn reconcile_child_window_slots_preserves_open_order_and_caps_frontmost_three() {
+        // Two open children [A=10, B=20]: clicking B puts B in front in WindowServer [20, 10],
+        // which MUST keep A on slot 1 and B on slot 2 (zero stream swaps!).
+        assert_eq!(
+            reconcile_child_window_slots(&[10u32, 20], &[20, 10], 3),
+            vec![10, 20]
+        );
+
+        // Opening C=30 in front [30, 20, 10] appends C to slot 3 -> [10, 20, 30].
+        assert_eq!(
+            reconcile_child_window_slots(&[10u32, 20], &[30, 20, 10], 3),
+            vec![10, 20, 30]
+        );
+
+        // >3 adopted children [40, 30, 20, 10]: prioritizes the 3 frontmost [40, 30, 20]
+        // while keeping [20, 30]'s relative order and placing new 40 after them -> [20, 30, 40].
+        assert_eq!(
+            reconcile_child_window_slots(&[10u32, 20, 30], &[40, 30, 20, 10], 3),
+            vec![20, 30, 40]
+        );
+
+        // Closing A=10 from [10, 20] leaves [20] cleanly.
+        assert_eq!(
+            reconcile_child_window_slots(&[10u32, 20], &[20], 3),
+            vec![20]
+        );
+        assert!(reconcile_child_window_slots(&[10u32], &[], 3).is_empty());
     }
 }

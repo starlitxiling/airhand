@@ -314,6 +314,31 @@ fn open_console(app: &AppHandle) {
         let built = builder.build();
         match built {
             Ok(w) => {
+                #[cfg(target_os = "macos")]
+                {
+                    // Allow async `window.open("/app-window.html?popout-app-...")` triggered when
+                    // `HostMsg::Applications` arrives over QUIC (`popout::on_new_window` strictly
+                    // allowlists internal popout routes).
+                    let _ = w.with_webview(|wv| unsafe {
+                        use objc2::msg_send;
+                        use objc2::runtime::{AnyObject, Bool};
+                        let Some(wk) = wv.inner().cast::<AnyObject>().as_ref() else {
+                            return;
+                        };
+                        let cfg: *mut AnyObject = msg_send![wk, configuration];
+                        if cfg.is_null() {
+                            return;
+                        }
+                        let prefs: *mut AnyObject = msg_send![&*cfg, preferences];
+                        if prefs.is_null() {
+                            return;
+                        }
+                        let _: () = msg_send![
+                            &*prefs,
+                            setJavaScriptCanOpenWindowsAutomatically: Bool::YES
+                        ];
+                    });
+                }
                 let _ = w.set_focus();
             }
             Err(e) => warn!("can't open the console: {e}"),

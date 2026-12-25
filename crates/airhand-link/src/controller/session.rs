@@ -1406,13 +1406,13 @@ fn ui_closed() -> anyhow::Error {
     UiClosedError.into()
 }
 
-/// 校验单窗口远程应用会话收到的 `HostMsg::Hello`：仅允许 Windows / macOS 被控端，
-/// 且不暴露整屏显示器列表（`displays` / `shown` 为空）并严格单路流（`max_streams == 1`）。
+/// 校验远程应用会话收到的 `HostMsg::Hello`：仅允许 Windows / macOS 被控端，
+/// 且不暴露整屏显示器列表（`displays` / `shown` 为空），视频流路数在 `1..=MAX_STREAMS` 之内。
 fn application_hello_supported(platform: Platform, hello: &HostHello, max_streams: u8) -> bool {
     matches!(platform, Platform::Windows | Platform::Mac)
         && hello.displays.is_empty()
         && hello.shown.is_empty()
-        && max_streams == 1
+        && (1..=MAX_STREAMS).contains(&max_streams)
 }
 
 /// 每一路画面是哪个显示器；被控端没说（版本旧）时只有第 0 路，就是 `current`
@@ -1814,14 +1814,34 @@ mod tests {
             with_shown.max_streams()
         ));
 
-        // Multi-stream / zero-stream (max_streams != 1) rejected
+        // Multi-stream application hosts (1..=MAX_STREAMS) are accepted; 0 or > MAX_STREAMS rejected
         let mut multi = base_hello(Platform::Mac);
-        multi.streams = 2;
-        assert!(!application_hello_supported(
+        multi.streams = MAX_STREAMS;
+        assert!(application_hello_supported(
             Platform::Mac,
             &multi,
             multi.max_streams()
         ));
         assert!(!application_hello_supported(Platform::Mac, &mac, 0));
+        assert!(!application_hello_supported(
+            Platform::Mac,
+            &mac,
+            MAX_STREAMS + 1
+        ));
+
+        let cmd: super::super::Command = serde_json::from_value(serde_json::json!({
+            "cmd": "closeApplicationWindow",
+            "sid": 3,
+            "window": 108,
+        }))
+        .unwrap();
+        assert_eq!(cmd.sid(), 3);
+        assert_eq!(
+            cmd,
+            super::super::Command::CloseApplicationWindow {
+                sid: 3,
+                window: 108
+            }
+        );
     }
 }

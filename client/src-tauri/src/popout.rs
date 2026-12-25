@@ -28,6 +28,8 @@ const PHONE_PREFIX: &str = "popout-phone-";
 pub(crate) const APP_PREFIX: &str = "popout-app-";
 /// 带用户记忆面积的远程单应用独立窗口 label 前缀（仍是 `APP_PREFIX` 子集，首开上限放宽到 92% 工作区）
 const APP_SAVED_PREFIX: &str = "popout-app-saved-";
+/// 远程应用的独立子窗口（如 `预览` / `图片查看器` / 设置弹窗）label 前缀（`APP_PREFIX` 子集，叠加在主应用窗口所在显示器）
+const APP_CHILD_PREFIX: &str = "popout-app-child-";
 /// 新窗口占它所在显示器可用区域的多少
 const SHARE: f64 = 0.8;
 /// 远程单应用独立窗口交互拖拽最小短边（逻辑 pt）：按远端宽高比等比计算最小宽高，避免极端窄高或超宽窗口触发黑边
@@ -139,6 +141,7 @@ fn label_of(url: &Url) -> Option<String> {
         let query = url.query()?;
         let suffix = query
             .strip_prefix(APP_SAVED_PREFIX)
+            .or_else(|| query.strip_prefix(APP_CHILD_PREFIX))
             .or_else(|| query.strip_prefix(APP_PREFIX))?;
         if suffix.is_empty() {
             return None;
@@ -220,15 +223,71 @@ fn initial_app_size(points: LogicalSize<f64>, dpr: f64, width: u32, height: u32)
     initial_app_size_for(points, dpr, width, height, false)
 }
 
+fn compute_app_popout_position(
+    work_pos: (i32, i32),
+    work_size: (u32, u32),
+    outer_size: (u32, u32),
+    anchor_rect: Option<((i32, i32), (u32, u32))>,
+    child_cascade_index: Option<u32>,
+    scale: f64,
+) -> (i32, i32) {
+    let Some(cascade_idx) = child_cascade_index else {
+        let x = work_pos.0 + (work_size.0.saturating_sub(outer_size.0) / 2) as i32;
+        let y = work_pos.1 + (work_size.1.saturating_sub(outer_size.1) / 2) as i32;
+        return (x, y);
+    };
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let step = (24.0 * safe_scale).round() as i32;
+    let base_nudge = (16.0 * safe_scale).round() as i32;
+    let offset = base_nudge + step * ((cascade_idx % 4) as i32);
+    let (base_pos, base_size) = anchor_rect.unwrap_or((work_pos, work_size));
+    let centered_x =
+        base_pos.0 + ((base_size.0 as i64 - outer_size.0 as i64) / 2) as i32 + offset;
+    let centered_y =
+        base_pos.1 + ((base_size.1 as i64 - outer_size.1 as i64) / 2) as i32 + offset;
+    clamp_window_position_in_work_area((centered_x, centered_y), outer_size, work_pos, work_size)
+}
+
 fn place(app: &AppHandle, window: &WebviewWindow, size: Option<LogicalSize<f64>>) {
     let monitors = window.available_monitors().unwrap_or_default();
-    let console = app
-        .get_webview_window(crate::CONSOLE)
-        .and_then(|c| c.current_monitor().ok().flatten());
-    let taken: Vec<Monitor> = app
-        .webview_windows()
-        .into_iter()
-        .filter(|(label, _)| label.starts_with(PREFIX) && label != window.label())
+    let is_app = window.label().starts_with(APP_PREFIX);
+    let is_app_child = window.label().starts_with(APP_CHILD_PREFIX);
+    let other_windows = app.webview_windows();
+    let root_app_win = if is_app_child {
+        other_windows
+            .iter()
+            .find(|(label, _)| {
+                label.as_str() != window.label()
+                    && label.starts_with(APP_PREFIX)
+                    && !label.starts_with(APP_CHILD_PREFIX)
+            })
+            .map(|(_, w)| w)
+    } else {
+        None
+    };
+    let existing_child_count = if is_app_child {
+        other_windows
+            .keys()
+            .filter(|label| {
+                label.as_str() != window.label() && label.starts_with(APP_CHILD_PREFIX)
+            })
+            .count() as u32
+    } else {
+        0
+    };
+    let console = root_app_win
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| {
+            app.get_webview_window(crate::CONSOLE)
+                .and_then(|c| c.current_monitor().ok().flatten())
+        });
+    let taken: Vec<Monitor> = other_windows
+        .iter()
+        .filter(|(label, _)| label.starts_with(PREFIX) && label.as_str() != window.label())
         .filter_map(|(_, w)| w.current_monitor().ok().flatten())
         .collect();
     let same = |a: &Monitor, b: &Monitor| a.position() == b.position() && a.size() == b.size();
@@ -253,7 +312,6 @@ fn place(app: &AppHandle, window: &WebviewWindow, size: Option<LogicalSize<f64>>
     };
     let avail_w = area.size.width.saturating_sub(chrome_w).max(1);
     let avail_h = area.size.height.saturating_sub(chrome_h).max(1);
-    let is_app = window.label().starts_with(APP_PREFIX);
     let remembered = window.label().starts_with(APP_SAVED_PREFIX);
     let (w, h) = match size {
         Some(s) if s.width > 0.0 && s.height > 0.0 => {
@@ -266,8 +324,23 @@ fn place(app: &AppHandle, window: &WebviewWindow, size: Option<LogicalSize<f64>>
     };
     let outer_w = w.saturating_add(chrome_w);
     let outer_h = h.saturating_add(chrome_h);
-    let x = area.position.x + ((area.size.width.saturating_sub(outer_w)) / 2) as i32;
-    let y = area.position.y + ((area.size.height.saturating_sub(outer_h)) / 2) as i32;
+    let anchor_rect = root_app_win.and_then(|rw| {
+        let rw_mon = rw.current_monitor().ok().flatten()?;
+        if !same(&rw_mon, target) {
+            return None;
+        }
+        let pos = rw.outer_position().ok()?;
+        let sz = rw.outer_size().ok()?;
+        (sz.width > 0 && sz.height > 0).then_some(((pos.x, pos.y), (sz.width, sz.height)))
+    });
+    let (x, y) = compute_app_popout_position(
+        (area.position.x, area.position.y),
+        (area.size.width, area.size.height),
+        (outer_w, outer_h),
+        anchor_rect,
+        is_app_child.then_some(existing_child_count),
+        target.scale_factor(),
+    );
     // 先挪过去再改大小：两个显示器的缩放不一样时，挪过去之后系统会按新的缩放改一次大小
     let _ = window.set_position(PhysicalPosition::new(x, y));
     if is_app && let Some(s) = size && s.width > 0.0 && s.height > 0.0 && w > 0 && h > 0 {
@@ -592,9 +665,12 @@ mod tests {
             Some("popout-app-a-1"));
         assert_eq!(label("tauri://localhost/app-window.html?popout-app-saved-a-1").as_deref(),
             Some("popout-app-saved-a-1"));
+        assert_eq!(label("tauri://localhost/app-window.html?popout-app-child-a-1").as_deref(),
+            Some("popout-app-child-a-1"));
         for url in [
             "tauri://localhost/app-window.html?popout-app-",
             "tauri://localhost/app-window.html?popout-app-saved-",
+            "tauri://localhost/app-window.html?popout-app-child-",
             "tauri://localhost/app-window.html?popout-app-one%2Ftwo",
             "tauri://localhost/app-window.html?popout-phone-one",
             "tauri://localhost/app-window.html?popout-app-one#other",
@@ -665,6 +741,62 @@ mod tests {
         assert_eq!(
             clamp_window_position_in_work_area((-800, 700), (1200, 800), (-1920, 0), (1920, 1040)),
             (-1200, 240)
+        );
+    }
+
+    #[test]
+    fn child_app_popout_cascades_over_root_window_and_clamps_to_work_area() {
+        let work_pos = (0, 30);
+        let work_size = (2560, 1410);
+        let root_rect = ((480, 200), (1600, 1000));
+        let child_outer = (960, 1200);
+
+        // Root window centers in work_area
+        assert_eq!(
+            compute_app_popout_position(work_pos, work_size, (1600, 1000), None, None, 2.0),
+            (480, 235)
+        );
+
+        // Child 0 centers over root_rect + 16pt (@2x = 32px) nudge, clamped inside work_area
+        let c0 = compute_app_popout_position(
+            work_pos,
+            work_size,
+            child_outer,
+            Some(root_rect),
+            Some(0),
+            2.0,
+        );
+        // Root center = (1280, 700); child centered = (800, 100) + (32, 32) = (832, 132)
+        assert_eq!(c0, (832, 132));
+
+        // Child 1 cascades further by +24pt (@2x = +48px) -> (880, 180)
+        let c1 = compute_app_popout_position(
+            work_pos,
+            work_size,
+            child_outer,
+            Some(root_rect),
+            Some(1),
+            2.0,
+        );
+        assert_eq!(c1, (880, 180));
+
+        // Near bottom-right corner of work_area, child cascade clamps cleanly inside work_area
+        let near_edge_root = ((1500, 400), (1000, 900));
+        let c_edge = compute_app_popout_position(
+            work_pos,
+            work_size,
+            child_outer,
+            Some(near_edge_root),
+            Some(2),
+            2.0,
+        );
+        assert!(
+            c_edge.0 >= work_pos.0
+                && c_edge.0 + child_outer.0 as i32 <= work_pos.0 + work_size.0 as i32
+        );
+        assert!(
+            c_edge.1 >= work_pos.1
+                && c_edge.1 + child_outer.1 as i32 <= work_pos.1 + work_size.1 as i32
         );
     }
 }

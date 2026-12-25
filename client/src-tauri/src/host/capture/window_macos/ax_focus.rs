@@ -175,6 +175,7 @@ pub(super) fn ax_find_window_in_array(
 pub(super) fn ax_is_group_active(
     active_pid: u32,
     group: &[GroupWindow],
+    session_peers: &[Window],
     on_screen: &[CgWindowInfo],
 ) -> Option<bool> {
     if unsafe { AXIsProcessTrusted() } == 0 {
@@ -185,6 +186,9 @@ pub(super) fn ax_is_group_active(
         return None;
     }
     unsafe { AXUIElementSetMessagingTimeout(app_ax.0, 0.15) };
+    let in_session = |wid: u32| {
+        group.iter().any(|g| g.id == wid) || session_peers.iter().any(|p| p.window_id == wid)
+    };
 
     for attr in ["AXFocusedWindow", "AXMainWindow"] {
         if let Some(win_ax) = ax_copy_attr(app_ax.0, attr) {
@@ -192,7 +196,7 @@ pub(super) fn ax_is_group_active(
             if unsafe { _AXUIElementGetWindow(win_ax.0, &mut got_wid) } == K_AX_ERROR_SUCCESS
                 && got_wid != 0
             {
-                if group.iter().any(|g| g.id == got_wid) {
+                if in_session(got_wid) {
                     return Some(true);
                 }
                 // If AXFocusedWindow points to a layer > 0 transient popover/sheet of this PID,
@@ -203,16 +207,23 @@ pub(super) fn ax_is_group_active(
                 return Some(!is_unadopted_layer0_sibling);
             }
             if let Some(rect) = ax_attr_rect(win_ax.0) {
-                if group
+                let matches_session = group
                     .iter()
                     .any(|g| g.pid == active_pid && ax_rect_matches(rect, g.bounds))
-                {
+                    || on_screen.iter().any(|w| {
+                        w.pid == active_pid
+                            && session_peers
+                                .iter()
+                                .any(|p| p.window_id == w.window_id && p.pid == w.pid)
+                            && ax_rect_matches(rect, w.bounds)
+                    });
+                if matches_session {
                     return Some(true);
                 }
                 let matches_unadopted_layer0 = on_screen.iter().any(|w| {
                     w.pid == active_pid
                         && w.layer == 0
-                        && !group.iter().any(|g| g.id == w.window_id)
+                        && !in_session(w.window_id)
                         && ax_rect_matches(rect, w.bounds)
                 });
                 return Some(!matches_unadopted_layer0);
@@ -230,6 +241,15 @@ pub(super) fn ax_is_group_active(
             pid: g.pid,
         };
         let hint = on_screen.iter().find(|w| w.window_id == g.id);
+        if let Some(win_ax) = ax_find_window_in_array(&arr, win, hint)
+            && (ax_attr_bool(win_ax, "AXFocused") == Some(true)
+                || ax_attr_bool(win_ax, "AXMain") == Some(true))
+        {
+            return Some(true);
+        }
+    }
+    for &win in session_peers.iter().filter(|p| p.pid == active_pid) {
+        let hint = on_screen.iter().find(|w| w.window_id == win.window_id);
         if let Some(win_ax) = ax_find_window_in_array(&arr, win, hint)
             && (ax_attr_bool(win_ax, "AXFocused") == Some(true)
                 || ax_attr_bool(win_ax, "AXMain") == Some(true))
@@ -336,4 +356,34 @@ pub(super) fn ax_raise_and_unminimize(window: Window, cg_hint: Option<&CgWindowI
         AXUIElementPerformAction(win_ax, CFRetained::as_ptr(&raise_action).as_ptr().cast())
     };
     true
+}
+
+/// Press a window's standard Accessibility close button (`kAXCloseButtonAttribute` -> `AXPress`).
+/// Returns `true` if `AXCloseButton` existed and `AXPress` returned `K_AX_ERROR_SUCCESS`.
+pub(super) fn ax_press_close_button(window: Window, cg_hint: Option<&CgWindowInfo>) -> bool {
+    if unsafe { AXIsProcessTrusted() } == 0 {
+        return false;
+    }
+    let app_ax = CfOwned(unsafe { AXUIElementCreateApplication(window.pid as i32) });
+    if app_ax.0.is_null() {
+        return false;
+    }
+    unsafe { AXUIElementSetMessagingTimeout(app_ax.0, 0.25) };
+    let Some(arr) = ax_copy_attr(app_ax.0, "AXWindows") else {
+        return false;
+    };
+    if unsafe { CFGetTypeID(arr.0) != CFArrayGetTypeID() } {
+        return false;
+    }
+    let Some(win_ax) = ax_find_window_in_array(&arr, window, cg_hint) else {
+        return false;
+    };
+    let Some(close_btn) = ax_copy_attr(win_ax, "AXCloseButton") else {
+        return false;
+    };
+    let press_action = CFString::from_static_str("AXPress");
+    let rc = unsafe {
+        AXUIElementPerformAction(close_btn.0, CFRetained::as_ptr(&press_action).as_ptr().cast())
+    };
+    rc == K_AX_ERROR_SUCCESS
 }

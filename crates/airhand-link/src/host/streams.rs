@@ -278,6 +278,7 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::Application { id, dedicated } => {
             Request::Application(id.map(|window| (window, dedicated.unwrap_or(false))))
         }
+        ControllerMsg::CloseApplicationWindow { id } => Request::CloseApplicationWindow(id),
         ControllerMsg::View { mut streams } => {
             // 太长的不要（平台再按自己有几个显示器、能发几路去掉不要的，见 resolve_view）
             streams.truncate(MAX_STREAMS as usize);

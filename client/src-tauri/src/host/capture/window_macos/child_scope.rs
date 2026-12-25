@@ -29,7 +29,16 @@ const MAX_CHILD_WINDOWS: usize = 12;
 /// Maximum gap (in logical points) for a small `< 160×100` untitled `layer == 0` popup/preview
 /// (such as WeChat's `120×120` sticker GIF hover preview) to be considered anchored to the app
 /// group rather than an isolated screen-edge Stage Manager thumbnail or Dock helper.
-const SMALL_POPUP_PROXIMITY_PT: f64 = 64.0;
+pub(super) const SMALL_POPUP_PROXIMITY_PT: f64 = 64.0;
+
+/// Returns `true` for tiny (`< 160×100`) untitled `layer == 0` transient hover previews
+/// (such as WeChat/QQ `120×120` sticker GIF hover tooltips). These composite in-place onto their
+/// owning `layer == 0` window rather than spawning a separate local child window.
+pub(super) fn is_tiny_untitled_hover_tooltip(w: &CgWindowInfo) -> bool {
+    w.layer == 0
+        && w.name.trim().is_empty()
+        && (w.bounds.w < MIN_SIBLING_WINDOW_WIDTH || w.bounds.h < MIN_SIBLING_WINDOW_HEIGHT)
+}
 
 #[derive(Clone, Debug)]
 struct ChildTrigger {
@@ -110,9 +119,7 @@ pub(super) fn is_stage_manager_or_detached_helper(
     if paired_with_window_manager {
         return true;
     }
-    let is_small_untitled = w.layer == 0
-        && w.name.trim().is_empty()
-        && (w.bounds.w < MIN_SIBLING_WINDOW_WIDTH || w.bounds.h < MIN_SIBLING_WINDOW_HEIGHT);
+    let is_small_untitled = is_tiny_untitled_hover_tooltip(w);
     if is_small_untitled && !anchor_rects.is_empty() {
         let near_group = anchor_rects
             .iter()
@@ -201,6 +208,7 @@ impl ChildScope {
                     && w.pid != self_pid
                     && w.on_screen
                     && w.layer == 0
+                    && !is_tiny_untitled_hover_tooltip(w)
                     && w.alpha > 0.0
                     && w.bounds.w >= 16.0
                     && w.bounds.h >= 12.0
@@ -285,6 +293,7 @@ impl ChildScope {
                     || w.pid == 0
                     || !w.on_screen
                     || w.layer != 0
+                    || is_tiny_untitled_hover_tooltip(w)
                     || w.alpha <= 0.0
                     || w.bounds.w < 16.0
                     || w.bounds.h < 12.0
@@ -431,7 +440,9 @@ mod tests {
         assert!(out.children.is_empty());
 
         // 2. Hovering 😀 (NO click / NOT armed!) flips Electron sticker panel & 120x120 GIF preview
-        // `on_screen: false -> true`. Both are adopted automatically while all noise windows are rejected!
+        // `on_screen: false -> true`. Standard >=160x100 `hover_sticker_panel` is adopted as an
+        // independent child window, while tiny <160x100 untitled `hover_gif_preview` stays out of
+        // `ChildScope` so `popup_scope` composites it in-place onto its owning window!
         let out = scope.reconcile(
             t0 + Duration::from_millis(80),
             root,
@@ -454,13 +465,9 @@ mod tests {
             |p| p == qq_pid,
             |w, _| w.window_id != click_through_wm.window_id,
         );
-        assert_eq!(
-            out.children,
-            vec![
-                Window::from_parts(45454, qq_pid),
-                Window::from_parts(37883, qq_pid),
-            ]
-        );
+        assert!(is_tiny_untitled_hover_tooltip(&hover_gif_preview));
+        assert!(!is_tiny_untitled_hover_tooltip(&hover_sticker_panel));
+        assert_eq!(out.children, vec![Window::from_parts(37883, qq_pid)]);
 
         // 3. Sticker panel closes and `new_viewer` opens -> `new_viewer` is adopted.
         let out = scope.reconcile(

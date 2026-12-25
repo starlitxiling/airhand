@@ -1027,6 +1027,7 @@ fn application_session_messages_roundtrip() {
             width: 800,
             height: 600,
             scale_percent: Some(200),
+            first_seq: Some(12),
         }],
         first_seq: 12,
     };
@@ -1045,17 +1046,26 @@ fn application_session_messages_roundtrip() {
             assert_eq!(windows.len(), 1);
             assert_eq!(windows[0].title, "Test");
             assert_eq!(windows[0].scale_percent, Some(200));
+            assert_eq!(windows[0].first_seq, Some(12));
         }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    let close_child = ControllerMsg::CloseApplicationWindow { id: 109 };
+    assert_eq!(close_child.lane(), SessionLane::Control);
+    let close_wire = framing::to_vec(&close_child);
+    match framing::decode_known::<ControllerMsg>(&close_wire).unwrap() {
+        ControllerMsg::CloseApplicationWindow { id } => assert_eq!(id, 109),
         other => panic!("unexpected: {other:?}"),
     }
 }
 
 #[test]
-fn app_window_scale_percent_forward_and_backward_wire_compat() {
+fn app_window_scale_percent_and_first_seq_forward_and_backward_wire_compat() {
     use airhand_proto::session::{AppWindow, ApplicationState};
 
     #[derive(minicbor::Encode, minicbor::Decode, Debug, PartialEq, Eq)]
-    struct LegacyAppWindow {
+    struct LegacyAppWindow4 {
         #[n(0)]
         id: u32,
         #[n(1)]
@@ -1066,8 +1076,22 @@ fn app_window_scale_percent_forward_and_backward_wire_compat() {
         height: u32,
     }
 
-    // 1. Legacy 4-element 0.5.20 AppWindow CBOR decodes cleanly with scale_percent == None.
-    let legacy = LegacyAppWindow {
+    #[derive(minicbor::Encode, minicbor::Decode, Debug, PartialEq, Eq)]
+    struct LegacyAppWindow5 {
+        #[n(0)]
+        id: u32,
+        #[n(1)]
+        title: String,
+        #[n(2)]
+        width: u32,
+        #[n(3)]
+        height: u32,
+        #[n(4)]
+        scale_percent: Option<u16>,
+    }
+
+    // 1. Legacy 4-element 0.5.20 AppWindow CBOR decodes cleanly with scale_percent == None, first_seq == None.
+    let legacy = LegacyAppWindow4 {
         id: 42,
         title: "微信".into(),
         width: 1800,
@@ -1084,29 +1108,60 @@ fn app_window_scale_percent_forward_and_backward_wire_compat() {
             width: 1800,
             height: 1240,
             scale_percent: None,
+            first_seq: None,
         }
     );
     let legacy_json = serde_json::to_value(&decoded_from_legacy).unwrap();
     assert_eq!(legacy_json.get("scale_percent"), None);
+    assert_eq!(legacy_json.get("first_seq"), None);
 
-    // 2. New 5-element AppWindow CBOR round-trips AND decodes cleanly into 4-field legacy AppWindow.
-    let modern = AppWindow {
+    // 2. 5-element 0.5.21 AppWindow (first_seq == None) keeps exact 0x85 array layout and round-trips.
+    let v0521 = AppWindow {
         id: 42,
         title: "微信".into(),
         width: 1800,
         height: 1240,
         scale_percent: Some(200),
+        first_seq: None,
     };
-    let modern_cbor = minicbor::to_vec(&modern).unwrap();
-    assert_eq!(modern_cbor[0], 0x85, "modern AppWindow must be a 5-element CBOR array");
-    let roundtrip: AppWindow = minicbor::decode(&modern_cbor).unwrap();
-    assert_eq!(roundtrip, modern);
-    let decoded_into_legacy: LegacyAppWindow = minicbor::decode(&modern_cbor).unwrap();
-    assert_eq!(decoded_into_legacy, legacy);
-    let modern_json = serde_json::to_value(&modern).unwrap();
-    assert_eq!(modern_json["scale_percent"], serde_json::json!(200));
+    let v0521_cbor = minicbor::to_vec(&v0521).unwrap();
+    assert_eq!(v0521_cbor[0], 0x85, "AppWindow without first_seq must remain a 5-element CBOR array");
+    let roundtrip_5: AppWindow = minicbor::decode(&v0521_cbor).unwrap();
+    assert_eq!(roundtrip_5, v0521);
+    let decoded_into_legacy4: LegacyAppWindow4 = minicbor::decode(&v0521_cbor).unwrap();
+    assert_eq!(decoded_into_legacy4, legacy);
 
-    // 3. HostMsg::Applications containing legacy 4-element AppWindow bytes decodes cleanly.
+    // 3. Multi-window 6-element AppWindow (first_seq == Some) round-trips AND decodes cleanly into 4-field & 5-field decoders.
+    let multiwin_child = AppWindow {
+        id: 108,
+        title: "微信 — 预览".into(),
+        width: 1240,
+        height: 1646,
+        scale_percent: Some(200),
+        first_seq: Some(37),
+    };
+    let child_cbor = minicbor::to_vec(&multiwin_child).unwrap();
+    assert_eq!(child_cbor[0], 0x86, "AppWindow with first_seq must encode as a 6-element CBOR array");
+    let roundtrip_6: AppWindow = minicbor::decode(&child_cbor).unwrap();
+    assert_eq!(roundtrip_6, multiwin_child);
+    let into_5: LegacyAppWindow5 = minicbor::decode(&child_cbor).unwrap();
+    assert_eq!(
+        into_5,
+        LegacyAppWindow5 {
+            id: 108,
+            title: "微信 — 预览".into(),
+            width: 1240,
+            height: 1646,
+            scale_percent: Some(200),
+        }
+    );
+    let into_4: LegacyAppWindow4 = minicbor::decode(&child_cbor).unwrap();
+    assert_eq!(into_4.id, 108);
+    let child_json = serde_json::to_value(&multiwin_child).unwrap();
+    assert_eq!(child_json["scale_percent"], serde_json::json!(200));
+    assert_eq!(child_json["first_seq"], serde_json::json!(37));
+
+    // 4. HostMsg::Applications containing legacy 4-element AppWindow bytes decodes cleanly.
     let mut legacy_host_msg = vec![0x82, 0x18, 28, 0x84, 3, 0x81];
     legacy_host_msg.extend_from_slice(&legacy_cbor);
     legacy_host_msg.extend_from_slice(&[9, 0xf5]); // first_seq = 9, supports_dedicated = true
@@ -1122,9 +1177,22 @@ fn app_window_scale_percent_forward_and_backward_wire_compat() {
             assert_eq!(supports_dedicated, Some(true));
             assert_eq!(windows.len(), 1);
             assert_eq!(windows[0].scale_percent, None);
+            assert_eq!(windows[0].first_seq, None);
         }
         other => panic!("unexpected: {other:?}"),
     }
+
+    // 5. Legacy controller decoder safely reports Unknown(36) for CloseApplicationWindow.
+    #[derive(minicbor::Encode, minicbor::Decode, Debug)]
+    enum LegacyControllerMsg35 {
+        #[n(35)]
+        SetupMicDriver,
+    }
+    let close_bytes = framing::to_vec(&ControllerMsg::CloseApplicationWindow { id: 108 });
+    assert!(matches!(
+        framing::decode::<LegacyControllerMsg35>(&close_bytes).unwrap(),
+        framing::Decoded::Unknown(36)
+    ));
 }
 
 #[test]

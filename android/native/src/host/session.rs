@@ -195,7 +195,10 @@ impl Platform for Phone {
             Request::Keyframe(Some((0, after))) => sh.video.request_keyframe(self.id, Some(after)),
             Request::Keyframe(None) => sh.video.request_keyframe(self.id, None),
             // 手机只有一块屏幕、一路画面
-            Request::Keyframe(Some(_)) | Request::View(_) | Request::Application(_) => {}
+            Request::Keyframe(Some(_))
+            | Request::View(_)
+            | Request::Application(_)
+            | Request::CloseApplicationWindow(_) => {}
             Request::Clipboard(text) => sh.event(json!({ "type": "clipboard", "text": text })),
             // 控制端复制了文件：交给 Kotlin 放进手机的剪贴板（content URI，别的应用读的时候才取，见 crate::files）
             Request::ClipboardFiles(offer) => {

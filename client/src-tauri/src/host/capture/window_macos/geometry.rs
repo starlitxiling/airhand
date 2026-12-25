@@ -81,6 +81,7 @@ impl LogicalRect {
             })
     }
 
+    #[cfg(test)]
     pub(super) fn union(self, other: Self) -> Self {
         if self.w <= 0.0 || self.h <= 0.0 {
             return other;
@@ -100,6 +101,7 @@ impl LogicalRect {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn union_all(iter: impl IntoIterator<Item = Self>) -> Option<Self> {
         let mut iter = iter.into_iter().filter(|r| r.w > 0.0 && r.h > 0.0);
         let first = iter.next()?;

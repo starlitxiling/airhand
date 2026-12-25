@@ -118,7 +118,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
           : c.cmd === "power" ? [c.cmd, c.sid, c.action]
           : c.cmd === "view" ? [c.cmd, c.sid, plain(c.streams)]
           : c.cmd === "virtualDisplay" ? [c.cmd, c.sid, c.enabled, c.width, c.height, c.hiDpi, c.placement ?? null, c.keepWarm ?? null]
-          : c.cmd === "application" ? [c.cmd, c.sid, c.window]
+          : c.cmd === "application" || c.cmd === "closeApplicationWindow" ? [c.cmd, c.sid, c.window]
           : [c.cmd, c.sid],
         );
       },
@@ -1602,12 +1602,13 @@ test("应用会话：不选屏，弹窗被拦截时在标签内接收，弹窗�
   assert.equal(s.appWindow, null);
 });
 
-test("应用会话：支持 Windows / macOS，旧版被控端返回非空 shown/displays、多流或非支持平台时立即以 applicationUnavailable 断开", async () => {
+test("应用会话：支持 Windows / macOS（1..4 路独立窗口流），旧版被控端返回非空 shown/displays、越界流数或非支持平台时立即以 applicationUnavailable 断开", async () => {
   for (const badHello of [
     { platform: "windows", displays: [], current: 0, shown: [0], maxStreams: 1 },
-    { platform: "windows", displays: [], current: 0, shown: [], maxStreams: 4 },
+    { platform: "windows", displays: [], current: 0, shown: [], maxStreams: 0 },
+    { platform: "windows", displays: [], current: 0, shown: [], maxStreams: 5 },
     { platform: "mac", displays: [], current: 0, shown: [0], maxStreams: 1 },
-    { platform: "mac", displays: [], current: 0, shown: [], maxStreams: 2 },
+    { platform: "mac", displays: [], current: 0, shown: [], maxStreams: 5 },
     { platform: "linux", displays: [], current: 0, shown: [], maxStreams: 1 },
     { platform: "android", displays: [], current: 0, shown: [], maxStreams: 1 },
   ]) {
@@ -1633,7 +1634,7 @@ test("应用会话：支持 Windows / macOS，旧版被控端返回非空 shown/
     assert.deepEqual(h.calls.at(-1), ["disconnect", 9]);
   }
 
-  // macOS 12.3+ 被控端返回空 displays/shown 与 maxStreams=1 时正常进入应用会话
+  // macOS 12.3+ 被控端返回空 displays/shown 与 maxStreams=4 时正常进入多窗口应用会话
   const okMac = sessionHarness(async () => ({ sid: 10, resume: [], hostName: "MacStudio", hostOs: "macOS 15.3" }));
   const macSession = okMac.session;
   Object.assign(macSession, {
@@ -1646,18 +1647,182 @@ test("应用会话：支持 Windows / macOS，旧版被控端返回非空 shown/
     type: "hello",
     hostname: "MacStudio",
     os: "macOS 15.3",
-    version: "0.5.3",
+    version: "0.5.21",
     platform: "mac",
     displays: [],
     current: 0,
     shown: [],
-    maxStreams: 1,
+    maxStreams: 4,
     codecs: ["h264", "h265"],
     actions: [],
   });
   assert.equal(macSession.state, "live");
   assert.equal(macSession.hostPlatform, "mac");
+  assert.equal(macSession.maxStreams, 4);
   assert.equal(macSession.closedReason, null);
+});
+
+test("应用多窗口独立弹窗生命周期：自动弹出子窗、主窗零重置、关闭子窗仅发 closeApplicationWindow 不结束主会话", async () => {
+  const h = sessionHarness(async () => ({ sid: 77, resume: [], hostName: "MacMini", hostOs: "macOS 15.3" }));
+  const s = h.session;
+  const openedPopouts = new Map<string, any>();
+  const addedCanvases: Array<{ stream: number; homeLabel: string | null; seq: number | undefined }> = [];
+  let appClosedCount = 0;
+
+  Object.assign(s, {
+    application: true,
+    appSeparate: true,
+    audioEnabled: false,
+    clipboardSync: false,
+    foreground: true,
+    scaleMode: "fit",
+    input: { mode: "desktop", reset() {}, releaseAll() {} },
+    applyCursor() {},
+    handoffApplication() {},
+    onApplicationClosed: () => {
+      appClosedCount++;
+    },
+    popOut(index: number) {
+      if (!this.canPopOut(index)) return false;
+      const win = this.appWindowForDisplay(index);
+      const name = this.displays[index].name;
+      const p = fakePopout(win.width, win.height);
+      p.label = index === 0 ? `popout-app-${win.id}` : `popout-app-child-${win.id}`;
+      p.isChild = index > 0;
+      openedPopouts.set(name, p);
+      this.attachPopout(name, p);
+      return true;
+    },
+  });
+  s.view.addCanvas = (stream: number, c: any, seq?: number) => {
+    addedCanvases.push({ stream, homeLabel: c.home?.label ?? null, seq });
+  };
+
+  await s.start();
+  h.event({
+    type: "hello",
+    hostname: "MacMini",
+    os: "macOS 15.3",
+    version: "0.5.21",
+    platform: "mac",
+    displays: [],
+    current: 0,
+    shown: [],
+    maxStreams: 4,
+    codecs: ["h264"],
+    actions: [],
+  });
+
+  const root = { id: 1, title: "微信", width: 1800, height: 1240, scale_percent: 200, first_seq: 10 };
+  const viewer = { id: 2, title: "微信 — 预览", width: 1240, height: 1646, scale_percent: 200, first_seq: 0 };
+  const settings = { id: 3, title: "微信 — 设置", width: 1120, height: 880, scale_percent: 200, first_seq: 5 };
+
+  h.event({ type: "applications", state: "choose", windows: [root], firstSeq: 0, supportsDedicated: true });
+  s.selectApplication(1, true);
+  assert.equal(openedPopouts.has("app:1"), true);
+
+  h.event({ type: "applications", state: "active", windows: [root], firstSeq: 10, supportsDedicated: true });
+  s.appReady = true;
+  const rootCanvasAddsBeforeChildren = addedCanvases.filter((x) => x.stream === 0).length;
+
+  // 1. Opening two layer==0 child windows auto-opens two independent child popouts WITHOUT touching stream 0 or appReady!
+  h.event({
+    type: "applications",
+    state: "active",
+    windows: [root, viewer, settings],
+    firstSeq: 10,
+    supportsDedicated: true,
+  });
+  assert.equal(s.appReady, true, "opening child windows must never reset root appReady");
+  assert.equal(
+    addedCanvases.filter((x) => x.stream === 0).length,
+    rootCanvasAddsBeforeChildren,
+    "root stream 0 canvas must never be replaced when child windows open",
+  );
+  assert.equal(openedPopouts.get("app:2")?.isChild, true);
+  assert.equal(openedPopouts.get("app:3")?.isChild, true);
+  assert.equal(s.appWindowForDisplay(1)?.title, "微信 — 预览");
+  assert.equal(s.appWindowForDisplay(2)?.title, "微信 — 设置");
+  assert.ok(
+    addedCanvases.some((x) => x.stream === 1 && x.homeLabel === "popout-app-child-2" && x.seq === 0),
+  );
+  assert.ok(
+    addedCanvases.some((x) => x.stream === 2 && x.homeLabel === "popout-app-child-3" && x.seq === 5),
+  );
+
+  // 2. Locally closing child `预览` (Cmd+W / window close) sends closeApplicationWindow(2),
+  //    NEVER calls onApplicationClosed, hides closing stream 1 from mainStreams so it never flashes
+  //    in the Console tab, AND keeps surviving `app:3` undisturbed on `stream 2` during close RTT!
+  const settingsAddsBeforeViewerClose = addedCanvases.filter(
+    (x) => x.homeLabel === "popout-app-child-3",
+  ).length;
+  const viewerPopout = openedPopouts.get("app:2");
+  const settingsPopout = openedPopouts.get("app:3");
+  viewerPopout.close();
+  assert.equal(appClosedCount, 0, "closing a child popout must NEVER end the parent app session");
+  assert.ok(
+    h.calls.some((c) => c[0] === "closeApplicationWindow" && c[1] === 77 && c[2] === 2),
+    "closing a child popout must send closeApplicationWindow for that child id",
+  );
+  assert.equal(s.popouts.has("app:2"), false);
+  assert.equal(s.popouts.has("app:1"), true);
+  assert.equal(s.popouts.has("app:3"), true);
+  assert.equal(
+    s.canvasHome.indexOf(settingsPopout),
+    2,
+    "surviving child `app:3` MUST remain bound to stream 2 during local close RTT until host compacts slots",
+  );
+  assert.equal(
+    addedCanvases.filter((x) => x.homeLabel === "popout-app-child-3").length,
+    settingsAddsBeforeViewerClose,
+    "closing `app:2` must NOT prematurely rebind `app:3` onto stream 1 before host confirms",
+  );
+  assert.deepEqual(
+    plain(s.mainStreams),
+    [],
+    "closing child `app:2` must be suppressed from mainStreams so it never flashes in Console tab during RTT",
+  );
+
+  // 3. Stale in-flight Applications tick still listing child 2 during RTT must NOT re-open child 2,
+  //    and must keep `app:3` on stream 2!
+  h.event({
+    type: "applications",
+    state: "active",
+    windows: [root, viewer, settings],
+    firstSeq: 10,
+    supportsDedicated: true,
+  });
+  assert.equal(s.popouts.has("app:2"), false);
+  assert.equal(s.canvasHome.indexOf(settingsPopout), 2);
+
+  // 4. Remote host confirms child 2 closed and shifts child 3 onto stream 1 with first_seq = 99;
+  //    then remote host closes child 3 -> local child 3 popout closes automatically while root stays untouched!
+  h.event({
+    type: "applications",
+    state: "active",
+    windows: [root, { ...settings, first_seq: 99 }],
+    firstSeq: 10,
+    supportsDedicated: true,
+  });
+  assert.equal(s.popouts.has("app:3"), true);
+  assert.ok(
+    addedCanvases.some((x) => x.stream === 1 && x.homeLabel === "popout-app-child-3" && x.seq === 99),
+  );
+
+  h.event({
+    type: "applications",
+    state: "active",
+    windows: [root],
+    firstSeq: 10,
+    supportsDedicated: true,
+  });
+  assert.equal(openedPopouts.get("app:3")?.closed, true, "remote child close must auto-close only that child popout");
+  assert.equal(openedPopouts.get("app:1")?.closed, false, "root popout must stay open");
+  assert.equal(appClosedCount, 0);
+
+  // 5. Closing the root popout locally ends the application session via onApplicationClosed!
+  openedPopouts.get("app:1").close();
+  assert.equal(appClosedCount, 1);
 });
 
 test("虚拟副屏重连与左侧排布切屏：start 清空旧 virtualDisplay，且主屏顺移至 index 1 时 selectDisplay(0) 必发 view 且锁定虚拟屏", async () => {

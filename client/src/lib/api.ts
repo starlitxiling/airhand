@@ -70,6 +70,7 @@ export interface AppWindow {
   width: number;
   height: number;
   scale_percent?: number | null;
+  first_seq?: number | null;
 }
 
 export type ApplicationState = "choose" | "closed" | "locked" | "active" | "inactive" | "minimized" | "failed";
@@ -650,6 +651,8 @@ export type Command =
   | { cmd: "display"; sid: number; index: number }
   /** 应用会话：选择一个窗口，或返回窗口列表 */
   | { cmd: "application"; sid: number; window: number | null; dedicated?: boolean }
+  /** 应用会话：关闭一个独立的远程子窗口（不结束主应用会话） */
+  | { cmd: "closeApplicationWindow"; sid: number; window: number }
   /** 看被控端的哪几个显示器：第 i 项是第 i 路画面（多屏同时显示） */
   | { cmd: "view"; sid: number; streams: StreamView[] }
   /** 开启 / 关闭被控端的声音 */
