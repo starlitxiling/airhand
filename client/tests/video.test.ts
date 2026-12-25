@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { computeVisibleCrop, VideoPlayer } from "../src/lib/video.ts";
+import { hasExposedPadding, VideoPlayer } from "../src/lib/video.ts";
 
 test("decoder configure errors recover; late output is closed without drawing", () => {
   const previous = (globalThis as any).VideoDecoder;
@@ -71,7 +71,7 @@ test("画面增强：canvas 变成显示的大小、用最后一帧马上重画�
     requestKeyframe() {}, unsupported() {}, recovered() {},
     resized: (w, h) => sizes.push([w, h]),
     enhance: (frame, w, h, level) => {
-      enhanced.push([frame.timestamp, w, h, level]);
+      enhanced.push([(frame as VideoFrame).timestamp, w, h, level]);
       return enhanceWorks ? enhancedCanvas as any : null;
     },
   });
@@ -150,14 +150,92 @@ test("画面增强：canvas 变成显示的大小、用最后一帧马上重画�
   }
 });
 
-test("AV1 small-resolution superblock padding is cropped to exact logical frame dimensions (#198)", () => {
-  // Pure helper invariants
-  assert.deepEqual(computeVisibleCrop(1200, 848, 1194, 834), { w: 1194, h: 834, cropped: true });
-  assert.deepEqual(computeVisibleCrop(1376, 768, 1366, 768), { w: 1366, h: 768, cropped: true });
-  assert.deepEqual(computeVisibleCrop(1920, 1080, 1920, 1080), { w: 1920, h: 1080, cropped: false });
-  // Large resolution jump (>64px) is not misclassified as hardware padding
-  assert.deepEqual(computeVisibleCrop(2560, 1440, 1280, 720), { w: 2560, h: 1440, cropped: false });
+test("AV1：按包头裁掉硬解暴露的右侧和底部填充，重画和增强都取有效画面（#198）", (t) => {
+  const previous = (globalThis as any).VideoDecoder;
+  const chunks = (globalThis as any).EncodedVideoChunk;
+  const prevOffscreen = globalThis.OffscreenCanvas;
+  const decoders: any[] = [];
+  (globalThis as any).VideoDecoder = class {
+    state = "unconfigured";
+    decodeQueueSize = 0;
+    callbacks: any;
+    constructor(callbacks: any) { this.callbacks = callbacks; decoders.push(this); }
+    configure() { this.state = "configured"; }
+    close() { this.state = "closed"; }
+    decode() {}
+  };
+  (globalThis as any).EncodedVideoChunk = class { constructor(_: any) {} };
+  const crops: any[][] = [];
+  Object.assign(globalThis, {
+    OffscreenCanvas: class {
+      width: number;
+      height: number;
+      constructor(w: number, h: number) { this.width = w; this.height = h; }
+      getContext() { return { canvas: this, drawImage: (...args: any[]) => crops.push(args) }; }
+    },
+  });
+  const canvas = { width: 64, height: 64 };
+  const draws: any[][] = [];
+  const sizes: number[][] = [];
+  const enhanced: any[][] = [];
+  const keys: number[] = [];
+  const player = new VideoPlayer({
+    canvas: canvas as any,
+    ctx: { drawImage: (...args: any[]) => draws.push(args) } as any,
+    sync: { onVideo: (_h: number, now: number) => now } as any,
+    requestKeyframe() { keys.push(0); },
+    unsupported() {},
+    recovered() {},
+    resized: (w, h) => sizes.push([0, w, h]),
+    enhance: (...args) => { enhanced.push(args); return null; },
+  });
+  t.after(() => {
+    player.dispose();
+    globalThis.OffscreenCanvas = prevOffscreen;
+    (globalThis as any).VideoDecoder = previous;
+    (globalThis as any).EncodedVideoChunk = chunks;
+  });
 
+  const push = (seq: number, width: number, height: number) =>
+    player.push({ seq, stream: 0, key: true, codec: "av1", width, height, captureUs: 0 }, new Uint8Array(1));
+  let closed = 0;
+  const padded = (seq: number) => ({
+    timestamp: seq * 1000,
+    codedWidth: 1920,
+    codedHeight: 1088,
+    displayWidth: 1920,
+    displayHeight: 1088,
+    visibleRect: { x: 0, y: 0, width: 1920, height: 1088 },
+    close() { closed++; },
+  });
+
+  push(1, 1238, 696);
+  const first = padded(1);
+  assert.equal(hasExposedPadding(first as any, 1238, 696), true);
+  decoders[0].callbacks.output(first);
+  const image = player.latest as OffscreenCanvas;
+  assert.deepEqual([image.width, image.height], [1238, 696]);
+  assert.deepEqual(crops, [[first, 0, 0]], "原尺寸贴到左上角，不把整张缓冲区缩进画布");
+  assert.deepEqual(draws[0], [image, 0, 0]);
+  assert.equal(closed, 1);
+  player.setLayout({ w: 2476, h: 1392 }, "medium");
+  assert.deepEqual(enhanced[0], [image, 2476, 1392, "medium"]);
+  assert.deepEqual(draws[1], [image, 0, 0, 2476, 1392]);
+  push(2, 1238, 696);
+  decoders[0].callbacks.output(padded(2));
+  assert.equal(player.latest, image, "同一解码器复用裁剪画布");
+  assert.equal(crops.length, 2);
+
+  push(3, 1920, 1080);
+  decoders[0].callbacks.output(padded(2)); // 旧解码器迟到的帧
+  decoders[1].callbacks.output(padded(3));
+  assert.equal(closed, 4);
+  assert.equal(crops.length, 3);
+  assert.deepEqual(sizes, [[0, 1238, 696], [0, 1920, 1080]]);
+  assert.deepEqual(keys, []);
+});
+
+test("解码器已裁剪、按比例显示、画面小于包头或不是普通 AV1 时保留原帧", (t) => {
   const previous = (globalThis as any).VideoDecoder;
   const chunks = (globalThis as any).EncodedVideoChunk;
   const decoders: any[] = [];
@@ -171,33 +249,57 @@ test("AV1 small-resolution superblock padding is cropped to exact logical frame 
     decode() {}
   };
   (globalThis as any).EncodedVideoChunk = class { constructor(_: any) {} };
-  const canvas = { width: 0, height: 0 };
-  const draws: any[][] = [];
-  const sizes: number[][] = [];
-  const ctx: any = { drawImage: (...args: any[]) => draws.push(args) };
   const player = new VideoPlayer({
-    canvas: canvas as any,
-    ctx,
+    canvas: { width: 64, height: 64 } as any,
+    ctx: { drawImage() {} } as any,
     sync: { onVideo: (_h: number, now: number) => now } as any,
     requestKeyframe() {},
     unsupported() {},
     recovered() {},
-    resized: (w, h) => sizes.push([w, h]),
+    resized() {},
   });
-  try {
-    // Host encodes 1194x834 AV1; hardware MFT pads coded output to 1200x848
-    player.push({ seq: 1, key: true, codec: "av1", width: 1194, height: 834, captureUs: 0 }, new Uint8Array(4));
-    const paddedFrame = { timestamp: 1000, displayWidth: 1200, displayHeight: 848, close() {} };
-    decoders[0].callbacks.output(paddedFrame);
-    assert.deepEqual(sizes, [[1194, 834]]);
-    assert.deepEqual([canvas.width, canvas.height], [1194, 834]);
-    // Must use 9-arg drawImage cropping (0, 0, 1194, 834) -> (0, 0, 1194, 834)
-    assert.deepEqual(draws.at(-1), [paddedFrame, 0, 0, 1194, 834, 0, 0, 1194, 834]);
-  } finally {
+  t.after(() => {
     player.dispose();
     (globalThis as any).VideoDecoder = previous;
     (globalThis as any).EncodedVideoChunk = chunks;
-  }
+  });
+
+  const validHevc = new Uint8Array([
+    0x00, 0x00, 0x00, 0x01,
+    0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x95, 0x98, 0x09,
+    0x00, 0x00, 0x00, 0x01,
+    0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0xa0, 0x03, 0xc0, 0x80, 0x10, 0xe5, 0x96, 0x56, 0x69, 0x24, 0xca, 0xf0, 0x16, 0x80, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x0f, 0x04,
+    0x00, 0x00, 0x00, 0x01,
+    0x44, 0x01, 0xc1, 0x72, 0xb4, 0x62, 0x40,
+    0x00, 0x00, 0x00, 0x01,
+    0x26, 0x01, 0xaf, 0x08,
+  ]);
+  const configure = (codec: "av1" | "h265") =>
+    player.push(
+      { seq: 1, stream: 0, key: true, codec, width: 1238, height: 696, captureUs: 0 },
+      codec === "h265" ? validHevc : new Uint8Array(1),
+    );
+  const original = (overrides = {}) => {
+    const frame = {
+      timestamp: 1000,
+      codedWidth: 1920,
+      codedHeight: 1088,
+      displayWidth: 1920,
+      displayHeight: 1088,
+      visibleRect: { x: 0, y: 0, width: 1920, height: 1088 },
+      close() {},
+      ...overrides,
+    };
+    decoders.at(-1).callbacks.output(frame);
+    assert.equal(player.latest, frame);
+  };
+  configure("av1");
+  original({ displayWidth: 1238, displayHeight: 696, visibleRect: { x: 0, y: 0, width: 1238, height: 696 } });
+  original({ visibleRect: { x: 8, y: 0, width: 1904, height: 1088 } });
+  original({ displayWidth: 1700 });
+  original({ codedHeight: 680, displayHeight: 680, visibleRect: { x: 0, y: 0, width: 1920, height: 680 } });
+  configure("h265");
+  original();
 });
 
 test("VideoPlayer falls back via unsupported('h265') when unconfigured HEVC keyframes lack VPS/SPS/PPS", () => {

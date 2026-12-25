@@ -6,8 +6,10 @@
 import type { Codec } from "./api";
 import type { AvSync } from "./avsync";
 import { annexBToAvc, annexBToHvcc, avcC, codecString, h264NeedsAvc, markH264NeedsAvc } from "./codec.ts";
-import { enhance as enhanceFrame, renderPlan, type Area, type EnhanceLevel } from "./enhance.ts";
+import { enhance as enhanceFrame, imageSize, renderPlan, type Area, type EnhanceLevel, type VideoImage } from "./enhance.ts";
 import type { VideoHeader } from "./media.ts";
+
+export { imageSize, type VideoImage };
 
 interface PendingVideo {
   key: boolean;
@@ -28,9 +30,22 @@ interface VideoOptions {
   recovered(): void;
   /** 画面的大小（像素）变了 */
   resized(w: number, h: number): void;
+  /** 一帧解码完成（不包括布局变化导致的重画） */
+  presented?(): void;
   /** 增强（默认用 enhance.ts 的；测试里换掉）：返回画好的 canvas，null 时照原来的方法画 */
-  enhance?: (frame: VideoFrame, w: number, h: number, level: EnhanceLevel) => OffscreenCanvas | null;
+  enhance?: typeof enhanceFrame;
 }
+
+// macOS 上 AV1 硬解可能把整个缓冲区（例如 1920×1088）当成可见画面，桌面在左上角（#198）。
+// 包头是实际编码尺寸。只处理未裁剪、未缩放且能完整容纳桌面的帧，避免重复裁剪。
+export function hasExposedPadding(frame: VideoFrame, width: number, height: number): boolean {
+  const { displayWidth: w, displayHeight: h } = frame;
+  if ((w === width && h === height) || width <= 0 || height <= 0 || w < width || h < height) return false;
+  const r = frame.visibleRect;
+  return frame.codedWidth === w && frame.codedHeight === h &&
+    r?.x === 0 && r.y === 0 && r.width === w && r.height === h;
+}
+
 const MAX_QUEUED = 120;
 const MAX_BYTES = 32 * 1024 * 1024;
 /** Bounded decoded-frame VSync presentation queue depth so WebKit's IOSurface pool never stalls. */
@@ -46,8 +61,6 @@ const BASE_OFFSET_RELAX_MS = 0.05;
 const DEFAULT_VSYNC_MS = 16.67;
 const MIN_VSYNC_MS = 8;
 const MAX_VSYNC_MS = 20;
-/** Maximum hardware superblock padding (e.g. AV1 64px superblock) tolerated when cropping padded frames (#198). */
-const MAX_HW_PAD_PX = 64;
 
 interface QueuedFrame {
   frame: VideoFrame;
@@ -66,31 +79,6 @@ const CONFIG_TIERS: readonly { optimizeForLatency: boolean; hardwareAcceleration
   { optimizeForLatency: false, hardwareAcceleration: "prefer-hardware" },
   { optimizeForLatency: false, hardwareAcceleration: "no-preference" },
 ];
-
-/**
- * Compute visible source dimensions for a decoded VideoFrame when hardware encoders (notably AV1
- * on small or non-16-aligned resolutions) pad coded output up to a 16/64px superblock boundary.
- * Larger mismatches are treated as genuine resolution changes rather than padding.
- */
-export function computeVisibleCrop(
-  displayW: number,
-  displayH: number,
-  expectedW: number,
-  expectedH: number,
-): { w: number; h: number; cropped: boolean } {
-  if (
-    expectedW > 0 &&
-    expectedH > 0 &&
-    displayW >= expectedW &&
-    displayH >= expectedH &&
-    displayW - expectedW <= MAX_HW_PAD_PX &&
-    displayH - expectedH <= MAX_HW_PAD_PX &&
-    (displayW > expectedW || displayH > expectedH)
-  ) {
-    return { w: expectedW, h: expectedH, cropped: true };
-  }
-  return { w: displayW, h: displayH, cropped: false };
-}
 
 export class VideoPlayer {
   decodeAvg = 0;
@@ -111,8 +99,6 @@ export class VideoPlayer {
   private pending = new Map<number, { at: number; width: number; height: number; hostUs: number }>();
   private lastExpectedW = 0;
   private lastExpectedH = 0;
-  private lastFrameExpectedW = 0;
-  private lastFrameExpectedH = 0;
   private queue: PendingVideo[] = [];
   private queuedBytes = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -128,8 +114,11 @@ export class VideoPlayer {
   private jitterMs = 0;
   private vsyncMs = DEFAULT_VSYNC_MS;
   private lastRafMs: number | null = null;
+  /** 同一解码器复用的 1:1 裁剪画布（解码器重建或重置时清空） */
+  private crop: OffscreenCanvasRenderingContext2D | null = null;
   /** 最后画的一帧（重画用） */
-  private last: VideoFrame | null = null;
+  private last: VideoImage | null = null;
+  private presented = false;
   private frameW = 0;
   private frameH = 0;
   /** 显示区域（设备像素；null = 1:1 显示）和增强的强度，见 setLayout */
@@ -139,6 +128,14 @@ export class VideoPlayer {
   private enhanceBroken = false;
 
   constructor(options: VideoOptions) { this.options = options; }
+
+  /** 借用到下一帧为止，不要 close。 */
+  get latest(): VideoImage | null { return this.presented ? this.last : null; }
+
+  private releaseLast() {
+    if (this.last && "close" in this.last) this.last.close();
+    this.last = null;
+  }
 
   /** 本地发生鼠标 / 键盘 / 滚轮 / 触控 / 压感笔交互：切入 0ms 交互低延迟模式 */
   noteInput(now = performance.now()) {
@@ -171,9 +168,11 @@ export class VideoPlayer {
   }
 
   reset() {
+    this.presented = false;
     const decoder = this.decoder;
     this.decoder = null; // reject any late callback from the old decoder
     if (decoder && decoder.state !== "closed") decoder.close();
+    this.crop = null;
     this.configKey = "";
     this.hasActiveTier = false;
     this.waitKey = true;
@@ -191,8 +190,8 @@ export class VideoPlayer {
   /** 画面不要了：连最后一帧也放掉 */
   dispose() {
     this.reset();
-    this.last?.close();
-    this.last = null;
+    this.releaseLast();
+    this.frameW = this.frameH = this.decodeAvg = 0;
   }
 
   /**
@@ -203,7 +202,7 @@ export class VideoPlayer {
     if (this.level === level && this.area?.w === area?.w && this.area?.h === area?.h) return;
     this.area = area ? { w: area.w, h: area.h } : null;
     this.level = level;
-    if (this.last) this.render(this.last, this.lastFrameExpectedW, this.lastFrameExpectedH);
+    if (this.last) this.render(this.last);
   }
 
   /** 一个画面包：头 + 码流（见 media.ts） */
@@ -405,6 +404,7 @@ export class VideoPlayer {
     const old = this.decoder;
     this.decoder = null;
     if (old && old.state !== "closed") old.close();
+    this.crop = null;
     this.pending.clear();
     this.clearPresentQueue();
     this.resetPacing();
@@ -627,32 +627,47 @@ export class VideoPlayer {
     this.presentNow(latest.frame, latest.expectedW, latest.expectedH);
   };
 
-  private presentNow(frame: VideoFrame, expectedW: number, expectedH: number) {
-    const vis = computeVisibleCrop(frame.displayWidth, frame.displayHeight, expectedW, expectedH);
-    const w = vis.w;
-    const h = vis.h;
+  private presentNow(rawFrame: VideoFrame, expectedW: number, expectedH: number) {
+    let frame: VideoImage = rawFrame;
+    if (this.codec === "av1" && hasExposedPadding(rawFrame, expectedW, expectedH)) {
+      // WebKit 画 VideoFrame 时可能忽略源矩形。按 1:1 画到包头大小的画布，靠画布边界
+      // 裁掉右边和底部，重画和增强都使用同一块有效画面，不读回像素。
+      try {
+        if (!this.crop || this.crop.canvas.width !== expectedW || this.crop.canvas.height !== expectedH) {
+          this.crop = new OffscreenCanvas(expectedW, expectedH).getContext("2d", { alpha: false });
+        }
+        if (!this.crop) throw new Error("no 2D canvas");
+        this.crop.drawImage(rawFrame, 0, 0);
+        frame = this.crop.canvas;
+      } catch (e) {
+        console.warn("can't crop the decoded AV1 frame", e);
+        this.unsupported(this.codec);
+        return;
+      } finally {
+        rawFrame.close();
+      }
+    }
+    const [w, h] = imageSize(frame);
     if (w !== this.frameW || h !== this.frameH) {
       this.frameW = w;
       this.frameH = h;
       this.options.resized(w, h);
     }
-    this.last?.close();
+    this.releaseLast();
     this.last = frame;
-    this.lastFrameExpectedW = expectedW;
-    this.lastFrameExpectedH = expectedH;
-    this.render(frame, expectedW, expectedH);
+    this.render(frame);
+    this.presented = true;
+    this.options.presented?.();
   }
 
-  private render(frame: VideoFrame, expectedW: number, expectedH: number) {
+  private render(frame: VideoImage) {
     const { canvas, ctx } = this.options;
-    const vis = computeVisibleCrop(frame.displayWidth, frame.displayHeight, expectedW, expectedH);
-    const fw = vis.w;
-    const fh = vis.h;
+    const fw = this.frameW;
+    const fh = this.frameH;
     const plan = renderPlan(fw, fh, this.area, this.level);
-    // 先增强（失败了 canvas 还没动过）；改 canvas 的大小会清空它，所以紧接着就画。
-    // 当硬件编码器对小分辨率填充了右/下超块黑边时跳过 WebGL 全帧上传，改为精确 9 参数裁剪绘制避免绿边渗入锐化核。
+    // 先增强（失败了 canvas 还没动过）；改 canvas 的大小会清空它，所以紧接着就画
     const enhanced =
-      !vis.cropped && plan.enhance && !this.enhanceBroken
+      plan.enhance && !this.enhanceBroken
         ? (this.options.enhance ?? enhanceFrame)(frame, plan.w, plan.h, this.level)
         : null;
     if (canvas.width !== plan.w || canvas.height !== plan.h) {
@@ -660,11 +675,7 @@ export class VideoPlayer {
       canvas.height = plan.h;
     }
     if (enhanced && this.drawEnhanced(enhanced)) return;
-    if (vis.cropped) {
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = "high";
-      ctx.drawImage(frame, 0, 0, fw, fh, 0, 0, plan.w, plan.h);
-    } else if (plan.w === fw && plan.h === fh) {
+    if (plan.w === fw && plan.h === fh) {
       ctx.drawImage(frame, 0, 0);
     } else {
       // 增强用不了：至少用浏览器的高质量缩放（不锐化）

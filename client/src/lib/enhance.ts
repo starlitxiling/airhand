@@ -12,6 +12,13 @@
 // * 浏览器不支持 WebGL2、上下文丢了、连续出错：退回 2D canvas 的高质量缩放（不锐化），见 video.ts。
 import { fitSize } from "./fit.ts";
 
+/** 正常情况直接用解码帧；解码器把填充区也暴露出来时，用裁掉填充区的画布。 */
+export type VideoImage = VideoFrame | OffscreenCanvas;
+
+export function imageSize(image: VideoImage): [number, number] {
+  return "displayWidth" in image ? [image.displayWidth, image.displayHeight] : [image.width, image.height];
+}
+
 export type EnhanceLevel = "off" | "low" | "medium" | "high";
 export const ENHANCE_LEVELS: EnhanceLevel[] = ["off", "low", "medium", "high"];
 
@@ -169,10 +176,9 @@ class Enhancer {
   }
 
   /** 把 `frame` 放大到 `w`×`h` 并锐化，画在自己的 canvas 上。放不下（超过显卡的纹理上限）返回 null；出错时抛出 */
-  render(frame: VideoFrame, w: number, h: number, level: EnhanceLevel): OffscreenCanvas | null {
+  render(frame: VideoImage, w: number, h: number, level: EnhanceLevel): OffscreenCanvas | null {
     const gl = this.gl;
-    const fw = frame.displayWidth;
-    const fh = frame.displayHeight;
+    const [fw, fh] = imageSize(frame);
     if (w > this.maxSize || h > this.maxSize || fw > this.maxSize || fh > this.maxSize) return null;
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
@@ -252,7 +258,7 @@ let failures = 0;
  * 增强：把 `frame` 放大到 `w`×`h` 并锐化，返回画好的 canvas（共用的：马上画走，下一次调用会覆盖它）。
  * 不支持、放不下、出错时返回 null，调用的一方照原来的方法画
  */
-export function enhance(frame: VideoFrame, w: number, h: number, level: EnhanceLevel): OffscreenCanvas | null {
+export function enhance(frame: VideoImage, w: number, h: number, level: EnhanceLevel): OffscreenCanvas | null {
   if (failures >= MAX_FAILURES || typeof OffscreenCanvas === "undefined") return null;
   try {
     if (!shared || shared.lost) shared = new Enhancer();
