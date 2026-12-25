@@ -44,6 +44,15 @@ export type AtomicUploadResult =
   | { status: "committed"; targetPath: string; partPath: string }
   | { status: "cancelled"; targetPath: string; partPath: string; cleanedUp: boolean };
 
+/** 识别内部上传暂存保留文件名 `.airhand-upload-*.part` */
+export function isReservedStagingName(name: string): boolean {
+  return (
+    name.startsWith(UPLOAD_PART_PREFIX) &&
+    name.endsWith(UPLOAD_PART_SUFFIX) &&
+    name.length > UPLOAD_PART_PREFIX.length + UPLOAD_PART_SUFFIX.length
+  );
+}
+
 /** 拼接远端目录与文件名，兼容 Unix (`/`) 与 Windows (`\`) 路径分隔符 */
 export function joinRemotePath(dir: string, sep: string, name: string): string {
   if (!dir) return name;
@@ -109,6 +118,9 @@ export function browserFileSource(file: File): UploadChunkSource {
  */
 export async function uploadFileAtomically(opts: AtomicUploadOptions): Promise<AtomicUploadResult> {
   const { cwd, sep, file, transport, signal, onProgress } = opts;
+  if (isReservedStagingName(file.name)) {
+    throw new Error(`reserved upload staging filename: ${file.name}`);
+  }
   const chunkSize = Math.max(1, opts.chunkSize ?? FS_UPLOAD_CHUNK_SIZE);
   const nonce = opts.nonce ?? generateUploadNonce();
   const targetPath = joinRemotePath(cwd, sep, file.name);

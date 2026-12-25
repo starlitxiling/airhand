@@ -1030,6 +1030,7 @@ mod tests {
                 x: 0.5,
                 y: 0.5,
                 stream: 0,
+                window_id: None,
             }],
             &d,
         );
@@ -1040,6 +1041,7 @@ mod tests {
                 x: ((before.x - m.x) / m.points_w) as f32,
                 y: ((before.y - m.y) / m.points_h) as f32,
                 stream: 0,
+                window_id: None,
             }],
             &d,
         );

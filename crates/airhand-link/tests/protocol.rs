@@ -32,6 +32,7 @@ fn inputs() -> Vec<InputEvent> {
             x: 0.5,
             y: 0.25,
             stream: 0,
+            window_id: None,
         },
         InputEvent::MouseDelta { dx: -3, dy: 7 },
         InputEvent::MouseButton {

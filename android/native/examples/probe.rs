@@ -189,7 +189,7 @@ fn main() {
     } else if let Some((x, y)) = tap {
         println!("tap at {x},{y}");
         input(vec![
-            InputEvent::MouseMove { x, y, stream: 0 },
+            InputEvent::MouseMove { x, y, stream: 0, window_id: None },
             InputEvent::MouseButton {
                 button: MouseButton::Left,
                 down: true,

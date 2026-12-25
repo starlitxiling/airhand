@@ -1267,3 +1267,40 @@ test("Apple Pencil 240Hz getCoalescedEvents() 保留落笔轨迹采样点且不�
 
   input.dispose();
 });
+
+test("远程应用会话 Locate 提供的 windowId 透传到 mouseMove，且不同 windowId 同坐标 pointerup 不跳过 mouseMove", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const batches: any[][] = [];
+  let activeWindowId = 201;
+  const input = new RemoteInput(
+    canvas,
+    () => true,
+    (events) => batches.push(events),
+    (cx, cy) => ({ x: cx / 100, y: cy / 100, stream: 1, windowId: activeWindowId }),
+  );
+  input.interactive = true;
+
+  // 1) 同窗口原地点击：pointerdown 携带 windowId=201，pointerup 原地省略冗余 mouseMove
+  fire("pointerdown", { pointerType: "mouse", pointerId: 1, button: 0, buttons: 1, clientX: 50, clientY: 50 });
+  fire("pointerup", { pointerType: "mouse", pointerId: 1, button: 0, buttons: 0, clientX: 50, clientY: 50 });
+  await Promise.resolve();
+  assert.deepEqual(batches.splice(0).flat(), [
+    { type: "mouseMove", x: 0.5, y: 0.5, stream: 1, windowId: 201 },
+    { type: "mouseButton", button: "left", down: true },
+    { type: "mouseButton", button: "left", down: false },
+  ]);
+
+  // 2) 若 windowId 在同一坐标处切换（槽位压缩后），pointerup 不应把不同 windowId 当成同位置跳过 mouseMove
+  fire("pointerdown", { pointerType: "mouse", pointerId: 2, button: 0, buttons: 1, clientX: 50, clientY: 50 });
+  await Promise.resolve();
+  batches.length = 0;
+  activeWindowId = 202;
+  fire("pointerup", { pointerType: "mouse", pointerId: 2, button: 0, buttons: 0, clientX: 50, clientY: 50 });
+  await Promise.resolve();
+  assert.deepEqual(batches.splice(0).flat(), [
+    { type: "mouseMove", x: 0.5, y: 0.5, stream: 1, windowId: 202 },
+    { type: "mouseButton", button: "left", down: false },
+  ]);
+
+  input.dispose();
+});

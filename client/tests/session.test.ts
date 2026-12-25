@@ -2443,6 +2443,39 @@ test("隐私屏联动静音竞态对账：快速 On → Off 早于迟到 HostMut
   assert.deepEqual(cmds(), [true, false, true, false, true]);
 });
 
+test("隐私屏快速 On → Off → 迟到 HostMute On → 再 On → 迟到 HostMute Off 竞态对账并尊重手动覆盖", async () => {
+  const h = sessionHarness(async () => granted);
+  const s = h.session;
+  const cmds = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "hostMute").map((c) => c[2]);
+
+  await s.start();
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  s.onEvent({ type: "hostMute", state: "off", detail: null });
+  assert.deepEqual(cmds(), []);
+
+  // 1) Privacy On -> Off -> 迟到 HostMute::On 触发 hostMute(false) -> 紧接着 Privacy On（在 HostMute::Off 到达前！）
+  s.onEvent({ type: "privacy", state: "on", detail: null });
+  assert.deepEqual(cmds(), [true]);
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  s.onEvent({ type: "hostMute", state: "on", detail: null });
+  assert.deepEqual(cmds(), [true, false]);
+
+  // hostMuteState 此时仍为 "on"，但 privacyMuteUnmuteInFlight 为 true：重新开启隐私屏必须补发 hostMute(true)
+  s.onEvent({ type: "privacy", state: "on", detail: null });
+  assert.deepEqual(cmds(), [true, false, true]);
+
+  // 迟到的 HostMute::Off 到达时隐私屏仍为 "on" 且无手动取消：再次对账确保被控端保持静音
+  s.onEvent({ type: "hostMute", state: "off", detail: null });
+  assert.deepEqual(cmds(), [true, false, true, true]);
+  s.onEvent({ type: "hostMute", state: "on", detail: null });
+
+  // 2) 若在隐私屏开启期间用户显式调用 setHostMute(false)，随后 HostMute::Off 到达绝不可覆盖用户手动选择
+  s.setHostMute(false);
+  assert.deepEqual(cmds(), [true, false, true, true, false]);
+  s.onEvent({ type: "hostMute", state: "off", detail: null });
+  assert.deepEqual(cmds(), [true, false, true, true, false]);
+});
+
 test("fitCodec 在未固定编码且开启 chroma444 时保留 h265 + 4:4:4，不被 AV1 覆盖", () => {
   const h = sessionHarness();
   const s = h.session;

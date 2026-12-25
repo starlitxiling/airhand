@@ -1894,7 +1894,8 @@ mod tests {
                 InputEvent::MouseMove {
                     x: 0.5,
                     y: 0.25,
-                    stream: 0
+                    stream: 0,
+                    window_id: None,
                 },
                 InputEvent::MouseDelta { dx: -2, dy: 3 },
                 InputEvent::ReleaseAll

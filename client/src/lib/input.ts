@@ -120,8 +120,8 @@ export function displayShortcutAction(e: KeyboardEvent): DisplayShortcutAction |
 
 type Lockable = HTMLElement & { requestPointerLock(options?: { unadjustedMovement?: boolean }): Promise<void> | void };
 
-/** 指针（屏幕坐标）在第几路画面上、在它上面的归一化坐标（0..1） */
-export type Locate = (clientX: number, clientY: number) => { x: number; y: number; stream: number };
+/** 指针（屏幕坐标）在第几路画面上、在它上面的归一化坐标（0..1）；应用会话可选携带稳定窗口 ID */
+export type Locate = (clientX: number, clientY: number) => { x: number; y: number; stream: number; windowId?: number };
 
 export class RemoteInput {
   /** 画面（几路画面拼在一起时是包着它们的元素）：事件挂在它上面，锁定指针也是它 */
@@ -142,7 +142,7 @@ export class RemoteInput {
   /** 上一次发绝对坐标时指针的位置（网页坐标），见 repoint */
   private lastPointer: Point | null = null;
   /** 上一次发出的归一化绝对坐标（用于跳过 pointerup 上原地零位移的冗余 mouseMove） */
-  private lastAbsPos: { x: number; y: number; stream?: number } | null = null;
+  private lastAbsPos: { x: number; y: number; stream?: number; windowId?: number } | null = null;
   /** 当前按下的物理键 → 实际发给被控端的键码（防止组合途中豁免切换后松开错键而卡键） */
   private pressed = new Map<string, string>();
   shouldSwapCtrlCommand: (() => boolean) | null = null;
@@ -595,11 +595,13 @@ export class RemoteInput {
 
   // ───────────────────────── 事件 ─────────────────────────
 
-  /** 绝对坐标：在第几路画面上的哪里（第 0 路不写 stream） */
-  private pos(e: Point): { x: number; y: number; stream?: number } {
+  /** 绝对坐标：在第几路画面上的哪里（第 0 路不写 stream；应用会话携带 windowId） */
+  private pos(e: Point): { x: number; y: number; stream?: number; windowId?: number } {
     if (this.locate) {
-      const { x, y, stream } = this.locate(e.clientX, e.clientY);
-      return stream ? { x, y, stream } : { x, y };
+      const { x, y, stream, windowId } = this.locate(e.clientX, e.clientY);
+      const out: { x: number; y: number; stream?: number; windowId?: number } = stream ? { x, y, stream } : { x, y };
+      if (windowId !== undefined) out.windowId = windowId;
+      return out;
     }
     const r = this.canvas.getBoundingClientRect();
     return { x: Math.min(1, Math.max(0, (e.clientX - r.left) / Math.max(1, r.width))),
@@ -690,7 +692,8 @@ export class RemoteInput {
         this.lastAbsPos !== null &&
         this.lastAbsPos.x === p.x &&
         this.lastAbsPos.y === p.y &&
-        (this.lastAbsPos.stream ?? 0) === (p.stream ?? 0);
+        (this.lastAbsPos.stream ?? 0) === (p.stream ?? 0) &&
+        (this.lastAbsPos.windowId ?? null) === (p.windowId ?? null);
       this.lastAbsPos = p;
       const batch: InputEvent[] = skipRedundantUpMove ? buttons : [{ type: "mouseMove", ...p }, ...buttons];
       if (batch.length) this.enqueue(batch, urgent || buttons.length > 0);
@@ -1211,7 +1214,8 @@ export class RemoteInput {
         this.lastAbsPos !== null &&
         this.lastAbsPos.x === p.x &&
         this.lastAbsPos.y === p.y &&
-        (this.lastAbsPos.stream ?? 0) === (p.stream ?? 0);
+        (this.lastAbsPos.stream ?? 0) === (p.stream ?? 0) &&
+        (this.lastAbsPos.windowId ?? null) === (p.windowId ?? null);
       this.lastAbsPos = p;
       this.enqueue(
         samePos

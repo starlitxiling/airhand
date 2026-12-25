@@ -686,6 +686,7 @@ impl FlowRouter {
                         x: *rx as f32,
                         y: *ry as f32,
                         stream: 0,
+                        window_id: None,
                     }],
                 });
                 actions
@@ -761,6 +762,7 @@ impl FlowRouter {
                     x: rx as f32,
                     y: ry as f32,
                     stream: 0,
+                    window_id: None,
                 }],
             },
         ]

@@ -113,7 +113,7 @@ impl WindowInput {
             self.release_keys();
         }
         match event {
-            InputEvent::MouseMove { stream: 0, x, y } => {
+            InputEvent::MouseMove { stream: 0, x, y, .. } => {
                 self.position = Some((*x, *y));
                 if state == State::Active {
                     self.move_to_target();

@@ -561,6 +561,7 @@ mod tests {
                 x: 0.5,
                 y: 0.5,
                 stream: 0,
+                window_id: None,
             }]))
             .unwrap();
         }
@@ -569,6 +570,7 @@ mod tests {
             x: 1.0,
             y: 1.0,
             stream: 0,
+            window_id: None,
         }]))
         .unwrap();
         assert_eq!(queued(&tx).len(), 3);
@@ -583,6 +585,7 @@ mod tests {
                 x: 0.5,
                 y: 0.5,
                 stream: 0,
+                window_id: None,
             }]))
             .unwrap();
             tx.send(settings(fps)).unwrap();
@@ -597,6 +600,7 @@ mod tests {
                 x: 0.5,
                 y: 0.5,
                 stream: 0,
+                window_id: None,
             }]))
             .unwrap();
             tx.send(settings(fps)).unwrap();
@@ -663,6 +667,7 @@ mod tests {
             x: 0.1,
             y: 0.1,
             stream: 0,
+            window_id: None,
         }]))
         .unwrap();
         tx.send(input(vec![InputEvent::MouseDelta { dx: 1, dy: 1 }]))

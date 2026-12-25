@@ -798,7 +798,7 @@ impl SessionVirtualDisplay {
                             height: screen.height,
                             hi_dpi: false,
                             detail: None,
-                            refresh_hz: Some(screen.refresh_hz),
+                            refresh_hz: screen.refresh_hz,
                         };
                         *warm = Some(screen);
                         drop(warm);
@@ -834,7 +834,7 @@ impl SessionVirtualDisplay {
                         height: screen.height,
                         hi_dpi: false,
                         detail: None,
-                        refresh_hz: Some(screen.refresh_hz),
+                        refresh_hz: screen.refresh_hz,
                     };
                     self.active = Some(screen);
                     reply
@@ -958,7 +958,7 @@ impl SessionVirtualDisplay {
     }
 
     fn held_refresh_hz(&self) -> Option<u16> {
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(target_os = "macos")]
         {
             if self.using_warm {
                 if let Some(s) = WARM_SCREEN.lock().unwrap().as_ref() {
@@ -966,6 +966,16 @@ impl SessionVirtualDisplay {
                 }
             } else if let Some(s) = self.active.as_ref() {
                 return Some(s.refresh_hz);
+            }
+        }
+        #[cfg(windows)]
+        {
+            if self.using_warm {
+                if let Some(s) = WARM_SCREEN.lock().unwrap().as_ref() {
+                    return s.refresh_hz;
+                }
+            } else if let Some(s) = self.active.as_ref() {
+                return s.refresh_hz;
             }
         }
         None
@@ -2492,7 +2502,7 @@ mod win {
         pub target_key: Option<TargetKey>,
         pub width: u32,
         pub height: u32,
-        pub refresh_hz: u16,
+        pub refresh_hz: Option<u16>,
     }
 
     unsafe impl Send for VirtualScreen {}
@@ -2539,7 +2549,7 @@ mod win {
             rebuild: Option<super::topology::Rebuild>,
         ) -> Result<(Self, Option<u8>), String> {
             ensure_driver_staged()?;
-            let (target_w, target_h, hz) = compute_target_mode(req, allow_headless_primary);
+            let (target_w, target_h, _hz) = compute_target_mode(req, allow_headless_primary);
             let rt_dir = runtime_vdd_dir();
             write_vdd_settings_xml(&rt_dir, req, allow_headless_primary)?;
 
@@ -2649,7 +2659,7 @@ mod win {
                 target_key: None,
                 width: target_w,
                 height: target_h,
-                refresh_hz: hz as u16,
+                refresh_hz: None,
             };
 
             // 轮询 QDC_ALL_PATHS 定位新出现的 MttVDD 目标，通过 CCD 拆掉任何默认复制组并精确挂到用户排布位置；
@@ -2710,9 +2720,7 @@ mod win {
             };
             screen.width = actual_w;
             screen.height = actual_h;
-            if let Some(key) = screen.target_key {
-                screen.refresh_hz = query_target_refresh_hz(key).unwrap_or(hz as u16);
-            }
+            screen.refresh_hz = screen.target_key.and_then(query_target_refresh_hz);
             if !allow_headless_primary {
                 crate::display_topo::trigger_align_virtual_display_dpi();
             }
@@ -2762,7 +2770,7 @@ mod win {
         }
 
         fn reuse_or_apply_mode(&mut self, req: &VirtualDisplayReq, vdd_key: TargetKey, baseline: &HashSet<TargetKey>) -> Option<u8> {
-            let (target_w, target_h, hz) = compute_target_mode(req, false);
+            let (target_w, target_h, _hz) = compute_target_mode(req, false);
             let res = (|| {
                 let placement = crate::placement::ipad_placement();
                 let mut last_err = None;
@@ -2789,7 +2797,7 @@ mod win {
             let (idx, w, h) = res;
             self.width = w;
             self.height = h;
-            self.refresh_hz = query_target_refresh_hz(vdd_key).unwrap_or(hz as u16);
+            self.refresh_hz = query_target_refresh_hz(vdd_key);
             crate::display_topo::trigger_align_virtual_display_dpi();
             Some(idx)
         }
@@ -2991,6 +2999,18 @@ mod tests {
         assert_eq!(refresh_hz_from_rational(120_000, 1_000), Some(120));
         assert_eq!(refresh_hz_from_rational(0, 1_000), None);
         assert_eq!(refresh_hz_from_rational(60_000, 0), None);
+        assert_eq!(refresh_hz_from_rational(0, 0), None);
+
+        // Unconfirmed Windows CCD refresh rate (None) must propagate as refresh_hz: None
+        // instead of echoing back an unverified requested 120Hz.
+        let unconfirmed = refresh_hz_from_rational(0, 0);
+        let (act, idx, rep) =
+            reconcile_reported_topology(false, None, Some(1), (2560, 1600, false), unconfirmed)
+                .unwrap();
+        assert!(act);
+        assert_eq!(idx, Some(1));
+        assert_eq!(rep.state, VirtualDisplayState::Active);
+        assert_eq!(rep.refresh_hz, None);
     }
 
     #[cfg(target_os = "macos")]

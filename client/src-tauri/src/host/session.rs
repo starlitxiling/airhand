@@ -105,16 +105,63 @@ fn reconcile_configure_reply(
     reply
 }
 
-/// 断开锁屏前确认系统已进入锁屏态的轮询步长与最大步数（12 × 50ms = 600ms 硬上限）。
+/// 断开锁屏前确认系统已进入锁屏态的轮询步长与单调总时长硬上限（600ms）。
 const LOCK_CONFIRM_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const LOCK_CONFIRM_MAX_STEPS: usize = 12;
+const LOCK_CONFIRM_BUDGET: Duration = Duration::from_millis(600);
 
 fn is_session_locked() -> bool {
     super::automation::desktop_state::query(0, 0, u64::MAX).locked
 }
 
+/// 同步场景（`Desktop::drop`）下以严格 `600ms` 墙钟硬上限轮询锁屏状态：
+/// 即使底层 OS 锁屏查询（如 Windows WTS）单次阻塞超长，也在 `budget` 到期时准时返回，
+/// 确保防窥黑屏不会无限期遮挡登录界面。
+fn wait_until_session_locked_bounded(budget: Duration) {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_worker = stop.clone();
+    let spawned = std::thread::Builder::new()
+        .name("airhand-lock-probe".into())
+        .spawn(move || {
+            let deadline = std::time::Instant::now() + budget;
+            loop {
+                if stop_worker.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                if is_session_locked() {
+                    let _ = tx.try_send(());
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(LOCK_CONFIRM_POLL_INTERVAL.min(remaining));
+            }
+        });
+    match spawned {
+        Ok(_) => {
+            let _ = rx.recv_timeout(budget);
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Err(_) => {
+            let start = std::time::Instant::now();
+            while start.elapsed() < budget {
+                if is_session_locked() {
+                    break;
+                }
+                let remaining = budget.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(LOCK_CONFIRM_POLL_INTERVAL.min(remaining));
+            }
+        }
+    }
+}
+
 /// 无缝防窥黑屏 + 断开自动锁屏收尾（同步版本，供 `Desktop::drop` 兜底线程与单测复用）：
-/// 当 `should_lock && has_privacy` 同时生效时，先触发锁屏再按 `50ms` 步长最多轮询 `600ms` 确认锁屏生效，
+/// 当 `should_lock && has_privacy` 同时生效时，先触发锁屏再在 `600ms` 单调预算内按 `50ms` 步长确认锁屏生效，
 /// 随后无论确认或超时都无条件撤下隐私黑幕并释放外放静音/虚拟屏资源，杜绝“先撤黑幕闪现未锁桌面再锁屏”的空窗，
 /// 同时保证登录界面绝不会被永久黑幕遮挡。
 fn teardown_privacy_and_lock_sync(
@@ -128,11 +175,22 @@ fn teardown_privacy_and_lock_sync(
 ) {
     if should_lock && has_privacy {
         lock();
-        for _ in 0..LOCK_CONFIRM_MAX_STEPS {
+        let start = std::time::Instant::now();
+        let mut slept = Duration::ZERO;
+        loop {
+            if start.elapsed().max(slept) >= LOCK_CONFIRM_BUDGET {
+                break;
+            }
             if is_locked() {
                 break;
             }
-            sleep(LOCK_CONFIRM_POLL_INTERVAL);
+            let remaining = LOCK_CONFIRM_BUDGET.saturating_sub(start.elapsed().max(slept));
+            if remaining.is_zero() {
+                break;
+            }
+            let step = LOCK_CONFIRM_POLL_INTERVAL.min(remaining);
+            sleep(step);
+            slept += step;
         }
         release_privacy();
         release_rest();
@@ -148,6 +206,7 @@ fn teardown_privacy_and_lock_sync(
 }
 
 /// 无缝防窥黑屏 + 断开自动锁屏收尾（异步版本，供 `Desktop::stop` 正常断开与单测复用）。
+/// 整段锁屏确认循环（包含 `is_locked()` 耗时与轮询休眠）严格受 `LOCK_CONFIRM_BUDGET`（600ms）单调预算约束。
 #[allow(clippy::too_many_arguments)]
 async fn teardown_privacy_and_lock_async<
     FLock,
@@ -182,12 +241,26 @@ async fn teardown_privacy_and_lock_async<
 {
     if should_lock && has_privacy {
         lock().await;
-        for _ in 0..LOCK_CONFIRM_MAX_STEPS {
-            if is_locked().await {
-                break;
+        let start = tokio::time::Instant::now();
+        let poll_loop = async {
+            let mut slept = Duration::ZERO;
+            loop {
+                if start.elapsed().max(slept) >= LOCK_CONFIRM_BUDGET {
+                    break;
+                }
+                if is_locked().await {
+                    break;
+                }
+                let remaining = LOCK_CONFIRM_BUDGET.saturating_sub(start.elapsed().max(slept));
+                if remaining.is_zero() {
+                    break;
+                }
+                let step = LOCK_CONFIRM_POLL_INTERVAL.min(remaining);
+                sleep(step).await;
+                slept += step;
             }
-            sleep(LOCK_CONFIRM_POLL_INTERVAL).await;
-        }
+        };
+        let _ = tokio::time::timeout(LOCK_CONFIRM_BUDGET, poll_loop).await;
         release_privacy().await;
         release_rest().await;
     } else {
@@ -2343,7 +2416,10 @@ impl Drop for Desktop {
                         true,
                         release_privacy,
                         || super::power::execute(PowerAction::Lock),
-                        is_session_locked,
+                        || {
+                            wait_until_session_locked_bounded(LOCK_CONFIRM_BUDGET);
+                            true
+                        },
                         std::thread::sleep,
                         || {
                             privacy::set(session_id, false);
@@ -2551,6 +2627,7 @@ mod tests {
                 x: 0.5,
                 y: 0.5,
                 stream: 0,
+                window_id: None,
             };
             let wheel = InputEvent::Wheel { dx: 0, dy: -120 };
             let k_down = InputEvent::Key {
@@ -2743,12 +2820,89 @@ mod tests {
             || events.borrow_mut().push("release_rest"),
         );
 
-        assert_eq!(*sleep_steps.borrow(), LOCK_CONFIRM_MAX_STEPS);
-        assert_eq!(*total_sleep.borrow(), Duration::from_millis(600));
+        assert_eq!(*sleep_steps.borrow(), 12);
+        assert_eq!(*total_sleep.borrow(), LOCK_CONFIRM_BUDGET);
         assert_eq!(
             *events.borrow(),
             vec!["lock", "release_privacy", "release_rest"]
         );
+    }
+
+    #[test]
+    fn gapless_teardown_sync_and_async_bound_slow_lock_queries_to_600ms_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1) Sync: slow 250ms is_locked() queries must exit within the 600ms total budget (<= 3 calls, NOT 12 × 250ms = 3s)
+        let sync_polls = AtomicUsize::new(0);
+        let sync_start = std::time::Instant::now();
+        teardown_privacy_and_lock_sync(
+            true,
+            true,
+            || {},
+            || {
+                sync_polls.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(250));
+                false
+            },
+            std::thread::sleep,
+            || {},
+            || {},
+        );
+        let sync_elapsed = sync_start.elapsed();
+        let sync_count = sync_polls.load(Ordering::Relaxed);
+        assert!(
+            sync_count <= 3,
+            "slow 250ms sync polls must exit within 600ms budget, got {sync_count} polls"
+        );
+        assert!(
+            sync_elapsed < Duration::from_millis(900),
+            "sync teardown exceeded bounded budget: {sync_elapsed:?}"
+        );
+
+        // 2) Async: slow 250ms is_locked() futures must be cut off strictly at 600ms total budget
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let async_polls = Arc::new(AtomicUsize::new(0));
+            let released = Arc::new(AtomicUsize::new(0));
+            let p = async_polls.clone();
+            let r = released.clone();
+            let async_start = std::time::Instant::now();
+            teardown_privacy_and_lock_async(
+                true,
+                true,
+                || async {},
+                move || {
+                    let p = p.clone();
+                    async move {
+                        p.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        false
+                    }
+                },
+                tokio::time::sleep,
+                move || {
+                    let r = r.clone();
+                    async move {
+                        r.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+                || async {},
+            )
+            .await;
+            let async_elapsed = async_start.elapsed();
+            assert_eq!(released.load(Ordering::Relaxed), 1);
+            assert!(
+                async_polls.load(Ordering::Relaxed) <= 3,
+                "slow 250ms async polls must exit within 600ms budget"
+            );
+            assert!(
+                async_elapsed < Duration::from_millis(750),
+                "async teardown exceeded 600ms timeout budget: {async_elapsed:?}"
+            );
+        });
     }
 
     #[test]

@@ -598,8 +598,8 @@ export type StylusPhase = "hover" | "down" | "move" | "up" | "cancel";
 
 /** 与 airhand_proto::session::InputEvent 对应（以 type 区分） */
 export type InputEvent =
-  /** 移到这个位置（0..1，相对第 stream 路画面；第 0 路不写） */
-  | { type: "mouseMove"; x: number; y: number; stream?: number }
+  /** 移到这个位置（0..1，相对第 stream 路画面；第 0 路不写；应用会话可选携带稳定窗口 ID） */
+  | { type: "mouseMove"; x: number; y: number; stream?: number; windowId?: number }
   /** 相对移动（被控端光标隐藏时，例如游戏里转视角）：鼠标的原始计数，约等于被控端的像素 */
   | { type: "mouseDelta"; dx: number; dy: number }
   | { type: "mouseButton"; button: MouseButton; down: boolean }

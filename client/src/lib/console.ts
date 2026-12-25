@@ -133,6 +133,7 @@ export class ConsoleLink {
   private readonly worker: Worker;
   private connected = false;
   private closing = false;
+  private immediateReopen = false;
   private openGen = 0;
   private retries = 0;
   private reopenTimer: ReturnType<typeof setTimeout> | null = null;
@@ -184,6 +185,10 @@ export class ConsoleLink {
 
   // ───────────────────────── 连接 ─────────────────────────
 
+  private get ready(): boolean {
+    return this.connected && !this.closing;
+  }
+
   private async open() {
     if (this.disposed) return;
     if (this.reopenTimer !== null) {
@@ -192,6 +197,7 @@ export class ConsoleLink {
     }
     const gen = ++this.openGen;
     this.closing = false;
+    this.immediateReopen = false;
     try {
       const target = await this.url();
       if (this.disposed || gen !== this.openGen) return;
@@ -204,7 +210,7 @@ export class ConsoleLink {
   }
 
   private requestClose(reason: string) {
-    if (this.disposed || !this.connected || this.closing) return;
+    if (this.disposed || !this.ready) return;
     this.closing = true;
     this.post({ t: "close", reason });
   }
@@ -230,17 +236,22 @@ export class ConsoleLink {
       this.reopenTimer = null;
     }
     this.retries = 0;
-    if (forceReopen && this.connected) {
+    if (this.closing) {
+      this.immediateReopen = true;
+      return;
+    }
+    if (forceReopen && this.ready) {
+      this.immediateReopen = true;
       this.requestClose("token updated");
       return;
     }
-    if (!this.connected) {
+    if (!this.connected && !this.closing) {
       void this.open();
     }
   }
 
   private whenOpenWithin(timeoutMs: number): Promise<void> {
-    if (this.connected) return Promise.resolve();
+    if (this.ready) return Promise.resolve();
     return new Promise((resolve, reject) => {
       let done = false;
       const onOpen = () => {
@@ -261,8 +272,10 @@ export class ConsoleLink {
   }
 
   private onClose() {
+    const reopenNow = this.immediateReopen;
     this.connected = false;
     this.closing = false;
+    this.immediateReopen = false;
     this.rtt = null;
     for (const r of this.reads.values()) {
       clearTimeout(r.timer);
@@ -279,11 +292,15 @@ export class ConsoleLink {
     this.chans.clear();
     for (const c of chans) if (c.sid !== null) c.onEvent({ type: "closed", reason: LOST, retry: true });
     this.setStatus({ state: "disconnected", reason: LOST });
-    this.reopen();
+    if (reopenNow && !this.disposed) {
+      void this.open();
+    } else {
+      this.reopen();
+    }
   }
 
   private whenOpen(): Promise<void> {
-    if (this.connected) return Promise.resolve();
+    if (this.ready) return Promise.resolve();
     return new Promise((resolve) => this.openWaiters.push(resolve));
   }
 
@@ -292,7 +309,7 @@ export class ConsoleLink {
   }
 
   private call<T>(cmd: string, args: object = {}): Promise<T> {
-    if (!this.connected || this.closing) return Promise.reject(LOST);
+    if (!this.ready) return Promise.reject(LOST);
     if (this.pending.size >= MAX_PENDING) {
       this.requestClose("too many pending calls");
       return Promise.reject(LOST);
@@ -312,7 +329,7 @@ export class ConsoleLink {
 
   /** 不要回复的命令 */
   private notify(c: Command): Promise<void> {
-    if (!this.connected || this.closing) return Promise.reject(LOST);
+    if (!this.ready) return Promise.reject(LOST);
     this.post({ t: "send", text: JSON.stringify(c) });
     return Promise.resolve();
   }
@@ -325,7 +342,7 @@ export class ConsoleLink {
   }
 
   private async ping() {
-    if (!this.connected) return;
+    if (!this.ready) return;
     const t0 = performance.now();
     try {
       await this.call("ping");
@@ -343,6 +360,7 @@ export class ConsoleLink {
       case "open": {
         this.connected = true;
         this.closing = false;
+        this.immediateReopen = false;
         this.retries = 0;
         const waiters = this.openWaiters;
         this.openWaiters = [];
@@ -534,7 +552,7 @@ export class ConsoleLink {
 
   private setDeviceWatch(watch: DeviceWatch | undefined) {
     // 中转断开时本地 WebSocket 可能仍然连着。清除 Rust 端的订阅，避免离开列表后还重发旧凭证。
-    if (this.connected && this.deviceWatch?.generation !== undefined) {
+    if (this.ready && this.deviceWatch?.generation !== undefined) {
       const generation = this.nextWatchGeneration();
       this.post({ t: "send", text: JSON.stringify({ cmd: "watchDevices", generation, devices: [] }) });
     }
@@ -543,7 +561,7 @@ export class ConsoleLink {
     watch.generation = undefined;
     watch.update(new Map());
     const generation = this.nextWatchGeneration();
-    if (!watch.devices.length || !this.connected || this.status.state !== "connected") return;
+    if (!watch.devices.length || !this.ready || this.status.state !== "connected") return;
     // 修改主服务器时设置可能已经更新，原 WebSocket 却还没断开。用当前连接的
     // appInfo 核对目标，不能用跨连接重试的 appInfo()，也不能把旧凭证发给新中转。
     void this.call<AppInfo>("appInfo").then(({ server }) => {
@@ -595,7 +613,7 @@ export class ConsoleLink {
     clipboard: boolean,
   ): Promise<SessionInfo> {
     // M3：若控制端 WebSocket 正处于断线退避（如 6 位 PIN 配对或休眠恢复瞬间），立即唤醒并等待通道就绪再发 connect
-    if (!this.connected) {
+    if (!this.ready) {
       this.reconnectConsole(false);
       await this.whenOpenWithin(4000);
     }
@@ -649,7 +667,7 @@ export class ConsoleLink {
     offset: number,
     len: number,
   ): Promise<Uint8Array> {
-    if (!this.connected) return Promise.reject("closed" satisfies FileError);
+    if (!this.ready) return Promise.reject("closed" satisfies FileError);
     const req = this.nextRead++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -665,7 +683,7 @@ export class ConsoleLink {
   }
 
   remoteClose(sid: number, file: number) {
-    if (this.connected) this.post({ t: "send", text: JSON.stringify({ cmd: "remoteClose", sid, file }) });
+    if (this.ready) this.post({ t: "send", text: JSON.stringify({ cmd: "remoteClose", sid, file }) });
   }
 
   // ───────────────────────── 0.4.0 端口映射与独立文件管理器 ─────────────────────────

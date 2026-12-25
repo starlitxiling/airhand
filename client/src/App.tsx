@@ -535,8 +535,9 @@ function Console() {
       api.reconnectConsole?.(false);
 
       if (!store.get().devicesSaved) await loadDevices();
-      const decs = await supportedDecoders();
+      const [decs, chroma444Ok] = await Promise.all([supportedDecoders(), supportedChroma444()]);
       store.setDecoders(decs);
+      store.setChroma444Decoder(chroma444Ok);
       const codec = bestCodec(decs);
       void getIpadRefreshHz();
       const savedQuality = store.get().devices.find((d) => d.code === launch.code)?.quality ?? null;

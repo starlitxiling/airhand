@@ -391,6 +391,7 @@ mod tests {
             x: 0.5,
             y: 0.5,
             stream,
+            window_id: None,
         };
         assert_eq!(display_for(&mv(1), &displays).name, "second");
         assert_eq!(display_for(&mv(0), &displays).name, "test");

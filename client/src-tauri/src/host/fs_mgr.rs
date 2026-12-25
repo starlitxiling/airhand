@@ -3,17 +3,89 @@
 //! 上传默认由控制端先写入同目录隐藏暂存文件 `.airhand-upload-<name>.<nonce>.part`，完整确认后再原子重命名覆盖目标文件；
 //! [`FsManager`] 会追踪本会话创建的暂存文件，在会话异常断开（`Drop`）时自动清理残留 `.part` 文件，确保原目标文件零损坏。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
 use airhand_proto::tools::{FS_CHUNK, FS_MAX_DIR_ITEMS, FsCtrlMsg, FsHostMsg, FsItem, FsRoot};
 
 const UPLOAD_PART_PREFIX: &str = ".airhand-upload-";
 const UPLOAD_PART_SUFFIX: &str = ".part";
+const RESERVED_STAGING_ERR: &str = "reserved upload staging filename";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StagingEntry {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl StagingEntry {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            Self {}
+        }
+    }
+
+    fn matches(&self, meta: &fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            meta.file_type().is_file() && meta.dev() == self.dev && meta.ino() == self.ino
+        }
+        #[cfg(not(unix))]
+        {
+            !meta.file_type().is_symlink() && !meta.is_dir()
+        }
+    }
+}
+
+#[cfg(unix)]
+fn default_unix_file_mode() -> u32 {
+    static DEFAULT_MODE: OnceLock<u32> = OnceLock::new();
+    *DEFAULT_MODE.get_or_init(|| {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for attempt in 0u32..8 {
+            let probe = base.join(format!(".airhand-mode-probe-{pid}-{nanos}-{attempt}"));
+            match OpenOptions::new().write(true).create_new(true).open(&probe) {
+                Ok(file) => {
+                    let mode = file
+                        .metadata()
+                        .map(|m| m.permissions().mode() & 0o666)
+                        .unwrap_or(0o644);
+                    drop(file);
+                    let _ = fs::remove_file(&probe);
+                    return if mode == 0 { 0o644 } else { mode };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
+            }
+        }
+        0o644
+    })
+}
 
 fn is_upload_part_name(name: &str) -> bool {
     name.starts_with(UPLOAD_PART_PREFIX)
@@ -31,7 +103,7 @@ fn is_upload_part_path(path: &Path) -> bool {
 /// 在会话意外断开（`Drop`）时自动清扫所有未提交的半成品，确保原有目标文件完整无损。
 #[derive(Debug, Default)]
 pub struct FsManager {
-    staging_parts: Mutex<HashSet<PathBuf>>,
+    staging_parts: Mutex<HashMap<PathBuf, StagingEntry>>,
 }
 
 impl FsManager {
@@ -44,12 +116,12 @@ impl FsManager {
     }
 
     fn cleanup_staging(&self) {
-        let paths: Vec<PathBuf> = match self.staging_parts.lock() {
-            Ok(mut set) => set.drain().collect(),
+        let entries: Vec<(PathBuf, StagingEntry)> = match self.staging_parts.lock() {
+            Ok(mut map) => map.drain().collect(),
             Err(poisoned) => poisoned.into_inner().drain().collect(),
         };
-        for path in paths {
-            remove_staging_part(&path);
+        for (path, entry) in entries {
+            remove_staging_part(&path, &entry);
         }
     }
 
@@ -68,31 +140,47 @@ impl Drop for FsManager {
     }
 }
 
-fn remove_staging_part(path: &Path) {
+fn remove_staging_part(path: &Path, entry: &StagingEntry) {
     if !is_upload_part_path(path) || is_protected_root(path) {
         return;
     }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if entry.matches(&meta) {
         let _ = fs::remove_file(path);
     }
 }
 
-fn track_staging_path(staging: Option<&Mutex<HashSet<PathBuf>>>, path: &Path) {
-    if let Some(set) = staging
+fn track_staging_path(
+    staging: Option<&Mutex<HashMap<PathBuf, StagingEntry>>>,
+    path: &Path,
+    entry: StagingEntry,
+) {
+    if let Some(map) = staging
         && is_upload_part_path(path)
     {
-        set.lock()
+        map.lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(path.to_path_buf());
+            .insert(path.to_path_buf(), entry);
     }
 }
 
-fn untrack_staging_path(staging: Option<&Mutex<HashSet<PathBuf>>>, path: &Path) {
-    if let Some(set) = staging {
-        set.lock().unwrap_or_else(|p| p.into_inner()).remove(path);
+fn lookup_staging_path(
+    staging: Option<&Mutex<HashMap<PathBuf, StagingEntry>>>,
+    path: &Path,
+) -> Option<StagingEntry> {
+    staging.and_then(|map| {
+        map.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(path)
+            .copied()
+    })
+}
+
+fn untrack_staging_path(staging: Option<&Mutex<HashMap<PathBuf, StagingEntry>>>, path: &Path) {
+    if let Some(map) = staging {
+        map.lock().unwrap_or_else(|p| p.into_inner()).remove(path);
     }
 }
 
@@ -149,7 +237,7 @@ pub fn execute(msg: FsCtrlMsg, read_only: bool) -> FsHostMsg {
 fn execute_inner(
     msg: FsCtrlMsg,
     read_only: bool,
-    staging: Option<&Mutex<HashSet<PathBuf>>>,
+    staging: Option<&Mutex<HashMap<PathBuf, StagingEntry>>>,
 ) -> FsHostMsg {
     match msg {
         FsCtrlMsg::ListRoots { req_id } => list_roots(req_id),
@@ -163,6 +251,13 @@ fn execute_inner(
         FsCtrlMsg::Mkdir { req_id, path } => {
             if read_only {
                 return deny_read_only(req_id);
+            }
+            if is_upload_part_path(Path::new(&path)) {
+                return FsHostMsg::OpResult {
+                    req_id,
+                    ok: false,
+                    error: Some(RESERVED_STAGING_ERR.into()),
+                };
             }
             match fs::create_dir_all(&path) {
                 Ok(()) => FsHostMsg::OpResult {
@@ -204,15 +299,7 @@ fn execute_inner(
             if read_only {
                 return deny_read_only(req_id);
             }
-            let p = Path::new(&path);
-            let reply = write_chunk(req_id, p, offset, truncate, &data);
-            if is_upload_part_path(p)
-                && (matches!(reply, FsHostMsg::OpResult { ok: true, .. })
-                    || fs::symlink_metadata(p).is_ok())
-            {
-                track_staging_path(staging, p);
-            }
-            reply
+            write_chunk(req_id, Path::new(&path), offset, truncate, &data, staging)
         }
     }
 }
@@ -315,13 +402,20 @@ fn rename_entry(
     req_id: u32,
     from: &Path,
     to: &Path,
-    staging: Option<&Mutex<HashSet<PathBuf>>>,
+    staging: Option<&Mutex<HashMap<PathBuf, StagingEntry>>>,
 ) -> FsHostMsg {
     if is_protected_root(from) || is_protected_root(to) {
         return FsHostMsg::OpResult {
             req_id,
             ok: false,
             error: Some("refusing to rename filesystem root".into()),
+        };
+    }
+    if is_upload_part_path(to) {
+        return FsHostMsg::OpResult {
+            req_id,
+            ok: false,
+            error: Some(RESERVED_STAGING_ERR.into()),
         };
     }
     let from_meta = match fs::symlink_metadata(from) {
@@ -343,9 +437,10 @@ fn rename_entry(
     }
 
     let from_is_dir = !from_meta.file_type().is_symlink() && from_meta.is_dir();
-    if let Ok(to_meta) = fs::symlink_metadata(to) {
+    let to_meta_res = fs::symlink_metadata(to);
+    if let Ok(ref to_meta) = to_meta_res {
         let to_is_dir = !to_meta.file_type().is_symlink() && to_meta.is_dir();
-        if to_is_dir && !is_same_entry(from, &from_meta, to, &to_meta) {
+        if to_is_dir && !is_same_entry(from, &from_meta, to, to_meta) {
             let reason = if from_is_dir {
                 "refusing to overwrite existing directory"
             } else {
@@ -359,6 +454,21 @@ fn rename_entry(
         }
     }
 
+    #[cfg(unix)]
+    if is_upload_part_path(from) && from_meta.file_type().is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let target_mode = match &to_meta_res {
+            Ok(to_meta) if to_meta.file_type().is_file() => {
+                Some(to_meta.permissions().mode() & 0o777)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(default_unix_file_mode()),
+            _ => None,
+        };
+        if let Some(mode) = target_mode {
+            let _ = fs::set_permissions(from, fs::Permissions::from_mode(mode));
+        }
+    }
+
     match atomic_replace_path(from, to, !from_is_dir) {
         Ok(()) => {
             #[cfg(windows)]
@@ -366,9 +476,6 @@ fn rename_entry(
                 clear_hidden_attribute_windows(to);
             }
             untrack_staging_path(staging, from);
-            if is_upload_part_path(to) {
-                track_staging_path(staging, to);
-            }
             FsHostMsg::OpResult {
                 req_id,
                 ok: true,
@@ -624,6 +731,7 @@ fn write_chunk(
     offset: u64,
     truncate: bool,
     data: &[u8],
+    staging: Option<&Mutex<HashMap<PathBuf, StagingEntry>>>,
 ) -> FsHostMsg {
     if data.len() > FS_CHUNK * 2 {
         return FsHostMsg::OpResult {
@@ -643,16 +751,137 @@ fn write_chunk(
             error: Some(e.to_string()),
         };
     }
+
+    if is_upload_part_path(path) {
+        if offset == 0 && truncate {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+                opts.attributes(FILE_ATTRIBUTE_HIDDEN.0);
+            }
+            let mut file = match opts.open(path) {
+                Ok(f) => f,
+                Err(e) => {
+                    return FsHostMsg::OpResult {
+                        req_id,
+                        ok: false,
+                        error: Some(e.to_string()),
+                    };
+                }
+            };
+            if let Err(e) = file.write_all(data) {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return FsHostMsg::OpResult {
+                    req_id,
+                    ok: false,
+                    error: Some(e.to_string()),
+                };
+            }
+            let entry = match file.metadata() {
+                Ok(meta) => StagingEntry::from_metadata(&meta),
+                Err(e) => {
+                    drop(file);
+                    let _ = fs::remove_file(path);
+                    return FsHostMsg::OpResult {
+                        req_id,
+                        ok: false,
+                        error: Some(e.to_string()),
+                    };
+                }
+            };
+            track_staging_path(staging, path, entry);
+            return FsHostMsg::OpResult {
+                req_id,
+                ok: true,
+                error: None,
+            };
+        }
+
+        let tracked = if staging.is_some() {
+            let Some(entry) = lookup_staging_path(staging, path) else {
+                return FsHostMsg::OpResult {
+                    req_id,
+                    ok: false,
+                    error: Some("untracked upload staging file".into()),
+                };
+            };
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                return FsHostMsg::OpResult {
+                    req_id,
+                    ok: false,
+                    error: Some("upload staging file no longer exists".into()),
+                };
+            };
+            if !entry.matches(&meta) {
+                return FsHostMsg::OpResult {
+                    req_id,
+                    ok: false,
+                    error: Some("upload staging file identity mismatch".into()),
+                };
+            }
+            Some(entry)
+        } else {
+            None
+        };
+
+        let mut file = match OpenOptions::new().write(true).open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                return FsHostMsg::OpResult {
+                    req_id,
+                    ok: false,
+                    error: Some(e.to_string()),
+                };
+            }
+        };
+        if let Some(entry) = tracked {
+            match file.metadata() {
+                Ok(meta) if entry.matches(&meta) => {}
+                _ => {
+                    return FsHostMsg::OpResult {
+                        req_id,
+                        ok: false,
+                        error: Some("upload staging file identity mismatch".into()),
+                    };
+                }
+            }
+        }
+        if offset > 0
+            && let Err(e) = file.seek(SeekFrom::Start(offset))
+        {
+            return FsHostMsg::OpResult {
+                req_id,
+                ok: false,
+                error: Some(e.to_string()),
+            };
+        }
+        return match file.write_all(data) {
+            Ok(()) => FsHostMsg::OpResult {
+                req_id,
+                ok: true,
+                error: None,
+            },
+            Err(e) => FsHostMsg::OpResult {
+                req_id,
+                ok: false,
+                error: Some(e.to_string()),
+            },
+        };
+    }
+
     let mut opts = OpenOptions::new();
     opts.create(true).write(true);
     if truncate && offset == 0 {
         opts.truncate(true);
-    }
-    #[cfg(windows)]
-    if offset == 0 && truncate && is_upload_part_path(path) {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
-        opts.attributes(FILE_ATTRIBUTE_HIDDEN.0);
     }
     let mut file = match opts.open(path) {
         Ok(f) => f,
@@ -1106,6 +1335,204 @@ mod tests {
         assert!(!empty_part.exists());
         assert_eq!(fs::read(&empty_target).unwrap(), b"");
         assert_eq!(mgr.tracked_staging_count(), 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reserved_staging_names_rejected_and_unowned_part_survives_drop() {
+        let base = std::env::temp_dir().join(format!("airhand-fs-reserved-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let original = base.join("report.txt");
+        fs::write(&original, b"important-report").unwrap();
+        let reserved_dest = base.join(".airhand-upload-report.part");
+        let foreign_part = base.join(".airhand-upload-foreign.abc123.part");
+        fs::write(&foreign_part, b"pre-existing-unowned").unwrap();
+        let reserved_dir = base.join(".airhand-upload-folder.part");
+
+        {
+            let mgr = FsManager::new();
+
+            // 1. Renaming a normal file to `.airhand-upload-*.part` must be rejected; original survives Drop
+            let rn = mgr.execute(
+                FsCtrlMsg::Rename {
+                    req_id: 50,
+                    from: original.to_string_lossy().into_owned(),
+                    to: reserved_dest.to_string_lossy().into_owned(),
+                },
+                false,
+            );
+            assert!(
+                matches!(rn, FsHostMsg::OpResult { ok: false, error: Some(ref e), .. } if e.contains("reserved")),
+                "expected reserved staging error, got {rn:?}"
+            );
+            assert!(original.exists());
+            assert!(!reserved_dest.exists());
+            assert_eq!(mgr.tracked_staging_count(), 0);
+
+            // 2. Mkdir using `.airhand-upload-*.part` must be rejected
+            let mk = mgr.execute(
+                FsCtrlMsg::Mkdir {
+                    req_id: 51,
+                    path: reserved_dir.to_string_lossy().into_owned(),
+                },
+                false,
+            );
+            assert!(matches!(mk, FsHostMsg::OpResult { ok: false, .. }));
+            assert!(!reserved_dir.exists());
+
+            // 3. Pre-existing unowned `.part` file cannot be overwritten (create_new fails) or appended (untracked)
+            let collide_first = mgr.execute(
+                FsCtrlMsg::WriteChunk {
+                    req_id: 52,
+                    path: foreign_part.to_string_lossy().into_owned(),
+                    offset: 0,
+                    truncate: true,
+                    data: b"hijack".to_vec(),
+                },
+                false,
+            );
+            assert!(matches!(collide_first, FsHostMsg::OpResult { ok: false, .. }));
+
+            let collide_append = mgr.execute(
+                FsCtrlMsg::WriteChunk {
+                    req_id: 53,
+                    path: foreign_part.to_string_lossy().into_owned(),
+                    offset: 4,
+                    truncate: false,
+                    data: b"tail".to_vec(),
+                },
+                false,
+            );
+            assert!(matches!(collide_append, FsHostMsg::OpResult { ok: false, .. }));
+            assert_eq!(mgr.tracked_staging_count(), 0);
+        }
+
+        // After FsManager drops, both original report and pre-existing unowned `.part` file survive intact
+        assert_eq!(fs::read(&original).unwrap(), b"important-report");
+        assert_eq!(fs::read(&foreign_part).unwrap(), b"pre-existing-unowned");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_atomic_upload_preserves_0755_and_0600_modes_and_uses_default_mode_for_new_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("airhand-fs-perms-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let mgr = FsManager::new();
+
+        // 1. Overwriting an existing 0755 executable script preserves 0755
+        let script = base.join("deploy.sh");
+        fs::write(&script, b"#!/bin/sh\necho old\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let script_part = base.join(".airhand-upload-deploy.sh.aaa111.part");
+        assert!(matches!(
+            mgr.execute(
+                FsCtrlMsg::WriteChunk {
+                    req_id: 60,
+                    path: script_part.to_string_lossy().into_owned(),
+                    offset: 0,
+                    truncate: true,
+                    data: b"#!/bin/sh\necho new\n".to_vec(),
+                },
+                false,
+            ),
+            FsHostMsg::OpResult { ok: true, .. }
+        ));
+        // While staged, `.part` is strictly private (0600)
+        assert_eq!(
+            fs::metadata(&script_part).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(matches!(
+            mgr.execute(
+                FsCtrlMsg::Rename {
+                    req_id: 61,
+                    from: script_part.to_string_lossy().into_owned(),
+                    to: script.to_string_lossy().into_owned(),
+                },
+                false,
+            ),
+            FsHostMsg::OpResult { ok: true, .. }
+        ));
+        assert_eq!(
+            fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // 2. Overwriting an existing 0600 private key preserves 0600 (never widens to 0644)
+        let secret = base.join("id_ed25519");
+        fs::write(&secret, b"old-secret").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        let secret_part = base.join(".airhand-upload-id_ed25519.bbb222.part");
+        assert!(matches!(
+            mgr.execute(
+                FsCtrlMsg::WriteChunk {
+                    req_id: 62,
+                    path: secret_part.to_string_lossy().into_owned(),
+                    offset: 0,
+                    truncate: true,
+                    data: b"new-secret".to_vec(),
+                },
+                false,
+            ),
+            FsHostMsg::OpResult { ok: true, .. }
+        ));
+        assert!(matches!(
+            mgr.execute(
+                FsCtrlMsg::Rename {
+                    req_id: 63,
+                    from: secret_part.to_string_lossy().into_owned(),
+                    to: secret.to_string_lossy().into_owned(),
+                },
+                false,
+            ),
+            FsHostMsg::OpResult { ok: true, .. }
+        ));
+        assert_eq!(
+            fs::metadata(&secret).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // 3. Brand-new uploaded file receives the process's normal default creation mode (e.g. 0644), not 0600
+        let expected_default = default_unix_file_mode();
+        let fresh = base.join("notes.txt");
+        let fresh_part = base.join(".airhand-upload-notes.txt.ccc333.part");
+        assert!(matches!(
+            mgr.execute(
+                FsCtrlMsg::WriteChunk {
+                    req_id: 64,
+                    path: fresh_part.to_string_lossy().into_owned(),
+                    offset: 0,
+                    truncate: true,
+                    data: b"hello".to_vec(),
+                },
+                false,
+            ),
+            FsHostMsg::OpResult { ok: true, .. }
+        ));
+        assert!(matches!(
+            mgr.execute(
+                FsCtrlMsg::Rename {
+                    req_id: 65,
+                    from: fresh_part.to_string_lossy().into_owned(),
+                    to: fresh.to_string_lossy().into_owned(),
+                },
+                false,
+            ),
+            FsHostMsg::OpResult { ok: true, .. }
+        ));
+        assert_eq!(
+            fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            expected_default
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

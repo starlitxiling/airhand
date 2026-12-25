@@ -189,6 +189,7 @@ pub async fn move_cursor(
                 x: start.0,
                 y: start.1,
                 stream: 0,
+                window_id: None,
             },
         )?;
         sleep_interruptible(sess, rand_ms(8, 14)).await?;
@@ -204,6 +205,7 @@ pub async fn move_cursor(
                 x: px,
                 y: py,
                 stream: 0,
+                window_id: None,
             },
         )?;
         sleep_interruptible(sess, rand_ms(8, 15)).await?;
@@ -344,6 +346,7 @@ pub async fn drag(
                 x: px,
                 y: py,
                 stream: 0,
+                window_id: None,
             },
         )?;
         if let Err(e) = sleep_interruptible(sess, rand_ms(10, 17)).await {

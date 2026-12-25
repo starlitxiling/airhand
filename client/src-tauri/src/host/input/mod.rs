@@ -101,6 +101,7 @@ mod tests {
                 x: 0.5,
                 y: 0.5,
                 stream: 0,
+                window_id: None,
             }],
             &d,
         );
@@ -263,6 +264,7 @@ mod x11_tests {
                 x: 0.5,
                 y: 0.25,
                 stream: 0,
+                window_id: None,
             }],
             &d,
         );

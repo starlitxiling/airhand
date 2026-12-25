@@ -1,9 +1,11 @@
 // 原子化同目录暂存上传编排器单元测试（src/lib/file-upload-staging.ts）
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { test } from "node:test";
 import { base64ToBytes } from "../src/lib/b64.ts";
 import {
   buildStagingPartName,
+  isReservedStagingName,
   joinRemotePath,
   uploadFileAtomically,
   type AtomicUploadTransport,
@@ -298,4 +300,45 @@ test("rename 提交失败（如目标为同名目录）：自动清理 .part 并
   assert.deepEqual(fs.renames, [{ from: expectedPart, to: "/remote/docs" }]);
   assert.deepEqual(fs.deletes, [expectedPart], "rename 失败后必须清理孤儿 .part");
   assert.equal(fs.files.has(expectedPart), false);
+});
+
+test("保留暂存名 `.airhand-upload-*.part` 直接拒传，零写入且零删除", async () => {
+  assert.equal(isReservedStagingName(".airhand-upload-report.part"), true);
+  assert.equal(isReservedStagingName(".airhand-upload-.part"), false);
+  assert.equal(isReservedStagingName("report.part"), false);
+
+  const remote = new MemoryRemoteFs();
+  await assert.rejects(
+    () =>
+      uploadFileAtomically({
+        cwd: "/remote",
+        sep: "/",
+        file: makeMemorySource(".airhand-upload-secret.part", new Uint8Array([1, 2, 3])),
+        transport: remote.transport(),
+        nonce: "resv01",
+      }),
+    /reserved upload staging filename/,
+  );
+  assert.equal(remote.writes.length, 0);
+  assert.equal(remote.renames.length, 0);
+  assert.equal(remote.deletes.length, 0);
+});
+
+test("FileManagerModal 多文件上传部分提交后失败：先 preserveError 刷新目录再展示失败文件名与错误横幅", () => {
+  const modalSrc = fs.readFileSync(
+    new URL("../src/components/FileManagerModal.tsx", import.meta.url),
+    "utf8",
+  );
+  // 1) loadDir supports `{ preserveError?: boolean }` and does not call setError(null) when preserveError is true
+  assert.match(modalSrc, /opts\?:\s*\{\s*preserveError\?:\s*boolean\s*\}/);
+  assert.match(modalSrc, /if\s*\(!preserveError\)\s*setError\(null\)/);
+
+  // 2) In handleUploadFiles catch block, loadDir(..., { preserveError: true }) runs BEFORE setError(displayErr)
+  const catchIdx = modalSrc.indexOf("const displayErr =");
+  assert.ok(catchIdx > 0, "handleUploadFiles catch block must compose displayErr with activeFileName");
+  const catchSlice = modalSrc.slice(catchIdx, catchIdx + 360);
+  const refreshPos = catchSlice.indexOf("await loadDir(currentPath, { preserveError: true })");
+  const setErrPos = catchSlice.indexOf("setError(displayErr)");
+  assert.ok(refreshPos > 0, "must refresh directory with preserveError: true after partial commit");
+  assert.ok(setErrPos > refreshPos, "must set upload error AFTER loadDir completes so error banner is preserved");
 });

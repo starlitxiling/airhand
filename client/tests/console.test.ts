@@ -826,3 +826,80 @@ test("ConsoleLink noteInputActivity 节流转发 {t:'input'}，Worker 通知所�
   assert.equal(players[0].inputs.length, 1);
   assert.equal(players[1].inputs.length, 1);
 });
+
+test("ConsoleLink appInfo 命令超时后在异步 Worker 关闭边界下不陷入微任务死循环，重连一次并恢复成功", async () => {
+  // Real async macrotask Worker boundary: close -> closed and open -> open are scheduled via setTimeout(..., 0).
+  const posted: any[] = [];
+  let worker: any = null;
+  let openCount = 0;
+  let appInfoAttempts = 0;
+
+  const sandbox: any = {
+    console, JSON, performance, Promise, Map, Set, ArrayBuffer, DataView, Uint8Array,
+    setTimeout: (fn: () => void, ms?: number) => setTimeout(fn, ms && ms > 200 ? 30 : ms),
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    validControlCode: () => true,
+    FILE_ERRORS: [],
+    ConsoleWorker: class {
+      onmessage: ((e: { data: any }) => void) | null = null;
+      constructor() {
+        worker = this;
+      }
+      postMessage(m: any) {
+        posted.push(m);
+        if (m.t === "open") {
+          openCount++;
+          setTimeout(() => this.onmessage?.({ data: { t: "open" } }), 0);
+        } else if (m.t === "close") {
+          // Real asynchronous macrotask close notification (would be starved if appInfo spun in microtasks!)
+          setTimeout(() => this.onmessage?.({ data: { t: "closed" } }), 0);
+        } else if (m.t === "send") {
+          const req = JSON.parse(m.text);
+          if (req.cmd === "appInfo") {
+            appInfoAttempts++;
+            if (appInfoAttempts >= 2) {
+              setTimeout(
+                () =>
+                  this.onmessage?.({
+                    data: {
+                      t: "text",
+                      text: JSON.stringify({
+                        type: "reply",
+                        id: req.id,
+                        ok: { version: "0.5.24", server: "s", pinned: false, hostname: "h", lang: "zh" },
+                      }),
+                    },
+                  }),
+                0,
+              );
+            }
+            // Attempt 1 intentionally never replies -> triggers CALL_TIMEOUT_MS -> requestClose()
+          }
+        }
+      }
+      terminate() {}
+    },
+  };
+  load("console.ts", sandbox, ["ConsoleLink"]);
+  const link = new sandbox.ConsoleLink(async () => "ws://127.0.0.1:9/ws");
+
+  const info = await Promise.race([
+    link.appInfo(),
+    new Promise((_, rej) => setTimeout(() => rej(new Error("appInfo microtask spin / hung")), 1000)),
+  ]);
+  assert.equal(info.version, "0.5.24");
+  assert.equal(openCount, 2, "must reopen exactly once after timeout close");
+  assert.equal(appInfoAttempts, 2, "must not spin calling appInfo while closing");
+
+  // Also verify reconnectConsole(true) during active closing schedules a single clean immediate reopen
+  const opensBefore = openCount;
+  link.reconnectConsole(true);
+  link.reconnectConsole(true);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(openCount, opensBefore + 1, "repeated reconnectConsole while closing must reopen only once");
+
+  link.dispose();
+  assert.ok(worker !== null);
+});

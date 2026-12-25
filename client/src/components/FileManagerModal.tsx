@@ -74,14 +74,15 @@ export function FileManagerModal({ s, onClose }: { s: RemoteSession; onClose: ()
   const uploadAbortRef = useRef<AbortController | null>(null);
 
   const loadDir = useCallback(
-    async (targetPath: string) => {
+    async (targetPath: string, opts?: { preserveError?: boolean }) => {
       if (s.sid === null) return;
+      const preserveError = Boolean(opts?.preserveError);
       setLoading(true);
-      setError(null);
+      if (!preserveError) setError(null);
       try {
         const rep = await api.fsListDir(s.sid, targetPath);
         if (rep.error) {
-          setError(rep.error);
+          if (!preserveError) setError(rep.error);
         } else {
           setCurrentPath(rep.path);
           setPathInput(rep.path);
@@ -91,7 +92,7 @@ export function FileManagerModal({ s, onClose }: { s: RemoteSession; onClose: ()
           setRenamingPath(null);
         }
       } catch (e) {
-        setError(errorText(e));
+        if (!preserveError) setError(errorText(e));
       } finally {
         setLoading(false);
       }
@@ -240,6 +241,7 @@ export function FileManagerModal({ s, onClose }: { s: RemoteSession; onClose: ()
     uploadAbortRef.current = controller;
     setError(null);
     let committedAny = false;
+    let activeFileName: string | null = null;
     const transport = {
       writeChunk: (path: string, offset: number, truncate: boolean, dataB64: string) =>
         api.fsWriteChunk(sid, path, offset, truncate, dataB64),
@@ -249,6 +251,7 @@ export function FileManagerModal({ s, onClose }: { s: RemoteSession; onClose: ()
     try {
       for (const file of Array.from(files)) {
         if (abortRef.current || controller.signal.aborted) break;
+        activeFileName = file.name;
         setBusyProgress({
           kind: "upload",
           label: t("fm.uploading", { name: file.name, pct: 0 }),
@@ -281,9 +284,14 @@ export function FileManagerModal({ s, onClose }: { s: RemoteSession; onClose: ()
       }
     } catch (e) {
       if (!abortRef.current) {
-        setError(errorText(e));
+        const rawErr = errorText(e);
+        const displayErr =
+          activeFileName && !rawErr.includes(activeFileName) ? `${activeFileName}: ${rawErr}` : rawErr;
         if (committedAny) {
-          await loadDir(currentPath);
+          await loadDir(currentPath, { preserveError: true });
+        }
+        if (!abortRef.current) {
+          setError(displayErr);
         }
       }
     } finally {

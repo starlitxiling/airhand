@@ -638,7 +638,7 @@ impl WindowInput {
             InactiveAction::ActivateKeepingHeld | InactiveAction::Proceed => {}
         }
         match event {
-            InputEvent::MouseMove { stream: 0, x, y } => {
+            InputEvent::MouseMove { stream: 0, x, y, .. } => {
                 self.position = Some((*x, *y));
                 if state == State::Active {
                     let dragging = self.held.any_button().is_some();
@@ -887,6 +887,7 @@ mod tests {
             stream: 0,
             x: 0.25,
             y: 0.25,
+            window_id: None,
         });
         assert!(input.position.is_none());
         assert_eq!(input.wheel, (0.0, 0.0));
@@ -982,6 +983,7 @@ mod tests {
                 stream: 0,
                 x: 0.501,
                 y: 0.501,
+                window_id: None,
             },
             InputEvent::Wheel { dx: 0, dy: 1 },
         ] {

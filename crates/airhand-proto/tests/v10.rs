@@ -411,6 +411,7 @@ fn multi_display_formats_keep_their_wire_encoding() {
             x: 0.5,
             y: 0.25,
             stream: 1,
+            window_id: None,
         }],
     };
     assert_eq!(
@@ -1670,4 +1671,75 @@ fn cursor_pos_wire_compat_with_v051_peers() {
         framing::decode::<V051HostDatagram>(&dg_bytes).unwrap(),
         framing::Decoded::Unknown(2)
     ));
+}
+
+#[test]
+fn mouse_move_window_id_v10_backward_and_forward_compatible() {
+    #[derive(Encode, Decode, Debug, PartialEq)]
+    enum LegacyInputEvent {
+        #[n(0)]
+        MouseMove {
+            #[n(0)]
+            x: f32,
+            #[n(1)]
+            y: f32,
+            #[cbor(n(2), default)]
+            stream: u8,
+        },
+    }
+
+    // 1. New MouseMove with window_id: None encodes identically to legacy v10 golden bytes
+    let untagged = InputEvent::MouseMove {
+        x: 0.5,
+        y: 0.25,
+        stream: 1,
+        window_id: None,
+    };
+    let untagged_bytes = framing::to_vec(&untagged);
+    let legacy_decoded: LegacyInputEvent = framing::decode_known(&untagged_bytes).unwrap();
+    assert_eq!(
+        legacy_decoded,
+        LegacyInputEvent::MouseMove {
+            x: 0.5,
+            y: 0.25,
+            stream: 1,
+        }
+    );
+
+    // 2. New MouseMove with window_id: Some(42) roundtrips on new peers and decodes cleanly on legacy peers
+    let tagged = InputEvent::MouseMove {
+        x: 0.5,
+        y: 0.25,
+        stream: 2,
+        window_id: Some(42),
+    };
+    let tagged_bytes = framing::to_vec(&tagged);
+    let roundtrip: InputEvent = framing::decode_known(&tagged_bytes).unwrap();
+    assert_eq!(roundtrip, tagged);
+    let legacy_from_tagged: LegacyInputEvent = framing::decode_known(&tagged_bytes).unwrap();
+    assert_eq!(
+        legacy_from_tagged,
+        LegacyInputEvent::MouseMove {
+            x: 0.5,
+            y: 0.25,
+            stream: 2,
+        }
+    );
+
+    // 3. Legacy 3-field CBOR MouseMove decodes with window_id == None on new peers
+    let legacy_bytes = framing::to_vec(&LegacyInputEvent::MouseMove {
+        x: 0.75,
+        y: 0.125,
+        stream: 1,
+    });
+    let decoded_new: InputEvent = framing::decode_known(&legacy_bytes).unwrap();
+    assert_eq!(
+        decoded_new,
+        InputEvent::MouseMove {
+            x: 0.75,
+            y: 0.125,
+            stream: 1,
+            window_id: None,
+        }
+    );
 }

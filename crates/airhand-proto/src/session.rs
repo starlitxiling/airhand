@@ -1670,7 +1670,8 @@ pub const MAX_TOUCH_POINTS: u8 = 10;
     rename_all_fields = "camelCase"
 )]
 pub enum InputEvent {
-    /// 移到这个位置：归一化坐标（0..=1），相对第 `stream` 路画面（见模块说明的"多屏"）
+    /// 移到这个位置：归一化坐标（0..=1），相对第 `stream` 路画面（见模块说明的"多屏"）；
+    /// 远程应用多窗口会话可选携带稳定 `window_id` 防止子窗口槽位压缩后错路由。
     #[n(0)]
     MouseMove {
         #[n(0)]
@@ -1680,6 +1681,9 @@ pub enum InputEvent {
         #[cbor(n(2), skip_if = "is_zero")]
         #[serde(default, skip_serializing_if = "is_zero")]
         stream: u8,
+        #[cbor(n(3), default, skip_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<u32>,
     },
     /// 相对移动（被控端光标隐藏时，见模块说明）。单位是鼠标的原始计数，约等于被控端的一个像素；
     /// 被控端按真实鼠标的移动注入（游戏读到的就是这个移动量），不换算成坐标
@@ -1819,14 +1823,20 @@ impl InputEvent {
         for e in events.drain(..) {
             match (out.last_mut(), e) {
                 (
-                    Some(InputEvent::MouseMove { x, y, stream }),
+                    Some(InputEvent::MouseMove {
+                        x,
+                        y,
+                        stream,
+                        window_id,
+                    }),
                     InputEvent::MouseMove {
                         x: nx,
                         y: ny,
                         stream: ns,
+                        window_id: nw,
                     },
                 ) => {
-                    (*x, *y, *stream) = (nx, ny, ns);
+                    (*x, *y, *stream, *window_id) = (nx, ny, ns, nw);
                 }
                 (
                     Some(InputEvent::MouseDelta { dx, dy }),
@@ -1905,7 +1915,12 @@ mod tests {
 
     #[test]
     fn coalesce_keeps_order_and_sums_deltas() {
-        let mv = |x, y, stream| InputEvent::MouseMove { x, y, stream };
+        let mv = |x, y, stream| InputEvent::MouseMove {
+            x,
+            y,
+            stream,
+            window_id: None,
+        };
         let mut v = vec![
             mv(0.1, 0.1, 0),
             // 移到另一路画面上：只留最后一个，连同它在哪一路
@@ -2293,11 +2308,13 @@ mod tests {
                 x: 0.5,
                 y: 0.25,
                 stream: 0,
+                window_id: None,
             },
             InputEvent::MouseMove {
                 x: 0.0,
                 y: 1.0,
                 stream: 2,
+                window_id: None,
             },
             InputEvent::MouseButton {
                 button: MouseButton::Left,
