@@ -193,18 +193,25 @@ fn initial_app_size_for(
     work_w: u32,
     work_h: u32,
     remembered: bool,
+    is_child: bool,
 ) -> (u32, u32) {
     let safe_dpr = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
     let w_pt = points.width.max(1.0);
     let h_pt = points.height.max(1.0);
     let short = w_pt.min(h_pt);
     let long = w_pt.max(h_pt);
-    let floor_boost = (APP_COMFORT_MIN_SHORT_PT / short)
-        .max(APP_COMFORT_MIN_LONG_PT / long)
-        .max(1.0);
+    // Independent child windows (`popout-app-child-*`) open at exact 1:1 remote logical size
+    // without the 340x480 comfortable upscaling floor (clamping only to APP_MIN_SHORT_EDGE = 120 pt).
+    let floor_boost = if is_child {
+        (APP_MIN_SHORT_EDGE / short).max(1.0)
+    } else {
+        (APP_COMFORT_MIN_SHORT_PT / short)
+            .max(APP_COMFORT_MIN_LONG_PT / long)
+            .max(1.0)
+    };
     let boosted_w = w_pt * floor_boost * safe_dpr;
     let boosted_h = h_pt * floor_boost * safe_dpr;
-    let max_share = if remembered {
+    let max_share = if remembered && !is_child {
         APP_SAVED_INITIAL_MAX_SHARE
     } else {
         APP_INITIAL_MAX_SHARE
@@ -220,7 +227,7 @@ fn initial_app_size_for(
 
 #[cfg(test)]
 fn initial_app_size(points: LogicalSize<f64>, dpr: f64, width: u32, height: u32) -> (u32, u32) {
-    initial_app_size_for(points, dpr, width, height, false)
+    initial_app_size_for(points, dpr, width, height, false, false)
 }
 
 fn compute_app_popout_position(
@@ -314,9 +321,14 @@ fn place(app: &AppHandle, window: &WebviewWindow, size: Option<LogicalSize<f64>>
     let avail_h = area.size.height.saturating_sub(chrome_h).max(1);
     let remembered = window.label().starts_with(APP_SAVED_PREFIX);
     let (w, h) = match size {
-        Some(s) if s.width > 0.0 && s.height > 0.0 => {
-            initial_app_size_for(s, target.scale_factor(), avail_w, avail_h, remembered)
-        }
+        Some(s) if s.width > 0.0 && s.height > 0.0 => initial_app_size_for(
+            s,
+            target.scale_factor(),
+            avail_w,
+            avail_h,
+            remembered,
+            is_app_child,
+        ),
         _ => (
             (f64::from(avail_w) * SHARE).round() as u32,
             (f64::from(avail_h) * SHARE).round() as u32,
@@ -595,11 +607,22 @@ mod tests {
         assert_eq!(initial_app_size(browser, 1.0, 1920, 1040), (1433, 859));
         // User-remembered size allows up to 92% of work area (2560x1440 @2x -> 92% = 2355x1325)
         assert_eq!(
-            initial_app_size_for(LogicalSize::new(1150., 640.), 2.0, 2560, 1440, true),
+            initial_app_size_for(LogicalSize::new(1150., 640.), 2.0, 2560, 1440, true, false),
             (2300, 1280)
         );
 
-        // Tiny QR/utility dialog (240x320 pt) boosts proportionally to >=340 short & >=480 long (360x480 pt)
+        // Compact 300x190 pt child dialog (`is_child = true`) opens at exact 1:1 native size
+        // (300x190 @1x, 600x380 @2x), NEVER upscaled by the 340x480 root floor to 537x340!
+        assert_eq!(
+            initial_app_size_for(LogicalSize::new(300., 190.), 1.0, 1920, 1080, false, true),
+            (300, 190)
+        );
+        assert_eq!(
+            initial_app_size_for(LogicalSize::new(300., 190.), 2.0, 2880, 1750, false, true),
+            (600, 380)
+        );
+
+        // Tiny QR/utility root dialog (240x320 pt, `is_child = false`) boosts proportionally to >=340 short & >=480 long (360x480 pt)
         assert_eq!(
             initial_app_size(LogicalSize::new(240., 320.), 1.0, 1920, 1080),
             (360, 480)

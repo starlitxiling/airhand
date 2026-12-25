@@ -8,12 +8,13 @@ use objc2_core_foundation::{CGPoint, CGRect};
 
 use super::Window;
 use super::child_scope::{
-    SMALL_POPUP_PROXIMITY_PT, is_stage_manager_or_detached_helper, is_tiny_untitled_hover_tooltip,
-    pid_exec_path,
+    SMALL_POPUP_PROXIMITY_PT, is_in_place_untitled_layer0_overlay,
+    is_stage_manager_or_detached_helper, pid_exec_path,
 };
 use super::geometry::{
     CgWindowInfo, DisplayRect, LogicalRect, best_display_for_rect, even_physical_size,
-    is_inside_menubar_strip, map_normalized_point, menubar_height_on_display, scale_for_rect,
+    is_fullscreen_untitled_overlay, is_inside_menubar_strip, map_normalized_point,
+    menubar_height_on_display, scale_for_rect,
 };
 
 const REVOKED_CLICK_PROTECTION: Duration = Duration::from_millis(500);
@@ -244,10 +245,11 @@ pub(super) fn assign_overlay_owner(
             .within_margin(ov_bounds, IME_GROUP_PROXIMITY_PT)
             .then_some(only.id);
     }
+    let ov_area = ov_bounds.w * ov_bounds.h;
     let inset_x = 4.0_f64.min(ov_bounds.w * 0.25);
     let inset_y = 4.0_f64.min(ov_bounds.h * 0.25);
-    let samples = [
-        ov_bounds.center(),
+    let center = ov_bounds.center();
+    let corners = [
         CGPoint::new(ov_bounds.x + inset_x, ov_bounds.y + inset_y),
         CGPoint::new(ov_bounds.x + ov_bounds.w - inset_x, ov_bounds.y + inset_y),
         CGPoint::new(ov_bounds.x + inset_x, ov_bounds.y + ov_bounds.h - inset_y),
@@ -257,7 +259,10 @@ pub(super) fn assign_overlay_owner(
         ),
     ];
     for w in open_layer0_front_to_back {
-        if samples.iter().any(|&pt| w.bounds.contains(pt)) {
+        if w.bounds.contains(center)
+            || (corners.iter().any(|&pt| w.bounds.contains(pt))
+                && w.bounds.intersection_area(ov_bounds) >= 0.25 * ov_area)
+        {
             return Some(w.id);
         }
     }
@@ -291,7 +296,10 @@ pub(super) fn assign_overlay_owner(
 /// 2) Transient overlays assigned to `owner` among `session_layer0`:
 ///    - Visible same-app/bundle `layer > 0` popovers, sticker/emoji panels, menus, and hover previews
 ///      (excluding `layer == 25` menu-bar status icons and fullscreen untitled click-through watermarks);
-///    - Tiny `< 160×100` untitled `layer == 0` hover tooltips (e.g. WeChat `120×120` GIF preview);
+///    - Frameless untitled `layer == 0` transient popovers/tooltips without AX close/title (such as
+///      Electron QQ's `480×420` `😊` sticker panel and WeChat's `120×120` GIF hover preview, while
+///      excluding Stage Manager strip thumbnails, menu-bar proxy strips, `1×1` parking windows, and
+///      titled `< 200×140` system indicators like the `~46×24` `WindowSharingIndicator` pill);
 ///    - Visible `layer > 0` system IME candidate strips above `owner` when the app is frontmost;
 /// 3) `capture_rect` is STRICTLY clamped to `owner_info.bounds` intersected with `owner`'s display
 ///    (`0px` `capture_rect` growth, `0` aspect-ratio deformation, and `0` black padding bars!).
@@ -308,6 +316,7 @@ pub(super) fn assemble_composited_group(
     mut same_app: impl FnMut(u32) -> bool,
     mut is_ime_pid: impl FnMut(u32) -> bool,
     mut is_interactive_overlay: impl FnMut(&CgWindowInfo, usize) -> bool,
+    mut is_ax_independent_window: impl FnMut(&CgWindowInfo) -> bool,
 ) -> Option<CompositedGroup> {
     if !owner_info.on_screen || owner_info.bounds.w <= 0.0 || owner_info.bounds.h <= 0.0 {
         return None;
@@ -398,33 +407,34 @@ pub(super) fn assemble_composited_group(
         if !intersects_owner_capture(w.bounds) {
             continue;
         }
-        let is_tiny_hover = is_tiny_untitled_hover_tooltip(w)
-            && !session_layer0
-                .iter()
-                .any(|p| p.window_id == w.window_id && p.pid == w.pid)
+        let is_layer0_popover = !session_layer0
+            .iter()
+            .any(|p| p.window_id == w.window_id && p.pid == w.pid)
             && owner_info
                 .bounds
                 .within_margin(w.bounds, SMALL_POPUP_PROXIMITY_PT)
             && same_app(w.pid)
+            && is_in_place_untitled_layer0_overlay(
+                w,
+                displays,
+                on_screen,
+                &mut is_ax_independent_window,
+            )
             && !is_stage_manager_or_detached_helper(w, on_screen, &anchor_rects)
+            && !(is_fullscreen_untitled_overlay(w, displays) && !is_interactive_overlay(w, idx))
             && is_interactive_overlay(w, idx);
-        let is_app_popover = if !is_tiny_hover && w.layer > 0 && same_app(w.pid) {
+        let is_app_popover = if !is_layer0_popover && w.layer > 0 && same_app(w.pid) {
             let is_status_bar_icon = owner_display.is_some_and(|d| {
                 w.layer == 25 && is_inside_menubar_strip(w.bounds, d.bounds, menubar_h)
             });
-            let is_fullscreen_click_through = owner_display.is_some_and(|d| {
-                w.name.trim().is_empty()
-                    && d.bounds.w > 0.0
-                    && d.bounds.h > 0.0
-                    && w.bounds.intersection_area(d.bounds) >= 0.88 * d.bounds.w * d.bounds.h
-                    && !is_interactive_overlay(w, idx)
-            });
+            let is_fullscreen_click_through =
+                is_fullscreen_untitled_overlay(w, displays) && !is_interactive_overlay(w, idx);
             !is_status_bar_icon && !is_fullscreen_click_through
         } else {
             false
         };
 
-        if (is_tiny_hover || is_app_popover)
+        if (is_layer0_popover || is_app_popover)
             && assign_overlay_owner(w.bounds, &open_layer0_front_to_back)
                 == Some(owner.window_id)
         {
@@ -583,19 +593,29 @@ mod tests {
         );
         // Context menu opened near bottom of frontmost `qq_viewer` (hanging down over `qq_chat`)
         let viewer_menu = win(49001, qq_pid, 101, "QQ", "", (700., 680., 180., 220.));
-        // Tiny < 160x100 untitled layer==0 hover GIF preview opened on exposed left side of `qq_chat`
+        // Electron QQ's 480x420 frameless untitled layer==0 😊 sticker popover (no title, no AX close button)
+        let qq_sticker_popover = win(37883, qq_pid, 0, "QQ", "", (260., 340., 480., 420.));
+        // Small < 200x140 untitled layer==0 hover GIF preview opened on exposed left side of `qq_chat`
         let root_hover_gif = win(49002, qq_pid, 0, "QQ", "", (220., 420., 120., 120.));
+        // macOS 26/27 46x24 titled `"Window Sharing"` capsule pill -> MUST NOT be pulled into popup_scope!
+        let sharing_pill = win(51234, qq_pid, 0, "QQ", "Window Sharing", (108., 204., 46., 24.));
+        // Unadopted AX-closable untitled standard window -> MUST NOT be pulled into popup_scope!
+        let unadopted_ax_dialog = win(52222, qq_pid, 0, "QQ", "", (180., 260., 360., 240.));
         let displays = [xiling_display()];
         let session_layer0 = [root, viewer];
         let on_screen = [
+            sharing_pill,
+            unadopted_ax_dialog.clone(),
             viewer_menu.clone(),
             root_hover_gif.clone(),
+            qq_sticker_popover.clone(),
             qq_viewer.clone(),
             qq_chat.clone(),
         ];
 
         // 1. Root stream group: capture_rect is STRICTLY `qq_chat.bounds` (0px growth!),
-        //    includes `root_hover_gif` + `qq_chat`, and EXCLUDES `qq_viewer` and `viewer_menu`!
+        //    includes `root_hover_gif` + `qq_sticker_popover` + `qq_chat` in-place, and EXCLUDES
+        //    `sharing_pill`, `unadopted_ax_dialog`, `qq_viewer`, and `viewer_menu`!
         let root_group = assemble_composited_group(
             root,
             &qq_chat,
@@ -608,14 +628,18 @@ mod tests {
             |p| p == qq_pid,
             |_| false,
             |_, _| true,
+            |w| w.window_id == unadopted_ax_dialog.window_id,
         )
         .unwrap();
         assert_eq!(root_group.capture_rect, qq_chat.bounds);
         assert_eq!(root_group.physical_size, (2200, 1520));
-        assert_eq!(root_group.keys(), vec![(49002, qq_pid), (37875, qq_pid)]);
+        assert_eq!(
+            root_group.keys(),
+            vec![(49002, qq_pid), (37883, qq_pid), (37875, qq_pid)]
+        );
 
         // 2. Child viewer stream group: capture_rect is STRICTLY `qq_viewer.bounds`,
-        //    includes `viewer_menu` + `qq_viewer`, and EXCLUDES `qq_chat` and `root_hover_gif`!
+        //    includes `viewer_menu` + `qq_viewer`, and EXCLUDES `qq_chat`, `qq_sticker_popover`, and `root_hover_gif`!
         let viewer_group = assemble_composited_group(
             viewer,
             &qq_viewer,
@@ -628,6 +652,7 @@ mod tests {
             |p| p == qq_pid,
             |_| false,
             |_, _| true,
+            |w| w.window_id == unadopted_ax_dialog.window_id,
         )
         .unwrap();
         assert_eq!(viewer_group.capture_rect, qq_viewer.bounds);
@@ -665,6 +690,7 @@ mod tests {
             |p| p == qq_pid,
             |_| false,
             |_, _| true,
+            |_| false,
         )
         .unwrap();
         assert_eq!(viewer_no_menu.capture_rect, qq_viewer.bounds);
@@ -808,6 +834,7 @@ mod tests {
             |p| p == wechat_pid || p == appex_pid,
             |p| p == ime_pid,
             |w, _| w.window_id != own_click_through_wm.window_id,
+            |_| false,
         )
         .unwrap();
 
@@ -838,6 +865,7 @@ mod tests {
             |p| p == wechat_pid || p == appex_pid,
             |p| p == ime_pid,
             |w, _| w.window_id != own_click_through_wm.window_id,
+            |_| false,
         )
         .unwrap();
         assert_eq!(

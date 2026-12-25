@@ -42,21 +42,58 @@ fn wait_for_window_on_display(
     bail!("selected window did not move to the dedicated display")
 }
 
+const STAGE_MANAGER_EXPAND_POLLS: usize = 12;
+const STAGE_MANAGER_EXPAND_INTERVAL: Duration = Duration::from_millis(25);
+
+fn is_in_stage_manager_thumbnail_bounds(info: &CgWindowInfo, on_screen: &[CgWindowInfo]) -> bool {
+    !info.on_screen
+        || is_paired_with_window_manager(info, on_screen)
+        || info.bounds.w < 200.0
+        || info.bounds.h < 160.0
+}
+
+fn wait_for_stage_manager_expansion(
+    initial: CgWindowInfo,
+    polls: usize,
+    interval: Duration,
+    mut cancelled: impl FnMut() -> bool,
+    mut query_window: impl FnMut() -> Option<(CgWindowInfo, Vec<CgWindowInfo>)>,
+) -> Result<CgWindowInfo> {
+    let mut current = initial;
+    let (_, initial_on_screen) = query_window().unwrap_or_else(|| (current.clone(), Vec::new()));
+    if !is_in_stage_manager_thumbnail_bounds(&current, &initial_on_screen) {
+        return Ok(current);
+    }
+    for _ in 0..polls {
+        ensure!(!cancelled(), "application mount cancelled");
+        std::thread::sleep(interval);
+        ensure!(!cancelled(), "application mount cancelled");
+        let Some((next, on_screen)) = query_window() else {
+            bail!("selected window disappeared");
+        };
+        current = next;
+        if !is_in_stage_manager_thumbnail_bounds(&current, &on_screen) {
+            return Ok(current);
+        }
+    }
+    Ok(current)
+}
+
 /// Compute target coordinates inside `virtual_screen` for a newly spawned child or popover window
 /// that opened on a physical monitor instead of `virtual_screen`:
-/// * Standard child windows (`>= 160×100`, e.g. `图片查看器` / `预览` / settings) center cleanly on
+/// * Independent child windows (`>= 200×140`, e.g. `图片查看器` / `预览` / settings) center cleanly on
 ///   `virtual_screen` (clamping top-left if larger than `virtual_screen`);
-/// * Floating popovers / sticker panels (`layer > 0` or small `layer == 0` popups) clamp inside
-///   `virtual_screen` (preferring alignment near `root_on_virtual` when available).
+/// * Floating popovers / sticker panels (`layer > 0` or in-place untitled `layer == 0` popovers)
+///   clamp inside `virtual_screen` (preferring alignment near `root_on_virtual` when available).
 fn compute_virtual_display_placement(
     win_bounds: LogicalRect,
-    layer: i64,
+    is_independent_child: bool,
     virtual_screen: LogicalRect,
     root_on_virtual: Option<LogicalRect>,
 ) -> Option<LogicalRect> {
-    if layer == 0
-        && win_bounds.w >= MIN_SIBLING_WINDOW_WIDTH
-        && win_bounds.h >= MIN_SIBLING_WINDOW_HEIGHT
+    if is_independent_child
+        && win_bounds.w >= MIN_INDEPENDENT_CHILD_WIDTH
+        && win_bounds.h >= MIN_INDEPENDENT_CHILD_HEIGHT
     {
         return win_bounds.centered_on_or_clamped(virtual_screen);
     }
@@ -99,7 +136,17 @@ impl AppDisplay {
     ) -> Result<Self> {
         let is_cancelled = || cancel.load(Ordering::Acquire) || lifetime.ended();
         ensure!(!is_cancelled(), "application mount cancelled");
-        let info = cg_window_info(window.window_id).context("selected window disappeared")?;
+        let initial_info = cg_window_info(window.window_id).context("selected window disappeared")?;
+        let info = wait_for_stage_manager_expansion(
+            initial_info,
+            STAGE_MANAGER_EXPAND_POLLS,
+            STAGE_MANAGER_EXPAND_INTERVAL,
+            is_cancelled,
+            || {
+                let next = cg_window_info(window.window_id)?;
+                Some((next, cg_on_screen_windows()))
+            },
+        )?;
         ensure!(
             info.pid == window.pid && info.on_screen && info.layer == 0 && desktop::user_desktop(),
             "selected window is unavailable"
@@ -197,7 +244,7 @@ impl AppDisplay {
             .filter(|w| w.pid == self.window.pid && w.bounds.intersection_area(screen) >= 4.0)
             .map(|w| w.bounds);
         let mut moved_any = false;
-        for info in candidates {
+        for (info, is_independent_child) in candidates {
             let win = Window {
                 window_id: info.window_id,
                 pid: info.pid,
@@ -207,13 +254,13 @@ impl AppDisplay {
             }
             let Some(placed) = compute_virtual_display_placement(
                 info.bounds,
-                info.layer,
+                is_independent_child,
                 screen,
                 root_on_virtual,
             ) else {
                 continue;
             };
-            if info.layer == 0 && !self.moved_children.iter().any(|(w, _)| *w == win) {
+            if is_independent_child && !self.moved_children.iter().any(|(w, _)| *w == win) {
                 self.moved_children.push((win, info.bounds));
             }
             match move_window(win, placed, Some(&info)) {
@@ -294,11 +341,12 @@ mod tests {
             h: 680.,
         };
         let placed_viewer =
-            compute_virtual_display_placement(viewer, 0, vscreen, Some(root_on_vscreen)).unwrap();
+            compute_virtual_display_placement(viewer, true, vscreen, Some(root_on_vscreen))
+                .unwrap();
         assert!(placed_viewer.local_crop(vscreen).is_some());
         assert_eq!((placed_viewer.w, placed_viewer.h), (1074., 680.));
 
-        // Popover spawned on physical main screen relocates inside virtual display over root.
+        // Popover (layer > 0 or frameless layer == 0 sticker popover) relocates inside virtual display over root.
         let popover = LogicalRect {
             x: 300.,
             y: 250.,
@@ -306,8 +354,68 @@ mod tests {
             h: 360.,
         };
         let placed_popover =
-            compute_virtual_display_placement(popover, 8, vscreen, Some(root_on_vscreen)).unwrap();
+            compute_virtual_display_placement(popover, false, vscreen, Some(root_on_vscreen))
+                .unwrap();
         assert!(placed_popover.local_crop(vscreen).is_some());
+    }
+
+    #[test]
+    fn stage_manager_expansion_poll_waits_for_strip_thumbnail_to_expand_to_full_bounds() {
+        let strip_thumb = CgWindowInfo {
+            window_id: 37875,
+            pid: 83791,
+            layer: 0,
+            owner: "QQ".into(),
+            name: "QQ".into(),
+            bounds: LogicalRect {
+                x: 15.0,
+                y: 768.0,
+                w: 153.0,
+                h: 150.0,
+            },
+            alpha: 1.0,
+            on_screen: true,
+        };
+        let wm_container = CgWindowInfo {
+            window_id: 725,
+            pid: 670,
+            layer: 0,
+            owner: "WindowManager".into(),
+            name: "".into(),
+            bounds: strip_thumb.bounds,
+            alpha: 1.0,
+            on_screen: true,
+        };
+        let expanded = CgWindowInfo {
+            bounds: LogicalRect {
+                x: 234.0,
+                y: 221.0,
+                w: 1572.0,
+                h: 859.0,
+            },
+            ..strip_thumb.clone()
+        };
+        let mut step = 0usize;
+        let settled = wait_for_stage_manager_expansion(
+            strip_thumb.clone(),
+            12,
+            Duration::from_millis(1),
+            || false,
+            || {
+                step += 1;
+                if step < 3 {
+                    Some((
+                        strip_thumb.clone(),
+                        vec![wm_container.clone(), strip_thumb.clone()],
+                    ))
+                } else {
+                    Some((expanded.clone(), vec![expanded.clone()]))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(settled.bounds, expanded.bounds);
+        assert_eq!(step, 3);
     }
 
     #[test]

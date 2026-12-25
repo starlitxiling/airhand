@@ -10,7 +10,7 @@ use objc2_core_foundation::CGPoint;
 
 use super::Window;
 use super::geometry::{
-    CgWindowInfo, LogicalRect, MIN_SIBLING_WINDOW_HEIGHT, MIN_SIBLING_WINDOW_WIDTH,
+    CgWindowInfo, LogicalRect, MIN_INDEPENDENT_CHILD_HEIGHT, MIN_INDEPENDENT_CHILD_WIDTH,
     MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, cg_to_cocoa_point, primary_display_height,
 };
 use super::popup_scope::GroupWindow;
@@ -61,7 +61,7 @@ const MAX_HIT_TEST_STEPS: usize = 8;
 /// 在后台注入/枚举线程向主线程派发 AppKit 命中测试的超时上限（超时则平滑回退 Z 序判定，绝不死锁）。
 const HIT_TEST_MAIN_THREAD_TIMEOUT: Duration = Duration::from_millis(50);
 
-fn is_excluded_owner(owner: &str) -> bool {
+pub(super) fn is_excluded_owner(owner: &str) -> bool {
     let trimmed = owner.trim();
     EXCLUDED_OWNERS
         .iter()
@@ -73,8 +73,8 @@ pub(super) fn is_tiny_window(w: &CgWindowInfo) -> bool {
 }
 
 pub(super) fn is_auxiliary_same_pid_window(w: &CgWindowInfo) -> bool {
-    w.bounds.w < MIN_SIBLING_WINDOW_WIDTH
-        || w.bounds.h < MIN_SIBLING_WINDOW_HEIGHT
+    w.bounds.w < MIN_INDEPENDENT_CHILD_WIDTH
+        || w.bounds.h < MIN_INDEPENDENT_CHILD_HEIGHT
         || w.name.trim().is_empty()
 }
 

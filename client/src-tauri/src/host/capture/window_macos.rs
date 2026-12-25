@@ -1,13 +1,14 @@
 //! macOS 远程应用多窗口独立流采集与原位零膨胀浮层合成（Scheme A，ScreenCaptureKit `SCContentFilter::initWithDisplay_includingWindows`）。
 //!
-//! * `root` 主窗（`stream 0`）与最多 3 个会话期活跃 `layer == 0` 独立子窗口（`streams 1..3`，如微信/QQ `图片查看器`/`预览`/历史记录/设置窗）
-//!   各自拥有独立的 `Target` 与视频流，`root` 的 `capture_rect` 与宽高比恒定不变、零黑边；
-//! * 瞬态浮层（`layer > 0` 表情面板/菜单、`< 160×100` 无标题 `layer == 0` GIF 悬停预览及前台系统输入法 IME 候选条）按归属叠加在所属
-//!   `layer == 0` 窗口内，越界可移动浮层通过 AX `kAXPositionAttribute` 推回父窗内部，`capture_rect` 严格钳位至该 `layer == 0` 窗口边界（0px 膨胀）；
+//! * `root` 主窗（`stream 0`）与最多 3 个会话期活跃 `layer == 0` 独立子窗口（`streams 1..3`，`>= 200×140 pt` 且带标题或 AX 关闭按钮/标题，
+//!   如微信/QQ `图片查看器`/`预览`/历史记录/设置窗）各自拥有独立的 `Target` 与视频流，`root` 的 `capture_rect` 与宽高比恒定不变、零黑边；
+//! * 瞬态浮层（`layer > 0` 表情面板/菜单、无标题无关闭按钮的 `layer == 0` 瞬态弹层如 QQ `480×420` 表情面板与 `< 200×140` GIF 悬停预览，
+//!   以及前台系统输入法 IME 候选条）按归属叠加在所属 `layer == 0` 窗口内，越界可移动浮层通过 AX `kAXPositionAttribute` 推回父窗内部，
+//!   `capture_rect` 严格钳位至该 `layer == 0` 窗口边界（0px 膨胀）；
 //! * 坐标命中测试基于已呈现帧（`Presented`）在 `capture_rect` 内按前到后 Z 序定位目标窗口，
 //!   并通过公开 AppKit `NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber` 穿透透明水印、拦截外进程真实遮挡。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -268,21 +269,64 @@ fn frontmost_app_pid() -> Option<u32> {
     })
 }
 
-/// 列出可共享的标准应用窗口（按前到后 Z 序，含已授权时的最小化窗口补充，最多 96 个）。
-pub(crate) fn list() -> Vec<(Window, AppWindow)> {
-    if !desktop::user_desktop() {
-        return Vec::new();
+/// 台前调度（Stage Manager）侧栏缩略图未能从 SCK / AX 恢复展开前尺寸时的舒适初始回退逻辑尺寸
+const STAGE_MANAGER_FALLBACK_WIDTH: f64 = 1120.0;
+const STAGE_MANAGER_FALLBACK_HEIGHT: f64 = 740.0;
+const STAGE_MANAGER_RECOVERED_MIN_WIDTH: f64 = 240.0;
+const STAGE_MANAGER_RECOVERED_MIN_HEIGHT: f64 = 160.0;
+/// `ax_is_standard_independent_window` 返回 `None`（如未授权或瞬时超时）时的重试冷却间隔
+const AX_INDEPENDENT_RETRY_TTL: Duration = Duration::from_millis(500);
+
+fn is_near_display_side_strip(bounds: LogicalRect, displays: &[DisplayRect]) -> bool {
+    if displays.is_empty() {
+        return bounds.x <= 32.0;
     }
-    let self_pid = std::process::id();
-    let displays = display_rects();
-    let on_screen = cg_on_screen_windows();
+    displays.iter().any(|d| {
+        let near_left =
+            bounds.x <= d.bounds.x + 32.0 && bounds.x + bounds.w >= d.bounds.x - 32.0;
+        let near_right = bounds.x + bounds.w >= d.bounds.x + d.bounds.w - 32.0
+            && bounds.x <= d.bounds.x + d.bounds.w + 32.0;
+        near_left || near_right
+    })
+}
 
-    let sck_windows = if macos::screen_allowed() {
-        sck::shareable_windows(false).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+fn recover_stage_manager_logical_size(
+    w: &CgWindowInfo,
+    sck_match: Option<&sck::ShareableWindow>,
+    mut ax_bounds: impl FnMut(&CgWindowInfo) -> Option<LogicalRect>,
+) -> (f64, f64) {
+    if w.bounds.w >= STAGE_MANAGER_RECOVERED_MIN_WIDTH
+        && w.bounds.h >= STAGE_MANAGER_RECOVERED_MIN_HEIGHT
+    {
+        return (w.bounds.w, w.bounds.h);
+    }
+    if let Some(sw) = sck_match
+        && sw.frame.size.width >= STAGE_MANAGER_RECOVERED_MIN_WIDTH
+        && sw.frame.size.height >= STAGE_MANAGER_RECOVERED_MIN_HEIGHT
+    {
+        return (sw.frame.size.width, sw.frame.size.height);
+    }
+    if let Some(ax_r) = ax_bounds(w)
+        && ax_r.w >= STAGE_MANAGER_RECOVERED_MIN_WIDTH
+        && ax_r.h >= STAGE_MANAGER_RECOVERED_MIN_HEIGHT
+    {
+        return (ax_r.w, ax_r.h);
+    }
+    (STAGE_MANAGER_FALLBACK_WIDTH, STAGE_MANAGER_FALLBACK_HEIGHT)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn collect_listable_windows(
+    on_screen: &[CgWindowInfo],
+    sck_windows: &[sck::ShareableWindow],
+    displays: &[DisplayRect],
+    self_pid: u32,
+    probe_results: &HashMap<usize, (isize, isize)>,
+    mut cg_lookup: impl FnMut(u32) -> Option<CgWindowInfo>,
+    mut ax_is_standard: impl FnMut(&CgWindowInfo) -> Option<bool>,
+    mut ax_is_listable_standard: impl FnMut(&CgWindowInfo) -> Option<bool>,
+    mut ax_bounds: impl FnMut(&CgWindowInfo) -> Option<LogicalRect>,
+) -> Vec<(Window, AppWindow)> {
     let resolved_titles: Vec<&str> = on_screen
         .iter()
         .map(|w| {
@@ -296,75 +340,76 @@ pub(crate) fn list() -> Vec<(Window, AppWindow)> {
         })
         .collect();
 
-    let primary_h = primary_display_height();
-    let untitled_probes: Vec<(usize, isize, CGPoint, CGPoint)> = on_screen
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, w)| {
-            if !is_listable_window(w, self_pid) || !resolved_titles[idx].trim().is_empty() {
-                return None;
-            }
-            let prev_wid = if idx > 0 {
-                on_screen[idx - 1].window_id as isize
-            } else {
-                0
-            };
-            let p_center = cg_to_cocoa_point(map_normalized_point(w.bounds, 0.5, 0.5)?, primary_h)?;
-            let p_quarter =
-                cg_to_cocoa_point(map_normalized_point(w.bounds, 0.25, 0.25)?, primary_h)?;
-            Some((idx, prev_wid, p_center, p_quarter))
-        })
-        .collect();
-    let probe_results: std::collections::HashMap<usize, (isize, isize)> = if untitled_probes
-        .is_empty()
-    {
-        std::collections::HashMap::new()
-    } else {
-        run_on_main_for_hit_test(move |mtm| {
-            untitled_probes
-                .into_iter()
-                .map(|(idx, prev_wid, p_center, p_quarter)| {
-                    let h1 = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
-                        p_center, prev_wid, mtm,
-                    );
-                    let h2 = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
-                        p_quarter, prev_wid, mtm,
-                    );
-                    (idx, (h1, h2))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-    };
-
     let mut seen = HashSet::new();
+    let mut rejected = HashSet::new();
     let mut out = Vec::new();
 
     for (idx, w) in on_screen.iter().enumerate() {
         if out.len() >= MAX_WINDOWS {
             break;
         }
-        if !is_listable_window(w, self_pid) {
+        if w.window_id == 0
+            || w.pid == 0
+            || w.pid == self_pid
+            || w.layer != 0
+            || w.alpha <= 0.0
+            || is_excluded_owner(&w.owner)
+        {
             continue;
         }
-        if is_stage_manager_or_detached_helper(w, &on_screen, &[]) {
+        if w.bounds.h <= 44.0 || is_menubar_proxy_strip(w, displays, on_screen) {
+            rejected.insert(w.window_id);
             continue;
         }
-        if is_non_interactive_untitled_overlay(
-            &on_screen,
-            &resolved_titles,
-            idx,
-            self_pid,
-            probe_results.get(&idx).copied(),
-            ax_is_standard_window,
-        ) {
+        let paired_wm = is_paired_with_window_manager(w, on_screen);
+        let raw_title = resolved_titles[idx];
+        let is_edge_strip_small =
+            (w.bounds.w < 200.0 || w.bounds.h < 160.0) && is_near_display_side_strip(w.bounds, displays);
+
+        let in_stage_strip = if paired_wm {
+            if w.bounds.w < 32.0 || w.bounds.h < 32.0 {
+                rejected.insert(w.window_id);
+                continue;
+            }
+            true
+        } else {
+            if is_tiny_window(w) {
+                if w.bounds.w < 16.0 || w.bounds.h < 12.0 {
+                    rejected.insert(w.window_id);
+                }
+                continue;
+            }
+            if raw_title.trim().is_empty() && !is_min_independent_child_size(w) {
+                if is_edge_strip_small && ax_is_listable_standard(w) == Some(true) {
+                    true
+                } else {
+                    // Reject detached non-WindowManager tiny untitled helpers (e.g. 64x64 Dock icons, 120x120 GIF hover tooltips).
+                    rejected.insert(w.window_id);
+                    continue;
+                }
+            } else {
+                is_edge_strip_small
+            }
+        };
+
+        if !paired_wm
+            && !in_stage_strip
+            && is_non_interactive_untitled_overlay(
+                on_screen,
+                &resolved_titles,
+                idx,
+                self_pid,
+                probe_results.get(&idx).copied(),
+                &mut ax_is_standard,
+            )
+        {
+            rejected.insert(w.window_id);
             continue;
         }
         if !seen.insert(w.window_id) {
             continue;
         }
         let sck_match = sck_windows.iter().find(|sw| sw.window_id == w.window_id);
-        let raw_title = resolved_titles[idx];
         let owner = if !w.owner.trim().is_empty() {
             w.owner.as_str()
         } else if let Some(sw) = sck_match {
@@ -375,8 +420,13 @@ pub(crate) fn list() -> Vec<(Window, AppWindow)> {
         let Some(title) = format_window_title(owner, raw_title) else {
             continue;
         };
-        let scale = scale_for_rect(w.bounds, &displays);
-        let Some((width, height)) = even_physical_size(w.bounds.w, w.bounds.h, scale) else {
+        let (lw, lh) = if in_stage_strip {
+            recover_stage_manager_logical_size(w, sck_match, &mut ax_bounds)
+        } else {
+            (w.bounds.w, w.bounds.h)
+        };
+        let scale = scale_for_rect(w.bounds, displays);
+        let Some((width, height)) = even_physical_size(lw, lh, scale) else {
             continue;
         };
         out.push((
@@ -395,18 +445,76 @@ pub(crate) fn list() -> Vec<(Window, AppWindow)> {
         ));
     }
 
-    for sw in &sck_windows {
+    for sw in sck_windows {
         if out.len() >= MAX_WINDOWS {
             break;
         }
-        if sw.on_screen || sw.layer != 0 || sw.title.trim().is_empty() || seen.contains(&sw.window_id)
+        if sw.layer != 0 || seen.contains(&sw.window_id) || rejected.contains(&sw.window_id) {
+            continue;
+        }
+        let Some(cg) = sw
+            .on_screen
+            .then(|| {
+                on_screen
+                    .iter()
+                    .find(|w| w.window_id == sw.window_id)
+                    .cloned()
+            })
+            .flatten()
+            .or_else(|| cg_lookup(sw.window_id))
+        else {
+            continue;
+        };
+        if cg.window_id == 0
+            || cg.pid == 0
+            || cg.pid == self_pid
+            || cg.layer != 0
+            || cg.alpha <= 0.0
+            || is_excluded_owner(&cg.owner)
+            || is_menubar_proxy_strip(&cg, displays, on_screen)
         {
             continue;
         }
-        let Some(cg) = cg_window_info(sw.window_id) else {
-            continue;
+        let sw_rect = LogicalRect {
+            x: sw.frame.origin.x,
+            y: sw.frame.origin.y,
+            w: sw.frame.size.width,
+            h: sw.frame.size.height,
         };
-        if !is_listable_window(&cg, self_pid) || !seen.insert(cg.window_id) {
+        let cg_area = if cg.bounds.w > 0.0 && cg.bounds.h > 0.0 {
+            cg.bounds.w * cg.bounds.h
+        } else {
+            0.0
+        };
+        let sw_area = if sw_rect.w > 0.0 && sw_rect.h > 0.0 {
+            sw_rect.w * sw_rect.h
+        } else {
+            0.0
+        };
+        let rect = if sw_area > cg_area { sw_rect } else { cg.bounds };
+        let paired_wm = cg.on_screen && is_paired_with_window_manager(&cg, on_screen);
+        if rect.h <= 44.0
+            || (!paired_wm && (rect.w < MIN_WINDOW_WIDTH || rect.h < MIN_WINDOW_HEIGHT))
+            || (paired_wm && (rect.w < 32.0 || rect.h < 32.0))
+        {
+            continue;
+        }
+        let raw_title = if !cg.name.trim().is_empty() {
+            cg.name.as_str()
+        } else {
+            sw.title.as_str()
+        };
+        if raw_title.trim().is_empty() {
+            if !paired_wm
+                && (rect.w < MIN_INDEPENDENT_CHILD_WIDTH || rect.h < MIN_INDEPENDENT_CHILD_HEIGHT)
+            {
+                continue;
+            }
+            if !paired_wm && ax_is_listable_standard(&cg) != Some(true) {
+                continue;
+            }
+        }
+        if !seen.insert(cg.window_id) {
             continue;
         }
         let owner = if !cg.owner.trim().is_empty() {
@@ -416,21 +524,18 @@ pub(crate) fn list() -> Vec<(Window, AppWindow)> {
         } else {
             ""
         };
-        let Some(title) = format_window_title(owner, &sw.title) else {
+        let Some(title) = format_window_title(owner, raw_title) else {
             continue;
         };
-        let rect = if cg.bounds.w > 0.0 && cg.bounds.h > 0.0 {
-            cg.bounds
+        let (lw, lh) = if paired_wm
+            || ((rect.w < 200.0 || rect.h < 160.0) && is_near_display_side_strip(rect, displays))
+        {
+            recover_stage_manager_logical_size(&cg, Some(sw), &mut ax_bounds)
         } else {
-            LogicalRect {
-                x: sw.frame.origin.x,
-                y: sw.frame.origin.y,
-                w: sw.frame.size.width,
-                h: sw.frame.size.height,
-            }
+            (rect.w, rect.h)
         };
-        let scale = scale_for_rect(rect, &displays);
-        let Some((width, height)) = even_physical_size(rect.w, rect.h, scale) else {
+        let scale = scale_for_rect(rect, displays);
+        let Some((width, height)) = even_physical_size(lw, lh, scale) else {
             continue;
         };
         out.push((
@@ -452,17 +557,99 @@ pub(crate) fn list() -> Vec<(Window, AppWindow)> {
     out
 }
 
+/// 列出可共享的标准应用窗口（按前到后 Z 序，兼容台前调度侧栏缩略图、后台 Stage / 其他桌面空间 /
+/// `Cmd+H` 隐藏 / 最小化的无标题窗口补充，最多 96 个）。
+pub(crate) fn list() -> Vec<(Window, AppWindow)> {
+    if !desktop::user_desktop() {
+        return Vec::new();
+    }
+    let self_pid = std::process::id();
+    let displays = display_rects();
+    let on_screen = cg_on_screen_windows();
+
+    let sck_windows = if macos::screen_allowed() {
+        sck::shareable_windows(false).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let primary_h = primary_display_height();
+    let untitled_probes: Vec<(usize, isize, CGPoint, CGPoint)> = on_screen
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, w)| {
+            let has_title = !w.name.trim().is_empty()
+                || sck_windows
+                    .iter()
+                    .any(|sw| sw.window_id == w.window_id && !sw.title.trim().is_empty());
+            if !is_listable_window(w, self_pid)
+                || has_title
+                || is_paired_with_window_manager(w, &on_screen)
+            {
+                return None;
+            }
+            let prev_wid = if idx > 0 {
+                on_screen[idx - 1].window_id as isize
+            } else {
+                0
+            };
+            let p_center = cg_to_cocoa_point(map_normalized_point(w.bounds, 0.5, 0.5)?, primary_h)?;
+            let p_quarter =
+                cg_to_cocoa_point(map_normalized_point(w.bounds, 0.25, 0.25)?, primary_h)?;
+            Some((idx, prev_wid, p_center, p_quarter))
+        })
+        .collect();
+    let probe_results: HashMap<usize, (isize, isize)> = if untitled_probes.is_empty() {
+        HashMap::new()
+    } else {
+        run_on_main_for_hit_test(move |mtm| {
+            untitled_probes
+                .into_iter()
+                .map(|(idx, prev_wid, p_center, p_quarter)| {
+                    let h1 = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
+                        p_center, prev_wid, mtm,
+                    );
+                    let h2 = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
+                        p_quarter, prev_wid, mtm,
+                    );
+                    (idx, (h1, h2))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    };
+
+    collect_listable_windows(
+        &on_screen,
+        &sck_windows,
+        &displays,
+        self_pid,
+        &probe_results,
+        cg_window_info,
+        ax_is_standard_window,
+        ax_is_listable_standard_window,
+        ax_window_bounds,
+    )
+}
+
 fn scale_to_percent(scale: f64) -> Option<u16> {
     (scale.is_finite() && scale > 0.0).then(|| (scale * 100.0).round().clamp(50.0, 500.0) as u16)
 }
 
 // ───────────────────────────── Target ─────────────────────────────
 
+#[derive(Clone, Copy, Debug)]
+enum AxIndependentMemo {
+    Resolved(bool),
+    RetryAfter(Instant),
+}
+
 #[derive(Default)]
 struct TargetScope {
     generation: u64,
     children: ChildScope,
     nudged_windows: HashSet<u32>,
+    ax_independent_memo: HashMap<u32, AxIndependentMemo>,
 }
 
 fn is_click_through_overlay(on_screen: &[CgWindowInfo], idx: usize, self_pid: u32) -> bool {
@@ -531,9 +718,7 @@ fn activate_running_app(pid: u32, all_windows: bool) {
         else {
             return;
         };
-        if app.isHidden() {
-            let _ = app.unhide();
-        }
+        let _ = app.unhide();
         if objc2::available!(macos = 14.0) {
             let modern_opts = if all_windows {
                 NSApplicationActivationOptions::ActivateAllWindows
@@ -721,12 +906,25 @@ impl Target {
 
     /// Return all currently visible same-app/same-bundle child or popover windows that spawned
     /// outside `virtual_screen` so `AppDisplay` can relocate them onto `virtual_screen`.
-    fn off_display_relocatable_windows(&self, virtual_screen: LogicalRect) -> Vec<CgWindowInfo> {
+    fn off_display_relocatable_windows(
+        &self,
+        virtual_screen: LogicalRect,
+    ) -> Vec<(CgWindowInfo, bool)> {
+        let now = Instant::now();
         let on_screen = cg_on_screen_windows();
         let displays = display_rects();
         let self_pid = std::process::id();
         let adopted_children: Vec<Window> =
             self.scope.lock().unwrap().children.children().to_vec();
+        let ax_indep_map = self.resolve_ax_independent_map(
+            now,
+            &on_screen,
+            &displays,
+            self_pid,
+            |cand_pid| same_app_bundle(self.root_window.pid, cand_pid),
+        );
+        let app_is_frontmost =
+            frontmost_app_pid().is_some_and(|fp| same_app_bundle(self.root_window.pid, fp));
         let mut out = Vec::new();
         for (idx, w) in on_screen.iter().enumerate() {
             if !w.on_screen
@@ -736,6 +934,7 @@ impl Target {
                 || w.window_id == self.window.window_id
                 || w.bounds.w < 16.0
                 || w.bounds.h < 12.0
+                || is_menubar_proxy_strip(w, &displays, &on_screen)
             {
                 continue;
             }
@@ -749,25 +948,105 @@ impl Target {
                 && adopted_children
                     .iter()
                     .any(|c| c.window_id == w.window_id && c.pid == w.pid);
-            let is_app_popover = if !is_adopted_child && w.layer > 0 && same_app_bundle(self.window.pid, w.pid) {
+            let is_layer0_popover = !is_adopted_child
+                && app_is_frontmost
+                && same_app_bundle(self.window.pid, w.pid)
+                && is_in_place_untitled_layer0_overlay(w, &displays, &on_screen, |cand| {
+                    ax_indep_map.get(&cand.window_id).copied().unwrap_or(false)
+                })
+                && !is_stage_manager_or_detached_helper(w, &on_screen, &[])
+                && !(is_fullscreen_untitled_overlay(w, &displays)
+                    && is_click_through_overlay(&on_screen, idx, self_pid))
+                && !is_click_through_overlay(&on_screen, idx, self_pid);
+            let is_app_popover = if !is_adopted_child
+                && !is_layer0_popover
+                && w.layer > 0
+                && same_app_bundle(self.window.pid, w.pid)
+            {
                 let win_disp = best_display_for_rect(w.bounds, &displays);
                 let is_menubar_icon = win_disp.is_some_and(|d| {
                     let mb = menubar_height_on_display(d.bounds, &on_screen);
                     w.layer == 25 && is_inside_menubar_strip(w.bounds, d.bounds, mb)
                 });
-                let is_fullscreen_wm = win_disp.is_some_and(|d| {
-                    w.name.trim().is_empty()
-                        && d.bounds.w > 0.0
-                        && d.bounds.h > 0.0
-                        && w.bounds.intersection_area(d.bounds) >= 0.88 * d.bounds.w * d.bounds.h
-                        && is_click_through_overlay(&on_screen, idx, self_pid)
-                });
+                let is_fullscreen_wm = is_fullscreen_untitled_overlay(w, &displays)
+                    && is_click_through_overlay(&on_screen, idx, self_pid);
                 !is_menubar_icon && !is_fullscreen_wm
             } else {
                 false
             };
-            if is_adopted_child || is_app_popover {
-                out.push(w.clone());
+            if is_adopted_child || is_layer0_popover || is_app_popover {
+                out.push((w.clone(), is_adopted_child));
+            }
+        }
+        out
+    }
+
+    /// Resolve memoized `ax_is_standard_independent_window` results for on-screen untitled
+    /// `>= 200×140` `layer == 0` same-app sibling windows without holding `Target.scope` across AX IPC.
+    fn resolve_ax_independent_map(
+        &self,
+        now: Instant,
+        on_screen: &[CgWindowInfo],
+        displays: &[DisplayRect],
+        self_pid: u32,
+        is_same_app: impl Fn(u32) -> bool,
+    ) -> HashMap<u32, bool> {
+        let mut out = HashMap::new();
+        let mut missing: Vec<CgWindowInfo> = Vec::new();
+        {
+            let mut scope = self.scope.lock().unwrap();
+            scope.ax_independent_memo.retain(|wid, _| {
+                on_screen
+                    .iter()
+                    .any(|w| w.window_id == *wid && w.on_screen && w.layer == 0 && w.alpha > 0.0)
+            });
+            for w in on_screen {
+                if !w.on_screen
+                    || w.alpha <= 0.0
+                    || w.layer != 0
+                    || w.pid == 0
+                    || w.pid == self_pid
+                    || w.window_id == self.window.window_id
+                    || w.window_id == self.root_window.window_id
+                    || !w.name.trim().is_empty()
+                    || !is_min_independent_child_size(w)
+                    || is_menubar_proxy_strip(w, displays, on_screen)
+                    || !is_same_app(w.pid)
+                {
+                    continue;
+                }
+                match scope.ax_independent_memo.get(&w.window_id).copied() {
+                    Some(AxIndependentMemo::Resolved(val)) => {
+                        out.insert(w.window_id, val);
+                    }
+                    Some(AxIndependentMemo::RetryAfter(until)) if now < until => {
+                        out.insert(w.window_id, false);
+                    }
+                    _ => {
+                        if !missing.iter().any(|m| m.window_id == w.window_id) {
+                            missing.push(w.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if missing.is_empty() {
+            return out;
+        }
+        let mut queried = Vec::with_capacity(missing.len());
+        for cand in &missing {
+            let res = ax_is_standard_independent_window(cand);
+            out.insert(cand.window_id, res.unwrap_or(false));
+            queried.push((cand.window_id, res));
+        }
+        {
+            let mut scope = self.scope.lock().unwrap();
+            for (wid, res) in queried {
+                let entry = match res {
+                    Some(val) => AxIndependentMemo::Resolved(val),
+                    None => AxIndependentMemo::RetryAfter(now + AX_INDEPENDENT_RETRY_TTL),
+                };
+                scope.ax_independent_memo.insert(wid, entry);
             }
         }
         out
@@ -914,9 +1193,9 @@ impl Target {
                 continue;
             };
             if info.layer != 0
-                || (win != self.window
-                    && (info.bounds.w < MIN_SIBLING_WINDOW_WIDTH
-                        || info.bounds.h < MIN_SIBLING_WINDOW_HEIGHT))
+                || is_paired_with_window_manager(info, &on_screen)
+                || info.bounds.w < MIN_INDEPENDENT_CHILD_WIDTH
+                || info.bounds.h < MIN_INDEPENDENT_CHILD_HEIGHT
             {
                 continue;
             }
@@ -1045,10 +1324,12 @@ impl Target {
             res
         };
 
-        let mut app_is_frontmost = front_pid.is_some_and(is_same_app);
+        let mut app_is_frontmost = front_pid.is_some_and(&is_same_app);
         let root_display = best_display_for_rect(root_info.bounds, &displays);
         let menubar_h =
             root_display.map_or(0.0, |d| menubar_height_on_display(d.bounds, &on_screen));
+        let mut ax_indep_map =
+            self.resolve_ax_independent_map(sampled_at, &on_screen, &displays, self_pid, &is_same_app);
 
         let mut outcome = if self.track_children {
             // Reconcile `ChildScope` without holding `Target.scope` lock across IPC / main-thread checks.
@@ -1060,12 +1341,12 @@ impl Target {
                 sampled_at,
                 self.window,
                 &on_screen,
-                root_display.map(|d| d.bounds),
-                menubar_h,
+                &displays,
                 self_pid,
                 app_is_frontmost,
-                is_same_app,
+                &is_same_app,
                 |_, idx| !is_click_through_overlay(&on_screen, idx, self_pid),
+                |cand| ax_indep_map.get(&cand.window_id).copied().unwrap_or(false),
             );
             {
                 let mut scope = self.scope.lock().unwrap();
@@ -1087,6 +1368,13 @@ impl Target {
                 && self.nudge_overhanging_windows(&outcome.newly_adopted, false)
             {
                 on_screen = cg_on_screen_windows();
+                ax_indep_map = self.resolve_ax_independent_map(
+                    sampled_at,
+                    &on_screen,
+                    &displays,
+                    self_pid,
+                    &is_same_app,
+                );
                 if let Some(updated_root) = on_screen
                     .iter()
                     .find(|w| w.window_id == self.window.window_id && w.pid == self.window.pid)
@@ -1104,15 +1392,28 @@ impl Target {
                     .take_while(|w| {
                         !(w.window_id == surviving_top.window_id && w.pid == surviving_top.pid)
                     })
-                    .any(|w| is_same_app(w.pid) && w.layer == 0 && !is_tiny_window(w));
+                    .any(|w| {
+                        is_same_app(w.pid)
+                            && w.layer == 0
+                            && is_min_independent_child_size(w)
+                            && (!w.name.trim().is_empty()
+                                || ax_indep_map.get(&w.window_id).copied().unwrap_or(false))
+                    });
                 if has_unadopted_above {
                     let hint = on_screen.iter().find(|w| {
                         w.window_id == surviving_top.window_id && w.pid == surviving_top.pid
                     });
                     let _ = ax_raise_and_unminimize(surviving_top, hint);
                     on_screen = cg_on_screen_windows();
+                    ax_indep_map = self.resolve_ax_independent_map(
+                        sampled_at,
+                        &on_screen,
+                        &displays,
+                        self_pid,
+                        &is_same_app,
+                    );
                     front_pid = frontmost_app_pid();
-                    app_is_frontmost = front_pid.is_some_and(is_same_app);
+                    app_is_frontmost = front_pid.is_some_and(&is_same_app);
                 }
             }
             outcome.newly_adopted.clear();
@@ -1186,19 +1487,21 @@ impl Target {
                     {
                         continue;
                     }
-                    let is_tiny_hover = is_tiny_untitled_hover_tooltip(w)
-                        && !session_peers
-                            .iter()
-                            .any(|p| p.window_id == w.window_id && p.pid == w.pid)
+                    let is_layer0_popover = !session_peers
+                        .iter()
+                        .any(|p| p.window_id == w.window_id && p.pid == w.pid)
                         && root_info
                             .bounds
                             .within_margin(w.bounds, SMALL_POPUP_PROXIMITY_PT)
+                        && is_in_place_untitled_layer0_overlay(w, &displays, &on_screen, |cand| {
+                            ax_indep_map.get(&cand.window_id).copied().unwrap_or(false)
+                        })
                         && !is_stage_manager_or_detached_helper(w, &on_screen, &anchor_rects);
                     let is_popover = w.layer > 0
                         && !root_display.is_some_and(|d| {
                             w.layer == 25 && is_inside_menubar_strip(w.bounds, d.bounds, menubar_h)
                         });
-                    if !(is_tiny_hover || is_popover) {
+                    if !(is_layer0_popover || is_popover) {
                         continue;
                     }
                     if assign_overlay_owner(w.bounds, &open_layer0) != Some(self.window.window_id) {
@@ -1250,9 +1553,10 @@ impl Target {
             self_pid,
             app_is_frontmost,
             objc2::available!(macos = 14.2),
-            is_same_app,
-            is_ime,
+            &is_same_app,
+            &is_ime,
             |_, idx| !is_click_through_overlay(&on_screen, idx, self_pid),
+            |cand| ax_indep_map.get(&cand.window_id).copied().unwrap_or(false),
         ) else {
             return make(
                 ApplicationState::Minimized,
@@ -1383,7 +1687,6 @@ impl Target {
             };
             group_layer0.extend_from_slice(&children);
         }
-        let _ = self.nudge_overhanging_windows(&group_layer0, true);
 
         let Some(root_cg) = cg_window_info(self.window.window_id) else {
             return;
@@ -1392,23 +1695,23 @@ impl Target {
             return;
         }
         let has_peers = self.peers.lock().unwrap().len() > 1;
-        if !root_cg.on_screen {
-            let _ = ax_raise_and_unminimize(self.window, Some(&root_cg));
-        }
         let raise_all = has_peers || !root_cg.on_screen;
         if self.window.pid != self.root_window.pid {
             activate_running_app(self.root_window.pid, true);
         }
         activate_running_app(self.window.pid, raise_all);
         let _ = ax_raise_and_unminimize(self.window, Some(&root_cg));
+        let _ = self.nudge_overhanging_windows(&group_layer0, true);
         self.invalidate_cache();
     }
 
-    /// When the user clicks a `layer == 0` window in the composited group (e.g. clicking exposed
-    /// `root` chat window beside `图片查看器`, or vice versa), focus/raise that specific `layer == 0`
-    /// window so first-click controls respond immediately while never disturbing `layer > 0`
-    /// popovers/stickers/menus!
+    /// When the user clicks `self.window` (the owning `layer == 0` window of this stream) while
+    /// another app was frontmost, activate and raise `self.window` while never disturbing in-place
+    /// transient overlays (`hit_win != self.window`, whether `layer > 0` or `layer == 0`).
     pub(crate) fn focus_clicked_window(&self, hit_win: Window) {
+        if hit_win != self.window {
+            return;
+        }
         let should_raise = {
             let frame = self.presented.lock().unwrap();
             let Some(hit_entry) = frame.windows.iter().find(|w| w.window() == hit_win) else {
@@ -1417,16 +1720,12 @@ impl Target {
             if hit_entry.layer != 0 {
                 return;
             }
-            let frontmost_layer0 = frame.windows.iter().find(|w| w.layer == 0);
-            frontmost_layer0.is_some_and(|top| top.id != hit_win.window_id)
-                || frontmost_app_pid() != Some(hit_win.pid)
+            frontmost_app_pid() != Some(hit_win.pid)
         };
         if !should_raise {
             return;
         }
-        if frontmost_app_pid() != Some(hit_win.pid) {
-            activate_running_app(hit_win.pid, false);
-        }
+        activate_running_app(hit_win.pid, false);
         let cg = cg_window_info(hit_win.window_id);
         let _ = ax_raise_and_unminimize(hit_win, cg.as_ref());
         self.invalidate_cache();
@@ -2357,5 +2656,150 @@ mod tests {
             assert!(info.width >= 2 && info.width.is_multiple_of(2));
             assert!(info.height >= 2 && info.height.is_multiple_of(2));
         }
+    }
+
+    #[test]
+    fn list_retains_stage_manager_strip_and_offscreen_untitled_apps_while_rejecting_noise() {
+        use objc2_core_foundation::CGSize;
+
+        let self_pid = 99999;
+        let displays = [DisplayRect {
+            id: 3,
+            bounds: LogicalRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+            },
+            scale: 2.0,
+            primary: true,
+        }];
+        let cg = |wid: u32,
+                  pid: u32,
+                  on_screen: bool,
+                  owner: &str,
+                  name: &str,
+                  (x, y, w, h): (f64, f64, f64, f64)| CgWindowInfo {
+            window_id: wid,
+            pid,
+            layer: 0,
+            owner: owner.into(),
+            name: name.into(),
+            bounds: LogicalRect { x, y, w, h },
+            alpha: 1.0,
+            on_screen,
+        };
+        let sck_win = |wid: u32,
+                       on_screen: bool,
+                       owner: &str,
+                       title: &str,
+                       (x, y, w, h): (f64, f64, f64, f64)| sck::ShareableWindow {
+            window_id: wid,
+            title: title.into(),
+            owner: owner.into(),
+            layer: 0,
+            frame: CGRect {
+                origin: CGPoint { x, y },
+                size: CGSize {
+                    width: w,
+                    height: h,
+                },
+            },
+            on_screen,
+        };
+
+        // Center-stage active app
+        let cursor = cg(100, 1001, true, "Cursor", "airhand", (220., 60., 1520., 920.));
+        // Stage Manager left-strip open apps paired with WindowManager containers (mac-xiling ground truth!)
+        let wm_clash = cg(725, 670, true, "WindowManager", "", (6., 493., 123., 100.));
+        let clash_strip = cg(201, 2001, true, "Clash Verge", "", (6., 493., 123., 100.));
+        let wm_qq = cg(726, 670, true, "WindowManager", "", (15., 768., 153., 150.));
+        let qq_strip = cg(202, 2002, true, "QQ", "QQ", (15., 768., 153., 150.));
+        let wm_feishu = cg(727, 670, true, "WindowManager", "", (-17., 420., 66., 82.));
+        let feishu_strip = cg(203, 2003, true, "飞书", "", (-17., 420., 66., 82.));
+
+        // Noise that MUST be rejected:
+        let menubar_proxy = cg(49509, 2002, true, "QQ", "", (0., 0., 1920., 30.));
+        let sharing_pill = cg(51234, 2002, true, "QQ", "Window Sharing", (228., 64., 46., 24.));
+        let dock_helper_54 = cg(52001, 3001, true, "Helper", "", (0., 580., 54., 54.));
+        let dock_helper_64 = cg(52002, 3002, true, "Helper64", "", (0., 580., 64., 64.));
+        let parking_1x1 = cg(37877, 2002, true, "QQ", "", (960., 476., 1., 1.));
+
+        // Off-screen (`on_screen == false`) untitled WeChat in background Stage / Desktop-2 / Cmd+H / minimized
+        let wechat_offscreen = cg(39112, 4001, false, "微信", "", (396., 110., 1433., 823.));
+        // Off-screen closed `orderOut:` blank QQ pool shell (NOT in AXWindows) -> MUST be rejected!
+        let qq_closed_pool = cg(40000, 2002, false, "QQ", "", (560., 240., 800., 600.));
+
+        let on_screen = vec![
+            sharing_pill.clone(),
+            menubar_proxy.clone(),
+            dock_helper_54.clone(),
+            dock_helper_64.clone(),
+            parking_1x1.clone(),
+            cursor.clone(),
+            wm_clash,
+            clash_strip.clone(),
+            wm_qq,
+            qq_strip.clone(),
+            wm_feishu,
+            feishu_strip.clone(),
+        ];
+
+        let sck_windows = vec![
+            sck_win(100, true, "Cursor", "airhand", (220., 60., 1520., 920.)),
+            // Clash Verge SCK frame still reports strip size; AX recovers 980x660!
+            sck_win(201, true, "Clash Verge", "Clash Verge", (6., 493., 123., 100.)),
+            // QQ SCK frame reports pre-strip full size 1572x859!
+            sck_win(202, true, "QQ", "QQ", (234., 221., 1572., 859.)),
+            // Feishu strip has neither SCK nor AX full size -> falls back cleanly to 1120x740 (@2x = 2240x1480)!
+            sck_win(203, true, "飞书", "", (-17., 420., 66., 82.)),
+            sck_win(49509, true, "QQ", "", (0., 0., 1920., 30.)),
+            sck_win(52002, true, "Helper64", "", (0., 580., 64., 64.)),
+            sck_win(39112, false, "微信", "", (396., 110., 1433., 823.)),
+            sck_win(40000, false, "QQ", "", (560., 240., 800., 600.)),
+        ];
+
+        let listed = collect_listable_windows(
+            &on_screen,
+            &sck_windows,
+            &displays,
+            self_pid,
+            &HashMap::new(),
+            |wid| match wid {
+                39112 => Some(wechat_offscreen.clone()),
+                40000 => Some(qq_closed_pool.clone()),
+                _ => None,
+            },
+            |_| None,
+            |w| match w.window_id {
+                39112 => Some(true), // Active WeChat standard window in AXWindows
+                40000 => Some(false), // Closed orderOut: pool shell absent from AXWindows
+                _ => Some(false),
+            },
+            |w| match w.window_id {
+                201 => Some(LogicalRect {
+                    x: 340.0,
+                    y: 180.0,
+                    w: 980.0,
+                    h: 660.0,
+                }),
+                _ => None,
+            },
+        );
+
+        let summary: Vec<(u32, String, u32, u32)> = listed
+            .into_iter()
+            .map(|(w, app)| (w.id(), app.title, app.width, app.height))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (100, "Cursor — airhand".into(), 3040, 1840),
+                (201, "Clash Verge".into(), 1960, 1320),
+                (202, "QQ".into(), 3144, 1718),
+                (203, "飞书".into(), 2240, 1480),
+                (39112, "微信".into(), 2866, 1646),
+            ]
+        );
     }
 }

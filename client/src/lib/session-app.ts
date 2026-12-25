@@ -57,6 +57,7 @@ export function isStandaloneMacApp(application: boolean, localOs: string, apiKin
   return application && localOs === "mac" && apiKind === "desktop";
 }
 
+const APP_MIN_SHORT_EDGE_PT = 120;
 const APP_COMFORT_MIN_SHORT_PT = 340;
 const APP_COMFORT_MIN_LONG_PT = 480;
 const APP_INITIAL_MAX_SHARE = 0.85;
@@ -90,6 +91,12 @@ function applyComfortableAppFloor(w: number, h: number): [number, number] {
   return [w * boost, h * boost];
 }
 
+function applyMinimumAppShortEdge(w: number, h: number): [number, number] {
+  const short = Math.min(w, h);
+  const boost = Math.max(1, APP_MIN_SHORT_EDGE_PT / short);
+  return [w * boost, h * boost];
+}
+
 /** Converts remote physical `AppWindow` pixel dimensions into true remote logical points. */
 export function resolveRemoteAppLogicalSize(
   w: Pick<AppWindow, "width" | "height" | "scale_percent">,
@@ -106,17 +113,20 @@ export function resolveRemoteAppLogicalSize(
 /**
  * Computes comfortable initial logical dimensions for a Remote App popout window while preserving
  * exact remote aspect ratio (0 black bars):
- * - Restores remembered per-app visual area (`sqrt(savedArea * ratio)`) when available;
- * - Scales tiny dialogs proportionally up to the comfortable initial floor (`340 × 480` pt);
+ * - Restores remembered per-app visual area (`sqrt(savedArea * ratio)`) on root windows when available;
+ * - Scales tiny root windows proportionally up to the comfortable initial floor (`340 × 480` pt),
+ *   while opening independent child popouts (`child: true`) at exact `1:1` remote logical size
+ *   (clamping short edge only to `120` pt so compact dialogs never stretch blurry);
  * - When `workArea` is provided, strictly bounds inside `85%` (auto) or `92%` (remembered) of `workArea`.
  */
 export function computeInitialAppLogicalSize(params: {
   remoteLogicalW: number;
   remoteLogicalH: number;
+  child?: boolean;
   savedArea?: number | null;
   workArea?: { width: number; height: number } | null;
 }): { width: number; height: number; area: number; remembered: boolean } {
-  const { remoteLogicalW, remoteLogicalH, savedArea, workArea } = params;
+  const { remoteLogicalW, remoteLogicalH, child, savedArea, workArea } = params;
   if (
     !(
       Number.isFinite(remoteLogicalW) &&
@@ -128,10 +138,11 @@ export function computeInitialAppLogicalSize(params: {
     return { width: 800, height: 600, area: 480_000, remembered: false };
   }
   const ratio = remoteLogicalW / remoteLogicalH;
-  const remembered = typeof savedArea === "number" && Number.isFinite(savedArea) && savedArea > 0;
+  const isChild = child === true;
+  const remembered = !isChild && typeof savedArea === "number" && Number.isFinite(savedArea) && savedArea > 0;
   const rawW = remembered ? Math.sqrt(savedArea * ratio) : remoteLogicalW;
   const rawH = remembered ? rawW / ratio : remoteLogicalH;
-  let [w, h] = applyComfortableAppFloor(rawW, rawH);
+  let [w, h] = isChild ? applyMinimumAppShortEdge(rawW, rawH) : applyComfortableAppFloor(rawW, rawH);
   if (
     workArea &&
     Number.isFinite(workArea.width) &&
@@ -157,9 +168,10 @@ export function resolveAdaptiveAppLogicalSize(params: {
   hostPlatform: Platform | null;
   frameW: number;
   frameH: number;
+  child?: boolean;
   preferredArea?: number | null;
 }): { width: number; height: number } | null {
-  const { appWindow, hostPlatform, frameW, frameH, preferredArea } = params;
+  const { appWindow, hostPlatform, frameW, frameH, child, preferredArea } = params;
   if (!(appWindow.width > 0 && appWindow.height > 0)) return null;
   const { width: remoteW, height: remoteH } = resolveRemoteAppLogicalSize(appWindow, hostPlatform);
   if (!(remoteW > 0 && remoteH > 0)) return null;
@@ -181,7 +193,8 @@ export function resolveAdaptiveAppLogicalSize(params: {
   const baseArea = remoteW * remoteH;
   const rawW = ratio === appRatio ? remoteW : Math.sqrt(baseArea * ratio);
   const rawH = ratio === appRatio ? remoteH : rawW / ratio;
-  const [width, height] = applyComfortableAppFloor(rawW, rawH);
+  const [width, height] =
+    child === true ? applyMinimumAppShortEdge(rawW, rawH) : applyComfortableAppFloor(rawW, rawH);
   return { width, height };
 }
 

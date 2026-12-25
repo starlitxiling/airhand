@@ -3,6 +3,8 @@
 use std::ffi::c_void;
 
 use anyhow::{Context, Result, ensure};
+use objc2::rc::autoreleasepool;
+use objc2_app_kit::NSRunningApplication;
 use objc2_core_foundation::{CFBoolean, CFRetained, CFString, CGPoint, CGSize};
 
 use super::Window;
@@ -28,6 +30,7 @@ unsafe extern "C" {
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
+    fn AXUIElementGetTypeID() -> usize;
     pub(super) fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
     pub(super) fn AXUIElementSetMessagingTimeout(
         element: *const c_void,
@@ -316,9 +319,110 @@ pub(super) fn ax_is_standard_window(cg_info: &CgWindowInfo) -> Option<bool> {
     Some(subrole == "AXStandardWindow")
 }
 
-/// 经 Accessibility 定位具体窗口：取消最小化、设置应用 `AXFrontmost = true`、将目标置为 `AXMain`/`AXFocused` 并执行 `AXRaise`。
+/// Check via Accessibility whether an untitled `>= 200×140` `layer == 0` sibling window is a
+/// genuine independent top-level window/dialog (exposing a valid `AXCloseButton` element or
+/// non-empty `AXTitle`) rather than a frameless transient popover (such as Electron QQ's `😊`
+/// emoji/sticker panel). Returns `None` when Accessibility is untrusted or `AXWindows` is unavailable.
+pub(super) fn ax_is_standard_independent_window(cg_info: &CgWindowInfo) -> Option<bool> {
+    if unsafe { AXIsProcessTrusted() } == 0 {
+        return None;
+    }
+    let app_ax = CfOwned(unsafe { AXUIElementCreateApplication(cg_info.pid as i32) });
+    if app_ax.0.is_null() {
+        return None;
+    }
+    unsafe { AXUIElementSetMessagingTimeout(app_ax.0, 0.1) };
+    let arr = ax_copy_attr(app_ax.0, "AXWindows")?;
+    if unsafe { CFGetTypeID(arr.0) != CFArrayGetTypeID() } {
+        return None;
+    }
+    let window = Window {
+        window_id: cg_info.window_id,
+        pid: cg_info.pid,
+    };
+    let Some(win_ax) = ax_find_window_in_array(&arr, window, Some(cg_info)) else {
+        return Some(false);
+    };
+    let ax_elem_type = unsafe { AXUIElementGetTypeID() };
+    let has_close_button = ax_copy_attr(win_ax, "AXCloseButton")
+        .is_some_and(|btn| unsafe { CFGetTypeID(btn.0) } == ax_elem_type);
+    if has_close_button {
+        return Some(true);
+    }
+    let has_ax_title =
+        ax_attr_string(win_ax, "AXTitle").is_some_and(|t| !t.trim().is_empty());
+    Some(has_ax_title)
+}
+
+/// Verify via Accessibility that a candidate window (such as an off-screen untitled window in a
+/// background Stage Manager stage, another Space, `Cmd+H` hidden, or minimized) is a live standard
+/// window in `AXWindows` (`AXStandardWindow` or exposing `AXCloseButton` / `AXMinimizeButton`),
+/// filtering out closed `orderOut:` blank pool shells.
+pub(super) fn ax_is_listable_standard_window(cg_info: &CgWindowInfo) -> Option<bool> {
+    if unsafe { AXIsProcessTrusted() } == 0 {
+        return None;
+    }
+    let app_ax = CfOwned(unsafe { AXUIElementCreateApplication(cg_info.pid as i32) });
+    if app_ax.0.is_null() {
+        return None;
+    }
+    unsafe { AXUIElementSetMessagingTimeout(app_ax.0, 0.1) };
+    let arr = ax_copy_attr(app_ax.0, "AXWindows")?;
+    if unsafe { CFGetTypeID(arr.0) != CFArrayGetTypeID() } {
+        return None;
+    }
+    let window = Window {
+        window_id: cg_info.window_id,
+        pid: cg_info.pid,
+    };
+    let Some(win_ax) = ax_find_window_in_array(&arr, window, Some(cg_info)) else {
+        return Some(false);
+    };
+    if ax_attr_string(win_ax, "AXSubrole").as_deref() == Some("AXStandardWindow") {
+        return Some(true);
+    }
+    let ax_elem_type = unsafe { AXUIElementGetTypeID() };
+    let has_close = ax_copy_attr(win_ax, "AXCloseButton")
+        .is_some_and(|btn| unsafe { CFGetTypeID(btn.0) } == ax_elem_type);
+    let has_min = ax_copy_attr(win_ax, "AXMinimizeButton")
+        .is_some_and(|btn| unsafe { CFGetTypeID(btn.0) } == ax_elem_type);
+    Some(has_close || has_min)
+}
+
+/// Query a window's logical bounds `(AXPosition, AXSize)` via Accessibility (used to recover a
+/// Stage Manager strip window's full pre-strip size when `kCGWindowBounds` reports thumbnail size).
+pub(super) fn ax_window_bounds(cg_info: &CgWindowInfo) -> Option<LogicalRect> {
+    if unsafe { AXIsProcessTrusted() } == 0 {
+        return None;
+    }
+    let app_ax = CfOwned(unsafe { AXUIElementCreateApplication(cg_info.pid as i32) });
+    if app_ax.0.is_null() {
+        return None;
+    }
+    unsafe { AXUIElementSetMessagingTimeout(app_ax.0, 0.1) };
+    let arr = ax_copy_attr(app_ax.0, "AXWindows")?;
+    if unsafe { CFGetTypeID(arr.0) != CFArrayGetTypeID() } {
+        return None;
+    }
+    let window = Window {
+        window_id: cg_info.window_id,
+        pid: cg_info.pid,
+    };
+    let win_ax = ax_find_window_in_array(&arr, window, Some(cg_info))?;
+    ax_attr_rect(win_ax)
+}
+
+/// 经 Accessibility 定位具体窗口：取消隐藏（`Cmd+H`）、取消最小化、设置应用 `AXFrontmost = true`、
+/// 将目标置为 `AXMain`/`AXFocused` 并执行 `AXRaise`。
 /// 返回是否精确定位并操作到了目标窗口。
 pub(super) fn ax_raise_and_unminimize(window: Window, cg_hint: Option<&CgWindowInfo>) -> bool {
+    autoreleasepool(|_| {
+        if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(
+            window.pid as libc::pid_t,
+        ) {
+            let _ = app.unhide();
+        }
+    });
     if unsafe { AXIsProcessTrusted() } == 0 {
         return false;
     }
@@ -327,6 +431,7 @@ pub(super) fn ax_raise_and_unminimize(window: Window, cg_hint: Option<&CgWindowI
         return false;
     }
     unsafe { AXUIElementSetMessagingTimeout(app_ax.0, 0.35) };
+    let _ = ax_set_bool(app_ax.0, "AXHidden", false);
 
     let Some(arr) = ax_copy_attr(app_ax.0, "AXWindows") else {
         let _ = ax_set_bool(app_ax.0, "AXFrontmost", true);
@@ -335,7 +440,7 @@ pub(super) fn ax_raise_and_unminimize(window: Window, cg_hint: Option<&CgWindowI
     if unsafe { CFGetTypeID(arr.0) != CFArrayGetTypeID() } {
         let _ = ax_set_bool(app_ax.0, "AXFrontmost", true);
         return false;
-    }
+    };
 
     let Some(win_ax) = ax_find_window_in_array(&arr, window, cg_hint) else {
         let _ = ax_set_bool(app_ax.0, "AXFrontmost", true);

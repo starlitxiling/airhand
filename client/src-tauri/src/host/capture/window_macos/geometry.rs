@@ -9,9 +9,11 @@ const MAX_TITLE_CHARS: usize = 160;
 /// 过滤掉过小的辅助/工具窗口（逻辑点）
 pub(super) const MIN_WINDOW_WIDTH: f64 = 64.0;
 pub(super) const MIN_WINDOW_HEIGHT: f64 = 48.0;
-/// 同进程辅助/浮层/工具条窗口的最小独立窗口尺寸阈值（逻辑点）。
-pub(super) const MIN_SIBLING_WINDOW_WIDTH: f64 = 160.0;
-pub(super) const MIN_SIBLING_WINDOW_HEIGHT: f64 = 100.0;
+/// 独立 `layer == 0` 子窗口（`ChildScope`）的最小逻辑点尺寸阈值（`200 × 140 pt`）。
+/// 小于该阈值的任何同进程窗口（无论是否有标题，如 macOS `~46×24` 屏幕共享胶囊指示条、
+/// `54×54`/`64×64` 徽标、`120×120` GIF 悬停预览、`153×150` 台前调度缩略图）一律不得作为独立子窗口弹出。
+pub(super) const MIN_INDEPENDENT_CHILD_WIDTH: f64 = 200.0;
+pub(super) const MIN_INDEPENDENT_CHILD_HEIGHT: f64 = 140.0;
 
 /// 逻辑坐标系矩形（点，主显示器左上角为原点，副屏坐标可为负值）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -337,6 +339,38 @@ pub(super) fn is_inside_menubar_strip(
         && rect.y + rect.h <= display.y + strip_h + 2.0
         && rect.x >= display.x - 4.0
         && rect.x + rect.w <= display.x + display.w + 4.0
+}
+
+/// Returns `true` when `w` is an untitled top menu-bar proxy strip on ANY display in `displays`
+/// (e.g. QQ/WeChat's `(0, 0, 1920, 30)` `layer == 0` bar on the primary monitor, even while `root`
+/// is mounted on a negative-coordinate virtual `AppDisplay`).
+pub(super) fn is_menubar_proxy_strip(
+    w: &CgWindowInfo,
+    displays: &[DisplayRect],
+    on_screen: &[CgWindowInfo],
+) -> bool {
+    if !w.name.trim().is_empty() {
+        return false;
+    }
+    displays.iter().any(|d| {
+        let mb_h = menubar_height_on_display(d.bounds, on_screen);
+        is_inside_menubar_strip(w.bounds, d.bounds, mb_h)
+            && ((d.bounds.w > 0.0 && w.bounds.w >= d.bounds.w * 0.85)
+                || (w.bounds.h <= 36.0 && w.bounds.w >= 800.0))
+    })
+}
+
+/// Returns `true` when `w` is an untitled window covering `>= 88%` of ANY display in `displays`.
+pub(super) fn is_fullscreen_untitled_overlay(
+    w: &CgWindowInfo,
+    displays: &[DisplayRect],
+) -> bool {
+    w.name.trim().is_empty()
+        && displays.iter().any(|d| {
+            d.bounds.w > 0.0
+                && d.bounds.h > 0.0
+                && w.bounds.intersection_area(d.bounds) >= 0.88 * d.bounds.w * d.bounds.h
+        })
 }
 
 /// 按与窗口相交面积最大的显示器取 Retina 像素缩放系数（兼容跨屏与负坐标副屏）。

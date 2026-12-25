@@ -349,6 +349,18 @@ test("computeInitialAppLogicalSize enforces 85% cap, 340x480 comfortable floor, 
   assert.equal(restored.remembered, true);
   assert.ok(Math.abs(restored.width - 1200) < 1e-6);
   assert.ok(Math.abs(restored.height - 800) < 1e-6);
+
+  // Compact 300x190 pt child dialog (`child: true`) opens at crisp 1:1 native 300x190 pt (NEVER upscaled to 537x340!)
+  const childDialog = computeInitialAppLogicalSize({
+    remoteLogicalW: 300,
+    remoteLogicalH: 190,
+    child: true,
+    savedArea,
+    workArea: { width: 1440, height: 860 },
+  });
+  assert.equal(childDialog.remembered, false);
+  assert.equal(childDialog.width, 300);
+  assert.equal(childDialog.height, 190);
 });
 
 test("resolveAdaptiveAppLogicalSize resists 720p stream downscale shrinkage and preserves manual user resize", () => {
@@ -395,6 +407,16 @@ test("resolveAdaptiveAppLogicalSize resists 720p stream downscale shrinkage and 
   });
   assert.ok(backToChat);
   assert.ok(Math.abs(backToChat.width - 1160) < 0.5 && Math.abs(backToChat.height - 800) < 0.5);
+
+  // Compact 300x190 pt child dialog (`child: true`) stays at crisp 1:1 300x190 pt during active stream frames!
+  const compactChild = resolveAdaptiveAppLogicalSize({
+    appWindow: { width: 600, height: 380, scale_percent: 200 },
+    hostPlatform: "mac",
+    frameW: 600,
+    frameH: 380,
+    child: true,
+  });
+  assert.deepEqual(compactChild, { width: 300, height: 190 });
 });
 
 test("Popout.open and fitApplication honor cross-DPI logical size, guard programmatic/fullscreen resizes, and persist user drags", async () => {
@@ -667,4 +689,31 @@ test("Popout.open and fitApplication honor cross-DPI logical size, guard program
     "resizing a child image viewer must never overwrite the main app's saved area",
   );
   pChild.close();
+
+  // 9. Compact 300x190 pt child dialog (`600x380 @200%`, `child: true`) opens at exact `300x190` pt
+  //    (never inflated to 537x340!) and triggers 0 upscaling fitApplication calls on 600x380 frames!
+  childWin.closed = false;
+  const fitCountBeforeCompact = fitCalls.length;
+  const pCompactChild = PopoutClass.open("QQ — 提示", {
+    application: true,
+    child: true,
+    width: 600,
+    height: 380,
+    scalePercent: 200,
+    hostPlatform: "mac",
+    deviceCode: "123456",
+    appTitle: "QQ — 提示",
+  });
+  assert.ok(pCompactChild);
+  assert.ok(openedCalls[3].label.startsWith("popout-app-child-"));
+  assert.equal(openedCalls[3].features, "popup,width=300,height=190");
+  await flushTimersUpTo(4820);
+  await pCompactChild.fitApplication(
+    600,
+    380,
+    { id: 3, title: "QQ — 提示", width: 600, height: 380, scale_percent: 200 },
+    "mac",
+  );
+  assert.equal(fitCalls.length, fitCountBeforeCompact);
+  pCompactChild.close();
 });

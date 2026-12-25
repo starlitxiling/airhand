@@ -138,6 +138,7 @@ export class Popout {
           hostPlatform: hostPlatform ?? null,
           frameW,
           frameH,
+          child: this.isChild,
           preferredArea: this.preferredLogicalArea,
         })
       : frameW > 0 && frameH > 0
@@ -226,6 +227,7 @@ export class Popout {
       initApp = computeInitialAppLogicalSize({
         remoteLogicalW: remoteLogical.width,
         remoteLogicalH: remoteLogical.height,
+        child: isChild,
         savedArea,
         workArea:
           api.kind === "desktop"
@@ -251,7 +253,7 @@ export class Popout {
         ? "popup"
         : `popup,width=${webW},height=${webH}`;
     if (initApp) {
-      features = `popup,width=${Math.max(260, Math.round(initApp.width))},height=${Math.max(160, Math.round(initApp.height))}`;
+      features = `popup,width=${Math.max(120, Math.round(initApp.width))},height=${Math.max(120, Math.round(initApp.height))}`;
     }
     let win: Window | null = null;
     try {
