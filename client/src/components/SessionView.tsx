@@ -743,7 +743,7 @@ export function SessionView({
                   ? `${CODEC_LABEL[s.encoder.codec]} · ${s.encoder.hardware ? t("session.hwEncoding") : t("session.swEncoding")}`
                   : null,
                 st.width > 0 ? `${st.width}×${st.height}` : null,
-                `${Math.round(st.fps)} fps`,
+                `${Math.round(st.presentFps ?? st.fps)} fps`,
                 fmtKbps(st.kbps),
                 fmtCode(s.code),
                 s.safety ? t("session.safety", { code: s.safety }) : null,
@@ -820,7 +820,7 @@ export function SessionView({
                   <div className="addr-stats">
                     {live && s.application && !s.appWindow ? null : live ? (
                       <>
-                        <span>{Math.round(st.fps)} fps</span>
+                        <span>{Math.round(st.presentFps ?? st.fps)} fps</span>
                         <span>{fmtKbps(st.kbps)}</span>
                         <span className={`rtt ${rttClass}`}>{rtt != null ? `${rtt} ms` : "— ms"}</span>
                         {st.width > 0 && (
@@ -1842,7 +1842,7 @@ export function SessionView({
             <span className="hud-sep">·</span>
             <span className={`rtt ${rttClass}`}>{rtt != null ? `${rtt}ms` : "—"}</span>
             <span className="hud-sep">·</span>
-            <span>{Math.round(st.fps)} fps</span>
+            <span>{Math.round(st.presentFps ?? st.fps)} fps</span>
             <span className="hud-sep">·</span>
             <span>{fmtKbps(st.kbps)}</span>
             {st.width > 0 && (

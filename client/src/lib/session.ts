@@ -117,6 +117,8 @@ export interface Stats {
   width: number;
   height: number;
   decodeMs: number;
+  /** Worker 实际呈现到画布的帧率（可用时优先于网络接收 fps 显示） */
+  presentFps?: number;
   /** 画面是从直连来的（不经过服务器） */
   direct: boolean;
 }
@@ -424,6 +426,10 @@ export class RemoteSession implements GamepadTarget {
   private hostMuteApplied = false;
   /** 当前外放静音是否仅由"开启隐私屏"自动联动触发（退出隐私屏时自动还原） */
   private privacyLinkedHostMute = false;
+  /** 隐私屏联动的 hostMute(true) 已发出、尚在等待被控端回传 HostMute::On */
+  private privacyMutePending = false;
+  /** 在上述 hostMute(true) 回执到达前隐私屏已关闭：若迟到的 HostMute::On 随后到达则立即发 hostMute(false) 对账 */
+  private privacyMuteUndoPending = false;
   onInputSettingsChange: ((s: RemoteSession) => void) | null = null;
 
   /** 变化计数，供 React useSyncExternalStore 使用 */
@@ -448,8 +454,9 @@ export class RemoteSession implements GamepadTarget {
    * 对方插拔显示器时序号可能变
    */
   private wantName: string | null = null;
-  /** Worker 最近报告的平均解码耗时、音画同步状态（随下一次 stats 事件显示） */
+  /** Worker 最近报告的平均解码耗时、呈现帧率与音画同步状态（随下一次 stats 事件显示） */
   private decodeMs = 0;
+  private presentFps: number | undefined = undefined;
   private videoSync: AvSyncStats = { skewMs: null, videoDelayMs: 0, extraMs: 0 };
   private readonly attempt = new ConnectionAttempt();
   private disposed = false;
@@ -620,9 +627,13 @@ export class RemoteSession implements GamepadTarget {
         if (hadNotice) this.notice = null;
         this.onVideoFrameReady(hadNotice);
       },
-      stats: (decodeMs, sync) => {
+      stats: (decodeMs, sync, presentFps) => {
         this.decodeMs = decodeMs;
         this.videoSync = sync;
+        this.presentFps =
+          typeof presentFps === "number" && Number.isFinite(presentFps) && presentFps >= 0
+            ? presentFps
+            : undefined;
       },
     });
     this.input = this.newInput(this.screen, (x, y) => this.locate(x, y));
@@ -797,6 +808,9 @@ export class RemoteSession implements GamepadTarget {
     this.hostMuteDetail = null;
     this.hostMuteApplied = false;
     this.privacyLinkedHostMute = false;
+    this.privacyMutePending = false;
+    this.privacyMuteUndoPending = false;
+    this.presentFps = undefined;
     this.gamepadState = null;
     this.gamepadDetail = null;
     this.gamepadTold = false;
@@ -936,6 +950,9 @@ export class RemoteSession implements GamepadTarget {
     this.hostMuteDetail = null;
     this.hostMuteApplied = false;
     this.privacyLinkedHostMute = false;
+    this.privacyMutePending = false;
+    this.privacyMuteUndoPending = false;
+    this.presentFps = undefined;
     this.cancelFileTransfer();
     this.syncAudio();
     this.syncMic();
@@ -1054,6 +1071,9 @@ export class RemoteSession implements GamepadTarget {
     this.hostMuteDetail = null;
     this.hostMuteApplied = false;
     this.privacyLinkedHostMute = false;
+    this.privacyMutePending = false;
+    this.privacyMuteUndoPending = false;
+    this.presentFps = undefined;
     this.cancelFileTransfer();
     this.state = "closed";
     this.audio.disable();
@@ -1164,6 +1184,7 @@ export class RemoteSession implements GamepadTarget {
           width: ev.width,
           height: ev.height,
           decodeMs: this.decodeMs,
+          ...(this.presentFps !== undefined ? { presentFps: this.presentFps } : {}),
           direct: ev.direct,
         };
         this.syncStats = this.videoSync;
@@ -1213,7 +1234,20 @@ export class RemoteSession implements GamepadTarget {
       case "hostMute":
         this.hostMuteState = ev.state;
         this.hostMuteDetail = ev.detail;
-        if (ev.state !== "on" && !this.muteHostAudio) {
+        if (ev.state === "on") {
+          this.privacyMutePending = false;
+          if (this.privacyMuteUndoPending && !this.muteHostAudio) {
+            this.privacyMuteUndoPending = false;
+            this.privacyLinkedHostMute = false;
+            if (this.sid !== null && !this.disposed) {
+              this.command({ cmd: "hostMute", sid: this.sid, enabled: false });
+            }
+          }
+        } else if (ev.state === "failed" || ev.state === "unsupported") {
+          this.privacyMutePending = false;
+          this.privacyMuteUndoPending = false;
+          this.privacyLinkedHostMute = false;
+        } else if (!this.muteHostAudio && !this.privacyMutePending) {
           this.privacyLinkedHostMute = false;
         }
         this.applyAutoHostMute();
@@ -1232,6 +1266,9 @@ export class RemoteSession implements GamepadTarget {
           height: ev.height,
           hiDpi: ev.hiDpi,
           detail: ev.detail,
+          ...(typeof ev.refreshHz === "number" && Number.isFinite(ev.refreshHz)
+            ? { refreshHz: ev.refreshHz }
+            : {}),
         };
         break;
       case "gamepad": {
@@ -2276,6 +2313,10 @@ export class RemoteSession implements GamepadTarget {
       this.notice = null;
       this.emit();
     }
+    if (!enabled && this.privacyMutePending && !this.muteHostAudio) {
+      this.privacyMutePending = false;
+      this.privacyMuteUndoPending = true;
+    }
     this.command({ cmd: "privacy", sid: this.sid, enabled });
   }
 
@@ -2318,6 +2359,8 @@ export class RemoteSession implements GamepadTarget {
   /** 开启 / 关闭被控端外放静音（同时按设备记住偏好，手动操作覆盖隐私屏自动联动） */
   setHostMute(enabled: boolean) {
     this.privacyLinkedHostMute = false;
+    this.privacyMutePending = false;
+    this.privacyMuteUndoPending = false;
     if (this.muteHostAudioPref !== enabled) {
       this.muteHostAudioPref = enabled;
       this.onInputSettingsChange?.(this);
@@ -2345,6 +2388,8 @@ export class RemoteSession implements GamepadTarget {
         this.command({ cmd: "hostMute", sid: this.sid, enabled: true });
       } else if (this.privacyState === "on") {
         this.privacyLinkedHostMute = true;
+        this.privacyMutePending = true;
+        this.privacyMuteUndoPending = false;
         this.command({ cmd: "hostMute", sid: this.sid, enabled: true });
       }
     }
@@ -2356,14 +2401,25 @@ export class RemoteSession implements GamepadTarget {
       return;
     }
     if (privacyOn) {
+      this.privacyMuteUndoPending = false;
       if (this.hostMuteState === "off") {
-        if (!this.muteHostAudio) this.privacyLinkedHostMute = true;
+        if (!this.muteHostAudio) {
+          this.privacyLinkedHostMute = true;
+          this.privacyMutePending = true;
+        }
         this.command({ cmd: "hostMute", sid: this.sid, enabled: true });
       }
-    } else if (this.privacyLinkedHostMute && !this.muteHostAudio) {
-      this.privacyLinkedHostMute = false;
-      if (this.hostMuteState === "on") {
-        this.command({ cmd: "hostMute", sid: this.sid, enabled: false });
+    } else if (!this.muteHostAudio) {
+      if (this.privacyMutePending) {
+        this.privacyMutePending = false;
+        this.privacyLinkedHostMute = false;
+        this.privacyMuteUndoPending = true;
+      } else if (this.privacyLinkedHostMute) {
+        this.privacyLinkedHostMute = false;
+        if (this.hostMuteState === "on") {
+          this.privacyMuteUndoPending = false;
+          this.command({ cmd: "hostMute", sid: this.sid, enabled: false });
+        }
       }
     }
   }
@@ -2929,6 +2985,11 @@ export class RemoteSession implements GamepadTarget {
       delete next.codecPinned;
       if (best !== "h265") delete next.chroma444;
       this.updateSettings(next);
+      return;
+    }
+    if (this.settings.chroma444 && this.canChroma444) {
+      if (this.settings.codec === "h265") return;
+      this.updateSettings({ ...this.settings, codec: "h265", chroma444: true });
       return;
     }
     if (this.settings.codec === best) return;

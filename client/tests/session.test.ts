@@ -2405,3 +2405,198 @@ test("远程应用模式构造函数默认开启剪贴板同步，且保持跨�
   assert.equal(winApp.s.canSwapCtrlCommand, false);
   assert.equal(winApp.s.swapCtrlCommand, false);
 });
+
+test("隐私屏联动静音竞态对账：快速 On → Off 早于迟到 HostMute::On 回执到达时立即补发解除静音", async () => {
+  const h = sessionHarness(async () => granted);
+  const s = h.session;
+  const cmds = () => h.calls.filter((c) => Array.isArray(c) && c[0] === "hostMute").map((c) => c[2]);
+
+  await s.start();
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  s.onEvent({ type: "hostMute", state: "off", detail: null });
+  assert.deepEqual(cmds(), []);
+
+  // 场景 A：Privacy On → hostMute(true) 在途 → Privacy Off 先到达 → 迟到 HostMute::On 到达 → 立即发 hostMute(false)
+  s.onEvent({ type: "privacy", state: "on", detail: null });
+  assert.deepEqual(cmds(), [true]);
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  assert.deepEqual(cmds(), [true]);
+  s.onEvent({ type: "hostMute", state: "on", detail: null });
+  assert.deepEqual(cmds(), [true, false]);
+  s.onEvent({ type: "hostMute", state: "off", detail: null });
+
+  // 场景 B：Privacy On → 控制端主动 setPrivacyScreen(false) → 迟到 HostMute::On 先于 Privacy Off 到达 → 立即解除且 Privacy Off 不重发
+  s.onEvent({ type: "privacy", state: "on", detail: null });
+  assert.deepEqual(cmds(), [true, false, true]);
+  s.setPrivacyScreen(false);
+  s.onEvent({ type: "hostMute", state: "on", detail: null });
+  assert.deepEqual(cmds(), [true, false, true, false]);
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  assert.deepEqual(cmds(), [true, false, true, false]);
+  s.onEvent({ type: "hostMute", state: "off", detail: null });
+
+  // 场景 C：若用户显式开启了独立静音偏好 muteHostAudio=true，绝不因迟到回执误解静音
+  s.setHostMute(true);
+  s.onEvent({ type: "hostMute", state: "on", detail: null });
+  s.onEvent({ type: "privacy", state: "on", detail: null });
+  s.onEvent({ type: "privacy", state: "off", detail: null });
+  assert.deepEqual(cmds(), [true, false, true, false, true]);
+});
+
+test("fitCodec 在未固定编码且开启 chroma444 时保留 h265 + 4:4:4，不被 AV1 覆盖", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  h.store.decoders = ["h264", "h265", "av1"];
+  h.store.chroma444Decoder = true;
+  Object.assign(s, {
+    sid: 12,
+    settings: { fps: 60, bitrateKbps: 20000, maxShort: 0, adaptive: true, codec: "h265", chroma444: true },
+  });
+
+  // 双方均支持 AV1 且均支持 HEVC 4:4:4：保留 h265 + chroma444
+  s.onEvent({
+    type: "hello",
+    hostname: "mac",
+    os: "macOS",
+    platform: "mac",
+    actions: [],
+    version: "0.5.24",
+    displays: [{ index: 0, name: "Main", width: 2560, height: 1440, x: 0, y: 0, primary: true }],
+    current: 0,
+    shown: [0],
+    codecs: ["h264", "h265", "av1"],
+    chroma444: true,
+  });
+  assert.equal(s.settings.codec, "h265");
+  assert.equal(s.settings.chroma444, true);
+
+  // 被控端不支持 chroma444 时正常升级到 AV1 并清除 chroma444
+  s.onEvent({
+    type: "hello",
+    hostname: "win",
+    os: "Windows",
+    platform: "windows",
+    actions: [],
+    version: "0.5.24",
+    displays: [{ index: 0, name: "Main", width: 2560, height: 1440, x: 0, y: 0, primary: true }],
+    current: 0,
+    shown: [0],
+    codecs: ["h264", "h265", "av1"],
+    chroma444: false,
+  });
+  assert.equal(s.settings.codec, "av1");
+  assert.equal(s.settings.chroma444, undefined);
+});
+
+test("presentFps 与 virtualDisplay.refreshHz 透传到 RemoteSession.stats / virtualDisplay", () => {
+  const source = fs.readFileSync(new URL("../src/lib/session.ts", import.meta.url), "utf8")
+    .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "");
+  const sessionJs =
+    stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\nglobalThis.RemoteSession = RemoteSession;";
+
+  let viewOut: any = null;
+  const noop = () => {};
+  const fakeEl = () => ({
+    className: "",
+    tabIndex: 0,
+    style: {},
+    addEventListener: noop,
+    removeEventListener: noop,
+    setAttribute: noop,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    appendChild: noop,
+    remove: noop,
+  });
+  const sandbox: any = {
+    console,
+    performance,
+    clearTimeout,
+    setTimeout,
+    queueMicrotask,
+    AbortController,
+    ConnectionAttempt,
+    isUnicastMac,
+    normalizeMac,
+    downloadFiles,
+    fitSize,
+    stricter,
+    viewMaxShort,
+    renderPlan,
+    media,
+    applyMicCaptureCompleted,
+    decideStreamCanvasReplacement,
+    hitTest,
+    layoutTiles,
+    placeDisplays,
+    RemoteInput,
+    AudioOutput: class { onClock = null; onUnsupported = null; enable() {} disable() {} },
+    MicCapture: class { onEnded = null; onLevel = null; stop() {} },
+    isIpadMode: () => false,
+    OS: "mac",
+    devicePixelRatio: 1,
+    document: { createElement: () => fakeEl(), querySelector: () => null },
+    window: { setTimeout: () => 1, addEventListener: noop, removeEventListener: noop },
+    buildAppDisplayInfo,
+    isStandaloneMacApp,
+    isValidApplicationHello,
+    resolveApplicationEvent,
+    resolveApplicationHandoff,
+    resolvePreferredAppAction,
+    recordQuickApp,
+    applyRecheckResult,
+    applyUnlockResult,
+    applyUnlockSecretCheck,
+    canRunManualUnlock,
+    classifyUnlockError,
+    extractUnlockError,
+    reconcileSystemStatus,
+    supportsUnlockPlatform,
+    t: (key: string) => key,
+    codecUsable,
+    bestCodec,
+    store: { get: () => ({ enhance: "off", decoders: ["h264", "h265"], chroma444Decoder: false, consoleHidden: false }) },
+    MAX_PADS: 4,
+    gamepads: { claim: noop, release: noop, resync: noop, rumble: noop },
+    toProblem: (e: any) => e,
+    ViewScroll: class { sync() {} detach() {} },
+    api: {
+      kind: "web",
+      warpPointer: null,
+      view: (_canvas: any, out: any) => {
+        viewOut = out;
+        return { setSync: noop, setAudio: noop, setMic: noop, setLayout: noop, dispose: noop, audioClock: noop };
+      },
+      connect: async () => ({ sid: 33, resume: null, hostName: "mac", hostOs: "macOS" }),
+      command: async () => {},
+      hasUnlockSecret: async () => false,
+    },
+  };
+  vm.runInNewContext(sessionJs, sandbox);
+  const s = new sandbox.RemoteSession("123456", { fps: 60, bitrateKbps: 20000, maxShort: 0, adaptive: true, codec: "h265" });
+  assert.ok(viewOut, "RemoteSession must register ViewOutput callbacks");
+
+  // Worker 尚未回报 presentFps 时 stats.presentFps 为 undefined
+  s.onEvent({ type: "stats", fps: 59, kbps: 12000, rttMs: 8, width: 2560, height: 1440, frames: 60, direct: true });
+  assert.equal(s.stats.fps, 59);
+  assert.equal(s.stats.presentFps, undefined);
+
+  // Worker 回报 presentFps 后随下次 stats 透传到 RemoteSession.stats
+  viewOut.stats(2.4, { skewMs: null, videoDelayMs: 0, extraMs: 0 }, 119);
+  s.onEvent({ type: "stats", fps: 120, kbps: 32000, rttMs: 6, width: 2560, height: 1440, frames: 120, direct: true });
+  assert.equal(s.stats.presentFps, 119);
+  assert.equal(s.stats.decodeMs, 2.4);
+
+  // virtualDisplay 透传可选 refreshHz
+  s.onEvent({
+    type: "virtualDisplay",
+    state: "active",
+    displayIndex: 1,
+    width: 2388,
+    height: 1668,
+    hiDpi: true,
+    detail: null,
+    refreshHz: 120,
+  });
+  assert.equal(s.virtualDisplay?.refreshHz, 120);
+  s.dispose();
+});

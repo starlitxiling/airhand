@@ -167,6 +167,8 @@ export class RemoteInput {
   private touchStartedAt = 0;
   private touchPanDist = 0;
   private touchMid = { x: 0, y: 0 };
+  private touchWheelFrac = { x: 0, y: 0 };
+  private twoFingerScrolled = false;
   private touchLongTimer: ReturnType<typeof setTimeout> | undefined;
 
   // ── iPad-Only Apple Pencil 压感笔 + 350ms 防手掌误触状态（仅当 shouldUseStylus() 为真时启用） ──
@@ -379,6 +381,13 @@ export class RemoteInput {
     this.penLastAt = -Infinity;
     this.penLastPos = null;
     this.penEraser = false;
+    clearTimeout(this.touchLongTimer);
+    this.touchLongTimer = undefined;
+    this.touches.clear();
+    this.touchMode = "idle";
+    this.touchPanDist = 0;
+    this.touchWheelFrac = { x: 0, y: 0 };
+    this.twoFingerScrolled = false;
     this.cancelEscHold();
     this.unlock();
   }
@@ -441,8 +450,8 @@ export class RemoteInput {
         this.queue[this.queue.length - 1] = { type: "mouseDelta", dx: last.dx + event.dx, dy: last.dy + event.dy };
       } else if (
         event.type === "stylus" && last?.type === "stylus"
-        && (event.phase === "hover" || event.phase === "move")
-        && last.phase === event.phase
+        && event.phase === "hover"
+        && last.phase === "hover"
         && last.pointerId === event.pointerId
         && (last.stream ?? 0) === (event.stream ?? 0)
         && last.eraser === event.eraser
@@ -1026,6 +1035,32 @@ export class RemoteInput {
     this.penPointerId = e.pointerId > 0 ? Math.trunc(e.pointerId) : 1;
     this.penLastAt = performance.now();
     const phase: StylusPhase = this.penDown ? "move" : "hover";
+    if (phase === "move" && typeof e.getCoalescedEvents === "function") {
+      const coalesced = e.getCoalescedEvents();
+      if (Array.isArray(coalesced) && coalesced.length > 0) {
+        const lastRaw = coalesced[coalesced.length - 1];
+        const list =
+          lastRaw.clientX === e.clientX && lastRaw.clientY === e.clientY
+            ? coalesced
+            : [...coalesced, e];
+        const maxSamples = 8;
+        let samples: PointerEvent[];
+        if (list.length <= maxSamples) {
+          samples = list;
+        } else {
+          samples = [];
+          const lastIdx = list.length - 1;
+          for (let i = 0; i < maxSamples; i++) {
+            samples.push(list[Math.round((i * lastIdx) / (maxSamples - 1))]);
+          }
+        }
+        this.enqueue(
+          samples.map((pt) => this.buildStylusEvent(pt, "move")),
+          false,
+        );
+        return;
+      }
+    }
     this.enqueue([this.buildStylusEvent(e, phase)], false);
   }
 
@@ -1053,6 +1088,8 @@ export class RemoteInput {
     this.touches.clear();
     this.touchMode = "idle";
     this.touchPanDist = 0;
+    this.touchWheelFrac = { x: 0, y: 0 };
+    this.twoFingerScrolled = false;
   }
 
   private handleTouchDown(e: PointerEvent) {
@@ -1090,6 +1127,8 @@ export class RemoteInput {
       }
       this.touchMode = "twoFinger";
       this.touchPanDist = 0;
+      this.touchWheelFrac = { x: 0, y: 0 };
+      this.twoFingerScrolled = false;
       const pts = [...this.touches.values()];
       this.touchMid = {
         x: (pts[0].x + pts[1].x) * 0.5,
@@ -1113,10 +1152,18 @@ export class RemoteInput {
       const dyPx = my - this.touchMid.y;
       this.touchMid = { x: mx, y: my };
       this.touchPanDist += Math.hypot(dxPx, dyPx);
+      if (this.touchPanDist >= 8) {
+        this.twoFingerScrolled = true;
+      }
       const sign = this.shouldInvertScroll?.() ? -1 : 1;
-      const wx = Math.trunc(-dxPx * sign * 2.2);
-      const wy = Math.trunc(dyPx * sign * 2.2);
+      this.touchWheelFrac.x += -dxPx * sign * 2.2;
+      this.touchWheelFrac.y += dyPx * sign * 2.2;
+      const wx = Math.trunc(this.touchWheelFrac.x);
+      const wy = Math.trunc(this.touchWheelFrac.y);
       if (wx || wy) {
+        this.touchWheelFrac.x -= wx;
+        this.touchWheelFrac.y -= wy;
+        this.twoFingerScrolled = true;
         const clamp = (n: number) => Math.max(-32000, Math.min(32000, n)) || 0;
         this.enqueue([{ type: "wheel", dx: clamp(wx), dy: clamp(wy) }], true);
       }
@@ -1181,13 +1228,16 @@ export class RemoteInput {
 
     if (this.touchMode === "twoFinger" && this.touches.size === 0) {
       const elapsed = performance.now() - this.touchStartedAt;
-      if (elapsed < 320 && this.touchPanDist < 16) {
+      if (!this.twoFingerScrolled && elapsed < 320 && this.touchPanDist < 12) {
         this.enqueue([
           { type: "mouseButton", button: "right", down: true },
           { type: "mouseButton", button: "right", down: false },
         ], true);
       }
       this.touchMode = "idle";
+      this.touchPanDist = 0;
+      this.touchWheelFrac = { x: 0, y: 0 };
+      this.twoFingerScrolled = false;
       return;
     }
 

@@ -29,14 +29,11 @@ fn is_upload_part_path(path: &Path) -> bool {
 
 /// 会话级远程文件管理器：追踪本会话写入的 `.airhand-upload-*.part` 暂存文件，
 /// 在会话意外断开（`Drop`）时自动清扫所有未提交的半成品，确保原有目标文件完整无损。
-/// （供 `host::session` 持有 `Arc<FsManager>` 绑定会话生命周期使用。）
-#[allow(dead_code)]
 #[derive(Debug, Default)]
 pub struct FsManager {
     staging_parts: Mutex<HashSet<PathBuf>>,
 }
 
-#[allow(dead_code)]
 impl FsManager {
     pub fn new() -> Self {
         Self::default()
@@ -46,7 +43,7 @@ impl FsManager {
         execute_inner(msg, read_only, Some(&self.staging_parts))
     }
 
-    pub fn cleanup_staging(&self) {
+    fn cleanup_staging(&self) {
         let paths: Vec<PathBuf> = match self.staging_parts.lock() {
             Ok(mut set) => set.drain().collect(),
             Err(poisoned) => poisoned.into_inner().drain().collect(),
@@ -67,13 +64,7 @@ impl FsManager {
 
 impl Drop for FsManager {
     fn drop(&mut self) {
-        let paths: Vec<PathBuf> = match self.staging_parts.get_mut() {
-            Ok(set) => set.drain().collect(),
-            Err(poisoned) => poisoned.into_inner().drain().collect(),
-        };
-        for path in paths {
-            remove_staging_part(&path);
-        }
+        self.cleanup_staging();
     }
 }
 
@@ -150,6 +141,7 @@ fn is_protected_root(path: &Path) -> bool {
     path.parent().is_none() || path.as_os_str().is_empty()
 }
 
+#[cfg(test)]
 pub fn execute(msg: FsCtrlMsg, read_only: bool) -> FsHostMsg {
     execute_inner(msg, read_only, None)
 }

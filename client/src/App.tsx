@@ -20,7 +20,7 @@ import {
   openSession,
   reopenLast,
 } from "./lib/actions";
-import { api } from "./lib/api";
+import { api, type VirtualDisplayReply } from "./lib/api";
 import {
   bootstrapIpadMode,
   checkWebBuildUpdate,
@@ -44,6 +44,7 @@ import {
   isWebBuildReloading,
   loadIpadHosts,
   pairIpadPin,
+  reconcileIpadVirtualDisplayQuality,
   removeIpadHost,
   resolveImmersiveOnFullscreenChange,
   resolveIpadConnectQuality,
@@ -225,6 +226,8 @@ function Console() {
   const ipadMountGuardRef = useRef(new IpadMountGuard<RemoteSession>());
   const ipadRefreshHzRef = useRef<number>(60);
   const ipadRefreshDetectRef = useRef<Promise<number> | null>(null);
+  const ipadAutoUpgradedFpsRef = useRef(new WeakSet<RemoteSession>());
+  const ipadReconciledVdRef = useRef(new WeakMap<RemoteSession, VirtualDisplayReply>());
   const ipadSessionTrackerRef = useRef<IpadSessionExtendTracker<RemoteSession> | null>(null);
 
   const getIpadRefreshHz = useCallback((): Promise<number> => {
@@ -537,7 +540,14 @@ function Console() {
       const codec = bestCodec(decs);
       void getIpadRefreshHz();
       const savedQuality = store.get().devices.find((d) => d.code === launch.code)?.quality ?? null;
-      await openSession(launch.code, resolveIpadConnectQuality(savedQuality, savedQuality, decs, codec), {
+      const resolvedQuality = resolveIpadConnectQuality(
+        savedQuality,
+        savedQuality,
+        decs,
+        codec,
+        ipadRefreshHzRef.current,
+      );
+      await openSession(launch.code, resolvedQuality, {
         pairing: launch.pairing,
         hostKey: launch.hostKey,
         resume: launch.resume,
@@ -548,6 +558,9 @@ function Console() {
       if (!sess) {
         setIpadOverlayMode("disconnected");
         return;
+      }
+      if (ipadRefreshHzRef.current >= 90 && resolvedQuality.fps >= 90 && (!savedQuality || savedQuality.fps < 90)) {
+        ipadAutoUpgradedFpsRef.current.add(sess);
       }
       store.setImmersive(true);
       const ext = launch.extendDisplay;
@@ -758,6 +771,28 @@ function Console() {
     if (!ipadDisplayActive || !active) return;
     syncSessionViewportNow(active);
   }, [ipadDisplayActive, active, syncSessionViewportNow]);
+
+  // Reconcile active iPad stream FPS/bitrate against the host virtual display's reported refreshHz:
+  // upgrades default 60fps streams to 120fps/35Mbps on >=90Hz virtual displays, and caps
+  // auto-upgraded 120fps streams back to 60fps/25Mbps if the host virtual display fell back to 60Hz.
+  useEffect(() => {
+    if (!ipadDisplayActive || !active || active.state !== "live" || !isIpadExtendableSession(active)) return;
+    const vd = active.virtualDisplay;
+    if (!vd || vd.state !== "active") return;
+    if (ipadReconciledVdRef.current.get(active) === vd) return;
+    ipadReconciledVdRef.current.set(active, vd);
+    const rec = reconcileIpadVirtualDisplayQuality(
+      active.settings,
+      vd,
+      ipadAutoUpgradedFpsRef.current.has(active),
+    );
+    if (!rec) return;
+    if (rec.autoUpgraded) ipadAutoUpgradedFpsRef.current.add(active);
+    else ipadAutoUpgradedFpsRef.current.delete(active);
+    if (rec.next.fps !== active.settings.fps || rec.next.bitrateKbps !== active.settings.bitrateKbps) {
+      active.updateSettings(rec.next);
+    }
+  }, [ipadDisplayActive, active, active?.state, active?.virtualDisplay]);
 
   // Re-select virtual display after post-mount resize / rotation / Safari fullscreen recreates
   // (e.g. MttVDD or CGVirtualDisplay recreation briefly snapping host follow_view back to Main [0]).

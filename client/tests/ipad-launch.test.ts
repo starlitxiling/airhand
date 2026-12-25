@@ -27,6 +27,7 @@ import {
   isIpadWebClient,
   isWebBuildReloading,
   loadIpadHosts,
+  reconcileIpadVirtualDisplayQuality,
   reconcileWebBuildId,
   removeIpadHost,
   resolveImmersiveOnFullscreenChange,
@@ -1393,4 +1394,49 @@ test("shouldShowRemoteFilesBar suppresses .files-bar on iPad extended display se
     viewSrc,
     /shouldShowRemoteFilesBar\(ipadSession,\s*s\.remoteFiles\)\s*&&\s*\(\s*<div className="files-bar">/,
   );
+});
+
+test("resolveIpadConnectQuality and reconcileIpadVirtualDisplayQuality align ProMotion 120Hz and 60Hz fallback", () => {
+  const decoders: Array<"h264" | "h265"> = ["h264", "h265"];
+  const defaultHd = presetSettings(DEFAULT_PRESET, "h265");
+
+  // 1. 120Hz ProMotion detection upgrades initial iPad quality to 120fps / 35Mbps
+  assert.deepEqual(resolveIpadConnectQuality(defaultHd, null, decoders, "h265", 120), {
+    fps: 120,
+    bitrateKbps: 35000,
+    maxShort: 0,
+    adaptive: true,
+    codec: "h265",
+  });
+
+  // 2. Host virtual display activates at 120Hz while stream started at default 60fps -> auto-upgrades to 120fps / 35Mbps
+  const base60 = resolveIpadConnectQuality(defaultHd, null, decoders, "h265", 60);
+  assert.deepEqual(
+    reconcileIpadVirtualDisplayQuality(base60, { state: "active", refreshHz: 120 }, false),
+    {
+      next: { ...base60, fps: 120, bitrateKbps: 35000 },
+      autoUpgraded: true,
+    },
+  );
+
+  // 3. Host virtual display falls back to 60Hz when 120fps was auto-upgraded -> caps back to 60fps / 25Mbps
+  const auto120 = { ...base60, fps: 120, bitrateKbps: 35000 };
+  assert.deepEqual(
+    reconcileIpadVirtualDisplayQuality(auto120, { state: "active", refreshHz: 60 }, true),
+    {
+      next: { ...base60, fps: 60, bitrateKbps: 25000 },
+      autoUpgraded: false,
+    },
+  );
+
+  // 4. User manually chose lower FPS (saver 24fps or balanced 30fps) -> never forcibly upgraded to 120fps
+  const saver = presetSettings("saver", "h265");
+  assert.equal(
+    reconcileIpadVirtualDisplayQuality(saver, { state: "active", refreshHz: 120 }, false),
+    null,
+  );
+
+  // 5. Legacy host without refreshHz or non-active virtual display -> no-op
+  assert.equal(reconcileIpadVirtualDisplayQuality(base60, { state: "active" }, false), null);
+  assert.equal(reconcileIpadVirtualDisplayQuality(auto120, { state: "off", refreshHz: 60 }, true), null);
 });

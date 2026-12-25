@@ -1,7 +1,7 @@
 // iPad 无线扩展副屏零重扫引导与持久令牌管理（纯浏览器逻辑，无后端依赖）：
 // * 同步读取 `#ipad=1` 与 `#token=`（同时镜像写入 localStorage，并原样保留在 location.hash 中兼容 iOS Safari Web Clip）；
 // * 动态调用 `GET /api/ipad-launch?token=...` 获取最新控制码与配对凭证，以及 `POST /api/ipad-pair` 校验 6 位临时配对码。
-import type { Codec, QualitySettings, ResumeToken } from "./api";
+import type { Codec, QualitySettings, ResumeToken, VirtualDisplayReply } from "./api";
 import { DEFAULT_PRESET, matchPreset, resolveIpadQuality } from "./presets.ts";
 
 export { resolveIpadQuality };
@@ -670,13 +670,58 @@ export function resolveIpadConnectQuality(
   savedQuality: QualitySettings | null | undefined,
   decoders: Codec[],
   fallbackCodec: Codec,
+  refreshHz?: number,
 ): QualitySettings {
   if (!requested || isUncustomizedDefaultPreset(requested)) {
     const effectiveSaved =
       savedQuality && !isUncustomizedDefaultPreset(savedQuality) ? savedQuality : null;
-    return resolveIpadQuality(effectiveSaved, decoders, fallbackCodec);
+    return resolveIpadQuality(effectiveSaved, decoders, fallbackCodec, refreshHz);
   }
-  return resolveIpadQuality(requested, decoders, fallbackCodec);
+  return resolveIpadQuality(requested, decoders, fallbackCodec, refreshHz);
+}
+
+/**
+ * Reconciles live iPad stream FPS/bitrate against the host's actual virtual display refresh rate:
+ * - If host virtual display fell back to `< 90Hz` (e.g. 60Hz) while running the auto-upgraded
+ *   120fps ProMotion profile, caps stream FPS back to the display's refresh rate (60fps / 25Mbps).
+ * - If host virtual display activated at `>= 90Hz` and the user has not pinned a lower FPS
+ *   (still on default 60fps native/iPad preset), upgrades stream to 120fps / 35Mbps.
+ */
+export function reconcileIpadVirtualDisplayQuality(
+  current: QualitySettings,
+  vd: Pick<VirtualDisplayReply, "state" | "refreshHz"> | null | undefined,
+  autoUpgradedFps = false,
+): { next: QualitySettings; autoUpgraded: boolean } | null {
+  if (!vd || vd.state !== "active") return null;
+  const hz = vd.refreshHz;
+  if (typeof hz !== "number" || !Number.isFinite(hz) || hz <= 0) return null;
+  if (hz >= 90) {
+    const canAutoUpgrade =
+      current.fps === 60 &&
+      current.maxShort === 0 &&
+      current.adaptive === true &&
+      (current.bitrateKbps === 25000 || current.bitrateKbps === 20000);
+    if (!canAutoUpgrade) return null;
+    return {
+      next: { ...current, fps: 120, bitrateKbps: 35000 },
+      autoUpgraded: true,
+    };
+  }
+  const cappedFps = Math.max(24, Math.min(60, Math.round(hz)));
+  const isAuto120Profile =
+    current.fps > cappedFps &&
+    current.maxShort === 0 &&
+    current.adaptive === true &&
+    (autoUpgradedFps || (current.fps === 120 && current.bitrateKbps === 35000));
+  if (!isAuto120Profile) return null;
+  return {
+    next: {
+      ...current,
+      fps: cappedFps,
+      bitrateKbps: current.bitrateKbps === 35000 ? 25000 : current.bitrateKbps,
+    },
+    autoUpgraded: false,
+  };
 }
 
 /**

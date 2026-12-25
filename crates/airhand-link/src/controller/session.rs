@@ -506,6 +506,8 @@ pub enum SessionEvent {
         height: u32,
         hi_dpi: bool,
         detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh_hz: Option<u16>,
     },
     /// 免亮屏加密伪终端已打开（或打开失败）
     TermOpened {
@@ -1405,6 +1407,7 @@ pub(crate) fn dispatch_host_msg(
                 height: rep.height,
                 hi_dpi: rep.hi_dpi,
                 detail: rep.detail,
+                refresh_hz: rep.refresh_hz,
             });
         }
         HostMsg::Term(Some(m)) => match m {

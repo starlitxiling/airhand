@@ -1114,3 +1114,156 @@ test("macOS WKWebView 触控板轻点与滑块拖拽松手：兼容 buttons=0 �
 
   input.dispose();
 });
+
+test("双指触控滚动与右键轻点严格互斥，且亚像素缓慢平移通过小数残差平滑累积", async () => {
+  const origNow = performance.now.bind(performance);
+  let fakeNow = 1000;
+  performance.now = () => fakeNow;
+  try {
+    const { canvas, fire } = fakeCanvas();
+    const sent: any[] = [];
+    const input = new RemoteInput(canvas, () => true, (events) => sent.push(...events));
+    input.interactive = true;
+
+    // 1) 短促双指滑动（< 320ms、10px 总位移）：只发 wheel，绝不误触发右键
+    fire("pointerdown", { pointerType: "touch", pointerId: 1, clientX: 40, clientY: 40 });
+    fire("pointerdown", { pointerType: "touch", pointerId: 2, clientX: 60, clientY: 40 });
+    fakeNow += 80;
+    fire("pointermove", { pointerType: "touch", pointerId: 1, clientX: 40, clientY: 50 });
+    fire("pointermove", { pointerType: "touch", pointerId: 2, clientX: 60, clientY: 50 });
+    fakeNow += 40;
+    fire("pointerup", { pointerType: "touch", pointerId: 1, clientX: 40, clientY: 50 });
+    fire("pointerup", { pointerType: "touch", pointerId: 2, clientX: 60, clientY: 50 });
+    await Promise.resolve();
+    const panEvents = sent.splice(0);
+    assert.ok(panEvents.some((e) => e.type === "wheel" && e.dy > 0), "short 10px two-finger pan must emit wheel");
+    assert.equal(
+      panEvents.filter((e) => e.type === "mouseButton" && e.button === "right").length,
+      0,
+      "short 10px two-finger pan must emit 0 right-click events",
+    );
+
+    // 2) 亚像素慢速双指滑动（0.3px × 4 次，单步 < 0.45px）：小数残差累积后正常发出 wheel 且不误触右键
+    fakeNow += 500;
+    fire("pointerdown", { pointerType: "touch", pointerId: 3, clientX: 40, clientY: 40 });
+    fire("pointerdown", { pointerType: "touch", pointerId: 4, clientX: 60, clientY: 40 });
+    for (let i = 1; i <= 4; i++) {
+      fakeNow += 20;
+      fire("pointermove", { pointerType: "touch", pointerId: 3, clientX: 40, clientY: 40 + i * 0.3 });
+      fire("pointermove", { pointerType: "touch", pointerId: 4, clientX: 60, clientY: 40 + i * 0.3 });
+    }
+    fakeNow += 20;
+    fire("pointerup", { pointerType: "touch", pointerId: 3, clientX: 40, clientY: 41.2 });
+    fire("pointerup", { pointerType: "touch", pointerId: 4, clientX: 60, clientY: 41.2 });
+    await Promise.resolve();
+    const slowEvents = sent.splice(0);
+    assert.ok(
+      slowEvents.some((e) => e.type === "wheel" && e.dy > 0),
+      "sub-pixel 0.3px x 4 two-finger moves must accumulate and emit wheel",
+    );
+    assert.equal(
+      slowEvents.filter((e) => e.type === "mouseButton" && e.button === "right").length,
+      0,
+      "sub-pixel wheel scroll must lock out right-click",
+    );
+
+    // 3) 快速静止双指轻点（< 320ms、微抖动未触发滚轮）：干净触发右键按下/抬起
+    fakeNow += 500;
+    fire("pointerdown", { pointerType: "touch", pointerId: 5, clientX: 40, clientY: 40 });
+    fire("pointerdown", { pointerType: "touch", pointerId: 6, clientX: 60, clientY: 40 });
+    fakeNow += 60;
+    fire("pointermove", { pointerType: "touch", pointerId: 5, clientX: 40.1, clientY: 40.1 });
+    fire("pointermove", { pointerType: "touch", pointerId: 6, clientX: 59.9, clientY: 40.1 });
+    fakeNow += 50;
+    fire("pointerup", { pointerType: "touch", pointerId: 5, clientX: 40.1, clientY: 40.1 });
+    fire("pointerup", { pointerType: "touch", pointerId: 6, clientX: 59.9, clientY: 40.1 });
+    await Promise.resolve();
+    const tapEvents = sent.splice(0);
+    assert.equal(tapEvents.filter((e) => e.type === "wheel").length, 0);
+    assert.deepEqual(
+      tapEvents.filter((e) => e.type === "mouseButton"),
+      [
+        { type: "mouseButton", button: "right", down: true },
+        { type: "mouseButton", button: "right", down: false },
+      ],
+    );
+
+    input.dispose();
+  } finally {
+    performance.now = origNow;
+  }
+});
+
+test("Apple Pencil 240Hz getCoalescedEvents() 保留落笔轨迹采样点且不被 enqueue 覆盖，hover 仍合并为最新点", async () => {
+  const { canvas, fire } = fakeCanvas();
+  const batches: any[][] = [];
+  const input = new RemoteInput(canvas, () => true, (events) => batches.push(events));
+  input.interactive = true;
+  input.shouldUseStylus = () => true;
+
+  // 1) 悬停（hover）连续多帧仍合并为最新一点，避免空转带宽浪费
+  fire("pointermove", { pointerType: "pen", pointerId: 7, clientX: 10, clientY: 10, pressure: 0, buttons: 0 });
+  await Promise.resolve();
+  batches.length = 0;
+  fire("pointermove", { pointerType: "pen", pointerId: 7, clientX: 15, clientY: 15, pressure: 0, buttons: 0 });
+  fire("pointermove", { pointerType: "pen", pointerId: 7, clientX: 20, clientY: 20, pressure: 0, buttons: 0 });
+  await new Promise((r) => setTimeout(r, 20));
+  const hoverEvents = batches.splice(0).flat().filter((e) => e.type === "stylus" && e.phase === "hover");
+  assert.equal(hoverEvents.length, 1);
+  assert.equal(hoverEvents[0].x, 0.2);
+  assert.equal(hoverEvents[0].y, 0.2);
+
+  // 2) 落笔后通过 getCoalescedEvents() 吐出中间高刷轨迹点，enqueue 绝不互相覆盖
+  fire("pointerdown", { pointerType: "pen", pointerId: 7, clientX: 20, clientY: 20, pressure: 0.6, button: 0, buttons: 1 });
+  await Promise.resolve();
+  batches.length = 0;
+
+  const mkPt = (x: number, y: number, pressure: number) => ({
+    pointerType: "pen",
+    pointerId: 7,
+    clientX: x,
+    clientY: y,
+    pressure,
+    tiltX: 5,
+    tiltY: -5,
+    twist: 0,
+    button: -1,
+    buttons: 1,
+  });
+  fire("pointermove", {
+    ...mkPt(50, 50, 0.8),
+    getCoalescedEvents: () => [
+      mkPt(30, 25, 0.65),
+      mkPt(40, 35, 0.72),
+      mkPt(50, 50, 0.8),
+    ],
+  });
+  // 紧接着再来一帧 move，同样不能覆盖前 3 个点
+  fire("pointermove", mkPt(60, 65, 0.85));
+  await new Promise((r) => setTimeout(r, 20));
+
+  const moveEvents = batches.splice(0).flat().filter((e) => e.type === "stylus" && e.phase === "move");
+  assert.deepEqual(
+    moveEvents.map((e) => [e.x, e.y]),
+    [
+      [0.3, 0.25],
+      [0.4, 0.35],
+      [0.5, 0.5],
+      [0.6, 0.65],
+    ],
+  );
+
+  // 3) 超过 8 个 coalesced 点时均匀降采样到 8 个并保证末尾是最新点
+  const many = Array.from({ length: 15 }, (_, i) => mkPt(10 + i * 5, 10 + i * 5, 0.7));
+  fire("pointermove", {
+    ...many[many.length - 1],
+    getCoalescedEvents: () => many,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const sampled = batches.splice(0).flat().filter((e) => e.type === "stylus" && e.phase === "move");
+  assert.equal(sampled.length, 8);
+  assert.equal(sampled[0].x, 0.1);
+  assert.equal(sampled[sampled.length - 1].x, 0.8);
+
+  input.dispose();
+});

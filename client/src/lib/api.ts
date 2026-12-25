@@ -305,6 +305,7 @@ export interface VirtualDisplayReply {
   height: number;
   hiDpi: boolean;
   detail: string | null;
+  refreshHz?: number;
 }
 
 /** 被控端锁屏 / UAC / CapsLock 状态（airhand_proto::session::SystemStatusReply） */

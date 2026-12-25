@@ -479,6 +479,8 @@ pub(super) struct Desktop {
     terms: super::term::SessionTerms,
     /// 端到端加密本地端口映射（回环连接代理）
     tunnels: HostTunnels,
+    /// 会话级远程文件管理器（追踪并自动清扫断开后残留的 `.airhand-upload-*.part` 暂存文件）
+    fs_mgr: Arc<super::fs_mgr::FsManager>,
     /// 控制端的手柄（见 [`gamepad`]）
     gamepads: Gamepads,
     /// 这台电脑能不能接手柄变了
@@ -840,6 +842,7 @@ impl Desktop {
             empty_display_ticks: 0,
             terms: super::term::SessionTerms::new(session_id, out_for_terms),
             tunnels,
+            fs_mgr: Arc::new(super::fs_mgr::FsManager::new()),
             gamepads: Gamepads::new(controller, session_id, senders.out),
             gamepad_changes: gamepad::status_changes(),
             gamepad_sent: None,
@@ -1873,8 +1876,9 @@ impl Platform for Desktop {
             Request::Fs(msg) => {
                 let ro = self.is_read_only();
                 let out = self.out.clone();
+                let fs_mgr = self.fs_mgr.clone();
                 tokio::task::spawn_blocking(move || {
-                    let reply = super::fs_mgr::execute(msg, ro);
+                    let reply = fs_mgr.execute(msg, ro);
                     let stop = std::sync::atomic::AtomicBool::new(false);
                     let _ = super::automation::send_reply(&out, &stop, &HostMsg::Fs(Some(reply)));
                 });
