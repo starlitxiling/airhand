@@ -54,7 +54,7 @@ pub fn decode(input: &str) -> Result<Vec<u8>, Problem> {
         return Err(Problem::failed("invalid base64 length"));
     }
     let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for chunk in clean.chunks_exact(4) {
+    for chunk in clean.as_chunks::<4>().0 {
         let c0 = val(chunk[0]).ok_or_else(|| Problem::failed("invalid base64 char"))?;
         let c1 = val(chunk[1]).ok_or_else(|| Problem::failed("invalid base64 char"))?;
         let pad2 = chunk[2] == b'=';

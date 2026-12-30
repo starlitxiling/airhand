@@ -1542,7 +1542,6 @@ mod tests {
     #[tokio::test]
     async fn inproc_view_only_suppresses_desktop_clipboard_poll_and_ignores_files_msg() {
         use std::collections::VecDeque;
-        use airhand_proto::files::{FileEntry, FileKind, FileMsg};
         use crate::controller::ClipboardSync;
 
         struct QueueClip {

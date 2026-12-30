@@ -184,6 +184,7 @@ impl ControllerTunnels {
         Ok(info)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_client_conn(
         self: &Arc<Self>,
         rule_id: u32,
@@ -417,12 +418,11 @@ impl ControllerTunnels {
                     .map(|c| (c.inbound.clone(), c.queued_bytes.clone()));
                 if let Some((tx, qb)) = entry {
                     let prev = qb.fetch_add(data.len() as u64, Ordering::Relaxed);
-                    if prev + data.len() as u64 > u64::from(TUNNEL_WINDOW) * 2
-                        || tx.send(Inbound::Data(data)).is_err()
+                    if (prev + data.len() as u64 > u64::from(TUNNEL_WINDOW) * 2
+                        || tx.send(Inbound::Data(data)).is_err())
+                        && let Some(c) = self.conns.lock().unwrap().remove(&conn_id)
                     {
-                        if let Some(c) = self.conns.lock().unwrap().remove(&conn_id) {
-                            c.task.abort();
-                        }
+                        c.task.abort();
                     }
                 }
             }
@@ -521,12 +521,11 @@ impl HostTunnels {
                     .map(|c| (c.inbound.clone(), c.queued_bytes.clone()));
                 if let Some((tx, qb)) = entry {
                     let prev = qb.fetch_add(data.len() as u64, Ordering::Relaxed);
-                    if prev + data.len() as u64 > u64::from(TUNNEL_WINDOW) * 2
-                        || tx.send(Inbound::Data(data)).is_err()
+                    if (prev + data.len() as u64 > u64::from(TUNNEL_WINDOW) * 2
+                        || tx.send(Inbound::Data(data)).is_err())
+                        && let Some(c) = self.conns.lock().unwrap().remove(&conn_id)
                     {
-                        if let Some(c) = self.conns.lock().unwrap().remove(&conn_id) {
-                            c.task.abort();
-                        }
+                        c.task.abort();
                     }
                 }
             }

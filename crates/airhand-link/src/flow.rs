@@ -1723,7 +1723,7 @@ mod tests {
                 }
 
                 // Frame send attempt.
-                let frame_sz = (flow.frame_bytes(60) / 2).max(2_000).min(1_000_000);
+                let frame_sz = (flow.frame_bytes(60) / 2).clamp(2_000, 1_000_000);
                 if flow.can_send(frame_sz) {
                     seq = seq.wrapping_add(1);
                     flow.on_sent_at(seq, frame_sz, now);
@@ -1739,7 +1739,7 @@ mod tests {
                 // Deliver due ACKs or inject occasional frame loss.
                 while in_flight.front().is_some_and(|&(_, due, _)| due <= now) {
                     let (ack_seq, _, arr) = in_flight.pop_front().unwrap();
-                    if next_u64(&mut rng) % 23 == 0 {
+                    if next_u64(&mut rng).is_multiple_of(23) {
                         flow.abandon(ack_seq.saturating_sub(1));
                     } else {
                         flow.on_ack_at(ack_seq, Some(arr), now);
@@ -1788,8 +1788,8 @@ mod tests {
                     );
                     let expected_floor = flow.direct_window_floor();
                     assert!(
-                        expected_floor >= MIN_DIRECT_WINDOW_BYTES
-                            && expected_floor <= MAX_DIRECT_FLOOR_BYTES,
+                        (MIN_DIRECT_WINDOW_BYTES..=MAX_DIRECT_FLOOR_BYTES)
+                            .contains(&expected_floor),
                         "seed={seed} step={step}: direct floor out of [512KiB, 2MiB] ({expected_floor})"
                     );
                     assert!(
@@ -2071,7 +2071,7 @@ mod tests {
         }
         let trimmed = f.bitrate_kbps();
         assert!(
-            trimmed < 25_000 && trimmed >= 18_000,
+            (18_000..25_000).contains(&trimmed),
             "expected gentle trim below 25_000 without harsh collapse, got {trimmed}"
         );
 
