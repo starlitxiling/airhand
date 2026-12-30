@@ -156,6 +156,15 @@ const MAX_RETRIES = 30;
 const WAIT_CHECK_MS = 60_000;
 /** 没连上服务器（网页版还有控制端服务）时多久试一次；连上时马上会试（serverConnected） */
 const NO_SERVER_RETRY_MS = 5_000;
+/** 非侵入式瞬态提示（如 macOS 系统隐私弹窗提示）自动消失时长（毫秒） */
+const TRANSIENT_NOTICE_MS = 6_000;
+/** 不可被瞬态提示覆盖的高优先级持久故障提示 */
+const PERSISTENT_FAILURE_NOTICES = new Set<SessionNotice["kind"]>([
+  "missingPermissions",
+  "captureFailed",
+  "h264Undecodable",
+  "noDisplays",
+]);
 /**
  * 服务器的明确回答：自动重试只会被当成在猜控制码。
  * kicked：重连凭证作废了（对方断开过所有控制端，或者换了控制码），连上过的会话不再自动重连（见 connect）。
@@ -294,6 +303,7 @@ export class RemoteSession implements GamepadTarget {
   stats: Stats = { fps: 0, kbps: 0, rttMs: null, width: 0, height: 0, decodeMs: 0, direct: false };
   /** 画面上方的提示（显示时才变成文字，见 messages.ts） */
   notice: SessionNotice | null = null;
+  private noticeTimer: number | undefined;
   /** 被控端为什么采集不到声音（英文技术信息）；正常、或者没开声音时为 null */
   audioError: string | null = null;
   settings: QualitySettings;
@@ -650,7 +660,7 @@ export class RemoteSession implements GamepadTarget {
     this.input.setMode(application ? "desktop" : (saved?.mouse ?? "auto"), false);
     this.audio.onClock = (hostUs, localMs, appliedMs) => this.view.audioClock(hostUs, localMs, appliedMs);
     this.audio.onUnsupported = () => {
-      this.notice = { kind: "noOpus" };
+      this.setNotice({ kind: "noOpus" });
       this.emit();
     };
     // 本机的麦克风没了（拔掉了）：关掉，再打开时重新找
@@ -788,7 +798,7 @@ export class RemoteSession implements GamepadTarget {
     // 光标的槽位是被控端为一个会话分配的：新的会话从头开始
     this.cursorSlots.clear();
     // 在连接之前清掉旧提示：被控端紧跟在 Hello 后面发的提示可能比 connect 的返回值先到
-    this.notice = null;
+    this.setNotice(null);
     this.audioError = null;
     // 新的会话：对方在 hello 之后重新说它能不能接麦克风、支不支持隐私屏
     this.micState = null;
@@ -1036,6 +1046,7 @@ export class RemoteSession implements GamepadTarget {
     syncShortcutCapture();
     this.attempt.invalidate();
     clearTimeout(this.retryTimer);
+    this.clearNoticeTimer();
     this.input.dispose();
     this.view.dispose();
     clearTimeout(this.viewTimer);
@@ -1283,7 +1294,7 @@ export class RemoteSession implements GamepadTarget {
         this.remoteFiles = { clip: ev.clip, items: ev.items };
         break;
       case "fileError":
-        this.notice = { kind: "fileError", name: ev.name, error: ev.error };
+        this.setNotice({ kind: "fileError", name: ev.name, error: ev.error });
         break;
       case "virtualDisplay":
         this.virtualDisplay = {
@@ -1329,24 +1340,31 @@ export class RemoteSession implements GamepadTarget {
         if (n.kind === "captureRecovered" || n.kind === "audioRecovered") {
           // 对方的问题自己恢复了：撤下对应的提示（别的提示不动）
           if (n.kind === "audioRecovered") this.audioError = null;
-          if (this.notice?.kind === RECOVERS[n.kind]) this.notice = null;
+          if (this.notice?.kind === RECOVERS[n.kind]) this.setNotice(null);
         } else if (n.kind === "missingPermissions" && !n.screen && !n.input) {
           // 对方把权限都打开了：撤下之前的权限提示
-          if (this.notice?.kind === "missingPermissions" || this.notice?.kind === "androidNoInput") this.notice = null;
+          if (this.notice?.kind === "missingPermissions" || this.notice?.kind === "androidNoInput") this.setNotice(null);
         } else if (n.kind === "missingPermissions" && this.hostPlatform === "android") {
           // 对方是手机：缺的是 Airhand 的"远程操作"（无障碍服务），不是 Mac 的系统权限
-          this.notice = { kind: "androidNoInput" };
+          this.setNotice({ kind: "androidNoInput" });
         } else if (n.kind === "audioFailed") {
           this.audioError = n.detail;
           // 声音的问题不盖住正在显示的其它提示（例如缺少权限、Wayland），原因在声音菜单里一直能看到
-          if (!this.notice || this.notice.kind === "audioFailed") this.notice = n;
+          if (!this.notice || this.notice.kind === "audioFailed") this.setNotice(n);
+        } else if (n.kind === "protectedSystemPrompt") {
+          // 非侵入式瞬态提示：绝不覆盖更高优先级的持久故障提示，6 秒后自动消失
+          if (!this.notice || !PERSISTENT_FAILURE_NOTICES.has(this.notice.kind)) {
+            this.setNotice(n, TRANSIENT_NOTICE_MS);
+          }
         } else {
-          this.notice = n;
+          this.setNotice(n);
         }
         break;
       }
       case "closed":
         if (this.disposed) return;
+        this.clearNoticeTimer();
+        if (this.notice?.kind === "protectedSystemPrompt") this.notice = null;
         this.hostCursorPos = false;
         this.remoteCursorPos = null;
         this.localPointerSuppressed = false;
@@ -1412,7 +1430,7 @@ export class RemoteSession implements GamepadTarget {
    */
   private onUndecodable(codec: Codec) {
     if (codec === "h264") {
-      this.notice = { kind: "h264Undecodable" };
+      this.setNotice({ kind: "h264Undecodable" });
       this.emit();
       return;
     }
@@ -1428,7 +1446,7 @@ export class RemoteSession implements GamepadTarget {
     if (this.settings.codec === codec) {
       const to = bestCodec(decoders, this.hostCodecs);
       console.warn(`can't decode ${codec} here, switching to ${to}`);
-      this.notice = { kind: "codecFallback", codec: CODEC_LABEL[codec], to: CODEC_LABEL[to] };
+      this.setNotice({ kind: "codecFallback", codec: CODEC_LABEL[codec], to: CODEC_LABEL[to] });
       const next: QualitySettings = { ...this.settings, codec: to };
       delete next.codecPinned;
       if (to !== "h265") delete next.chroma444;
@@ -3670,7 +3688,7 @@ export class RemoteSession implements GamepadTarget {
     if (this.sid === null || !this.clipboardSync || this.viewOnly) return false;
     api.offerFiles(this.sid, files).catch((e) => {
       // 对方的版本旧，不支持剪贴板里的文件
-      this.notice = { kind: "filesUnsupported" };
+      this.setNotice({ kind: "filesUnsupported" });
       console.warn("can't offer the files", e);
       this.emit();
     });
@@ -3708,7 +3726,7 @@ export class RemoteSession implements GamepadTarget {
       if (!ctrl.signal.aborted) {
         const error = typeof e === "string" ? (e as FileError) : "io";
         const name = offer.items.length === 1 ? offer.items[0].path[0] : `${offer.items.length}`;
-        this.notice = { kind: "fileError", name, error };
+        this.setNotice({ kind: "fileError", name, error });
       }
     } finally {
       if (this.fileTransferAbort === ctrl) {
@@ -3737,8 +3755,29 @@ export class RemoteSession implements GamepadTarget {
     this.emit();
   }
 
+  private clearNoticeTimer() {
+    clearTimeout(this.noticeTimer);
+    this.noticeTimer = undefined;
+  }
+
+  private setNotice(next: SessionNotice | null, autoDismissMs?: number) {
+    this.clearNoticeTimer();
+    this.notice = next;
+    if (next && autoDismissMs) {
+      const kind = next.kind;
+      const timer = window.setTimeout(() => {
+        if (this.noticeTimer !== timer) return;
+        this.noticeTimer = undefined;
+        if (this.disposed || this.notice?.kind !== kind) return;
+        this.notice = null;
+        this.emit();
+      }, autoDismissMs);
+      this.noticeTimer = timer;
+    }
+  }
+
   dismissNotice() {
-    this.notice = null;
+    this.setNotice(null);
     this.emit();
   }
 

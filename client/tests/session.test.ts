@@ -85,8 +85,10 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
   let resolve: (value: any) => void = () => {};
   const calls: any[] = [];
   const timers: (() => void)[] = [];
+  const timerDelays: number[] = [];
+  const clearedTimers: any[] = [];
   const storeState: any = { enhance: "off", decoders: ["h264"], chroma444Decoder: false };
-  const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, AbortController, ConnectionAttempt,
+  const sandbox: any = { console, performance, clearTimeout: (id: any) => { if (id !== undefined) clearedTimers.push(id); clearTimeout(id); }, setTimeout, queueMicrotask, AbortController, ConnectionAttempt,
     isUnicastMac, normalizeMac,
     downloadFiles, fitSize, stricter, viewMaxShort, renderPlan, media, applyMicCaptureCompleted, decideStreamCanvasReplacement, hitTest, layoutTiles, placeDisplays, RemoteInput, OS: localOs, devicePixelRatio: 1,
     buildAppDisplayInfo, isStandaloneMacApp, isValidApplicationHello, resolveApplicationEvent, resolveApplicationHandoff, resolvePreferredAppAction, recordQuickApp,
@@ -124,7 +126,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
       },
     },
     // 延时发送用的定时器：由测试手动触发
-    window: { setTimeout: (fn: () => void) => { timers.push(fn); return timers.length; } },
+    window: { setTimeout: (fn: () => void, ms?: number) => { timers.push(fn); timerDelays.push(ms ?? 0); return timers.length; } },
   };
   vm.runInNewContext(js, sandbox);
   const session = Object.create(sandbox.RemoteSession.prototype);
@@ -144,7 +146,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any) => Prom
     onlineAt: -1, attemptAt: 0, retries: 0,
     emit() {}, syncAudio() {}, syncMic() {}, applySyncState() {}, onConnected() { calls.push("connected"); },
   });
-  return { session, api: sandbox.api, calls, timers, store: storeState, isCrossPlatformMac: sandbox.isCrossPlatformMac, event: (ev: any) => sink(ev), resolve: () => resolve({ sid: 7, resume: [], hostName: "host", hostOs: "Android" }) };
+  return { session, api: sandbox.api, calls, timers, timerDelays, clearedTimers, store: storeState, isCrossPlatformMac: sandbox.isCrossPlatformMac, event: (ev: any) => sink(ev), resolve: () => resolve({ sid: 7, resume: [], hostName: "host", hostOs: "Android" }) };
 }
 
 test("文字分块保留 emoji 的代理对，每块都能独立编码成 UTF-8", () => {
@@ -2632,4 +2634,81 @@ test("presentFps 与 virtualDisplay.refreshHz 透传到 RemoteSession.stats / vi
   });
   assert.equal(s.virtualDisplay?.refreshHz, 120);
   s.dispose();
+});
+
+test("macOS protectedSystemPrompt 瞬态提示：6 秒自动消失、手动关闭清定时器、不覆盖持久故障提示", () => {
+  const h = sessionHarness();
+  const s = h.session;
+  let emits = 0;
+  s.emit = () => { emits++; };
+
+  // 1) 收到 protectedSystemPrompt 后展示顶部提示并注册 6000ms 自动消失定时器
+  s.onEvent({ type: "notice", notice: { kind: "protectedSystemPrompt" } });
+  assert.deepEqual(plain(s.notice), { kind: "protectedSystemPrompt" });
+  assert.equal(h.timers.length, 1);
+  assert.equal(h.timerDelays[0], 6000);
+  const emitsAfterShow = emits;
+
+  // 6 秒到期自动撤下提示并触发 UI 重绘
+  h.timers[0]!();
+  assert.equal(s.notice, null);
+  assert.equal(emits, emitsAfterShow + 1);
+
+  // 2) 连续收到 protectedSystemPrompt 时重置 6 秒倒计时，旧定时器不得提前撤下
+  s.onEvent({ type: "notice", notice: { kind: "protectedSystemPrompt" } });
+  const firstTimerIdx = h.timers.length - 1;
+  s.onEvent({ type: "notice", notice: { kind: "protectedSystemPrompt" } });
+  const secondTimerIdx = h.timers.length - 1;
+  assert.ok(h.clearedTimers.includes(firstTimerIdx + 1), "重复到达应清理旧定时器");
+  h.timers[firstTimerIdx]!();
+  assert.deepEqual(plain(s.notice), { kind: "protectedSystemPrompt" }, "过期定时器不能误清新的提示");
+  h.timers[secondTimerIdx]!();
+  assert.equal(s.notice, null);
+
+  // 3) 手动 dismissNotice() 立即撤下并清理定时器，即使旧回调再触发也不误清后续提示
+  s.onEvent({ type: "notice", notice: { kind: "protectedSystemPrompt" } });
+  const dismissTimerIdx = h.timers.length - 1;
+  s.dismissNotice();
+  assert.equal(s.notice, null);
+  assert.ok(h.clearedTimers.includes(dismissTimerIdx + 1));
+  const emitsAfterDismiss = emits;
+  h.timers[dismissTimerIdx]!();
+  assert.equal(emits, emitsAfterDismiss, "手动关闭后旧定时器不应再次触发 emit");
+
+  // 4) 持久故障提示（missingPermissions / captureFailed / h264Undecodable / noDisplays）绝不被覆盖
+  const persistent: any[] = [
+    { kind: "missingPermissions", screen: false, input: true },
+    { kind: "captureFailed", detail: "err" },
+    { kind: "h264Undecodable" },
+    { kind: "noDisplays" },
+  ];
+  for (const notice of persistent) {
+    s.notice = notice;
+    const beforeTimers = h.timers.length;
+    s.onEvent({ type: "notice", notice: { kind: "protectedSystemPrompt" } });
+    assert.deepEqual(plain(s.notice), notice, `protectedSystemPrompt 不得覆盖 ${notice.kind}`);
+    assert.equal(h.timers.length, beforeTimers, `被持久故障提示压制时不应启动定时器 (${notice.kind})`);
+  }
+
+  // 5) 瞬态提示显示期间若到来更高优先级的持久故障提示，立即替换并取消 6 秒定时器
+  s.notice = null;
+  s.onEvent({ type: "notice", notice: { kind: "protectedSystemPrompt" } });
+  const replacedTimerIdx = h.timers.length - 1;
+  s.onEvent({ type: "notice", notice: { kind: "missingPermissions", screen: true, input: false } });
+  assert.deepEqual(plain(s.notice), { kind: "missingPermissions", screen: true, input: false });
+  assert.ok(h.clearedTimers.includes(replacedTimerIdx + 1));
+  h.timers[replacedTimerIdx]!();
+  assert.deepEqual(
+    plain(s.notice),
+    { kind: "missingPermissions", screen: true, input: false },
+    "旧瞬态定时器不能误撤持久故障提示",
+  );
+
+  // 6) 会话关闭时自动清理瞬态提示与定时器
+  s.notice = null;
+  s.onEvent({ type: "notice", notice: { kind: "protectedSystemPrompt" } });
+  const closeTimerIdx = h.timers.length - 1;
+  s.onEvent({ type: "closed", reason: { kind: "hostEnded" }, retry: false });
+  assert.equal(s.notice, null);
+  assert.ok(h.clearedTimers.includes(closeTimerIdx + 1));
 });

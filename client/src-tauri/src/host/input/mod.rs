@@ -53,6 +53,13 @@ impl Injector {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn with_tcc_notice(on_tcc_prompt: std::sync::Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            inner: macos::MacInjector::with_tcc_notice(on_tcc_prompt),
+        }
+    }
+
     /// 处理一批输入事件。`display` 为当前画面对应的显示器（用于坐标换算）。
     #[allow(unused_variables)]
     pub fn handle(&mut self, events: &[InputEvent], display: &DisplayInfo) {

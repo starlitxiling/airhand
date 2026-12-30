@@ -513,6 +513,7 @@ export default {
         ? "对方 Mac 没有允许 Airhand 使用“辅助功能”，不能操作键盘和鼠标。需要那台电脑的用户在“系统设置 → 隐私与安全性 → 辅助功能”里允许 Airhand"
         : "对方 Mac 没有允许 Airhand 使用“屏幕与系统录音”，看不到画面，也听不到声音。需要那台电脑的用户在“系统设置 → 隐私与安全性 → 屏幕与系统录音”里允许 Airhand，然后重新打开 Airhand",
   "notice.privacyLocalExit": "对方本机已关闭防窥隐私屏",
+  "notice.protectedSystemPrompt": "macOS 系统隐私授权弹窗禁止第三方远控代点，请使用系统自带「屏幕共享」或物理鼠标点击",
   // 本机产生的提示
   "notice.h264Undecodable": "本机无法解码 H.264 画面",
   "notice.codecFallback": "本机无法解码 {codec} 画面，已改用 {to}",

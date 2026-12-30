@@ -155,7 +155,9 @@ export type RemoteNotice =
   /** 被控端（macOS）缺少的系统权限；两项都为 false 表示已经全部授予 */
   | { kind: "missingPermissions"; screen: boolean; input: boolean }
   /** 被控端本机用户通过快捷键或托盘菜单关闭了防窥隐私屏 */
-  | { kind: "privacyLocalExit" };
+  | { kind: "privacyLocalExit" }
+  /** 被控端 macOS 系统隐私授权弹窗（UserNotificationCenter）拦截了远控点击 */
+  | { kind: "protectedSystemPrompt" };
 
 export interface AppInfo {
   version: string;

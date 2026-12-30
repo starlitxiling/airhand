@@ -82,6 +82,11 @@ impl InjectorThread {
         Self::spawn_with_epoch(Injector::with_cancel_epoch)
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn with_tcc_notice(on_tcc_prompt: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self::spawn(move || Injector::with_tcc_notice(on_tcc_prompt))
+    }
+
     #[cfg(any(windows, target_os = "macos"))]
     pub fn window(target: Arc<crate::host::capture::window::Target>) -> Self {
         #[cfg(windows)]

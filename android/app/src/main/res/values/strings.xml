@@ -537,6 +537,7 @@
     <string name="notice_mac_no_input">The other Mac hasn\'t allowed Airhand “Accessibility”, so the keyboard and mouse can\'t be controlled</string>
     <string name="notice_mac_no_screen">The other Mac hasn\'t allowed Airhand “Screen &amp; System Audio Recording”: no picture and no sound</string>
     <string name="notice_privacy_local_exit">Privacy screen was turned off on the remote computer</string>
+    <string name="notice_protected_system_prompt">macOS privacy prompts block third-party remote clicks; use built-in Screen Sharing or a physical mouse</string>
     <string name="notice_codec_fallback">Can\'t decode %1$s here, switched to %2$s</string>
     <string name="notice_h264_undecodable">This device can\'t decode H.264 video</string>
 

@@ -510,6 +510,8 @@ pub(super) struct Desktop {
     pipelines: Vec<Option<Pipeline>>,
     /// 注入输入的线程：注入可能很慢（X11 上输入文字），会话的任务不等它
     injector: InjectorThread,
+    /// macOS 左键点击命中系统隐私授权弹窗（`UserNotificationCenter`）时的通知接收端（非 macOS 为 `None`）
+    tcc_prompt_rx: Option<mpsc::Receiver<()>>,
     sound: Option<AudioSubscription>,
     clip: ClipSync,
     clip_tick: Interval,
@@ -622,6 +624,17 @@ async fn wait_paste_barrier(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(d) => tokio::time::sleep_until(d).await,
         None => std::future::pending().await,
+    }
+}
+
+async fn tcc_prompt_detected(rx: &mut Option<mpsc::Receiver<()>>) {
+    match rx {
+        Some(rx) => {
+            if rx.recv().await.is_none() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -805,6 +818,8 @@ pub(super) enum Tick {
     GuardInterrupt(super::automation::guard::InterruptEvent),
     /// Flow 2.0 粘贴栅栏 250ms 超时兜底冲刷
     PasteBarrierTimeout,
+    /// macOS 左键点击命中系统隐私授权弹窗（`UserNotificationCenter`）
+    ProtectedSystemPrompt,
 }
 
 impl Desktop {
@@ -836,6 +851,16 @@ impl Desktop {
                 })
             }),
         );
+        #[cfg(target_os = "macos")]
+        let (injector, tcc_prompt_rx) = {
+            let (tx, rx) = mpsc::channel::<()>(1);
+            let inj = InjectorThread::with_tcc_notice(Arc::new(move || {
+                let _ = tx.try_send(());
+            }));
+            (inj, Some(rx))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (injector, tcc_prompt_rx) = (InjectorThread::new(), None);
         Self {
             session_id,
             gate,
@@ -861,7 +886,8 @@ impl Desktop {
             #[cfg(any(target_os = "macos", windows))]
             cursor_pos_lease: None,
             pipelines: (0..MAX_STREAMS).map(|_| None).collect(),
-            injector: InjectorThread::new(),
+            injector,
+            tcc_prompt_rx,
             sound: None,
             clip: ClipSync::new(),
             clip_tick: ticker(clipboard::POLL),
@@ -2033,6 +2059,7 @@ impl Platform for Desktop {
             }
             ev = guard_interrupt(&mut self.guard_rx, guard_active) => Tick::GuardInterrupt(ev),
             () = wait_paste_barrier(self.paste_barrier.deadline()) => Tick::PasteBarrierTimeout,
+            () = tcc_prompt_detected(&mut self.tcc_prompt_rx) => Tick::ProtectedSystemPrompt,
         }
     }
 
@@ -2288,6 +2315,9 @@ impl Platform for Desktop {
             }
             Tick::PasteBarrierTimeout => {
                 self.flush_paste_barrier();
+            }
+            Tick::ProtectedSystemPrompt => {
+                self.out.send(&notice(Notice::ProtectedSystemPrompt))?;
             }
         }
         Ok(())

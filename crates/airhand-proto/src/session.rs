@@ -647,6 +647,9 @@ pub enum Notice {
     /// 被控端本机用户通过紧急退出方式（快捷键或托盘菜单）关闭了隐私屏
     #[n(7)]
     PrivacyLocalExit,
+    /// macOS 被控端系统隐私授权弹窗（`UserNotificationCenter`）拦截了第三方远控的左键点击
+    #[n(8)]
+    ProtectedSystemPrompt,
 }
 
 open_enum! {

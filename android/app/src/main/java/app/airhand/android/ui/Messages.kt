@@ -134,6 +134,7 @@ object Messages {
             else -> R.string.notice_mac_no_screen
         }
         "privacyLocalExit" -> R.string.notice_privacy_local_exit
+        "protectedSystemPrompt" -> R.string.notice_protected_system_prompt
         else -> null
     }
 

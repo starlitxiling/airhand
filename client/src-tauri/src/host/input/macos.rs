@@ -6,10 +6,13 @@
 //! * 坐标：显示器内的归一化坐标 → 全局坐标（点）。
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use airhand_proto::session::{DisplayInfo, InputEvent, MouseButton, StylusPhase};
-use objc2_core_foundation::{CFRetained, CGPoint};
+use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
     CGEventType, CGMouseButton, CGScrollEventUnit,
@@ -19,6 +22,200 @@ use tracing::warn;
 use super::mac_caps::{self, CapsTracker};
 use super::mackeys::{self, Modifier};
 use crate::host::macos::{self, Display};
+use crate::host::sck;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const CFArray;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(boolean: *const c_void) -> u8;
+    fn CFStringGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFDictionaryGetTypeID() -> usize;
+}
+
+const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+const TCC_PROMPT_OWNER: &str = "UserNotificationCenter";
+const TCC_NOTICE_COOLDOWN: Duration = Duration::from_secs(6);
+const MIN_VISIBLE_WINDOW_ALPHA: f64 = 0.01;
+
+/// Read-only snapshot of a CoreGraphics window used for topmost TCC prompt hit-testing.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct WindowHitEntry {
+    pub(super) owner_pid: i32,
+    pub(super) owner_name: String,
+    pub(super) layer: i64,
+    pub(super) alpha: f64,
+    pub(super) on_screen: bool,
+    pub(super) excluded: bool,
+    /// `(x, y, width, height)` in global CoreGraphics display points.
+    pub(super) bounds: (f64, f64, f64, f64),
+}
+
+fn point_in_bounds(point: (f64, f64), bounds: (f64, f64, f64, f64)) -> bool {
+    let (px, py) = point;
+    let (x, y, w, h) = bounds;
+    px.is_finite()
+        && py.is_finite()
+        && x.is_finite()
+        && y.is_finite()
+        && w.is_finite()
+        && h.is_finite()
+        && w > 0.0
+        && h > 0.0
+        && px >= x
+        && px < x + w
+        && py >= y
+        && py < y + h
+}
+
+/// Pure front-to-back hit-test for macOS TCC privacy consent dialogs (`UserNotificationCenter`).
+///
+/// Skips non-interactive click-through overlays (Airhand's own windows / SCK-excluded privacy
+/// curtains, `WindowServer` cursor/shield layers, hidden or near-zero-alpha windows, and windows
+/// not containing `point`), then inspects ONLY the frontmost remaining window at `point`.
+/// Returns `true` strictly when that topmost interactive window belongs to
+/// `UserNotificationCenter` with `layer > 0`.
+pub(super) fn is_topmost_tcc_prompt_hit(
+    point: (f64, f64),
+    self_pid: i32,
+    windows_front_to_back: &[WindowHitEntry],
+) -> bool {
+    if !point.0.is_finite() || !point.1.is_finite() {
+        return false;
+    }
+    for w in windows_front_to_back {
+        if !w.on_screen || !w.alpha.is_finite() || w.alpha <= MIN_VISIBLE_WINDOW_ALPHA {
+            continue;
+        }
+        if w.excluded || w.owner_pid == self_pid || w.owner_name == "WindowServer" {
+            continue;
+        }
+        if !point_in_bounds(point, w.bounds) {
+            continue;
+        }
+        return w.owner_name == TCC_PROMPT_OWNER && w.layer > 0;
+    }
+    false
+}
+
+fn parse_window_hit_entry(dict: &CFDictionary, excluded_ids: &[u32]) -> Option<WindowHitEntry> {
+    let get_val = |k: &'static str| -> *const c_void {
+        let key = CFString::from_static_str(k);
+        unsafe { dict.value(CFRetained::as_ptr(&key).as_ptr().cast::<c_void>()) }
+    };
+    let get_i64 = |k: &'static str| -> Option<i64> {
+        let v = get_val(k);
+        if v.is_null() || unsafe { CFGetTypeID(v) != CFNumberGetTypeID() } {
+            return None;
+        }
+        unsafe { (&*(v as *const CFNumber)).as_i64() }
+    };
+    let get_f64 = |k: &'static str| -> Option<f64> {
+        let v = get_val(k);
+        if v.is_null() || unsafe { CFGetTypeID(v) != CFNumberGetTypeID() } {
+            return None;
+        }
+        unsafe { (&*(v as *const CFNumber)).as_f64() }
+    };
+    let get_bool = |k: &'static str, default: bool| -> bool {
+        let v = get_val(k);
+        if v.is_null() || unsafe { CFGetTypeID(v) != CFBooleanGetTypeID() } {
+            return default;
+        }
+        unsafe { CFBooleanGetValue(v) != 0 }
+    };
+    let get_str = |k: &'static str| -> String {
+        let v = get_val(k);
+        if v.is_null() || unsafe { CFGetTypeID(v) != CFStringGetTypeID() } {
+            return String::new();
+        }
+        unsafe { (&*(v as *const CFString)).to_string() }
+    };
+
+    let wid = u32::try_from(get_i64("kCGWindowNumber")?).ok()?;
+    let owner_pid = i32::try_from(get_i64("kCGWindowOwnerPID")?).ok()?;
+    let layer = get_i64("kCGWindowLayer").unwrap_or(0);
+    let alpha = get_f64("kCGWindowAlpha").unwrap_or(1.0);
+    let on_screen = get_bool("kCGWindowIsOnscreen", false);
+    let owner_name = get_str("kCGWindowOwnerName");
+
+    let bval = get_val("kCGWindowBounds");
+    if bval.is_null() || unsafe { CFGetTypeID(bval) != CFDictionaryGetTypeID() } {
+        return None;
+    }
+    let bdict = unsafe { &*(bval as *const CFDictionary) };
+    let coord = |ck: &'static str| -> f64 {
+        let key = CFString::from_static_str(ck);
+        let v = unsafe { bdict.value(CFRetained::as_ptr(&key).as_ptr().cast::<c_void>()) };
+        if v.is_null() || unsafe { CFGetTypeID(v) != CFNumberGetTypeID() } {
+            0.0
+        } else {
+            unsafe { (&*(v as *const CFNumber)).as_f64().unwrap_or(0.0) }
+        }
+    };
+
+    Some(WindowHitEntry {
+        owner_pid,
+        owner_name,
+        layer,
+        alpha,
+        on_screen,
+        excluded: excluded_ids.binary_search(&wid).is_ok(),
+        bounds: (coord("X"), coord("Y"), coord("Width"), coord("Height")),
+    })
+}
+
+fn is_tcc_prompt_at_point(p: CGPoint) -> bool {
+    let excluded_ids = sck::all_excluded_window_ids();
+    let mut windows = Vec::new();
+    unsafe {
+        let raw = CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        );
+        if raw.is_null() {
+            return false;
+        }
+        let list: CFRetained<CFArray> =
+            CFRetained::from_raw(NonNull::new_unchecked(raw.cast_mut()));
+        let count = list.len();
+        windows.reserve(count);
+        for i in 0..count {
+            let item_ptr = list.value_at_index(i as isize);
+            if item_ptr.is_null() || CFGetTypeID(item_ptr) != CFDictionaryGetTypeID() {
+                continue;
+            }
+            let dict = &*(item_ptr as *const CFDictionary);
+            if let Some(entry) = parse_window_hit_entry(dict, &excluded_ids) {
+                windows.push(entry);
+            }
+        }
+    }
+    is_topmost_tcc_prompt_hit((p.x, p.y), std::process::id() as i32, &windows)
+}
+
+#[derive(Default)]
+struct TccPromptThrottle {
+    last_sent: Option<Instant>,
+}
+
+impl TccPromptThrottle {
+    fn ready(&self, now: Instant) -> bool {
+        self.last_sent
+            .is_none_or(|t| now.saturating_duration_since(t) >= TCC_NOTICE_COOLDOWN)
+    }
+
+    fn record_sent(&mut self, now: Instant) {
+        self.last_sent = Some(now);
+    }
+}
 
 /// 浏览器滚轮的单位：1 像素 ≈ 1.2（见控制端 session.ts），120 = 一格
 const UNITS_PER_PIXEL: f64 = 1.2;
@@ -235,9 +432,33 @@ pub struct MacInjector {
     permission_checked: Option<Instant>,
     /// 已经提示过没有权限（授权之后又收回会再提示一次）
     warned: bool,
+    /// 可选回调：左键按下命中系统隐私授权弹窗（`UserNotificationCenter`）时通知会话推送非侵入式提示
+    on_tcc_prompt: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 每个会话 6 秒节流，避免连续点击反复发送提示包
+    tcc_throttle: TccPromptThrottle,
 }
 
 impl MacInjector {
+    pub(super) fn with_tcc_notice(on_tcc_prompt: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            on_tcc_prompt: Some(on_tcc_prompt),
+            ..Self::default()
+        }
+    }
+
+    fn maybe_notify_tcc_prompt(&mut self, p: CGPoint) {
+        let Some(on_prompt) = &self.on_tcc_prompt else {
+            return;
+        };
+        let now = Instant::now();
+        if !self.tcc_throttle.ready(now) {
+            return;
+        }
+        if is_tcc_prompt_at_point(p) {
+            self.tcc_throttle.record_sent(now);
+            on_prompt();
+        }
+    }
     pub fn handle(&mut self, events: &[InputEvent], display: &DisplayInfo) {
         self.check_permission();
         for ev in events {
@@ -673,6 +894,9 @@ impl MacInjector {
 
     fn mouse_button(&mut self, b: MouseButton, down: bool) {
         let p = self.cursor();
+        if b == MouseButton::Left && down {
+            self.maybe_notify_tcc_prompt(p);
+        }
         let count = if down {
             self.click_count(b, p)
         } else {
@@ -1006,6 +1230,166 @@ mod tests {
             CGPoint::new(420.0, 680.0),
             CGPoint::new(421.0, 680.0)
         ));
+    }
+
+    #[test]
+    fn topmost_tcc_prompt_hit_test_cases() {
+        let self_pid = 4242;
+        let win = |pid: i32,
+                   owner: &str,
+                   layer: i64,
+                   alpha: f64,
+                   on_screen: bool,
+                   excluded: bool,
+                   bounds: (f64, f64, f64, f64)| WindowHitEntry {
+            owner_pid: pid,
+            owner_name: owner.into(),
+            layer,
+            alpha,
+            on_screen,
+            excluded,
+            bounds,
+        };
+        let tcc = win(
+            501,
+            "UserNotificationCenter",
+            8,
+            1.0,
+            true,
+            false,
+            (500.0, 300.0, 260.0, 180.0),
+        );
+        let inside = (600.0, 400.0);
+        let outside = (200.0, 200.0);
+
+        // 1. Direct hit on UserNotificationCenter -> true.
+        assert!(is_topmost_tcc_prompt_hit(
+            inside,
+            self_pid,
+            std::slice::from_ref(&tcc)
+        ));
+
+        // 2. Point outside bounds -> false.
+        assert!(!is_topmost_tcc_prompt_hit(
+            outside,
+            self_pid,
+            std::slice::from_ref(&tcc)
+        ));
+
+        // 3. Airhand own privacy curtain above UserNotificationCenter -> skips own PID -> true.
+        let own_curtain = win(
+            self_pid,
+            "Airhand",
+            1005,
+            1.0,
+            true,
+            false,
+            (0.0, 0.0, 1920.0, 1080.0),
+        );
+        let sck_excluded = win(
+            9999,
+            "OverlayHelper",
+            1004,
+            1.0,
+            true,
+            true,
+            (0.0, 0.0, 1920.0, 1080.0),
+        );
+        let ws_shield = win(
+            100,
+            "WindowServer",
+            2000,
+            1.0,
+            true,
+            false,
+            (0.0, 0.0, 1920.0, 1080.0),
+        );
+        let invisible = win(
+            777,
+            "SomeApp",
+            20,
+            0.0,
+            true,
+            false,
+            (0.0, 0.0, 1920.0, 1080.0),
+        );
+        let offscreen = win(
+            778,
+            "OffscreenApp",
+            20,
+            1.0,
+            false,
+            false,
+            (0.0, 0.0, 1920.0, 1080.0),
+        );
+        assert!(is_topmost_tcc_prompt_hit(
+            inside,
+            self_pid,
+            &[
+                ws_shield,
+                own_curtain,
+                sck_excluded,
+                invisible,
+                offscreen,
+                tcc.clone()
+            ],
+        ));
+
+        // 4. Clickable system dialogs (SecurityAgent, CoreServicesUIAgent, NotificationCenter) -> false.
+        for clickable in ["SecurityAgent", "CoreServicesUIAgent", "NotificationCenter"] {
+            let dlg = win(
+                600,
+                clickable,
+                1000,
+                1.0,
+                true,
+                false,
+                (500.0, 300.0, 260.0, 180.0),
+            );
+            assert!(
+                !is_topmost_tcc_prompt_hit(inside, self_pid, &[dlg, tcc.clone()]),
+                "{clickable} must never trigger TCC notice"
+            );
+        }
+
+        // 5. Normal app window in front of UserNotificationCenter -> false.
+        let finder = win(
+            700,
+            "Finder",
+            10,
+            1.0,
+            true,
+            false,
+            (450.0, 250.0, 400.0, 300.0),
+        );
+        assert!(!is_topmost_tcc_prompt_hit(
+            inside,
+            self_pid,
+            &[finder, tcc.clone()]
+        ));
+
+        // 6. UserNotificationCenter with layer <= 0 -> false.
+        let tcc_layer0 = win(
+            501,
+            "UserNotificationCenter",
+            0,
+            1.0,
+            true,
+            false,
+            (500.0, 300.0, 260.0, 180.0),
+        );
+        assert!(!is_topmost_tcc_prompt_hit(inside, self_pid, &[tcc_layer0]));
+    }
+
+    #[test]
+    fn tcc_prompt_throttle_enforces_6s_cooldown() {
+        let t0 = Instant::now();
+        let mut throttle = TccPromptThrottle::default();
+        assert!(throttle.ready(t0));
+        throttle.record_sent(t0);
+        assert!(!throttle.ready(t0 + Duration::from_secs(1)));
+        assert!(!throttle.ready(t0 + Duration::from_millis(5_999)));
+        assert!(throttle.ready(t0 + Duration::from_secs(6)));
     }
 
     /// 需要"辅助功能"权限：把鼠标移到主显示器中心，然后恢复原位置。

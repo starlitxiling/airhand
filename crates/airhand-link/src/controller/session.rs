@@ -569,6 +569,8 @@ pub enum NoticeView {
     },
     /// 被控端本机用户通过紧急退出方式（快捷键或托盘菜单）关闭了隐私屏
     PrivacyLocalExit,
+    /// macOS 被控端系统隐私授权弹窗（`UserNotificationCenter`）拦截了第三方远控的左键点击
+    ProtectedSystemPrompt,
 }
 
 impl From<Notice> for NoticeView {
@@ -584,6 +586,7 @@ impl From<Notice> for NoticeView {
                 NoticeView::MissingPermissions { screen, input }
             }
             Notice::PrivacyLocalExit => NoticeView::PrivacyLocalExit,
+            Notice::ProtectedSystemPrompt => NoticeView::ProtectedSystemPrompt,
         }
     }
 }
@@ -1725,6 +1728,13 @@ mod tests {
             })
             .unwrap(),
             json!({ "type": "notice", "notice": { "kind": "privacyLocalExit" } })
+        );
+        assert_eq!(
+            serde_json::to_value(SessionEvent::Notice {
+                notice: Notice::ProtectedSystemPrompt.into(),
+            })
+            .unwrap(),
+            json!({ "type": "notice", "notice": { "kind": "protectedSystemPrompt" } })
         );
         let h = SessionEvent::Hello {
             hostname: "Pixel".into(),

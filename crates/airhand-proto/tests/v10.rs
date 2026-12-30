@@ -264,6 +264,10 @@ fn session_messages_layout() {
         "820581820780",
     );
     golden(
+        HostMsg::Notice(Some(Notice::ProtectedSystemPrompt)),
+        "820581820880",
+    );
+    golden(
         HostMsg::Gamepad {
             state: GamepadSupport::Ready,
             detail: None,
@@ -784,6 +788,65 @@ fn clipboard_image_offer_and_kind_preserve_039_wire_compat() {
         framing::decode::<LegacyControllerMsg>(&setup_wire).unwrap(),
         framing::Decoded::Unknown(35)
     ));
+}
+
+#[test]
+fn protected_system_prompt_notice_roundtrip_and_legacy_decode() {
+    use minicbor::{Decode, Encode};
+
+    #[derive(Encode, Decode, Debug, PartialEq, Eq)]
+    enum LegacyNoticeV0524 {
+        #[n(0)]
+        NoDisplays,
+        #[n(1)]
+        Wayland,
+        #[n(2)]
+        CaptureFailed {
+            #[n(0)]
+            detail: String,
+        },
+        #[n(3)]
+        CaptureRecovered,
+        #[n(4)]
+        AudioFailed {
+            #[n(0)]
+            detail: String,
+        },
+        #[n(5)]
+        AudioRecovered,
+        #[n(6)]
+        MissingPermissions {
+            #[n(0)]
+            screen: bool,
+            #[n(1)]
+            input: bool,
+        },
+        #[n(7)]
+        PrivacyLocalExit,
+    }
+
+    #[derive(Encode, Decode, Debug, PartialEq, Eq)]
+    enum LegacyHostMsgV0524 {
+        #[n(5)]
+        Notice(#[cbor(n(0), with = "airhand_proto::cbor::opt", has_nil)] Option<LegacyNoticeV0524>),
+    }
+
+    let msg = HostMsg::Notice(Some(Notice::ProtectedSystemPrompt));
+    assert_eq!(msg.lane(), SessionLane::Control);
+    let wire = framing::to_vec(&msg);
+    assert_eq!(hex(&wire), "820581820880");
+
+    // Current decoder roundtrips ProtectedSystemPrompt cleanly.
+    match framing::decode_known::<HostMsg>(&wire).unwrap() {
+        HostMsg::Notice(Some(Notice::ProtectedSystemPrompt)) => {}
+        other => panic!("expected ProtectedSystemPrompt, got {other:?}"),
+    }
+
+    // Legacy controllers without n(8) decode unknown Notice cleanly as None via cbor::opt.
+    assert_eq!(
+        framing::decode_known::<LegacyHostMsgV0524>(&wire).unwrap(),
+        LegacyHostMsgV0524::Notice(None)
+    );
 }
 
 #[test]
